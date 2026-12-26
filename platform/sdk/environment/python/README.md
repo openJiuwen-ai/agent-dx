@@ -1100,6 +1100,9 @@ published. This does not renew the execution or output-capture budget.
 If `kill()` returns `False` and this final interval expires without a terminal
 result, foreground `run()` raises `EnvironmentError` with
 `code="COMMAND_STATE_UNAVAILABLE"`, `retry="same_operation"` and `outcome="unknown"`.
+The same final observation is available as `handle.wait_for_final_result()`.
+It waits up to 10 seconds without submitting or killing a command and raises
+the same error if the result is still pending.
 If a retryable read exception exhausts this interval, the SDK preserves its
 `request_id` and chains the original exception. Nonretryable errors and reads
 that exhaust their retry attempts before the deadline still raise the original error.
