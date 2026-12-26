@@ -12,8 +12,13 @@ workspace = true
 
 [dependencies]
 adx-core = { path = "../core" }
+adx-protocol = { path = "../protocol" }
+adx-transport = { path = "../../../crates/transport" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["sync", "time"] }
+tonic = "0.12"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }

@@ -17,6 +17,7 @@ coordinator-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "dep:t
 [dependencies]
 im = { version = "15.1", default-features = false }
 adx-checkpoint-storage = { path = "../crates/checkpoint-storage" }
+adx-credential-provider = { path = "../crates/credential-provider" }
 adx-observability = { path = "../../crates/observability" }
 adx-transport = { path = "../../crates/transport" }
 hyper-util = { version = "0.1", features = ["tokio"] }

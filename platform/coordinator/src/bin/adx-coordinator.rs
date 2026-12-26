@@ -30,11 +30,22 @@ struct Bootstrap {
     #[serde(flatten)]
     credential: Credential,
 }
+/// Deployment-owned credential providers for credential binding prechecks
+/// and egress reads. Provider authentication material lives here, never in
+/// business requests.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct AccessControlConfig {
+    #[serde(default)]
+    credential_providers: Vec<adx_credential_provider::ProviderConfig>,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default)]
     memory: memory_service::MemorySettings,
+    #[serde(default)]
+    access_control: AccessControlConfig,
     #[serde(default)]
     storage_domains: std::collections::BTreeMap<String, adx_core::volumes::StorageDomain>,
     #[serde(default)]
@@ -462,6 +473,11 @@ async fn run_primary(
     for (key, credential) in tenants {
         session.bootstrap_credential(&key, &credential).await?;
     }
+    let providers = std::sync::Arc::new(adx_credential_provider::ProviderRegistry::from_config(
+        &config.access_control.credential_providers,
+    )?);
+    let credential_binding =
+        adx_coordinator::rpc::CredentialBindingRpc::new(session.clone(), peers.clone(), providers);
     let rpc_restore_started = std::time::Instant::now();
     let rpc = CoordinatorRpc::with_node_recovery_limits(
         session.clone(),
@@ -812,6 +828,11 @@ async fn run_primary(
                 auth.clone(),
             ))
             .add_service(pb::auth_service_server::AuthServiceServer::new(auth))
+            .add_service(
+                pb::access_control_service_server::AccessControlServiceServer::new(
+                    credential_binding,
+                ),
+            )
             .add_service(
                 pb::route_service_server::RouteServiceServer::new(routes.clone())
                     .max_encoding_message_size(64 * 1024 * 1024),

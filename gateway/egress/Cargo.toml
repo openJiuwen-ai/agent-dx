@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 adx-core = { path = "../../platform/crates/core" }
+adx-credential-provider = { path = "../../platform/crates/credential-provider" }
 adx-observability = { path = "../../crates/observability" }
 adx-protocol = { path = "../../platform/crates/protocol" }
 adx-transport = { path = "../../crates/transport" }
