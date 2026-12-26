@@ -57,11 +57,29 @@ class DownloadTests(unittest.TestCase):
             runsc.download(target, destination, pin)
         return destination
 
+    def test_release_installs_only_matching_history_and_helpers(self):
+        for target, versions in (
+            ("x86_64-unknown-linux-gnu", ["akernel.3", "akernel.4"]),
+            ("aarch64-unknown-linux-gnu", ["akernel.4"]),
+        ):
+            output = Path("stage/runsc")
+            with self.subTest(target=target), patch.object(runsc, "install_bundle") as install:
+                runsc.download_release(target, output)
+                paths = [call.args[0] for call in install.call_args_list]
+                self.assertEqual(paths, [output] + [output.parent / "history" / v / "runsc" for v in versions])
+                for call in install.call_args_list:
+                    path, artifact, machine = call.args
+                    arch, expected = runsc.TARGETS[target]
+                    self.assertEqual(machine, expected)
+                    self.assertTrue(artifact["url"].endswith(f"/gvisor-{arch}.tar.bz2"))
+                    if path != output:
+                        self.assertIn(path.parent.name, artifact["url"])
+
     def test_mismatched_release_url_is_rejected_before_download(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             pins = json.loads(runsc.PIN.read_text())
-            pins["gvisor"]["release"] += "1"
+            pins["gvisor"]["release"] = "release-20260101.0-akernel.999"
             pin = root / "artifacts.json"
             pin.write_text(json.dumps(pins))
             with patch.object(runsc.subprocess, "run") as curl, self.assertRaisesRegex(ValueError, "OBS"):

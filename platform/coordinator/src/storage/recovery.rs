@@ -92,6 +92,11 @@ fn measured_requirements(
     Ok(required)
 }
 
+/// Upgraded nodes also advertise the historical runsc builds they can use.
+pub(crate) fn runsc_history_label(digest: &str) -> String {
+    format!("ADX_RUNSC_{digest}")
+}
+
 pub(crate) fn checkpoint_requirements(
     spec: &EnvironmentSpec,
     profile: &BTreeMap<String, String>,
@@ -165,9 +170,15 @@ pub(crate) fn validate_checkpoint_target(
         || target.node.labels.get("ADX_CHECKPOINT_STORAGE") != Some(&checkpoint.artifact.storage)
         || target.node.labels.get("ADX_CHECKPOINT_SCOPE") != Some(&checkpoint.artifact.scope)
         || !target.node.runtime_classes.contains(&spec.runtime_class)
-        || required
-            .iter()
-            .any(|(key, value)| target.node.labels.get(key) != Some(value))
+        || !required.iter().all(|(key, value)| {
+            target.node.labels.get(key) == Some(value)
+                || (key == "ADX_RECOVERY_RUNTIME_runsc"
+                    && target
+                        .node
+                        .labels
+                        .get(&runsc_history_label(value))
+                        .is_some_and(|v| v == "1"))
+        })
     {
         return Err(Error::Invalid(
             "checkpoint is incompatible with the recovery target".into(),

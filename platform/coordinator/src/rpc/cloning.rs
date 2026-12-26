@@ -514,6 +514,10 @@ mod tests {
             .insert("ADX_RECOVERY_EXECD_HISTORY".into(), "/runtime".into());
         let restored = clone(&snapshot).unwrap();
         assert!(restored.scheduling.matches_node(&labels));
+        let digest = labels.remove("ADX_RECOVERY_RUNTIME_runsc").unwrap();
+        assert!(!restored.scheduling.matches_node(&labels));
+        labels.insert(format!("ADX_RUNSC_{digest}"), "1".into());
+        assert!(restored.scheduling.matches_node(&labels));
         assert_eq!(
             inherit_template(restored.clone().into(), &snapshot, Some(&restored)).unwrap(),
             restored
@@ -1016,6 +1020,28 @@ mod tests {
             .rules
             .clear();
         assert!(inherit_template(request, &snapshot, None).is_err());
+    }
+
+    #[test]
+    fn clone_requires_captured_runsc_and_rootfs() {
+        let mut snapshot = source("s3");
+        snapshot.artifact.scope = "backend".into();
+        snapshot.recovery_profile =
+            crate::rpc::recovery_test_profile::qualify(&mut snapshot.template);
+        let normalized = inherit_template(clone_request(&snapshot), &snapshot, None).unwrap();
+        let mut labels = snapshot.recovery_profile.clone();
+        labels.insert(
+            "ADX_CHECKPOINT_SCOPE".into(),
+            snapshot.artifact.scope.clone(),
+        );
+        labels.insert("ADX_CHECKPOINT_STORAGE".into(), "s3".into());
+        assert!(normalized.scheduling.matches_node(&labels));
+        let digest = labels.remove("ADX_RECOVERY_RUNTIME_runsc").unwrap();
+        assert!(!normalized.scheduling.matches_node(&labels));
+        labels.insert(format!("ADX_RUNSC_{digest}"), "1".into());
+        assert!(normalized.scheduling.matches_node(&labels));
+        labels.remove("ADX_RECOVERY_ROOTFS_SHA256");
+        assert!(!normalized.scheduling.matches_node(&labels));
     }
 
     #[test]
