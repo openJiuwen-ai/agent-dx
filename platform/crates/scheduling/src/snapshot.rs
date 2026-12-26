@@ -26,19 +26,19 @@ enum Label {
 /// same-node placement can query the keys directly, even for a popular label.
 #[derive(Clone, Default)]
 pub struct LabelPeers {
-    by_node: OrdMap<String, Arc<BTreeSet<String>>>,
+    by_node: OrdMap<String, OrdSet<String>>,
     members: usize,
 }
 impl LabelPeers {
     fn insert(&mut self, node: &str, id: &str) {
         let ids = self.by_node.entry(node.to_owned()).or_default();
-        if Arc::make_mut(ids).insert(id.to_owned()) {
+        if ids.insert(id.to_owned()).is_none() {
             self.members += 1;
         }
     }
     fn remove(&mut self, node: &str, id: &str) {
         if let Some(ids) = self.by_node.get_mut(node) {
-            if Arc::make_mut(ids).remove(id) {
+            if ids.remove(id).is_some() {
                 self.members -= 1;
             }
             if ids.is_empty() {

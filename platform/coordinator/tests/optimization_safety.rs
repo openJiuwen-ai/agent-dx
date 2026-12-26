@@ -233,6 +233,51 @@ fn full_cache_policy_burst_does_not_flush_scalar_rankings() {
 }
 
 #[test]
+fn full_cache_interleaved_policy_does_not_chase_the_fifo_head() {
+    for enabled in [false, true] {
+        let mut m = scheduler(1, 3, enabled, &["a"]);
+        let mut id = 0;
+        let mut run = |m: &mut Coordinator, cpu| {
+            id += 1;
+            let mut r = spec(&id.to_string());
+            r.resources.cpu_millis = cpu;
+            if cpu == 4 {
+                r.scheduling.required_node.push(host("a"));
+            }
+            let a = place(m, r, "a");
+            m.release(&a).unwrap();
+        };
+        for cpu in 1..=3 {
+            run(&mut m, cpu);
+        }
+        for _ in 0..3 {
+            let before = m.stats(0).unwrap();
+            for cpu in 1..=3 {
+                run(&mut m, 4);
+                run(&mut m, 4);
+                run(&mut m, cpu);
+            }
+            assert!(m.stats(0).unwrap().cache_builds - before.cache_builds <= 1);
+        }
+        // Start with the same displaced scalar, independently of the rotation.
+        for cycle in [&[4, 1][..], &[4, 1, 2]] {
+            let mut m = scheduler(1, 3, enabled, &["a"]);
+            for cpu in [1, 2, 3, 4, 4] {
+                run(&mut m, cpu);
+            }
+            for &cpu in cycle.iter().cycle().take(3 * cycle.len()) {
+                run(&mut m, cpu);
+            }
+            let hits = m.stats(0).unwrap().cache_hits;
+            for &cpu in cycle {
+                run(&mut m, cpu);
+            }
+            assert_eq!(m.stats(0).unwrap().cache_hits - hits, cycle.len() as u64);
+        }
+    }
+}
+
+#[test]
 fn node_local_signatures_isolate_constraints_and_refresh_on_registration() {
     for cache in [0, 32] {
         let mut m = scheduler(1, cache, true, &[]);

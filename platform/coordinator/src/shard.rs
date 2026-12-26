@@ -285,7 +285,8 @@ pub(crate) struct ShardScheduler {
     cache: BTreeMap<Signature, Candidates>,
     // The flag marks a policy ranking admitted on a repeat at capacity.
     cache_order: VecDeque<(Signature, bool)>,
-    skipped_signature: Option<Signature>,
+    // A policy needs consecutive misses. A displaced scalar can recur across hits.
+    skipped_signature: Option<(Signature, bool)>,
     excluded: BTreeMap<String, BTreeSet<String>>,
     pub stats: SchedulingStats,
     published: Arc<PublishedShardMetrics>,
@@ -758,6 +759,9 @@ impl ShardScheduler {
             }
         }
         let (cached, updates) = if let Some(cached) = self.cache.get_mut(&key) {
+            if matches!(self.skipped_signature, Some((_, true))) {
+                self.skipped_signature = None;
+            }
             self.stats.cache_hits += 1;
             let changes = journal.since(cached.cursor);
             if changes.is_none() {
@@ -770,23 +774,27 @@ impl ShardScheduler {
                 && (request.access.is_some()
                     || key.disk != 0
                     || request.scheduling != Default::default());
-            if policy_miss && self.skipped_signature.as_ref() != Some(&key) {
-                let selected = full_scan(self)?;
-                // Retrying a deferred request is not evidence of demand.
-                self.skipped_signature = selected.as_ref().map(|_| key);
-                return Ok(selected);
-            }
             if full {
-                // Scalar traffic reclaims the oldest repeat admission first.
-                // Otherwise evict in FIFO order, including for new policies.
-                let victim = if policy_miss {
-                    0
-                } else {
-                    self.cache_order
-                        .iter()
-                        .position(|(_, policy)| *policy)
-                        .unwrap_or(0)
-                };
+                let mut borrowed = self
+                    .cache_order
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (_, policy))| policy.then_some(i));
+                let oldest = borrowed.next();
+                let pending = self.skipped_signature.take();
+                let repeated = pending.as_ref().is_some_and(|(last, _)| last == &key);
+                // Give the last borrowed slot one miss of grace. Reclaim an
+                // older slot immediately, or when two distinct scalars miss.
+                let protect_last = oldest.is_some()
+                    && borrowed.next().is_none()
+                    && !matches!(pending, Some((_, false)));
+                if !repeated && (policy_miss || protect_last) {
+                    let selected = full_scan(self)?;
+                    // Retrying a deferred request is not evidence of demand.
+                    self.skipped_signature = selected.as_ref().map(|_| (key, policy_miss));
+                    return Ok(selected);
+                }
+                let victim = if repeated { 0 } else { oldest.unwrap_or(0) };
                 if let Some((old, _)) = self.cache_order.remove(victim) {
                     self.cache.remove(&old);
                 }
@@ -794,25 +802,12 @@ impl ShardScheduler {
             self.cache_order.push_back((key.clone(), policy_miss));
             (self.cache.entry(key).or_default(), None)
         };
-        self.skipped_signature = None;
-        let ids = if let Some(updates) = updates {
-            updates
-        } else {
-            self.stats.cache_builds += 1;
-            *cached = Candidates::default();
-            self.nodes.keys().cloned().collect()
-        };
-        // Access is a per-request hard filter, like volume placement below.
-        // An access-managed request must not narrow a shared ranking on build
-        // or refresh. Keep the queued spec intact, including on errors.
+        // Access is checked at selection time, not while scoring a shared ranking.
         let mut base = std::borrow::Cow::Borrowed(request);
-        if request.access.is_some() && !ids.is_empty() {
+        if request.access.is_some() && updates.as_ref().is_none_or(|ids| !ids.is_empty()) {
             base.to_mut().access = None;
         }
-        for id in ids {
-            let Some(state) = self.nodes.get(&id) else {
-                continue;
-            };
+        let mut refresh = |state: &NodeState, cached: &mut Candidates| -> Result<()> {
             self.stats.candidate_evaluations += 1;
             self.stats.reconciled_nodes += 1;
             let (available, devices) = state.available_resources();
@@ -826,7 +821,21 @@ impl ShardScheduler {
                     prepared: Some(&prepared),
                 },
             )?;
-            cached.update(&id, score);
+            cached.update(&state.node.id, score);
+            Ok(())
+        };
+        if let Some(ids) = updates {
+            for id in ids {
+                if let Some(state) = self.nodes.get(&id) {
+                    refresh(state, cached)?;
+                }
+            }
+        } else {
+            self.stats.cache_builds += 1;
+            *cached = Candidates::default();
+            for state in self.nodes.values() {
+                refresh(state, cached)?;
+            }
         }
         cached.cursor = journal.sequence();
         // Keep the shared scalar ranking tenant-independent. A binary

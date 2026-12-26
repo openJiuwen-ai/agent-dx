@@ -51,8 +51,10 @@ The existing Environment label index also stores the effective custom image as
 an internal label scoped to the Shard of the assignment. User labels retain their
 cluster-wide scope. User selectors cannot set or match the image label. Each exact
 label groups Environment IDs by node, so a same-node preference can check node
-membership directly. Reservations are visible before startup. Placement, retry,
-release and restore update the same index. No registry access or persisted fields are needed.
+membership directly. Each node uses a persistent ordered set of IDs, so a write
+while an older snapshot is held copies only the changed tree path. Reservations
+are visible before startup. Placement, retry, release and restore update the same
+index. No registry access or persisted fields are needed.
 It cannot detect cached layers after the last assignment is released or guarantee
 a cache hit for a mutable tag. Local, S3 and deployment-default rootfs sources,
 Snapshot and recovery selection, ordinary Shard rotation and LocalFirst admission
