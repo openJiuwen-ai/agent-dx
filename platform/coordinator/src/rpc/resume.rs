@@ -449,19 +449,25 @@ impl CoordinatorRpc {
                     // Only a foreground rejection ends demand. A background
                     // sweep has no caller to notify and must preserve the wake.
                     Err(error) if error.code() == tonic::Code::InvalidArgument => {
-                        if let Some((assignment, operation_id)) = demand {
-                            self.resume_mutation(
-                                &request.environment_id,
-                                ResumeMutation::Reject {
-                                    assignment,
-                                    operation_id,
-                                    retry: false,
-                                },
-                                true,
-                                None,
-                            )
-                            .await?;
-                        }
+                        let Some((assignment, operation_id)) = demand else {
+                            // Failover owns this request. Do not report a final
+                            // rejection while recovery can still complete it.
+                            return Err(Status::unavailable(format!(
+                                "resume recovery remains pending: {}",
+                                error.message()
+                            )));
+                        };
+                        self.resume_mutation(
+                            &request.environment_id,
+                            ResumeMutation::Reject {
+                                assignment,
+                                operation_id,
+                                retry: false,
+                            },
+                            true,
+                            None,
+                        )
+                        .await?;
                         Err(error)
                     }
                     Err(error) => Err(error),

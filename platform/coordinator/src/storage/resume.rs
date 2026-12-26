@@ -198,13 +198,20 @@ impl Session {
             {
                 return Ok(ResumeAdmission::Running(stored));
             }
-            if record.state == EnvironmentState::Paused
-                && record
-                    .checkpoint
-                    .as_ref()
-                    .or(record.snapshot_source.as_ref())
-                    .is_none_or(|cp| cp.expired(now))
-            {
+            let point = record
+                .checkpoint
+                .as_ref()
+                .or(record.snapshot_source.as_ref());
+            if record.state == EnvironmentState::Paused && point.is_none_or(|cp| cp.expired(now)) {
+                // After publishing its input, a worker can outlive both the
+                // RPC and the checkpoint TTL. Expiry cannot cancel that restore.
+                if stored.resume.is_some()
+                    && point.is_some_and(|cp| record.execution_artifacts.contains(&cp.artifact))
+                {
+                    return Err(Error::ResponseTimeout(
+                        "checkpoint expired while resume outcome is unknown".into(),
+                    ));
+                }
                 return Err(Error::Invalid("checkpoint expired or missing".into()));
             }
             if let Some(intent) = &mut stored.resume {

@@ -1696,10 +1696,18 @@ async fn transient_owner_rpc_deadline_waits_within_the_resume_budget() {
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn ambiguous_resume_deadline_retains_owner_and_never_starts_another_node() {
-    let rig = Rig::new(Duration::from_millis(150)).await;
+    for ttl in [3600, 2] {
+        ambiguous_resume_deadline(ttl).await;
+    }
+}
+
+async fn ambiguous_resume_deadline(ttl: u64) {
+    let rig = Rig::with_ttl(Duration::from_millis(150), ttl).await;
     let gate = Arc::new(tokio::sync::Notify::new());
     *rig.source.backend.restore_gate.lock().unwrap() = Some(gate.clone());
-    assert!(rig.resume(true).await.is_err());
+    // The restore may still be executing when its checkpoint expires.
+    let error = rig.resume(true).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error}");
     assert_eq!(
         rig.session.get("sleep").await.unwrap().assignment.node_id,
         "a"
@@ -2989,6 +2997,16 @@ async fn original_checkpoint_cache_pressure_does_not_reject_resume() {
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
+    resume_with_volume(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn missing_volume_domain_during_failover_preserves_pending_resume() {
+    resume_with_volume(true).await;
+}
+
+async fn resume_with_volume(lost_owner: bool) {
     use adx_core::{
         execution::{Mount, MountSource},
         volumes::{AccessMode, StorageDomain, VolumeRef, VolumeSource, VolumeSpec},
@@ -3077,8 +3095,10 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         expected_assignment: None,
     };
     let mut desired = spec();
-    desired.lifecycle.pause.as_mut().unwrap().storage =
-        adx_core::lifecycle::CheckpointStorage::Local;
+    if !lost_owner {
+        desired.lifecycle.pause.as_mut().unwrap().storage =
+            adx_core::lifecycle::CheckpointStorage::Local;
+    }
     desired.execution.mounts.push(Mount {
         kind: "bind".into(),
         target: "/workspace".into(),
@@ -3116,17 +3136,23 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         .into_inner()
         .record
         .unwrap();
-    assert_eq!(
-        paused
-            .checkpoint
-            .as_ref()
-            .unwrap()
-            .artifact
-            .as_ref()
-            .unwrap()
-            .storage,
-        "local"
-    );
+    let storage = &paused
+        .checkpoint
+        .as_ref()
+        .unwrap()
+        .artifact
+        .as_ref()
+        .unwrap()
+        .storage;
+    if lost_owner {
+        assert_ne!(storage, "local");
+        session
+            .invalidate_node("a", &source.report.session_id)
+            .await
+            .unwrap();
+    } else {
+        assert_eq!(storage, "local");
+    }
     // A missing storage domain is rejected before sending a restore RPC.
     config.clone().with_volume_domains(BTreeMap::new()).unwrap();
     let error = client
@@ -3138,8 +3164,15 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         })
         .await
         .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert!(error.message().contains("unknown Volume storage domain"));
+    if lost_owner {
+        assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+        let stored = session.get("sleep").await.unwrap();
+        assert!(stored.invalidated && stored.resume.is_some());
+        server.abort();
+        return;
+    }
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
     config.clone().with_volume_domains(domains).unwrap();
     assert!(session.get("sleep").await.unwrap().resume.is_none());
     assert_eq!(config.resume_pending().await.unwrap(), 0);
