@@ -183,6 +183,41 @@ fn full_cache_admits_repeated_policy_misses_but_preserves_rankings_on_one_offs()
 }
 
 #[test]
+fn full_cache_policy_burst_does_not_flush_scalar_rankings() {
+    for enabled in [false, true] {
+        let mut m = scheduler(1, 3, enabled, &["a"]);
+        let scalar = |m: &mut Coordinator, pass| {
+            for cpu in 1..=3 {
+                let mut r = spec(&format!("{pass}-{cpu}"));
+                r.resources.cpu_millis = cpu;
+                let a = place(m, r, "a");
+                m.release(&a).unwrap();
+            }
+        };
+        scalar(&mut m, 0);
+        let mut blocked = spec("blocked");
+        blocked.scheduling.required_node.push(host("missing"));
+        m.submit(blocked).unwrap();
+        for _ in 0..2 {
+            m.register(node("a")).unwrap();
+            assert!(m.schedule(0).unwrap().is_none());
+        }
+        assert!(m.cancel_pending("blocked"));
+        scalar(&mut m, 1);
+        assert_eq!(m.stats(0).unwrap().cache_hits, 3);
+
+        for i in 0..2 {
+            let mut r = spec(&format!("policy-{i}"));
+            r.scheduling.required_node.push(host("a"));
+            let a = place(&mut m, r, "a");
+            m.release(&a).unwrap();
+        }
+        scalar(&mut m, 2);
+        assert_eq!(m.stats(0).unwrap().cache_hits, 5);
+    }
+}
+
+#[test]
 fn node_local_signatures_isolate_constraints_and_refresh_on_registration() {
     for cache in [0, 32] {
         let mut m = scheduler(1, cache, true, &[]);

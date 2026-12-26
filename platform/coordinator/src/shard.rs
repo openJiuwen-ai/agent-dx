@@ -735,8 +735,8 @@ impl ShardScheduler {
         // existing journal update a tenant/image-specific ranking instead.
         // At capacity keep using the shared ranking for new groups to avoid
         // cache churn. Both paths give identical scores.
-        const DIRECT_PEER_LOOKUPS: usize = 16;
-        if peers.is_some_and(|group| group.nodes().len() > DIRECT_PEER_LOOKUPS) {
+        const IMAGE_RANKING_THRESHOLD: usize = 16;
+        if peers.is_some_and(|group| group.nodes().len() > IMAGE_RANKING_THRESHOLD) {
             if let Some(image) = request.rootfs_image() {
                 key.image_tenant = Some(request.tenant_id.clone());
                 image.clone_into(&mut key.image);
@@ -758,25 +758,34 @@ impl ShardScheduler {
             }
             (cached, changes)
         } else {
-            if self.cache.len() >= config.candidate_cache_entries {
-                // A one-off policy miss must not evict a scalar ranking. Two
-                // consecutive misses for the same ranking use normal FIFO.
-                let policy_request = request.access.is_some()
-                    || !request.scheduling.labels.is_empty()
+            let full = self.cache.len() >= config.candidate_cache_entries;
+            let policy_miss = full
+                && (request.access.is_some()
                     || key.disk != 0
-                    || !key.devices.is_empty()
-                    || !key.required_node.is_empty()
-                    || !key.preferred_node.is_empty()
-                    || !key.groups.is_empty();
-                if policy_request && self.skipped_signature.as_ref() != Some(&key) {
-                    self.skipped_signature = Some(key);
-                    return full_scan(self);
-                }
-                if let Some(old) = self.cache_order.pop_front() {
+                    || request.scheduling != Default::default());
+            if policy_miss && self.skipped_signature.as_ref() != Some(&key) {
+                let selected = full_scan(self)?;
+                // Retrying a deferred request is not evidence of demand.
+                self.skipped_signature = selected.as_ref().map(|_| key);
+                return Ok(selected);
+            }
+            // Use opposite ends of the same FIFO. When scalar traffic resumes
+            // it reclaims the policy slot instead of evicting the next scalar.
+            if full {
+                let old = if policy_miss {
+                    self.cache_order.pop_back()
+                } else {
+                    self.cache_order.pop_front()
+                };
+                if let Some(old) = old {
                     self.cache.remove(&old);
                 }
             }
-            self.cache_order.push_back(key.clone());
+            if policy_miss {
+                self.cache_order.push_front(key.clone());
+            } else {
+                self.cache_order.push_back(key.clone());
+            }
             (self.cache.entry(key).or_default(), None)
         };
         self.skipped_signature = None;
@@ -831,32 +840,25 @@ impl ShardScheduler {
             return Ok(None);
         };
         if let Some(peers) = peers.filter(|group| !group.contains_node(winner)) {
-            // The bonus preserves peer order. Keep the extra probe short
-            // even when all peers are near the end of the ranking.
-            let ranked_peer = if peers.nodes().len() > DIRECT_PEER_LOOKUPS {
-                ranked
-                    .take(DIRECT_PEER_LOOKUPS)
-                    .find(|(_, id)| peers.contains_node(id) && allowed(id))
-                    .map(|(score, id)| (score.0, id))
-            } else {
-                None
-            };
-            let best_peer = ranked_peer.or_else(|| {
-                let mut best = None;
-                for id in peers.nodes() {
-                    let Some((id, score)) = cached.scores.get_key_value(id) else {
-                        continue;
-                    };
-                    if allowed(id) && best.is_none_or(|(old, _)| *score > old) {
-                        best = Some((*score, id));
-                        // Peers are in node ID order, so no later tie can win.
-                        if *score == base.0 {
-                            break;
-                        }
-                    }
+            // Walk both orders until either proves the best peer. The bonus
+            // preserves rank order, and later peer IDs lose score ties.
+            let mut best_peer = None;
+            for ((upper, node), peer) in ranked.zip(peers.nodes()) {
+                if best_peer.is_some_and(|(score, _)| score >= upper.0) {
+                    break;
                 }
-                best
-            });
+                // Every smaller peer ID has already been checked directly.
+                if node.as_str() >= peer && peers.contains_node(node) && allowed(node) {
+                    best_peer = Some((upper.0, node));
+                    break;
+                }
+                let Some((id, score)) = cached.scores.get_key_value(peer) else {
+                    continue;
+                };
+                if allowed(id) && best_peer.is_none_or(|(old, _)| *score > old) {
+                    best_peer = Some((*score, id));
+                }
+            }
             if let Some((score, id)) = best_peer {
                 let boosted = Reverse(score + u64::from(adx_scheduling::IMAGE_AFFINITY_SCORE));
                 if (boosted, id) < (*base, winner) {
