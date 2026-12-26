@@ -59,9 +59,7 @@ case "$component" in
   execd)
     echo "--- :rust: Compile static EXECD and runtime filesystem"
     musl_target=$ADX_MUSL_TARGET
-    cargo build --locked --release --target "$musl_target" -j "$jobs" \
-      -p adx-execd --bin adx-execd
-    cp "$CARGO_TARGET_DIR/$musl_target/release/adx-execd" "$output/adx-execd"
+    bash build/runtime/build-execd.sh "$musl_target" "$jobs" "$output/adx-execd"
     rootfs_args=(--binary "$output/adx-execd" --target "$ADX_RELEASE_TARGET" --output "$output/adx-runtime-rootfs.img")
     if [[ -n "${ADX_RUNTIME_ROOTFS_ARCHIVE:-}" ]]; then
       rootfs_args+=(--base-archive "$ADX_RUNTIME_ROOTFS_ARCHIVE")

@@ -67,7 +67,8 @@ if [[ "$ADX_WITH_AFS" == "1" ]]; then
   if [[ "$AFS_WITH_HIXL" == "1" ]]; then
     afs_features=(--features hixl)
   fi
-  cargo build --locked --release -j "$JOBS" -p afs --bins "${afs_features[@]}"
+  # Bash 3.2 rejects an empty array expansion under `set -u`.
+  cargo build --locked --release -j "$JOBS" -p afs --bins ${afs_features[@]+"${afs_features[@]}"}
   for name in afs-meta afs-node; do
     cp "$CARGO_TARGET_DIR/release/$name" "$stage/$name"
   done
@@ -78,8 +79,7 @@ fi
 if [[ "$host" == *-linux-gnu ]]; then
   musl_target="${host%-gnu}-musl"
   echo "--- :package: Static EXECD and local EROFS runtime"
-  cargo build --locked --release --target "$musl_target" -j "$JOBS" -p adx-execd --bin adx-execd
-  cp "$CARGO_TARGET_DIR/$musl_target/release/adx-execd" "$stage/adx-execd"
+  bash build/runtime/build-execd.sh "$musl_target" "$JOBS" "$stage/adx-execd"
   rootfs_args=(--binary "$stage/adx-execd" --target "$host" --output "$stage/adx-runtime-rootfs.img")
   if [[ -n "${ADX_RUNTIME_ROOTFS_ARCHIVE:-}" ]]; then
     rootfs_args+=(--base-archive "$ADX_RUNTIME_ROOTFS_ARCHIVE")
