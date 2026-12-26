@@ -205,9 +205,11 @@ impl Session {
                     .or(record.snapshot_source.as_ref())
                     .is_none_or(|cp| cp.expired(now))
             {
-                // A worker can outlive the RPC and checkpoint TTL even while
-                // downloading the input. Only a definitive refusal settles it.
-                if !stored.invalidated && stored.resume.as_ref().is_some_and(|r| !r.local_rejected)
+                // A restore can outlive the checkpoint TTL. Automatic recovery
+                // on a replacement node can run without an explicit wake.
+                if !stored.invalidated
+                    && (stored.recovery.as_ref().is_some_and(|r| r.pending)
+                        || stored.resume.as_ref().is_some_and(|r| !r.local_rejected))
                 {
                     return Err(Error::ResponseTimeout(
                         "checkpoint expired while resume outcome is unknown".into(),
