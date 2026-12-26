@@ -90,15 +90,37 @@ async fn directory(publisher: &RoutePublisher) -> pb::EnvironmentDirectoryFrame 
 // Only the transport timing cases need a short real-time deadline.
 const TRANSPORT_TIMEOUT: Duration = Duration::from_millis(250);
 
-async fn fixture(
-    timeout: Duration,
-) -> (
+type Fixture = (
     common::Redis,
     Proxy,
     adx_coordinator::storage::Session,
     RoutePublisher,
-) {
+);
+
+async fn with_redis_clock<T>(run: impl AsyncFnOnce(common::Redis) -> T) -> T {
+    // Redis startup polls for readiness on real time. Once ready, keep Tokio
+    // from auto-advancing to a command deadline while waiting for socket I/O.
+    // The blocking waiter also bounds a missing event on the wall clock.
     let redis = common::Redis::new().await;
+    let (done, wait) = std::sync::mpsc::channel();
+    let mut watchdog =
+        tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(30)));
+    tokio::time::pause();
+    let result = tokio::select! {
+        _ = &mut watchdog => panic!("Redis test stalled with the clock paused"),
+        value = run(redis) => value,
+    };
+    tokio::time::resume();
+    done.send(()).unwrap();
+    watchdog.await.unwrap().unwrap();
+    result
+}
+
+async fn fixture(timeout: Duration) -> Fixture {
+    with_redis_clock(|redis| setup(redis, timeout)).await
+}
+
+async fn setup(redis: common::Redis, timeout: Duration) -> Fixture {
     let proxy = Proxy::new(&redis.url).await;
     let store = RedisStore::connect(&proxy.url, "test", timeout)
         .await
@@ -299,18 +321,15 @@ async fn write_with_lost_response(
     proxy.stall_mutation(1);
     tokio::pin!(write);
     tokio::select! {
-        reply = tokio::time::timeout(common::Redis::COMMAND_TIMEOUT, held) => {
-            reply.expect("proxy did not receive the Redis mutation reply");
-        }
+        biased;
         _ = &mut write => panic!("write completed before the proxy held its reply"),
+        _ = held => {}
     }
     assert!(proxy.gate.mutation_seen.load(Ordering::Acquire));
 
-    // Give setup and recovery the usual real-Redis budget. Expire only the
-    // blocked exchange, after Redis has executed EVAL and returned its reply.
-    tokio::time::pause();
-    tokio::time::advance(common::Redis::COMMAND_TIMEOUT).await;
-    tokio::time::resume();
+    // Only the held EVAL can expire. Cross the timer wheel's millisecond
+    // rounding boundary, then drive the same call through recovery.
+    tokio::time::advance(common::Redis::COMMAND_TIMEOUT + Duration::from_millis(1)).await;
     let result = write.await.unwrap();
     proxy.release();
     result
@@ -319,7 +338,11 @@ async fn write_with_lost_response(
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn cached_initial_publication_resolves_lost_response_without_duplicate_creation() {
-    let (_redis, proxy, session, publisher) = fixture(common::Redis::COMMAND_TIMEOUT).await;
+    with_redis_clock(cached_initial_with_lost_response).await;
+}
+
+async fn cached_initial_with_lost_response(redis: common::Redis) {
+    let (_redis, proxy, session, publisher) = setup(redis, common::Redis::COMMAND_TIMEOUT).await;
     // Warm the header from an authoritative read after node registration; this
     // next absent identity must use the same live catalog and transport.
     session
@@ -358,8 +381,8 @@ async fn cached_initial_publication_resolves_lost_response_without_duplicate_cre
     assert_eq!(session.business_counters().await.unwrap(), after);
 }
 
-async fn cached_commit_with_lost_response(retire: bool) {
-    let (_redis, proxy, session, publisher) = fixture(common::Redis::COMMAND_TIMEOUT).await;
+async fn cached_commit_with_lost_response(redis: common::Redis, retire: bool) {
+    let (_redis, proxy, session, publisher) = setup(redis, common::Redis::COMMAND_TIMEOUT).await;
     let mut next = record("cached-before-lost-response");
     session
         .publish_initial(next.clone(), "cached-request", "")
@@ -411,13 +434,13 @@ async fn cached_commit_with_lost_response(retire: bool) {
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn cached_running_commit_resolves_an_applied_write_with_lost_response() {
-    cached_commit_with_lost_response(false).await;
+    with_redis_clock(|redis| cached_commit_with_lost_response(redis, false)).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn cached_deleted_commit_resolves_an_applied_write_with_lost_response() {
-    cached_commit_with_lost_response(true).await;
+    with_redis_clock(|redis| cached_commit_with_lost_response(redis, true)).await;
 }
 
 #[tokio::test]
