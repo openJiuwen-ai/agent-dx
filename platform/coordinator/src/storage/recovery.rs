@@ -519,6 +519,7 @@ impl Session {
             });
             stored_environment.assignment = replacement.clone();
             stored_environment.volume_execution = None;
+            stored_environment.clear_stale_access_observation();
             stored_environment.invalidated = false;
             if let Some(intent) = &mut stored_environment.resume {
                 intent.local_rejected = false;

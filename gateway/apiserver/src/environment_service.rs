@@ -290,8 +290,11 @@ impl EnvironmentService {
         caller: &pb::CallerContext,
         request_id: &str,
     ) -> Result<pb::EnvironmentSpec, Status> {
-        adx_core::access_control::validate_access_request_id(request_id)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if request_id.is_empty() || request_id.len() > 256 {
+            return Err(Status::invalid_argument(
+                "request ID must contain 1 to 256 bytes",
+            ));
+        }
         if input
             .get("name")
             .is_none_or(|name| name.as_str().is_some_and(str::is_empty))
@@ -525,8 +528,15 @@ impl EnvironmentService {
         deadline: Option<Deadline>,
         attempt: &mut Attempt<'_>,
     ) -> Result<Value, Status> {
-        adx_core::access_control::validate_access_request_id(request_id)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if request_id.is_empty() || request_id.len() > 256 {
+            return Err(Status::invalid_argument(
+                "request ID must contain 1 to 256 bytes",
+            ));
+        }
+        if spec.policy_access.is_some() {
+            adx_core::access_control::validate_access_request_id(request_id)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        }
         let create_key = (caller.tenant_id.clone(), request_id.to_string());
         let (operation, retry_pending) = {
             let mut creates = self.creates.lock().await;
@@ -897,6 +907,7 @@ fn existing_running_response(
             "operationId": record.creation_request_id,
             "desiredRevision": 1,
             "state": "persisted",
+            "appliedRevision": 0,
         });
     }
     if input.pointer("/tunnel/enabled").and_then(Value::as_bool) == Some(true) {
@@ -1344,6 +1355,7 @@ mod tests {
                 "operationId": "create-policy",
                 "desiredRevision": 1,
                 "state": "persisted",
+                "appliedRevision": 0,
             })
         );
         assert!(response.get("access").is_none());

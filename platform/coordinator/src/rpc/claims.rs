@@ -152,6 +152,7 @@ impl CoordinatorRpc {
         let create = request
             .create
             .ok_or_else(|| Status::invalid_argument("create required"))?;
+        let request_id = create.request_id.clone();
         let raw = create
             .spec
             .ok_or_else(|| Status::invalid_argument("spec required"))?;
@@ -171,6 +172,9 @@ impl CoordinatorRpc {
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
         spec.validate().map_err(status)?;
+        if spec.policy_access.is_some() && !request_id.is_empty() {
+            adx_core::access_control::validate_access_request_id(&request_id).map_err(status)?;
+        }
         let snapshot = match &spec.snapshot_id {
             Some(id) => Some(
                 state
@@ -479,11 +483,8 @@ impl CoordinatorRpc {
                 recovery: None,
                 invalidated: false,
                 failed_since_unix_seconds: None,
-                access: crate::storage::initial_access(
-                    spec.policy_access.as_ref(),
-                    &candidate.request_id,
-                )
-                .map_err(status)?,
+                access: crate::storage::initial_access(spec.policy_access.as_ref())
+                    .map_err(status)?,
             };
             // The in-memory reservation carries the same resolved access
             // attachment as the durable claim path. Boxed: the claim chain
@@ -493,6 +494,12 @@ impl CoordinatorRpc {
                 &state.session,
                 &spec.id,
                 &spec.tenant_id,
+                record.creation_generation,
+                record
+                    .creation
+                    .as_ref()
+                    .map(|creation| creation.request_id.as_str())
+                    .unwrap_or(""),
                 record.access.as_ref(),
             ))
             .await?;
@@ -654,6 +661,12 @@ impl CoordinatorRpc {
                 &state.session,
                 &record.spec.id,
                 &record.spec.tenant_id,
+                record.creation_generation,
+                record
+                    .creation
+                    .as_ref()
+                    .map(|creation| creation.request_id.as_str())
+                    .unwrap_or(""),
                 record.access.as_ref(),
             ))
             .await?

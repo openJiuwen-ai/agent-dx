@@ -426,7 +426,8 @@ impl Clients {
             }
             drop(select);
         }
-        self.create_via_coordinator(request, budget).await
+        self.create_via_coordinator(request, inline_access, policy_access, budget)
+            .await
     }
     /// A create carrying access configuration must not be sent to a
     /// Coordinator that would ignore the field or schedule it onto an old
@@ -490,14 +491,63 @@ impl Clients {
     async fn create_via_coordinator(
         &self,
         request: pb::CreateEnvironmentRequest,
+        inline_access: bool,
+        policy_access: bool,
         budget: Duration,
     ) -> Result<(pb::EnvironmentResult, &'static str), Status> {
         self.with_primary_retry(budget, false, |timeout| {
             let request = request.clone();
             async move {
-                let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
-                    self.coordinator().await?,
-                );
+                let channel = self.coordinator().await?;
+                if inline_access || policy_access {
+                    let mut capabilities =
+                        pb::coordinator_service_client::CoordinatorServiceClient::new(
+                            channel.clone(),
+                        );
+                    let mut query = trace::inject(pb::GetCapabilitiesRequest {});
+                    query.set_timeout(timeout);
+                    let response = self
+                        .rpc_with_timeout(
+                            "apiserver.get_capabilities",
+                            timeout,
+                            capabilities.get_capabilities(query),
+                        )
+                        .await
+                        .map_err(|error| {
+                            let unsupported = || {
+                                let message = if policy_access && !inline_access {
+                                    "Coordinator does not support policy access configuration"
+                                } else {
+                                    "Coordinator does not support inline access configuration"
+                                };
+                                Status::failed_precondition(message)
+                            };
+                            if error.code() == Code::Unimplemented {
+                                unsupported()
+                            } else {
+                                error
+                            }
+                        })?;
+                    let supports = |capability: &str| {
+                        response.capabilities.iter().any(|name| name == capability)
+                    };
+                    let missing = (inline_access
+                        && !supports(adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1))
+                        || (policy_access
+                            && !supports(
+                                adx_core::access_control::EGRESS_POLICY_ACCESS_CAPABILITY_V1,
+                            ));
+                    if missing {
+                        let message = if policy_access && !inline_access {
+                            "Coordinator does not support policy access configuration"
+                        } else {
+                            "Coordinator does not support inline access configuration"
+                        };
+                        return Err(Status::failed_precondition(message));
+                    }
+                }
+                let mut client =
+                    pb::coordinator_service_client::CoordinatorServiceClient::new(channel);
                 let mut request = trace::inject(request);
                 request.set_timeout(timeout);
                 self.rpc_with_timeout(

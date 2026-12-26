@@ -9,7 +9,6 @@ use adx_protocol::control as pb;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Duration;
 use tonic::Status;
 
 pub struct AccessService {
@@ -56,26 +55,25 @@ fn policy_definition(body: Value) -> Result<pb::PolicyDefinition, Status> {
     Ok(definition.into())
 }
 
-/// Receipt wire state names (call 2's five states; `unspecified` is never
-/// produced by the Coordinator and only guards the enum conversion).
+/// Access state names derived from the expected revision and the last
+/// effective applied result.
 fn access_state_name(state: i32) -> &'static str {
     match pb::AccessUpdateState::try_from(state) {
         Ok(pb::AccessUpdateState::Persisted) => "persisted",
         Ok(pb::AccessUpdateState::Applying) => "applying",
         Ok(pb::AccessUpdateState::Applied) => "applied",
-        Ok(pb::AccessUpdateState::Failed) => "failed",
-        Ok(pb::AccessUpdateState::Superseded) => "superseded",
         _ => "unspecified",
     }
 }
 
-/// The grant/revoke response body is the receipt triple; the HTTP status
-/// itself separates a fresh change (201) from an idempotent replay (200).
+/// The grant/revoke response body describes the accepted operation and the
+/// current effective applied revision; per-operation receipts are not stored.
 fn access_receipt(response: pb::AccessUpdateResponse) -> Value {
     json!({
         "operationId": response.operation_id,
         "desiredRevision": response.desired_revision,
         "state": access_state_name(response.state),
+        "appliedRevision": response.applied_revision,
     })
 }
 
@@ -118,19 +116,6 @@ fn access_view(view: pb::EnvironmentAccessView) -> Value {
         "appliedRevision": view.applied_revision,
         "state": access_state_name(view.state),
         "runtimeIdentity": view.runtime_identity.map(runtime_identity_json),
-    })
-}
-
-/// Receipt observation JSON of the updates endpoint (call 3).
-fn access_observation(observation: pb::AccessUpdateObservation) -> Value {
-    json!({
-        "operationId": observation.operation_id,
-        "desiredRevision": observation.desired_revision,
-        "state": access_state_name(observation.state),
-        "reason": observation.reason,
-        "appliedRevision": observation.applied_revision,
-        "runtimeIdentity": observation.runtime_identity.map(runtime_identity_json),
-        "timedOut": observation.timed_out,
     })
 }
 
@@ -231,42 +216,6 @@ impl AccessService {
             )
             .await?;
         Ok((200, access_view(view)))
-    }
-
-    /// Receipt status of one access change with a bounded server-side wait
-    /// (call 3). The internal RPC deadline covers the full wait plus the
-    /// normal control-plane margin; `wait_seconds` is 0..=120 and is
-    /// validated again by the Coordinator.
-    pub async fn access_update(
-        &self,
-        environment_id: &str,
-        operation_id: &str,
-        wait_seconds: u32,
-        caller: &pb::CallerContext,
-    ) -> Result<(u16, Value), Status> {
-        let mut client = pb::access_control_service_client::AccessControlServiceClient::new(
-            self.clients.coordinator().await?,
-        );
-        let budget = self
-            .clients
-            .config
-            .timeout()
-            .checked_add(Duration::from_secs(u64::from(wait_seconds)))
-            .ok_or_else(|| Status::invalid_argument("waitSeconds is too large"))?;
-        let observation = self
-            .clients
-            .rpc_with_timeout(
-                "apiserver.get_access_update",
-                budget,
-                client.get_access_update(trace::inject(pb::GetAccessUpdateRequest {
-                    environment_id: environment_id.to_string(),
-                    caller: Some(caller.clone()),
-                    operation_id: operation_id.to_string(),
-                    wait_seconds,
-                })),
-            )
-            .await?;
-        Ok((200, access_observation(observation)))
     }
 
     /// Publish one policy version. A replay of the identical latest
@@ -429,26 +378,26 @@ mod tests {
     }
 
     #[test]
-    fn access_receipts_report_every_state_with_the_contract_names() {
-        let receipt = |state: pb::AccessUpdateState| {
+    fn access_results_report_target_and_effective_revisions() {
+        let result = |state: pb::AccessUpdateState, applied: u64| {
             access_receipt(pb::AccessUpdateResponse {
                 operation_id: "op-07".into(),
                 desired_revision: 3,
                 state: state as i32,
                 idempotent: false,
+                applied_revision: applied,
             })
         };
         for (state, name) in [
             (pb::AccessUpdateState::Persisted, "persisted"),
             (pb::AccessUpdateState::Applying, "applying"),
             (pb::AccessUpdateState::Applied, "applied"),
-            (pb::AccessUpdateState::Failed, "failed"),
-            (pb::AccessUpdateState::Superseded, "superseded"),
         ] {
-            let receipt = receipt(state);
+            let receipt = result(state, 2);
             assert_eq!(receipt["state"], name);
             assert_eq!(receipt["operationId"], "op-07");
             assert_eq!(receipt["desiredRevision"], 3);
+            assert_eq!(receipt["appliedRevision"], 2);
         }
     }
 
@@ -532,45 +481,5 @@ mod tests {
             observed["runtimeIdentity"]["environmentId"],
             "environment-1"
         );
-    }
-
-    #[test]
-    fn access_observations_answer_receipt_and_answer_time_state() {
-        let observation = pb::AccessUpdateObservation {
-            operation_id: "access-grant-1".into(),
-            desired_revision: 2,
-            state: pb::AccessUpdateState::Failed as i32,
-            reason: Some("fence refused".into()),
-            applied_revision: 1,
-            runtime_identity: Some(pb::RuntimeIdentity {
-                environment_id: "environment-1".into(),
-                runtime_id: "runtime-1".into(),
-                ownership_generation: 1,
-            }),
-            timed_out: false,
-        };
-        let value = access_observation(observation);
-        assert_eq!(value["operationId"], "access-grant-1");
-        assert_eq!(value["desiredRevision"], 2);
-        assert_eq!(value["state"], "failed");
-        assert_eq!(value["reason"], "fence refused");
-        assert_eq!(value["appliedRevision"], 1);
-        assert_eq!(value["runtimeIdentity"]["runtimeId"], "runtime-1");
-        assert!(!value["timedOut"].as_bool().unwrap());
-
-        // Absent optionals answer null; a bounded wait that expired stays
-        // honest about being non-terminal.
-        let waiting = access_observation(pb::AccessUpdateObservation {
-            operation_id: "access-grant-2".into(),
-            desired_revision: 3,
-            state: pb::AccessUpdateState::Persisted as i32,
-            reason: None,
-            applied_revision: 0,
-            runtime_identity: None,
-            timed_out: true,
-        });
-        assert!(waiting["reason"].is_null());
-        assert!(waiting["runtimeIdentity"].is_null());
-        assert!(waiting["timedOut"].as_bool().unwrap());
     }
 }

@@ -214,7 +214,7 @@ impl Fixture {
         mount: Option<&str>,
         security: IngressSecurity,
     ) -> Self {
-        Self::start(config, mount, security, None).await
+        Self::start(config, mount, security, None, "prefix:/api").await
     }
 
     async fn start(
@@ -222,6 +222,7 @@ impl Fixture {
         mount: Option<&str>,
         security: IngressSecurity,
         upstream_tls: Option<(UpstreamTls, PathBuf, &str)>,
+        routes: &str,
     ) -> Self {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_address = backend.local_addr().unwrap();
@@ -283,7 +284,7 @@ impl Fixture {
             8888,
             8765,
             upstream,
-            crate::ingress::parse_static_routes("prefix:/api").unwrap(),
+            crate::ingress::parse_static_routes(routes).unwrap(),
         )
         .with_reverse_proxy_config(config, upstream_tls.as_ref().map(|(_, ca, _)| ca.as_path()))
         .unwrap()
@@ -368,6 +369,7 @@ async fn control_plane_https_verifies_ca_and_name_and_preserves_environment_requ
             None,
             IngressSecurity::Tls,
             Some((UpstreamTls::Accept(acceptor.clone()), tls_fixture(ca), host)),
+            crate::config::DEFAULT_CONTROL_PLANE_ROUTES,
         )
         .await;
         let mut sender = fixture.sender().await;
@@ -400,6 +402,54 @@ async fn control_plane_https_verifies_ca_and_name_and_preserves_environment_requ
 }
 
 #[tokio::test]
+async fn control_plane_default_routes_forward_policy_publication_over_tls() {
+    let acceptor = adx_transport::tls::http_server_acceptor(
+        tls_fixture("control-plane-test-server.pem"),
+        tls_fixture("ingress-key.pem"),
+        None,
+        vec![b"http/1.1".to_vec()],
+    )
+    .unwrap();
+    let mut fixture = Fixture::start(
+        ReverseProxyConfig::default(),
+        None,
+        IngressSecurity::Tls,
+        Some((
+            UpstreamTls::Accept(acceptor),
+            tls_fixture(TEST_CA),
+            "localhost",
+        )),
+        crate::config::DEFAULT_CONTROL_PLANE_ROUTES,
+    )
+    .await;
+    let payload = br#"{"id":"code-pr","rules":[{"id":"create-pr","match":{"scheme":"http","host":"code.example.com","port":80,"method":"POST","pathExact":"/repos/demo/app/pulls"}}]}"#;
+    let mut sender = fixture.sender().await;
+    let post = Request::builder()
+        .method("POST")
+        .uri("/api/access/v1/policies")
+        .header("host", "public.example:8443")
+        .header("authorization", "Bearer test-tenant")
+        .header("x-request-id", "policy-publish-1")
+        .header("content-type", "application/json")
+        .header("content-length", payload.len().to_string())
+        .body(Full::new(Bytes::from_static(payload)))
+        .unwrap();
+    let response = timeout(Duration::from_secs(3), sender.send_request(post))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let head_and_body = std::str::from_utf8(&body).unwrap();
+    assert!(head_and_body.starts_with("POST /api/access/v1/policies HTTP/1.1\r\n"));
+    assert!(head_and_body.contains("authorization: Bearer test-tenant\r\n"));
+    assert!(head_and_body.contains("x-request-id: policy-publish-1\r\n"));
+    assert!(head_and_body.contains("content-type: application/json\r\n"));
+    assert!(head_and_body.ends_with(std::str::from_utf8(payload).unwrap()));
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn control_plane_https_times_out_when_tls_handshake_stalls() {
     let mut fixture = Fixture::start(
         ReverseProxyConfig {
@@ -409,6 +459,7 @@ async fn control_plane_https_times_out_when_tls_handshake_stalls() {
         None,
         IngressSecurity::Tls,
         Some((UpstreamTls::Stall, tls_fixture(TEST_CA), "127.0.0.1")),
+        "prefix:/api",
     )
     .await;
     let mut sender = fixture.sender().await;

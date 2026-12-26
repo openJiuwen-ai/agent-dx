@@ -48,6 +48,15 @@ struct State {
     native_preparation: Mutex<Option<pb::SnapshotPreparationView>>,
     native_initial_lookups: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     native_starts: Mutex<Vec<pb::StartSnapshotPreparationRequest>>,
+    access_views: Mutex<HashMap<String, pb::EnvironmentAccessView>>,
+    access_tenants: Mutex<HashMap<String, String>>,
+    access_grants: Mutex<Vec<pb::GrantAccessRequest>>,
+    access_revokes: Mutex<Vec<pb::RevokeAccessRequest>>,
+    access_publishes: Mutex<Vec<pb::PolicyDefinition>>,
+    access_error: AtomicUsize,
+    access_get_error: AtomicUsize,
+    publish_error: AtomicUsize,
+    publish_committed: AtomicUsize,
     release: Notify,
 }
 fn fixture_control(
@@ -143,7 +152,10 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     }
     async fn get_capabilities(&self, _: Request<pb::GetCapabilitiesRequest>) -> Result<Response<pb::GetCapabilitiesResponse>, Status> {
         Ok(Response::new(pb::GetCapabilitiesResponse {
-            capabilities: vec![adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1.into()],
+            capabilities: vec![
+                adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1.into(),
+                adx_core::access_control::EGRESS_POLICY_ACCESS_CAPABILITY_V1.into(),
+            ],
         }))
     }
     async fn get_environment(&self, request: Request<pb::GetEnvironmentRequest>) -> Result<Response<pb::GetEnvironmentResponse>, Status> {
@@ -723,6 +735,7 @@ impl Fixture {
                 .add_service(pb::node_service_server::NodeServiceServer::new(endpoint.clone()))
                 .add_service(pb::coordinator_service_server::CoordinatorServiceServer::new(endpoint.clone()))
                 .add_service(pb::volume_service_server::VolumeServiceServer::new(endpoint.clone()))
+                .add_service(pb::access_control_service_server::AccessControlServiceServer::new(endpoint.clone()))
                 .add_service(pb::environment_directory_service_server::EnvironmentDirectoryServiceServer::new(endpoint))
                 .add_service(pb::snapshot_service_server::SnapshotServiceServer::new(snapshots.clone()))
                 .add_service(pb::snapshot_preparation_service_server::SnapshotPreparationServiceServer::new(snapshots))
@@ -928,9 +941,182 @@ service_impl!(pb::node_service_server::NodeService, {
     pause_environment(PauseEnvironmentRequest) -> EnvironmentResult,
     resume_environment(ResumeEnvironmentRequest) -> EnvironmentResult,
     ensure_environment_running(EnsureEnvironmentRunningRequest) -> EnvironmentResult,
+    apply_access_config(ApplyAccessConfigRequest) -> ApplyAccessConfigResponse,
     update_network_policy(UpdateNetworkPolicyRequest) -> EnvironmentResult,
     reload_environment(ReloadEnvironmentRequest) -> EnvironmentResult,
     create_snapshot(CreateSnapshotRequest) -> CreateSnapshotResponse,
     collect_snapshot(CollectSnapshotRequest) -> CollectSnapshotResponse,
     collect_checkpoint_cleanup(CollectCheckpointCleanupRequest) -> CollectCheckpointCleanupResponse,
 ]);
+
+#[tonic::async_trait]
+impl pb::access_control_service_server::AccessControlService for Service {
+    async fn publish_credential_binding(
+        &self,
+        _: Request<pb::PublishCredentialBindingRequest>,
+    ) -> Result<Response<pb::PublishCredentialBindingResponse>, Status> {
+        Err(Status::unimplemented("credential bindings are not supported"))
+    }
+
+    async fn publish_policy(
+        &self,
+        request: Request<pb::PublishPolicyRequest>,
+    ) -> Result<Response<pb::PublishPolicyResponse>, Status> {
+        let definition = request.into_inner().definition.unwrap_or_default();
+        let id = definition.id.clone();
+        self.0.access_publishes.lock().unwrap().push(definition);
+        self.0.publish_committed.fetch_add(1, Ordering::SeqCst);
+        let code = tonic::Code::from_i32(self.0.publish_error.load(Ordering::SeqCst) as i32);
+        if code != tonic::Code::Ok {
+            return Err(Status::new(code, "injected publish transport failure"));
+        }
+        Ok(Response::new(pb::PublishPolicyResponse {
+            id,
+            version: 1,
+            idempotent: false,
+        }))
+    }
+
+    async fn grant_access(
+        &self,
+        request: Request<pb::GrantAccessRequest>,
+    ) -> Result<Response<pb::AccessUpdateResponse>, Status> {
+        let request = request.into_inner();
+        self.0.access_grants.lock().unwrap().push(request.clone());
+        let tenant = request
+            .caller
+            .as_ref()
+            .map(|caller| caller.tenant_id.clone())
+            .unwrap_or_else(|| "tenant".into());
+        let desired = request.expected_revision + 1;
+        let reference = request.policy_ref.clone().unwrap_or_default();
+        let mut views = self.0.access_views.lock().unwrap();
+        let view = views
+            .entry(request.environment_id.clone())
+            .or_insert_with(|| pb::EnvironmentAccessView {
+                environment_id: request.environment_id.clone(),
+                creation_request_id: request.creation_request_id.clone(),
+                revision: request.expected_revision,
+                ..Default::default()
+            });
+        view.revision = desired;
+        view.creation_request_id = request.creation_request_id.clone();
+        view.policy_refs
+            .retain(|existing| existing.id != reference.id);
+        view.policy_refs.push(pb::AccessPolicyRef {
+            id: reference.id,
+            version: reference.version,
+            expires_at_unix_ms: None,
+        });
+        view.state = pb::AccessUpdateState::Persisted as i32;
+        self.0
+            .access_tenants
+            .lock()
+            .unwrap()
+            .insert(request.environment_id.clone(), tenant);
+        drop(views);
+        let code = tonic::Code::from_i32(self.0.access_error.load(Ordering::SeqCst) as i32);
+        if code != tonic::Code::Ok {
+            return Err(Status::new(code, "injected access transport failure"));
+        }
+        Ok(Response::new(pb::AccessUpdateResponse {
+            operation_id: request.request_id,
+            desired_revision: desired,
+            state: pb::AccessUpdateState::Persisted as i32,
+            idempotent: false,
+            applied_revision: 0,
+        }))
+    }
+
+    async fn revoke_access(
+        &self,
+        request: Request<pb::RevokeAccessRequest>,
+    ) -> Result<Response<pb::AccessUpdateResponse>, Status> {
+        let request = request.into_inner();
+        self.0.access_revokes.lock().unwrap().push(request.clone());
+        let tenant = request
+            .caller
+            .as_ref()
+            .map(|caller| caller.tenant_id.clone())
+            .unwrap_or_else(|| "tenant".into());
+        let desired = request.expected_revision + 1;
+        let reference = request.policy_ref.clone().unwrap_or_default();
+        let mut views = self.0.access_views.lock().unwrap();
+        let view = views
+            .entry(request.environment_id.clone())
+            .or_insert_with(|| pb::EnvironmentAccessView {
+                environment_id: request.environment_id.clone(),
+                creation_request_id: request.creation_request_id.clone(),
+                revision: request.expected_revision,
+                ..Default::default()
+            });
+        view.revision = desired;
+        view.creation_request_id = request.creation_request_id.clone();
+        view.policy_refs
+            .retain(|existing| existing.id != reference.id);
+        view.state = pb::AccessUpdateState::Persisted as i32;
+        self.0
+            .access_tenants
+            .lock()
+            .unwrap()
+            .insert(request.environment_id.clone(), tenant);
+        drop(views);
+        let code = tonic::Code::from_i32(self.0.access_error.load(Ordering::SeqCst) as i32);
+        if code != tonic::Code::Ok {
+            return Err(Status::new(code, "injected access transport failure"));
+        }
+        Ok(Response::new(pb::AccessUpdateResponse {
+            operation_id: request.request_id,
+            desired_revision: desired,
+            state: pb::AccessUpdateState::Persisted as i32,
+            idempotent: false,
+            applied_revision: 0,
+        }))
+    }
+
+    async fn batch_get_access_config(
+        &self,
+        _: Request<pb::BatchGetAccessConfigRequest>,
+    ) -> Result<Response<pb::BatchGetAccessConfigResponse>, Status> {
+        Err(Status::unimplemented("unused in access fixture"))
+    }
+
+    async fn report_access_applied(
+        &self,
+        _: Request<pb::ReportAccessAppliedRequest>,
+    ) -> Result<Response<pb::ReportAccessAppliedResponse>, Status> {
+        Err(Status::unimplemented("unused in access fixture"))
+    }
+
+    async fn get_environment_access(
+        &self,
+        request: Request<pb::GetEnvironmentAccessRequest>,
+    ) -> Result<Response<pb::EnvironmentAccessView>, Status> {
+        let code = tonic::Code::from_i32(self.0.access_get_error.load(Ordering::SeqCst) as i32);
+        if code != tonic::Code::Ok {
+            return Err(Status::new(code, "injected access read failure"));
+        }
+        let request = request.into_inner();
+        let view = self
+            .0
+            .access_views
+            .lock()
+            .unwrap()
+            .get(&request.environment_id)
+            .cloned()
+            .ok_or_else(|| Status::not_found("environment not found"))?;
+        let owner = self
+            .0
+            .access_tenants
+            .lock()
+            .unwrap()
+            .get(&request.environment_id)
+            .cloned()
+            .unwrap_or_default();
+        let caller = request.caller.unwrap_or_default();
+        if !caller.administrator && caller.tenant_id != owner {
+            return Err(Status::not_found("environment not found"));
+        }
+        Ok(Response::new(view))
+    }
+}

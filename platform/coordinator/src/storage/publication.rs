@@ -412,7 +412,7 @@ impl Session {
                 continue;
             }
             let mut counters = CounterUpdate::new(field.clone(), counter)?;
-            self.header(&header)?;
+            let parsed_header = self.header(&header)?;
             let previous = old
                 .as_deref()
                 .map(decode::<StoredEnvironment>)
@@ -472,14 +472,25 @@ impl Session {
                 _ => Vec::new(),
             };
             next.result = Some(record.clone());
+            next.clear_stale_access_observation();
             let next_value = encode(&next)?;
+            let upgrade_schema =
+                next.has_managed_access() && parsed_header.schema == 1 && catalog.is_none();
+            let upgraded_header = if upgrade_schema {
+                let mut upgraded = parsed_header.clone();
+                upgraded.schema = 2;
+                upgraded.advance()?;
+                Some(encode(&upgraded)?)
+            } else {
+                None
+            };
             let facts =
                 if !attaches_artifacts && catalog.is_none() && record.spec.snapshot_id.is_none() {
                     header
                         .as_ref()
                         .map(|header| -> Result<_> {
                             Ok(catalog::LifecycleFacts {
-                                header: header.clone(),
+                                header: upgraded_header.clone().unwrap_or_else(|| header.clone()),
                                 environment: None,
                                 counter: Some(encode(&counters.value)?),
                                 transport: self.transport_generation(),
@@ -542,10 +553,17 @@ impl Session {
                 .arg(counters.argument()?)
                 .arg(encode(&family_write)?);
             if let Some(catalog) = &catalog {
-                command
-                    .arg(&catalog.header_value)
-                    .arg(encode(&catalog.advanced_header()?)?);
+                let mut advanced = catalog.advanced_header()?;
+                if next.has_managed_access() && advanced.schema == 1 {
+                    advanced.schema = 2;
+                }
+                command.arg(&catalog.header_value).arg(encode(&advanced)?);
                 catalog.append_writes(&mut command)?;
+            } else if let Some(upgraded) = &upgraded_header {
+                command
+                    .arg(header.as_deref().unwrap_or(""))
+                    .arg(upgraded)
+                    .arg(0);
             } else {
                 command.arg("").arg("").arg(0);
             }
@@ -594,14 +612,6 @@ impl Session {
             match code {
                 1 | 2 => {
                     let winner: StoredEnvironment = decode(&raw)?;
-                    if let Some(access) = &winner.access {
-                        self.ensure_create_access_receipt(
-                            &winner.spec.tenant_id,
-                            &winner.spec.id,
-                            access,
-                        )
-                        .await?;
-                    }
                     if code == 2 {
                         return self.resolve_receipt(winner).await;
                     }

@@ -142,11 +142,8 @@ impl Inner {
             .checked_add(admission.queue_timeout)
             .ok_or_else(|| Status::invalid_argument("central scheduling deadline overflow"))?
             .min(admission.deadline.instant());
-        let access = crate::storage::initial_access(
-            admission.spec.policy_access.as_ref(),
-            &admission.creation.request_id,
-        )
-        .map_err(status)?;
+        let access = crate::storage::initial_access(admission.spec.policy_access.as_ref())
+            .map_err(status)?;
         let mut wake = CancellationWake {
             changed: &self.changed,
             armed: true,

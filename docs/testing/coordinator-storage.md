@@ -25,13 +25,13 @@
 
 | 字段 | 内容 |
 |---|---|
-| `header` | schema、域数量、Coordinator epoch、generation 下限、全局发布 revision、节点分域轮转位置 |
+| `header` | schema（1/2）、域数量、Coordinator epoch、generation 下限、全局发布 revision、节点分域轮转位置 |
 | `node:<node_id>` | 节点资源和设备、固定 shard_id、adxlet 地址、Relay 地址 |
-| `environment:<environment_id>` | 活跃 Environment 的原始 EnvironmentSpec、精确 Assignment、最后一次已提交的节点结果；删除成功后原子移除 |
+| `environment:<environment_id>` | 活跃 Environment 的原始 EnvironmentSpec、精确 Assignment、最后一次已提交的节点结果、策略访问期望 revision/引用与当前有效执行的最近应用观测；删除成功后原子移除 |
 
 其他现有键：主目录后缀 `:snapshots` 保存快照目录，`:credentials` 保存凭证摘要，`:revoked-credentials` 保存吊销标记；`adx:{namespace}:coordinator:v1` 保存带 TTL 的 Coordinator 发现信息。它们不等同于持久化路由事件队列。
 
-节点更新和实例提交使用 HMGET 读取头部与目标字段，再通过比较旧头部的 Lua 脚本提交。只有首次节点注册需要统计各域节点数；全量 HGETALL 用于启动恢复和完整目录读取，不用于每次实例结果提交。
+节点更新和实例提交使用 HMGET 读取头部与目标字段，再通过比较旧头部的 Lua 脚本提交。不含托管访问状态时头部保持 schema 1；首次持久化策略发布或 policy-access 托管环境时，在同一写入 Lua 中把头部升级为 schema 2，避免出现 schema 1 的托管记录或失败的托管写入留下 schema 升级。schema 1 携带托管字段的记录会被拒绝，schema 2 不再被只接受 schema 1 的旧 Coordinator 接受。只有首次节点注册需要统计各域节点数；全量 HGETALL 用于启动恢复和完整目录读取，不用于每次实例结果提交。
 
 任期推进与服务发现发布在各自的 Lua 脚本内读取租约 JSON，利用 Redis TIME 判断是否过期，同时校验持有者、绑定任期及控制头。Redis 保证脚本执行期间不被其他命令插入。[Redis 脚本语义](https://redis.io/docs/latest/develop/programmability/eval-intro/)
 

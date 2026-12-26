@@ -279,8 +279,6 @@ impl From<AccessUpdateState> for control::AccessUpdateState {
             AccessUpdateState::Persisted => Self::Persisted,
             AccessUpdateState::Applying => Self::Applying,
             AccessUpdateState::Applied => Self::Applied,
-            AccessUpdateState::Failed => Self::Failed,
-            AccessUpdateState::Superseded => Self::Superseded,
         }
     }
 }
@@ -292,8 +290,6 @@ impl TryFrom<control::AccessUpdateState> for AccessUpdateState {
             control::AccessUpdateState::Persisted => Ok(AccessUpdateState::Persisted),
             control::AccessUpdateState::Applying => Ok(AccessUpdateState::Applying),
             control::AccessUpdateState::Applied => Ok(AccessUpdateState::Applied),
-            control::AccessUpdateState::Failed => Ok(AccessUpdateState::Failed),
-            control::AccessUpdateState::Superseded => Ok(AccessUpdateState::Superseded),
             control::AccessUpdateState::Unspecified => {
                 Err(Error::Invalid("access update state is required".into()))
             }
@@ -353,16 +349,13 @@ impl From<CoreResolvedCredentialBinding> for control::ResolvedCredentialBinding 
     }
 }
 
-// Frame conversion: the node installs what it validates. Tombstone entries
-// (`removed`, revision 0) carry no configuration and are rejected here —
-// frame consumers branch on `removed` before converting.
+// Resolved configuration conversion: the node installs what it validates.
 impl TryFrom<control::AccessConfigEnvironment> for AccessConfigEnvironment {
     type Error = Error;
     fn try_from(value: control::AccessConfigEnvironment) -> Result<Self> {
         let converted = Self {
             environment_id: value.environment_id,
             access_revision: value.access_revision,
-            removed: value.removed,
             policies: value
                 .policies
                 .into_iter()
@@ -373,6 +366,8 @@ impl TryFrom<control::AccessConfigEnvironment> for AccessConfigEnvironment {
                 .into_iter()
                 .map(CoreResolvedCredentialBinding::try_from)
                 .collect::<Result<Vec<_>>>()?,
+            creation_generation: value.creation_generation,
+            creation_request_id: value.creation_request_id,
         };
         converted.validate()?;
         Ok(converted)
@@ -384,7 +379,6 @@ impl From<AccessConfigEnvironment> for control::AccessConfigEnvironment {
         Self {
             environment_id: value.environment_id,
             access_revision: value.access_revision,
-            removed: value.removed,
             policies: value
                 .policies
                 .into_iter()
@@ -395,41 +389,10 @@ impl From<AccessConfigEnvironment> for control::AccessConfigEnvironment {
                 .into_iter()
                 .map(control::ResolvedCredentialBinding::from)
                 .collect(),
+            creation_generation: value.creation_generation,
+            creation_request_id: value.creation_request_id,
         }
     }
-}
-
-/// Convert the entries of one Coordinator watch frame into their node-side
-/// form. Tombstones carry no configuration and pass through as a release
-/// marker; live entries convert and validate here, so a frame with one
-/// malformed live entry is rejected whole (`Err`) and nothing of it is
-/// installed.
-pub fn frame_entries(
-    entries: Vec<control::AccessConfigEnvironment>,
-) -> Result<Vec<AccessConfigEnvironment>> {
-    entries
-        .into_iter()
-        .map(|entry| {
-            if entry.removed {
-                Ok(AccessConfigEnvironment {
-                    environment_id: entry.environment_id,
-                    access_revision: 0,
-                    removed: true,
-                    policies: Vec::new(),
-                    bindings: Vec::new(),
-                })
-            } else {
-                entry.try_into()
-            }
-        })
-        .collect()
-}
-
-/// Convert one whole Coordinator watch frame; see [`frame_entries`].
-pub fn frame_environments(
-    frame: control::AccessConfigFrame,
-) -> Result<Vec<AccessConfigEnvironment>> {
-    frame_entries(frame.environments)
 }
 
 #[cfg(test)]
@@ -536,7 +499,7 @@ mod tests {
     #[test]
     fn update_states_round_trip_and_reject_unspecified() {
         use AccessUpdateState::*;
-        for state in [Persisted, Applying, Applied, Failed, Superseded] {
+        for state in [Persisted, Applying, Applied] {
             let wire = control::AccessUpdateState::from(state);
             assert_eq!(AccessUpdateState::try_from(wire).unwrap(), state);
         }
@@ -544,11 +507,12 @@ mod tests {
     }
 
     #[test]
-    fn frames_round_trip_with_referential_validation() {
+    fn resolved_configs_round_trip_with_lifetime_and_referential_validation() {
         let wire = control::AccessConfigEnvironment {
-            environment_id: "t-watch".into(),
+            environment_id: "env-1".into(),
             access_revision: 2,
-            removed: false,
+            creation_generation: 3,
+            creation_request_id: "create-3".into(),
             policies: vec![control::ResolvedAccessPolicy {
                 id: "code-pr".into(),
                 version: 1,
@@ -568,7 +532,8 @@ mod tests {
         let core: AccessConfigEnvironment = wire.clone().try_into().unwrap();
         assert_eq!(core.policies.len(), 1);
         assert_eq!(core.bindings.len(), 1);
-        assert_eq!(core.bindings[0].tenant_id, "tenant-a");
+        assert_eq!(core.creation_generation, 3);
+        assert_eq!(core.creation_request_id, "create-3");
         assert_eq!(
             AccessConfigEnvironment::try_from(control::AccessConfigEnvironment::from(core.clone()))
                 .unwrap(),
@@ -580,93 +545,15 @@ mod tests {
         tenantless.bindings[0].tenant_id.clear();
         assert!(AccessConfigEnvironment::try_from(tenantless).is_err());
 
-        // Tombstones carry no configuration: revision zero fails validation,
-        // so frame consumers branch on `removed` before converting.
-        let mut tombstone = wire.clone();
-        tombstone.removed = true;
-        tombstone.access_revision = 0;
-        tombstone.policies.clear();
-        tombstone.bindings.clear();
-        assert!(AccessConfigEnvironment::try_from(tombstone).is_err());
+        // Missing lifetime anchor is rejected.
+        let mut unanchored = wire.clone();
+        unanchored.creation_generation = 0;
+        assert!(AccessConfigEnvironment::try_from(unanchored).is_err());
 
         // Referential self-consistency: a rule whose binding is absent from
-        // the frame fails at the boundary, not at install time.
+        // the configuration fails at the boundary, not at install time.
         let mut dangling = wire;
         dangling.bindings.clear();
         assert!(AccessConfigEnvironment::try_from(dangling).is_err());
-    }
-
-    fn live_entry(environment_id: &str, revision: u64) -> control::AccessConfigEnvironment {
-        control::AccessConfigEnvironment {
-            environment_id: environment_id.into(),
-            access_revision: revision,
-            removed: false,
-            policies: vec![control::ResolvedAccessPolicy {
-                id: "code-pr".into(),
-                version: 1,
-                expires_at_unix_ms: None,
-                definition: Some(control::PolicyDefinition {
-                    id: "code-pr".into(),
-                    rules: vec![control::PolicyRule {
-                        id: "create-pr".into(),
-                        r#match: Some(control::HttpMatch {
-                            scheme: "https".into(),
-                            host: "code.example.com".into(),
-                            port: 443,
-                            method: None,
-                            path_exact: None,
-                        }),
-                        credential_binding_ref: None,
-                        monitors: Vec::new(),
-                    }],
-                }),
-            }],
-            bindings: vec![],
-        }
-    }
-
-    #[test]
-    fn frames_convert_live_entries_and_pass_tombstones_through() {
-        let frame = control::AccessConfigFrame {
-            session_valid_until_unix_ms: 4_102_444_800_000,
-            environments: vec![
-                live_entry("env-live", 2),
-                control::AccessConfigEnvironment {
-                    environment_id: "env-gone".into(),
-                    access_revision: 0,
-                    removed: true,
-                    policies: vec![],
-                    bindings: vec![],
-                },
-            ],
-        };
-        let converted = frame_environments(frame).unwrap();
-        assert_eq!(converted.len(), 2);
-        assert_eq!(converted[0].environment_id, "env-live");
-        assert_eq!(converted[0].access_revision, 2);
-        assert!(!converted[0].removed);
-        // Tombstones normalize to revision zero with no configuration.
-        assert_eq!(converted[1].environment_id, "env-gone");
-        assert!(converted[1].removed);
-        assert_eq!(converted[1].access_revision, 0);
-        assert!(converted[1].policies.is_empty());
-        assert!(converted[1].bindings.is_empty());
-    }
-
-    #[test]
-    fn malformed_live_entries_reject_the_whole_frame() {
-        let mut bad = live_entry("env-live", 2);
-        bad.access_revision = 0;
-        let error = frame_entries(vec![live_entry("env-ok", 1), bad]).unwrap_err();
-        assert!(matches!(error, Error::Invalid(_)));
-    }
-
-    #[test]
-    fn empty_frames_convert_to_nothing() {
-        let frame = control::AccessConfigFrame {
-            session_valid_until_unix_ms: 1,
-            environments: vec![],
-        };
-        assert!(frame_environments(frame).unwrap().is_empty());
     }
 }

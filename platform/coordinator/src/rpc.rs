@@ -2047,6 +2047,9 @@ impl CoordinatorRpc {
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
         spec.validate().map_err(status)?;
+        if spec.policy_access.is_some() && !request_id.is_empty() {
+            adx_core::access_control::validate_access_request_id(&request_id).map_err(status)?;
+        }
         // Create-time access admission: every requested policy version must
         // exist among the tenant's own published artifacts before the request
         // can occupy the scheduling queue.
@@ -3053,6 +3056,28 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     .into_iter()
                     .map(|s| s.as_ref().clone().try_into())
                     .collect::<Result<Vec<_>>>()?;
+                let access = node
+                    .records
+                    .iter()
+                    .filter_map(|stored| {
+                        let access = stored.access.as_ref()?;
+                        let applied = stored.effective_access_applied();
+                        Some(pb::NodeAccessInspection {
+                            environment_id: stored.spec.id.clone(),
+                            creation_generation: stored.creation_generation,
+                            creation_request_id: stored
+                                .creation
+                                .as_ref()
+                                .map(|creation| creation.request_id.clone())
+                                .unwrap_or_default(),
+                            desired_revision: access.revision,
+                            applied_revision: applied.map_or(0, |observation| observation.revision),
+                            runtime_id: applied.map(|observation| observation.runtime_id.clone()),
+                            ownership_generation: applied
+                                .map_or(0, |observation| observation.ownership_generation),
+                        })
+                    })
+                    .collect::<Vec<_>>();
                 Ok(Arc::new(inspection_sync::View {
                     epoch: session.epoch(),
                     recovery,
@@ -3065,7 +3090,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     references_version,
                     reset,
                     references,
-                    catalog: pb::NodeInspectionRecords { records, snapshots }.encode_to_vec(),
+                    catalog: pb::NodeInspectionRecords {
+                        records,
+                        snapshots,
+                        access,
+                    }
+                    .encode_to_vec(),
                 }))
             })
             .await

@@ -357,3 +357,170 @@ async fn rpc_and_auth_timeouts_record_failure_attribution() {
     }
     provider.shutdown().unwrap();
 }
+
+#[derive(Clone)]
+struct CapabilityPrimary {
+    capabilities: Vec<String>,
+    creates: Arc<AtomicUsize>,
+    peer_state: Option<Arc<redis_peer::State>>,
+    switch_to: Option<String>,
+}
+
+macro_rules! coordinator_stub {
+    ([$($name:ident($request:ident) -> $response:ident),* $(,)?]) => {
+        #[tonic::async_trait]
+        impl pb::coordinator_service_server::CoordinatorService for CapabilityPrimary {
+            type WatchNodesStream = Pin<Box<dyn Stream<Item = Result<pb::NodeDirectory, Status>> + Send>>;
+            async fn watch_nodes(
+                &self,
+                _: Request<pb::WatchNodesRequest>,
+            ) -> Result<Response<Self::WatchNodesStream>, Status> {
+                Ok(Response::new(Box::pin(futures_util::stream::pending())))
+            }
+            type WatchHostPathPolicyStream =
+                Pin<Box<dyn Stream<Item = Result<pb::HostPathPolicyFrame, Status>> + Send>>;
+            async fn watch_host_path_policy(
+                &self,
+                _: Request<pb::WatchHostPathPolicyRequest>,
+            ) -> Result<Response<Self::WatchHostPathPolicyStream>, Status> {
+                Ok(Response::new(Box::pin(futures_util::stream::pending())))
+            }
+            type InspectNodeStream =
+                Pin<Box<dyn Stream<Item = Result<pb::InspectNodeResponse, Status>> + Send>>;
+            async fn inspect_node(
+                &self,
+                _: Request<pb::InspectNodeRequest>,
+            ) -> Result<Response<Self::InspectNodeStream>, Status> {
+                Ok(Response::new(Box::pin(futures_util::stream::pending())))
+            }
+            async fn get_capabilities(
+                &self,
+                _: Request<pb::GetCapabilitiesRequest>,
+            ) -> Result<Response<pb::GetCapabilitiesResponse>, Status> {
+                Ok(Response::new(pb::GetCapabilitiesResponse {
+                    capabilities: self.capabilities.clone(),
+                }))
+            }
+            async fn create_environment(
+                &self,
+                _: Request<pb::CreateEnvironmentRequest>,
+            ) -> Result<Response<pb::EnvironmentResult>, Status> {
+                self.creates.fetch_add(1, Ordering::SeqCst);
+                if let (Some(state), Some(address)) = (&self.peer_state, &self.switch_to) {
+                    *state.address.lock().unwrap() = address.clone();
+                }
+                Err(adx_protocol::not_accepted("primary changed after create attempt"))
+            }
+            $(
+                async fn $name(
+                    &self,
+                    _: Request<pb::$request>,
+                ) -> Result<Response<pb::$response>, Status> {
+                    Err(Status::unimplemented("unused coordinator RPC"))
+                }
+            )*
+        }
+    };
+}
+
+coordinator_stub!([
+    get_environment_control(GetEnvironmentControlRequest) -> EnvironmentControlRecord,
+    batch_get_environment_control(BatchGetEnvironmentControlRequest) -> BatchGetEnvironmentControlResponse,
+    update_environment_control(UpdateEnvironmentControlRequest) -> EnvironmentControlRecord,
+    add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
+    remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
+    list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,
+    get_scheduling_queue(GetSchedulingQueueRequest) -> GetSchedulingQueueResponse,
+    set_node_scheduling(SetNodeSchedulingRequest) -> NodeSchedulingState,
+    prepare_create(LocalEnvironmentCreateRequest) -> PreparedEnvironment,
+    reserve_local_environment(ClaimEnvironmentRequest) -> ClaimEnvironmentResponse,
+    claim_environment(ClaimEnvironmentRequest) -> ClaimEnvironmentResponse,
+    forward_create(LocalEnvironmentCreateRequest) -> EnvironmentResult,
+    unregister_node(UnregisterNodeRequest) -> UnregisterNodeResponse,
+    register_node(RegisterNodeRequest) -> RegisterNodeResponse,
+    get_environment(GetEnvironmentRequest) -> GetEnvironmentResponse,
+    ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
+    retire_dormant(RetireDormantRequest) -> EnvironmentResult,
+    commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+]);
+
+async fn serve_primary(
+    listener: tokio::net::TcpListener,
+    primary: CapabilityPrimary,
+) -> tokio::task::JoinHandle<()> {
+    let incoming = futures_util::stream::unfold(listener, |listener| async {
+        let socket = listener.accept().await.map(|(socket, _)| socket);
+        Some((socket, listener))
+    });
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(pb::coordinator_service_server::CoordinatorServiceServer::new(primary))
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    })
+}
+
+#[tokio::test]
+async fn create_checks_receiver_capabilities_on_each_primary_attempt() {
+    adx_transport::install_crypto_provider();
+    let old_creates = Arc::new(AtomicUsize::new(0));
+    let new_creates = Arc::new(AtomicUsize::new(0));
+    let old_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_address = format!("http://{}", old_listener.local_addr().unwrap());
+    let new_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let new_address = format!("http://{}", new_listener.local_addr().unwrap());
+    let peer = redis_peer::RedisPeer::new(&new_address).await;
+    let new_primary = CapabilityPrimary {
+        capabilities: vec!["egress-policy-access-v1".into()],
+        creates: new_creates.clone(),
+        peer_state: Some(peer.state.clone()),
+        switch_to: Some(old_address.clone()),
+    };
+    let old_primary = CapabilityPrimary {
+        capabilities: vec!["inline-access-v1".into()],
+        creates: old_creates.clone(),
+        peer_state: None,
+        switch_to: None,
+    };
+    let new_server = serve_primary(new_listener, new_primary).await;
+    let old_server = serve_primary(old_listener, old_primary).await;
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "listen":"127.0.0.1:0", "internal_security":"network", "ingress_mode":"standalone",
+        "discovery":{"redis_url":peer.url,"namespace":"test","poll_seconds":1},
+        "rpc_timeout_seconds":2, "cache_entries":8, "auth_cache_ttl_seconds":1,
+        "create_mode":"central"
+    }))
+    .unwrap();
+    let clients = Clients::new(config).unwrap();
+    let request = pb::CreateEnvironmentRequest {
+        spec: Some(pb::EnvironmentSpec {
+            id: "cap-create".into(),
+            tenant_id: "tenant".into(),
+            policy_access: Some(pb::EnvironmentAccessRequest {
+                policy_refs: vec![],
+            }),
+            ..Default::default()
+        }),
+        request_id: "cap-request".into(),
+        ..Default::default()
+    };
+    let error = clients
+        .create_environment(request, Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition, "{error:?}");
+    assert!(error.message().contains("policy access"), "{error}");
+    assert_eq!(
+        new_creates.load(Ordering::SeqCst),
+        1,
+        "first primary received one create attempt"
+    );
+    assert_eq!(
+        old_creates.load(Ordering::SeqCst),
+        0,
+        "old primary must receive no create request"
+    );
+    new_server.abort();
+    old_server.abort();
+}

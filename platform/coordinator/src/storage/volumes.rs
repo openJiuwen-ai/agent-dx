@@ -893,6 +893,18 @@ impl Session {
         cleanup: Option<&adx_core::CheckpointCleanup>,
     ) -> Result<bool> {
         let (expected, header) = expected_header;
+        let managed = fields.iter().any(|(field, value)| {
+            field.starts_with("environment:")
+                && decode::<StoredEnvironment>(value)
+                    .is_ok_and(|record| record.has_managed_access())
+        });
+        let header = if managed && header.schema == 1 {
+            let mut upgraded = header.clone();
+            upgraded.schema = 2;
+            upgraded
+        } else {
+            header.clone()
+        };
         let mut checks = BTreeMap::new();
         let mut artifacts = Vec::new();
         let mut references = Vec::new();
@@ -965,7 +977,7 @@ impl Session {
             return 1
         "#)).arg(5).arg(&self.store.key).arg(self.volumes_key())
             .arg(format!("{}:artifacts",self.store.key)).arg(format!("{}:business",self.store.key)).arg(format!("{}:checkpoint-cleanups",self.store.key))
-            .arg(expected).arg(encode(header)?).arg(encode(&checks)?)
+            .arg(expected).arg(encode(&header)?).arg(encode(&checks)?)
             .arg(counters.map(CounterUpdate::argument).transpose()?.unwrap_or_else(|| r#"["","",""]"#.into()))
             .arg(fields.len());
         for (field, value) in fields {

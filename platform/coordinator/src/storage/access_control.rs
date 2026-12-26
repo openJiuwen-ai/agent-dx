@@ -5,20 +5,19 @@
 //!
 //! Environment access management (call 2) keeps the authoritative access node
 //! inside the stored environment record: one compare-and-set over the record
-//! field, with the change receipt and the idempotency index written in the
-//! same Redis transaction. Receipts are bounded-lifetime advisory records;
-//! the environment record stays the source of truth.
+//! field, with the request-idempotency index written in the same Redis
+//! transaction. There are no per-operation receipts; the environment record
+//! keeps the expected revision and the last effective applied result.
 use super::*;
 use adx_core::access_control::{
-    AccessAppliedObservation, AccessRequestIndex, AccessUpdateReceipt, AccessUpdateState,
-    EnvironmentAccess, PolicyDefinition,
+    AccessAppliedObservation, AccessRequestIndex, EnvironmentAccess, PolicyDefinition,
 };
 
 const POLICIES: &str = "access:policies";
 const APPEND_ATTEMPTS: usize = 8;
-/// Receipts and request indexes outlive only retries and late confirmations,
-/// not audit history (decision 2-A).
-const ACCESS_RECEIPT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Request indexes outlive only retries and late confirmations, not audit
+/// history (decision 2-A).
+const ACCESS_REQUEST_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// One published artifact version.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,19 +70,18 @@ impl Session {
 
     // ===== Environment access management (call 2) =====
 
-    /// Physical receipt key. One receipt per (tenant, environment, operation).
-    fn access_receipt_key(&self, tenant: &str, environment: &str, operation: &str) -> String {
+    /// Physical idempotency-index key. One index entry per environment
+    /// lifetime and request id.
+    fn access_request_key(
+        &self,
+        tenant: &str,
+        environment: &str,
+        creation_generation: u64,
+        creation_request_id: &str,
+        request: &str,
+    ) -> String {
         format!(
-            "{}:access-update:{tenant}:{environment}:{operation}",
-            self.store.key
-        )
-    }
-
-    /// Physical idempotency-index key. One index entry per
-    /// (tenant, environment, request id).
-    fn access_request_key(&self, tenant: &str, environment: &str, request: &str) -> String {
-        format!(
-            "{}:access-request:{tenant}:{environment}:{request}",
+            "{}:access-request:{tenant}:{environment}:{creation_generation}:{creation_request_id}:{request}",
             self.store.key
         )
     }
@@ -94,72 +92,20 @@ impl Session {
         &self,
         tenant: &str,
         environment: &str,
+        creation_generation: u64,
+        creation_request_id: &str,
         request: &str,
     ) -> Result<Option<AccessRequestIndex>> {
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
-        self.access_string_key(&self.access_request_key(tenant, environment, request))
-            .await
-    }
-
-    /// Write the initial persisted receipt of a managed create. The create's
-    /// request id is both the operation id and the request id; an existing
-    /// receipt (for example one already advanced by a runtime confirmation)
-    /// stays untouched. The receipt has the same bounded lifetime as change
-    /// receipts.
-    pub(crate) async fn ensure_create_access_receipt(
-        &self,
-        tenant: &str,
-        environment: &str,
-        access: &EnvironmentAccess,
-    ) -> Result<()> {
-        if access.revision != 1 {
-            return Ok(());
-        }
-        let receipt = AccessUpdateReceipt {
-            operation_id: access.operation_id.clone(),
-            request_id: access.operation_id.clone(),
-            environment_id: environment.to_string(),
-            desired_revision: access.revision,
-            state: AccessUpdateState::Persisted,
-            reason: None,
-            updated_at_unix_ms: now_unix_ms()?,
-        };
-        let key = self.access_receipt_key(tenant, environment, &access.operation_id);
-        let mut command = redis::cmd("EVAL");
-        command
-            .arg(
-                r#"
-                if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
-                redis.call('SET', KEYS[2], ARGV[2], 'NX', 'PX', ARGV[3])
-                return 1
-                "#,
-            )
-            .arg(2)
-            .arg(&self.store.key)
-            .arg(&key)
-            .arg(self.epoch.to_string())
-            .arg(encode(&receipt)?)
-            .arg(ACCESS_RECEIPT_TTL.as_millis() as u64);
-        if self.store.query::<u8>(command).await? == 1 {
-            Ok(())
-        } else {
-            Err(Error::Conflict)
-        }
-    }
-
-    /// Load one access-change receipt, validating the control epoch on the
-    /// way in.
-    pub async fn access_update_receipt(
-        &self,
-        tenant: &str,
-        environment: &str,
-        operation: &str,
-    ) -> Result<Option<AccessUpdateReceipt>> {
-        let [header] = self.store.fields([HEADER.into()]).await?;
-        self.header(&header)?;
-        self.access_string_key(&self.access_receipt_key(tenant, environment, operation))
-            .await
+        self.access_string_key(&self.access_request_key(
+            tenant,
+            environment,
+            creation_generation,
+            creation_request_id,
+            request,
+        ))
+        .await
     }
 
     async fn access_string_key<T>(&self, key: &str) -> Result<Option<T>>
@@ -175,46 +121,71 @@ impl Session {
         })
     }
 
-    /// Atomically install the next access node, its change receipt and the
-    /// request-idempotency index. A concurrent revision advance surfaces as
-    /// `Error::Conflict` once the retry loop confirms the stored revision no
-    /// longer matches the caller's expectation; unrelated record writes only
-    /// force a retry.
+    /// Atomically install the next access node and request-idempotency index
+    /// for one verified environment lifetime. Every retry rechecks tenant,
+    /// creation generation and creation request identity before the raw
+    /// record CAS, so a same-name rebuild cannot be mutated by a stale call.
+    /// The last effective applied observation survives a new desired
+    /// revision while the same execution remains current.
+    #[allow(clippy::too_many_arguments)] // Lifetime anchor + revision + index are distinct CAS inputs.
     pub async fn apply_access_change(
         &self,
+        tenant: &str,
+        creation_generation: u64,
+        creation_request_id: &str,
         environment_id: &str,
         expected_revision: u64,
         new_access: EnvironmentAccess,
-        receipt: &AccessUpdateReceipt,
         index: &AccessRequestIndex,
     ) -> Result<()> {
-        if receipt.environment_id != environment_id
-            || receipt.operation_id != new_access.operation_id
-            || receipt.desired_revision != new_access.revision
-            || index.operation_id != new_access.operation_id
+        if index.operation_id.len() > 256
+            || index.operation_id == creation_request_id
+            || index.desired_revision != new_access.revision
+            || new_access.revision != expected_revision.saturating_add(1)
         {
             return Err(Error::Invalid(
-                "receipt does not describe the requested access change".into(),
+                "request index does not describe the requested access change".into(),
             ));
         }
         let field = format!("environment:{environment_id}");
         for _ in 0..ATTEMPTS {
             let [header_value, environment_value] =
                 self.store.fields([HEADER.into(), field.clone()]).await?;
-            let _header = self.header(&header_value)?;
+            let header = self.header(&header_value)?;
             let raw = environment_value.as_deref().ok_or(Error::NotFound)?;
             let stored: StoredEnvironment = decode(raw)?;
             stored.validate()?;
+            if !matches_lifetime(&stored, tenant, creation_generation, creation_request_id) {
+                return Err(Error::NotFound);
+            }
+            if header.schema == 1 && stored.has_managed_access() {
+                return Err(Error::Unavailable(
+                    "managed access record predates schema 2".into(),
+                ));
+            }
             let access = stored.access.as_ref().ok_or(Error::Conflict)?;
             if access.revision != expected_revision {
                 return Err(Error::Conflict);
             }
-            let tenant = stored.spec.tenant_id.clone();
-            let receipt_key =
-                self.access_receipt_key(&tenant, environment_id, &new_access.operation_id);
-            let index_key = self.access_request_key(&tenant, environment_id, &receipt.request_id);
+            let index_key = self.access_request_key(
+                tenant,
+                environment_id,
+                creation_generation,
+                creation_request_id,
+                &index.operation_id,
+            );
             let mut next = stored.clone();
-            next.access = Some(new_access.clone());
+            let applied = stored
+                .access
+                .as_ref()
+                .and_then(|access| access.applied.clone())
+                .filter(|observation| {
+                    observation_matches_current(&stored, observation)
+                        && observation.revision <= new_access.revision
+                });
+            let mut access = new_access.clone();
+            access.applied = applied;
+            next.access = Some(access);
             next.validate()?;
             let mut command = redis::cmd("EVAL");
             command
@@ -223,22 +194,19 @@ impl Session {
                 if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
                 if redis.call('HGET', KEYS[1], ARGV[2]) ~= ARGV[3] then return 0 end
                 redis.call('HSET', KEYS[1], ARGV[2], ARGV[4])
-                redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[7])
-                redis.call('SET', KEYS[3], ARGV[6], 'PX', ARGV[7])
+                redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
                 return 1
                 "#,
                 )
-                .arg(3)
+                .arg(2)
                 .arg(&self.store.key)
-                .arg(&receipt_key)
                 .arg(&index_key)
                 .arg(self.epoch.to_string())
                 .arg(&field)
                 .arg(raw)
                 .arg(encode(&next)?)
-                .arg(encode(receipt)?)
                 .arg(encode(index)?)
-                .arg(ACCESS_RECEIPT_TTL.as_millis() as u64);
+                .arg(ACCESS_REQUEST_TTL.as_millis() as u64);
             let write = self
                 .store
                 .publication_write(self.epoch, vec![field.clone()])
@@ -260,152 +228,16 @@ impl Session {
         ))
     }
 
-    /// Advance one receipt towards `target`. Rejected transitions stay
-    /// unchanged; a same-revision failure converges to `Applied`, an applied
-    /// receipt never reverts, and a new revision supersedes any old receipt.
-    /// A missing receipt (create-time operations keep none) returns `None`.
-    /// The expiry of an existing receipt is preserved.
-    pub async fn advance_access_receipt(
-        &self,
-        tenant: &str,
-        environment: &str,
-        operation: &str,
-        target: AccessUpdateState,
-        reason: Option<String>,
-    ) -> Result<Option<AccessUpdateReceipt>> {
-        let key = self.access_receipt_key(tenant, environment, operation);
-        for _ in 0..ATTEMPTS {
-            let [header] = self.store.fields([HEADER.into()]).await?;
-            self.header(&header)?;
-            let mut command = redis::cmd("GET");
-            command.arg(&key);
-            let raw: Option<String> = self.store.query(command).await?;
-            let Some(raw) = raw else {
-                return Ok(None);
-            };
-            let receipt: AccessUpdateReceipt = decode(&raw)?;
-            if !target.accepts_from(receipt.state) {
-                return Ok(Some(receipt));
-            }
-            let next = AccessUpdateReceipt {
-                state: target,
-                reason: if matches!(target, AccessUpdateState::Failed) {
-                    reason.clone()
-                } else {
-                    None
-                },
-                updated_at_unix_ms: now_unix_ms()?,
-                ..receipt.clone()
-            };
-            let mut command = redis::cmd("EVAL");
-            command
-                .arg(
-                    r#"
-                if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
-                if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
-                redis.call('SET', KEYS[2], ARGV[3], 'KEEPTTL')
-                return 1
-                "#,
-                )
-                .arg(2)
-                .arg(&self.store.key)
-                .arg(&key)
-                .arg(self.epoch.to_string())
-                .arg(&raw)
-                .arg(encode(&next)?);
-            let applied: u8 = self.store.query(command).await?;
-            if applied == 1 {
-                return Ok(Some(next));
-            }
-        }
-        Err(Error::Unavailable(
-            "concurrent receipt update; retry".into(),
-        ))
-    }
-
-    /// Advance one receipt towards `target` only while the environment's
-    /// current access node still names `revision` and `operation`. A frame or
-    /// confirmation from a superseded revision leaves the newer receipt
-    /// untouched and returns `None`; a missing receipt also returns `None`.
-    /// Rejected transitions stay unchanged.
-    pub async fn advance_access_receipt_for_revision(
-        &self,
-        tenant: &str,
-        environment_id: &str,
-        revision: u64,
-        operation: &str,
-        target: AccessUpdateState,
-        reason: Option<String>,
-    ) -> Result<Option<AccessUpdateReceipt>> {
-        let field = format!("environment:{environment_id}");
-        let key = self.access_receipt_key(tenant, environment_id, operation);
-        for _ in 0..ATTEMPTS {
-            let [header_value, environment_value] =
-                self.store.fields([HEADER.into(), field.clone()]).await?;
-            self.header(&header_value)?;
-            let raw = environment_value.as_deref().ok_or(Error::NotFound)?;
-            let stored: StoredEnvironment = decode(raw)?;
-            stored.validate()?;
-            let Some(access) = stored.access.as_ref() else {
-                return Ok(None);
-            };
-            if access.revision != revision || access.operation_id != operation {
-                return Ok(None);
-            }
-            let mut command = redis::cmd("GET");
-            command.arg(&key);
-            let receipt_raw: Option<String> = self.store.query(command).await?;
-            let Some(receipt_raw) = receipt_raw else {
-                return Ok(None);
-            };
-            let receipt: AccessUpdateReceipt = decode(&receipt_raw)?;
-            if !target.accepts_from(receipt.state) {
-                return Ok(Some(receipt));
-            }
-            let next = AccessUpdateReceipt {
-                state: target,
-                reason: if matches!(target, AccessUpdateState::Failed) {
-                    reason.clone()
-                } else {
-                    None
-                },
-                updated_at_unix_ms: now_unix_ms()?,
-                ..receipt.clone()
-            };
-            let mut command = redis::cmd("EVAL");
-            command
-                .arg(
-                    r#"
-                if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
-                if redis.call('HGET', KEYS[1], KEYS[2]) ~= ARGV[2] then return 0 end
-                if redis.call('GET', KEYS[3]) ~= ARGV[3] then return 0 end
-                redis.call('SET', KEYS[3], ARGV[4], 'KEEPTTL')
-                return 1
-                "#,
-                )
-                .arg(3)
-                .arg(&self.store.key)
-                .arg(&field)
-                .arg(&key)
-                .arg(self.epoch.to_string())
-                .arg(raw)
-                .arg(&receipt_raw)
-                .arg(encode(&next)?);
-            let applied: u8 = self.store.query(command).await?;
-            if applied == 1 {
-                return Ok(Some(next));
-            }
-        }
-        Err(Error::Unavailable(
-            "concurrent receipt update; retry".into(),
-        ))
-    }
-
-    /// Record the latest execution-side confirmation on the environment access
-    /// node. The observation is strict: reports for a superseded revision are
-    /// silently dropped instead of degrading the newer state.
+    /// Record the latest effective execution-side confirmation on the
+    /// environment access node. The CAS loop rechecks lifetime, current
+    /// execution identity, ownership generation and revision on the latest
+    /// durable record before writing. A report that cannot yet be verified is
+    /// ignored so the current execution can report later.
     pub async fn record_access_observation(
         &self,
+        tenant: &str,
+        creation_generation: u64,
+        creation_request_id: &str,
         environment_id: &str,
         observation: AccessAppliedObservation,
     ) -> Result<bool> {
@@ -413,14 +245,28 @@ impl Session {
         for _ in 0..ATTEMPTS {
             let [header_value, environment_value] =
                 self.store.fields([HEADER.into(), field.clone()]).await?;
-            let _header = self.header(&header_value)?;
+            let header = self.header(&header_value)?;
             let raw = environment_value.as_deref().ok_or(Error::NotFound)?;
             let stored: StoredEnvironment = decode(raw)?;
             stored.validate()?;
+            if header.schema == 1 && stored.has_managed_access() {
+                return Err(Error::Unavailable(
+                    "managed access record predates schema 2".into(),
+                ));
+            }
+            if !matches_lifetime(&stored, tenant, creation_generation, creation_request_id) {
+                return Ok(false);
+            }
             let Some(access) = stored.access.as_ref() else {
                 return Ok(false);
             };
-            if access.revision != observation.revision {
+            if access.revision != observation.revision
+                || !observation_matches_current(&stored, &observation)
+                || access
+                    .applied
+                    .as_ref()
+                    .is_some_and(|existing| existing.revision > observation.revision)
+            {
                 return Ok(false);
             }
             let mut next = stored.clone();
@@ -551,13 +397,25 @@ impl Session {
     where
         D: Serialize,
     {
-        let [header] = self.store.fields([HEADER.into()]).await?;
-        self.header(&header)?;
+        let [header_value] = self.store.fields([HEADER.into()]).await?;
+        let header = self.header(&header_value)?;
+        // The shared header upgrade is part of the same atomic script as the
+        // first managed artifact write. A concurrent upgrade changes the
+        // header bytes, so this attempt fails cleanly and retries on schema 2.
+        let (guarded_old, guarded_new) = if header.schema == 1 {
+            let mut next = header.clone();
+            next.schema = 2;
+            next.advance()?;
+            (header_value.unwrap_or_default(), encode(&next)?)
+        } else {
+            (String::new(), String::new())
+        };
         let mut command = redis::cmd("EVAL");
         command
             .arg(
                 r#"
                 if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
+                if ARGV[6] ~= '' and redis.call('HGET', KEYS[1], 'header') ~= ARGV[6] then return 0 end
                 local raw = redis.call('HGET', KEYS[2], ARGV[2])
                 local record
                 if raw then
@@ -571,6 +429,7 @@ impl Session {
                 record.latest = tonumber(ARGV[4])
                 record.versions[tostring(ARGV[4])] = cjson.decode(ARGV[5])
                 redis.call('HSET', KEYS[2], ARGV[2], cjson.encode(record))
+                if ARGV[7] ~= '' then redis.call('HSET', KEYS[1], 'header', ARGV[7]) end
                 return 1
                 "#,
             )
@@ -581,7 +440,9 @@ impl Session {
             .arg(artifact_field(tenant, id)?)
             .arg(expected.to_string())
             .arg(version.to_string())
-            .arg(encode(&entry)?);
+            .arg(encode(&entry)?)
+            .arg(guarded_old)
+            .arg(guarded_new);
         let applied: u8 = self.store.query(command).await?;
         Ok(applied == 1)
     }
@@ -603,15 +464,65 @@ pub(crate) fn now_unix_ms() -> Result<u64> {
 }
 
 /// Materialize the durable access node from create-time input. `None` marks
-/// an unmanaged environment; the create request id becomes the first
-/// operation id and grants begin from revision 1.
+/// an unmanaged environment; grants begin from revision 1.
 pub(crate) fn initial_access(
     request: Option<&adx_core::access_control::EnvironmentAccessRequest>,
-    operation_id: &str,
 ) -> Result<Option<EnvironmentAccess>> {
     request
-        .map(|request| EnvironmentAccess::initial(request, operation_id, now_unix_ms()?))
+        .map(|request| EnvironmentAccess::initial(request, now_unix_ms()?))
         .transpose()
+}
+
+impl StoredEnvironment {
+    /// Last effective applied observation only while it belongs to the
+    /// current valid execution; stale observations never surface.
+    pub(crate) fn effective_access_applied(&self) -> Option<&AccessAppliedObservation> {
+        let observation = self.access.as_ref()?.applied.as_ref()?;
+        observation_matches_current(self, observation).then_some(observation)
+    }
+
+    /// Clear an observation whose execution was replaced or invalidated.
+    pub(crate) fn clear_stale_access_observation(&mut self) {
+        let stale = self
+            .access
+            .as_ref()
+            .and_then(|access| access.applied.as_ref())
+            .is_some_and(|observation| !observation_matches_current(self, observation));
+        if stale {
+            if let Some(access) = self.access.as_mut() {
+                access.applied = None;
+            }
+        }
+    }
+}
+
+fn matches_lifetime(
+    stored: &StoredEnvironment,
+    tenant: &str,
+    creation_generation: u64,
+    creation_request_id: &str,
+) -> bool {
+    stored.spec.tenant_id == tenant
+        && stored.creation_generation == creation_generation
+        && stored
+            .creation
+            .as_ref()
+            .is_some_and(|creation| creation.request_id == creation_request_id)
+}
+
+fn current_execution(stored: &StoredEnvironment) -> Option<(&str, u64)> {
+    let result = stored.result.as_ref()?;
+    (result.state == adx_core::EnvironmentState::Running)
+        .then_some((result.runtime.id.as_str(), stored.assignment.generation))
+}
+
+fn observation_matches_current(
+    stored: &StoredEnvironment,
+    observation: &AccessAppliedObservation,
+) -> bool {
+    current_execution(stored).is_some_and(|(runtime_id, generation)| {
+        observation.runtime_id == runtime_id && observation.ownership_generation == generation
+    })
 }
 
 #[cfg(test)]

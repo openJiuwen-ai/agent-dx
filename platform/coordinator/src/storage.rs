@@ -182,7 +182,7 @@ impl Header {
         Ok(())
     }
     fn validate(&self) -> Result<()> {
-        if self.schema != 1
+        if !matches!(self.schema, 1 | 2)
             || self.shards == 0
             || self.next_node_shard >= self.shards
             || self.epoch == 0
@@ -543,6 +543,9 @@ impl StoredEnvironment {
             }
         }
         record
+    }
+    fn has_managed_access(&self) -> bool {
+        self.access.is_some() || self.spec.policy_access.is_some()
     }
     fn validate(&self) -> Result<()> {
         self.spec.validate()?;
@@ -1144,6 +1147,24 @@ impl RedisStore {
     ) -> Result<bool> {
         let (name, old, next) = field.ok_or(Error::Conflict)?;
         let values = Self::publication_values([(name, Some(next.as_str()))])?;
+        let managed = matches!(values.as_slice(), [PublicationValue::Environment(_, Some(env))]
+            if env.has_managed_access());
+        let checks_header = checks.iter().any(|(key, _)| key == HEADER);
+        let upgrade_schema = managed && header.schema == 1;
+        // Upgrade barriers and node control still share the header CAS. The
+        // first managed write upgrades the shared schema in the same CAS, so a
+        // schema 1 record never carries managed fields and a failed write
+        // leaves no schema upgrade behind.
+        let guarded_header = if checks_header || upgrade_schema {
+            let mut next_header = header.clone();
+            if upgrade_schema {
+                next_header.schema = 2;
+            }
+            next_header.advance()?;
+            Some((encode(header)?, encode(&next_header)?, next_header))
+        } else {
+            None
+        };
         let facts = if checks.is_empty()
             && matches!(values.as_slice(), [PublicationValue::Environment(_, Some(env))]
                 if env.result.as_ref().is_some_and(ordinary_lifecycle_record))
@@ -1151,7 +1172,9 @@ impl RedisStore {
             counters
                 .map(|counters| -> Result<_> {
                     Ok(catalog::LifecycleFacts {
-                        header: encode(header)?,
+                        header: encode(
+                            guarded_header.as_ref().map_or(header, |(_, _, next)| next),
+                        )?,
                         environment: Some(next.clone()),
                         counter: Some(encode(&counters.value)?),
                         transport: self.connection.transport_generation.load(Ordering::Acquire),
@@ -1170,16 +1193,8 @@ impl RedisStore {
         } else {
             vec![]
         };
-        // Upgrade barriers and node control still share the header CAS. Artifact
-        // references use scoped exclusion so unrelated attachments can publish
-        // independently under the same Coordinator epoch.
-        let guarded_header = if checks.iter().any(|(key, _)| key == HEADER) {
-            let mut next = header.clone();
-            next.advance()?;
-            Some((encode(header)?, encode(&next)?))
-        } else {
-            None
-        };
+        // Artifact references use scoped exclusion so unrelated attachments
+        // can publish independently under the same Coordinator epoch.
         let _access = self.lock_artifacts(&references)?;
         let mut counter_to_advance = if name.starts_with("environment:") {
             let environment: StoredEnvironment = decode(&next)?;
@@ -1788,9 +1803,14 @@ impl Session {
             .store
             .fields([HEADER.into(), format!("environment:{id}")])
             .await?;
-        self.header(&header_value)?;
+        let header = self.header(&header_value)?;
         let record: StoredEnvironment =
             decode(environment_value.as_deref().ok_or(Error::NotFound)?)?;
+        if header.schema == 1 && record.has_managed_access() {
+            return Err(Error::Unavailable(
+                "managed access record predates schema 2".into(),
+            ));
+        }
         record.validate()?;
         Ok(record)
     }
@@ -2571,7 +2591,7 @@ impl Session {
             failed_since_unix_seconds: None,
             recovery: None,
             invalidated: false,
-            access: access_control::initial_access(spec.policy_access.as_ref(), request_id)?,
+            access: access_control::initial_access(spec.policy_access.as_ref())?,
             spec,
             assignment,
             result: None,
@@ -2634,14 +2654,6 @@ impl Session {
             ))
             .await?
             {
-                if let Some(access) = &record.access {
-                    self.ensure_create_access_receipt(
-                        &record.spec.tenant_id,
-                        &record.spec.id,
-                        access,
-                    )
-                    .await?;
-                }
                 return Ok(record);
             }
         }
@@ -2708,6 +2720,7 @@ impl Session {
             stored_environment.assignment = replacement.clone();
             stored_environment.volume_execution = None;
             stored_environment.result = None;
+            stored_environment.clear_stale_access_observation();
             stored_environment.validate()?;
             if let Some(catalog) = &mut catalog {
                 catalog.reserve(&stored_environment, &node)?;
@@ -3007,6 +3020,7 @@ impl Session {
             stored_environment.spec = result.spec.clone();
             stored_environment.result = Some(result.clone());
             stored_environment.track_failure(collection::now()?);
+            stored_environment.clear_stale_access_observation();
             stored_environment.validate()?;
             let applied = if result.state == EnvironmentState::Deleted {
                 // A node-reported ordinary deletion can publish its receipt

@@ -222,6 +222,15 @@ fn response(result: crate::OperationResult) -> Result<Response<pb::EnvironmentRe
 }
 #[tonic::async_trait]
 impl pb::node_service_server::NodeService for NodeRpc {
+    async fn apply_access_config(
+        &self,
+        _request: tonic::Request<pb::ApplyAccessConfigRequest>,
+    ) -> std::result::Result<tonic::Response<pb::ApplyAccessConfigResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "access configuration application is not available on this node build",
+        ))
+    }
+
     async fn get_environment_control(
         &self,
         request: Request<pb::NodeGetEnvironmentControlRequest>,

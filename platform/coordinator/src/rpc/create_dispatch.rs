@@ -104,6 +104,12 @@ impl CoordinatorRpc {
             &self.0.session,
             &stored.spec.id,
             &stored.spec.tenant_id,
+            stored.creation_generation,
+            stored
+                .creation
+                .as_ref()
+                .map(|creation| creation.request_id.as_str())
+                .unwrap_or(""),
             stored.access.as_ref(),
         ))
         .await?;

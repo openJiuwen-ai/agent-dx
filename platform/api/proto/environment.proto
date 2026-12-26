@@ -78,6 +78,10 @@ service NodeService {
   rpc PauseEnvironment(PauseEnvironmentRequest) returns (EnvironmentResult);
   rpc ResumeEnvironment(ResumeEnvironmentRequest) returns (EnvironmentResult);
   rpc EnsureEnvironmentRunning(EnsureEnvironmentRunningRequest) returns (EnvironmentResult);
+  // Apply one environment's full resolved access configuration to the
+  // current running execution. The node serializes this with lifecycle
+  // commands, ignores stale revisions, and returns the installed revision.
+  rpc ApplyAccessConfig(ApplyAccessConfigRequest) returns (ApplyAccessConfigResponse);
   rpc UpdateNetworkPolicy(UpdateNetworkPolicyRequest) returns (EnvironmentResult);
   rpc ReloadEnvironment(ReloadEnvironmentRequest) returns (EnvironmentResult);
   rpc CreateSnapshot(CreateSnapshotRequest) returns (CreateSnapshotResponse);
@@ -377,6 +381,34 @@ message ArtifactReferenceDelta {
 message NodeInspectionRecords {
   repeated EnvironmentRecord records = 1;
   repeated ReusableSnapshot snapshots = 2;
+  repeated NodeAccessInspection access = 3;
+}
+
+message NodeAccessInspection {
+  string environment_id = 1;
+  uint64 creation_generation = 2;
+  string creation_request_id = 3;
+  uint64 desired_revision = 4;
+  uint64 applied_revision = 5;
+  optional string runtime_id = 6;
+  uint64 ownership_generation = 7;
+}
+
+message ApplyAccessConfigRequest {
+  Assignment assignment = 1;
+  string node_session_id = 2;
+  uint64 coordinator_epoch = 3;
+  uint64 creation_generation = 4;
+  string creation_request_id = 5;
+  string runtime_id = 6;
+  uint64 ownership_generation = 7;
+  AccessConfigEnvironment config = 8;
+}
+
+message ApplyAccessConfigResponse {
+  uint64 applied_revision = 1;
+  string runtime_id = 2;
+  uint64 ownership_generation = 3;
 }
 
 message PauseEnvironmentRequest { Assignment assignment = 1; CallerContext caller = 2; string operation_id = 3; uint64 expected_revision = 4; reserved 5; uint64 timeout_seconds = 6; RetentionPolicy retention = 7; reserved 8; string node_session_id = 9; optional uint64 disconnect_streams_after_seconds = 10; }

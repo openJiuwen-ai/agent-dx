@@ -1,54 +1,33 @@
 //! Access-control artifact publication RPCs and environment-scoped access
-//! management (calls 0/1/2), plus the node-facing distribution face (module
-//! M8): the resolved-configuration stream and the execution-side
-//! confirmation. The Coordinator is the single authority: it revalidates the
-//! tenant caller, enforces idempotent replays before prechecks, then
-//! runs the in-store publish checks before appending an immutable policy
-//! version.
-//!
-//! Grant/revoke follow the requirement's adjudication order: tenant ruling,
-//! creation-id anchoring, request scope, artifact existence, request-id
-//! idempotency, revision agreement, then one compare-and-set that installs
-//! the access node, its receipt and the idempotency index together.
-//!
-//! Watch streams resolve this node's environments on every change; a frame
-//! successfully sent advances its current-revision receipts from persisted to
-//! applying, and RecordAccessApplied advances receipts to their terminal
-//! state, accepting only the current revision from the assigned node's live
-//! session.
+//! management (calls 0/1/2), plus the node-facing reconciliation reads and
+//! effective-result reports (module M8). The Coordinator is the single
+//! authority: it revalidates the tenant caller, enforces idempotent replays
+//! before prechecks, runs the in-store publish checks before appending an
+//! immutable policy version, persists a grant/revoke change and delivers the
+//! resolved configuration to the assigned node with a directed RPC.
 use crate::auth::require_tenant;
 use crate::storage::{now_unix_ms, PublishOutcome, Session, StoredEnvironment};
 use adx_core::access_control::{
     validate_access_request_id, validate_artifact_id, validate_ttl, AccessAppliedObservation,
-    AccessPolicyRef, AccessRequestIndex, AccessUpdateReceipt, AccessUpdateState, EnvironmentAccess,
+    AccessPolicyRef, AccessRequestIndex, AccessUpdateState, EnvironmentAccess,
     EnvironmentAccessRequest, PolicyDefinition, MAX_POLICY_REFS,
 };
-use adx_core::valid_runtime_id;
 use adx_protocol::{
     auth::{tenant, Peers, Principal},
     control as pb, status,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 use tonic::{Request, Response, Status};
 
 use super::CoordinatorRpc;
-
-/// Upper bound of the bounded wait on one access update, in seconds
-/// (decision 3-A).
-pub const MAX_ACCESS_WAIT_SECONDS: u32 = 120;
-/// Poll period of the access-update wait loop: short re-reads inside the
-/// coordinator, no pub/sub (decision 3-B).
-const ACCESS_WAIT_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct AccessControlRpc {
     session: Session,
     peers: Peers,
-    /// Coordinator state handle: grant-time environment lookup and memory
-    /// synchronization.
+    /// Coordinator state handle for node/session selection and the monotonic
+    /// in-memory access mirror.
     coordinator: CoordinatorRpc,
 }
 
@@ -159,7 +138,7 @@ impl AccessControlRpc {
 
 // ===== Environment access management (call 2) =====
 
-/// Bounded, printable reason context for receipts; never carries secrets.
+/// Bounded, printable reason context for diagnostics; never carries secrets.
 fn sanitized_reason(reason: Option<String>) -> Option<String> {
     reason
         .map(|value| {
@@ -173,7 +152,7 @@ fn sanitized_reason(reason: Option<String>) -> Option<String> {
 }
 
 /// Canonical request fingerprint for idempotent replays: same request id and
-/// same content returns the original receipt; any drift is rejected.
+/// same content returns the original target revision; any drift is rejected.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AccessFingerprint<'a> {
@@ -233,18 +212,15 @@ pub(super) async fn validate_create_access(
     Ok(())
 }
 
-/// Stream lease carried by every frame: long enough to ride out heartbeat
-/// jitter, never longer than three missed heartbeats.
-fn access_lease(heartbeat_timeout: Duration) -> Duration {
-    Duration::from_secs(60).max(3 * heartbeat_timeout)
-}
-
 /// Resolve one access node into the node-facing configuration: policy
-/// definitions pinned to exact published versions.
+/// definitions pinned to exact published versions plus the environment
+/// lifetime anchor.
 pub(super) async fn assemble_access_config(
     session: &Session,
     environment_id: &str,
     tenant_id: &str,
+    creation_generation: u64,
+    creation_request_id: &str,
     access: &EnvironmentAccess,
 ) -> Result<pb::AccessConfigEnvironment, Status> {
     let mut policies = Vec::with_capacity(access.policy_refs.len());
@@ -270,9 +246,10 @@ pub(super) async fn assemble_access_config(
     Ok(pb::AccessConfigEnvironment {
         environment_id: environment_id.to_string(),
         access_revision: access.revision,
-        removed: false,
         policies,
         bindings: Vec::new(),
+        creation_generation,
+        creation_request_id: creation_request_id.to_string(),
     })
 }
 
@@ -282,12 +259,21 @@ pub(super) async fn assemble_start_access(
     session: &Session,
     environment_id: &str,
     tenant_id: &str,
+    creation_generation: u64,
+    creation_request_id: &str,
     access: Option<&EnvironmentAccess>,
 ) -> Result<Option<pb::AccessConfigEnvironment>, Status> {
     match access {
-        Some(access) => assemble_access_config(session, environment_id, tenant_id, access)
-            .await
-            .map(Some),
+        Some(access) => assemble_access_config(
+            session,
+            environment_id,
+            tenant_id,
+            creation_generation,
+            creation_request_id,
+            access,
+        )
+        .await
+        .map(Some),
         None => Ok(None),
     }
 }
@@ -303,6 +289,31 @@ struct AccessChangeInput {
     policy_version: u64,
     ttl_seconds: Option<u64>,
     reason: Option<String>,
+}
+
+fn access_state_name(state: AccessUpdateState) -> pb::AccessUpdateState {
+    match state {
+        AccessUpdateState::Persisted => pb::AccessUpdateState::Persisted,
+        AccessUpdateState::Applying => pb::AccessUpdateState::Applying,
+        AccessUpdateState::Applied => pb::AccessUpdateState::Applied,
+    }
+}
+
+fn observed_revision(access: &EnvironmentAccess) -> u64 {
+    access
+        .applied
+        .as_ref()
+        .map_or(0, |observation| observation.revision)
+}
+
+fn response_state(desired: u64, applied: u64) -> pb::AccessUpdateState {
+    if applied == 0 {
+        pb::AccessUpdateState::Persisted
+    } else if applied >= desired {
+        pb::AccessUpdateState::Applied
+    } else {
+        pb::AccessUpdateState::Applying
+    }
 }
 
 impl AccessControlRpc {
@@ -325,56 +336,218 @@ impl AccessControlRpc {
         }
     }
 
-    /// Load the receipt of one access operation and repair the two receipt
-    /// gaps that can outlive a failed write: a missing revision-1 receipt of
-    /// the current creation operation is recreated from the stored access
-    /// node, and a non-terminal receipt of a superseded operation is marked
-    /// superseded once a newer operation owns the environment. A missing
-    /// receipt of an older operation stays missing.
-    async fn receipt_for_operation(
+    /// Mirror a committed environment access node into the Coordinator
+    /// memory directory monotonically by lifetime and revision. Late stale
+    /// writes can never replace a newer lifetime/revision.
+    async fn sync_memory_from_storage(
         &self,
-        tenant_id: &str,
         environment_id: &str,
-        operation_id: &str,
+        tenant_id: &str,
+        creation_generation: u64,
+        creation_request_id: &str,
+    ) {
+        let Ok(stored) = self.session.get(environment_id).await else {
+            return;
+        };
+        if stored.spec.tenant_id != tenant_id
+            || stored.creation_generation != creation_generation
+            || stored
+                .creation
+                .as_ref()
+                .is_none_or(|creation| creation.request_id != creation_request_id)
+        {
+            return;
+        }
+        let applied = stored.effective_access_applied().cloned();
+        let Some(access) = stored.access else {
+            return;
+        };
+        let state = self.coordinator.0.state.lock().await;
+        state
+            .lifecycle
+            .environments
+            .update(environment_id, |record| {
+                let Some(record) = record else { return };
+                if record.spec.tenant_id != tenant_id {
+                    return;
+                }
+                let same_lifetime = record.creation_generation == creation_generation
+                    && record
+                        .creation
+                        .as_ref()
+                        .is_some_and(|creation| creation.request_id == creation_request_id);
+                if !same_lifetime && creation_generation < record.creation_generation {
+                    return;
+                }
+                let current = record.access.as_ref().map_or(0, |access| access.revision);
+                if same_lifetime && access.revision < current {
+                    return;
+                }
+                let record = Arc::make_mut(record);
+                let mut next = access;
+                next.applied = applied;
+                record.access = Some(next);
+            });
+    }
+
+    /// Mirror one accepted effective observation into memory only when the
+    /// in-memory record still names the same lifetime and access revision.
+    async fn mirror_applied_observation(
+        &self,
+        environment_id: &str,
+        tenant_id: &str,
+        creation_generation: u64,
+        creation_request_id: &str,
+        observation: &AccessAppliedObservation,
+    ) {
+        let state = self.coordinator.0.state.lock().await;
+        state
+            .lifecycle
+            .environments
+            .update(environment_id, |record| {
+                let Some(record) = record else { return };
+                if record.spec.tenant_id != tenant_id
+                    || record.creation_generation != creation_generation
+                    || record
+                        .creation
+                        .as_ref()
+                        .is_none_or(|creation| creation.request_id != creation_request_id)
+                {
+                    return;
+                }
+                let record = Arc::make_mut(record);
+                let Some(access) = record.access.as_mut() else {
+                    return;
+                };
+                if access.revision != observation.revision {
+                    return;
+                }
+                if access
+                    .applied
+                    .as_ref()
+                    .is_some_and(|existing| existing.revision > observation.revision)
+                {
+                    return;
+                }
+                access.applied = Some(observation.clone());
+            });
+    }
+
+    /// Deliver one committed environment configuration to its currently
+    /// assigned running execution and record the effective applied result.
+    /// Any unavailable target or transport failure leaves the expected state
+    /// durable and lets InspectNode reconciliation compensate.
+    async fn apply_access_to_node(
+        &self,
+        stored: &StoredEnvironment,
+        creation_request_id: &str,
         access: &EnvironmentAccess,
-    ) -> Result<Option<AccessUpdateReceipt>, Status> {
-        let mut receipt = self
-            .session
-            .access_update_receipt(tenant_id, environment_id, operation_id)
+    ) -> Option<u64> {
+        let result = stored.result.as_ref()?;
+        if result.state != adx_core::EnvironmentState::Running
+            || stored.assignment.environment_id != stored.spec.id
+        {
+            return None;
+        }
+        let runtime_id = result.runtime.id.clone();
+        let ownership_generation = stored.assignment.generation;
+        let (address, session_id, coordinator_epoch) = {
+            let state = self.coordinator.0.state.lock().await;
+            state.healthy().ok()?;
+            let node = state.nodes.get(&stored.assignment.node_id)?;
+            let session_id = node.session.as_ref()?.id.clone();
+            state
+                .live_claimant(
+                    &stored.assignment.node_id,
+                    &session_id,
+                    self.coordinator.0.heartbeat_timeout,
+                )
+                .ok()?;
+            (
+                node.address.clone(),
+                session_id,
+                self.coordinator.0.session.epoch(),
+            )
+        };
+        let config = assemble_access_config(
+            &self.session,
+            &stored.spec.id,
+            &stored.spec.tenant_id,
+            stored.creation_generation,
+            creation_request_id,
+            access,
+        )
+        .await
+        .ok()?;
+        let endpoint = self.coordinator.0.node_tls.endpoint(&address).ok()?;
+        let channel = endpoint
+            .connect_timeout(self.coordinator.0.timeout)
+            .timeout(self.coordinator.0.timeout)
+            .connect()
             .await
-            .map_err(status)?;
-        if receipt.is_none() && operation_id == access.operation_id && access.revision == 1 {
-            self.session
-                .ensure_create_access_receipt(tenant_id, environment_id, access)
-                .await
-                .map_err(status)?;
-            receipt = self
-                .session
-                .access_update_receipt(tenant_id, environment_id, operation_id)
-                .await
-                .map_err(status)?;
+            .ok()?;
+        let mut client = pb::node_service_client::NodeServiceClient::new(
+            self.coordinator.0.node_tls.wrap(channel),
+        );
+        let assignment = stored.assignment.clone().try_into().ok()?;
+        let response = tokio::time::timeout(
+            self.coordinator.0.timeout,
+            client.apply_access_config(pb::ApplyAccessConfigRequest {
+                assignment: Some(assignment),
+                node_session_id: session_id,
+                coordinator_epoch,
+                creation_generation: stored.creation_generation,
+                creation_request_id: creation_request_id.to_string(),
+                runtime_id: runtime_id.clone(),
+                ownership_generation,
+                config: Some(config),
+            }),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .into_inner();
+        if response.applied_revision != access.revision
+            || response.runtime_id != runtime_id
+            || response.ownership_generation != ownership_generation
+        {
+            return None;
         }
-        if let Some(current) = &receipt {
-            if operation_id != access.operation_id && !current.state.terminal() {
-                receipt = self
-                    .session
-                    .advance_access_receipt(
-                        tenant_id,
-                        environment_id,
-                        operation_id,
-                        AccessUpdateState::Superseded,
-                        None,
-                    )
-                    .await
-                    .map_err(status)?;
-            }
+        let observation = AccessAppliedObservation {
+            revision: access.revision,
+            runtime_id,
+            ownership_generation,
+            applied_at_unix_ms: now_unix_ms().ok()?,
+        };
+        let recorded = self
+            .session
+            .record_access_observation(
+                &stored.spec.tenant_id,
+                stored.creation_generation,
+                creation_request_id,
+                &stored.spec.id,
+                observation.clone(),
+            )
+            .await
+            .ok()?;
+        if !recorded {
+            return None;
         }
-        Ok(receipt)
+        self.mirror_applied_observation(
+            &stored.spec.id,
+            &stored.spec.tenant_id,
+            stored.creation_generation,
+            creation_request_id,
+            &observation,
+        )
+        .await;
+        Some(response.applied_revision)
     }
 
     /// Shared grant/revoke pipeline following the requirement's order:
-    /// tenant ruling, creation anchoring, managed state, scope and artifact
-    /// checks, request-id idempotency, revision agreement, one atomic write.
+    /// tenant ruling, creation anchoring, managed state, request-idempotency,
+    /// new-operation scope checks, revision agreement, atomic durable write,
+    /// then directed node delivery outside the state lock.
     async fn change_access(
         &self,
         input: &AccessChangeInput,
@@ -383,6 +556,12 @@ impl AccessControlRpc {
         let kind: &'static str = if grant { "grant" } else { "revoke" };
         let stored = self.load_access_environment(&input.environment_id).await?;
         let tenant_id = stored.spec.tenant_id.clone();
+        let creation_generation = stored.creation_generation;
+        let creation_request_id = stored
+            .creation
+            .as_ref()
+            .map(|creation| creation.request_id.clone())
+            .unwrap_or_default();
 
         // Ruling: the API Server forwards the business identity; owners and
         // platform administrators may operate access of this environment.
@@ -391,25 +570,82 @@ impl AccessControlRpc {
         // Anchor: the change is bound to the lifetime the caller had in mind,
         // so a recreated same-name environment cannot be mutated by stale
         // calls.
-        if stored
-            .creation
-            .as_ref()
-            .is_none_or(|creation| creation.request_id != input.creation_request_id)
-        {
+        if creation_request_id != input.creation_request_id {
             return Err(Status::not_found(
                 "environment identity anchor does not match the creation request",
             ));
         }
-        let Some(access) = &stored.access else {
+        let Some(access) = stored.access.clone() else {
             return Err(Status::failed_precondition(
                 "environment is not access-managed",
             ));
         };
+        if input.request_id == creation_request_id {
+            return Err(Status::already_exists(
+                "request ID belongs to the creation operation",
+            ));
+        }
+
+        // Idempotent replays: same request id with identical content returns
+        // the original target revision without re-running scope or capacity
+        // checks. The index is scoped to the verified environment lifetime.
+        let digest = access_digest(
+            kind,
+            &input.creation_request_id,
+            input.expected_revision,
+            &input.policy_id,
+            input.policy_version,
+            if grant { input.ttl_seconds } else { None },
+            if grant { None } else { input.reason.as_deref() },
+        )?;
+        if let Some(index) = self
+            .session
+            .access_request_index(
+                &tenant_id,
+                &input.environment_id,
+                creation_generation,
+                &creation_request_id,
+                &input.request_id,
+            )
+            .await
+            .map_err(status)?
+        {
+            if index.digest != digest {
+                return Err(Status::invalid_argument(
+                    "request ID already used with different content",
+                ));
+            }
+            self.sync_memory_from_storage(
+                &input.environment_id,
+                &tenant_id,
+                creation_generation,
+                &creation_request_id,
+            )
+            .await;
+            let applied = self
+                .load_access_environment(&input.environment_id)
+                .await
+                .ok()
+                .and_then(|stored| {
+                    stored
+                        .effective_access_applied()
+                        .map(|observation| observation.revision)
+                })
+                .unwrap_or(0);
+            return Ok(Response::new(pb::AccessUpdateResponse {
+                operation_id: index.operation_id,
+                desired_revision: index.desired_revision,
+                state: response_state(index.desired_revision, applied) as i32,
+                idempotent: true,
+                applied_revision: applied,
+            }));
+        }
 
         if grant {
             // Request scope (2-B minimal): the tenant requests from its own
             // published artifacts only, and one environment binds a bounded
-            // set of policy versions.
+            // set of policy versions. Only a new operation reaches these
+            // checks.
             if validate_artifact_id(&input.policy_id).is_err() {
                 return Err(Status::invalid_argument("invalid policy reference"));
             }
@@ -435,50 +671,6 @@ impl AccessControlRpc {
             {
                 return Err(Status::permission_denied("policy reference limit exceeded"));
             }
-        }
-
-        // Idempotent replays: same request id with identical content returns
-        // the accepted receipt without re-running the change. A revoke moves
-        // this check ahead of its attachment probe so retries of an already
-        // applied removal still find their receipt.
-        let digest = access_digest(
-            kind,
-            &input.creation_request_id,
-            input.expected_revision,
-            &input.policy_id,
-            input.policy_version,
-            if grant { input.ttl_seconds } else { None },
-            if grant { None } else { input.reason.as_deref() },
-        )?;
-        if let Some(index) = self
-            .session
-            .access_request_index(&tenant_id, &input.environment_id, &input.request_id)
-            .await
-            .map_err(status)?
-        {
-            if index.digest != digest {
-                return Err(Status::invalid_argument(
-                    "request ID already used with different content",
-                ));
-            }
-            if let Some(receipt) = self
-                .receipt_for_operation(
-                    &tenant_id,
-                    &input.environment_id,
-                    &index.operation_id,
-                    access,
-                )
-                .await?
-            {
-                return Ok(Response::new(pb::AccessUpdateResponse {
-                    operation_id: receipt.operation_id,
-                    desired_revision: receipt.desired_revision,
-                    state: pb::AccessUpdateState::from(receipt.state) as i32,
-                    idempotent: true,
-                }));
-            }
-            // The receipt's bounded retention ended; the replay falls through
-            // as a fresh change of the same content (decision 2-A).
         }
 
         // Compute the next access node.
@@ -525,91 +717,136 @@ impl AccessControlRpc {
         let next = EnvironmentAccess {
             revision: access.revision + 1,
             policy_refs: references,
-            operation_id: input.request_id.clone(),
             applied: None,
-        };
-        let receipt = AccessUpdateReceipt {
-            operation_id: input.request_id.clone(),
-            request_id: input.request_id.clone(),
-            environment_id: input.environment_id.clone(),
-            desired_revision: next.revision,
-            state: AccessUpdateState::Persisted,
-            reason: if grant {
-                None
-            } else {
-                sanitized_reason(input.reason.clone())
-            },
-            updated_at_unix_ms: now_unix_ms().map_err(status)?,
         };
         let index = AccessRequestIndex {
             operation_id: input.request_id.clone(),
-            digest,
+            digest: digest.clone(),
+            desired_revision: next.revision,
         };
         match self
             .session
             .apply_access_change(
+                &tenant_id,
+                creation_generation,
+                &creation_request_id,
                 &input.environment_id,
                 input.expected_revision,
                 next.clone(),
-                &receipt,
                 &index,
             )
             .await
         {
             Ok(()) => {}
             Err(adx_core::Error::Conflict) => {
+                // A same-ID concurrent request may have won the CAS; re-read
+                // its durable idempotency result before reporting stale.
+                if let Some(existing) = self
+                    .session
+                    .access_request_index(
+                        &tenant_id,
+                        &input.environment_id,
+                        creation_generation,
+                        &creation_request_id,
+                        &input.request_id,
+                    )
+                    .await
+                    .map_err(status)?
+                {
+                    if existing.digest != digest {
+                        return Err(Status::invalid_argument(
+                            "request ID already used with different content",
+                        ));
+                    }
+                    self.sync_memory_from_storage(
+                        &input.environment_id,
+                        &tenant_id,
+                        creation_generation,
+                        &creation_request_id,
+                    )
+                    .await;
+                    let current = self
+                        .load_access_environment(&input.environment_id)
+                        .await
+                        .ok()
+                        .and_then(|stored| {
+                            stored
+                                .effective_access_applied()
+                                .map(|observation| observation.revision)
+                        })
+                        .unwrap_or(0);
+                    return Ok(Response::new(pb::AccessUpdateResponse {
+                        operation_id: existing.operation_id,
+                        desired_revision: existing.desired_revision,
+                        state: response_state(existing.desired_revision, current) as i32,
+                        idempotent: true,
+                        applied_revision: current,
+                    }));
+                }
                 return Err(Status::failed_precondition("stale access revision"));
+            }
+            Err(adx_core::Error::NotFound) => {
+                return Err(Status::not_found(
+                    "environment identity anchor does not match the creation request",
+                ));
             }
             Err(error) => return Err(status(error)),
         }
 
-        // Mirror the durable node into the coordinator state so watchers and
-        // read models see the change immediately.
-        {
-            let state = self.coordinator.0.state.lock().await;
-            state
-                .lifecycle
-                .environments
-                .update(&input.environment_id, |record| {
-                    let Some(record) = record else { return };
-                    Arc::make_mut(record).access = Some(next.clone());
-                });
-        }
-        self.coordinator.0.changed.notify_waiters();
+        self.sync_memory_from_storage(
+            &input.environment_id,
+            &tenant_id,
+            creation_generation,
+            &creation_request_id,
+        )
+        .await;
 
-        // The previous operation's receipt can no longer be confirmed: mark it
-        // superseded without touching terminal outcomes. A failed write is
-        // retryable; the idempotent replay path heals it before answering.
-        if access.operation_id != input.request_id {
-            if let Err(error) = self
-                .session
-                .advance_access_receipt(
-                    &tenant_id,
-                    &input.environment_id,
-                    &access.operation_id,
-                    AccessUpdateState::Superseded,
-                    None,
-                )
+        let refreshed = self
+            .load_access_environment(&input.environment_id)
+            .await
+            .ok()
+            .filter(|current| {
+                current.spec.tenant_id == tenant_id
+                    && current.creation_generation == creation_generation
+                    && current
+                        .creation
+                        .as_ref()
+                        .is_some_and(|creation| creation.request_id == creation_request_id)
+                    && current
+                        .access
+                        .as_ref()
+                        .is_some_and(|current| current.revision == next.revision)
+            });
+        let mut applied_revision = observed_revision(&access);
+        let mut state = response_state(next.revision, applied_revision);
+        if let Some(current) = refreshed.as_ref() {
+            if let Some(applied) = self
+                .apply_access_to_node(current, &creation_request_id, &next)
                 .await
             {
-                return Err(Status::unavailable(format!(
-                    "access change persisted; superseding the previous receipt failed: {error}"
-                )));
+                applied_revision = applied;
+                state = response_state(next.revision, applied);
+            } else {
+                applied_revision = current
+                    .effective_access_applied()
+                    .map_or(0, |observation| observation.revision);
+                state = response_state(next.revision, applied_revision);
             }
         }
-
         Ok(Response::new(pb::AccessUpdateResponse {
             operation_id: input.request_id.clone(),
             desired_revision: next.revision,
-            state: pb::AccessUpdateState::Persisted as i32,
+            state: state as i32,
             idempotent: false,
+            applied_revision,
         }))
     }
 
     /// Read model of one environment's access state (call 3). Managed
     /// environments answer with the expected configuration plus the last
-    /// applied observation; every other case is a 404 that does not leak
-    /// whether the environment exists.
+    /// effective applied result; every other case is a 404 that does not
+    /// leak whether the environment exists. Non-administrator cross-tenant
+    /// reads answer 404 at this boundary.
     async fn get_environment_access_inner(
         &self,
         request: Request<pb::GetEnvironmentAccessRequest>,
@@ -619,11 +856,27 @@ impl AccessControlRpc {
         }
         let inner = request.into_inner();
         let stored = self.load_access_environment(&inner.environment_id).await?;
-        tenant(inner.caller.as_ref(), &stored.spec.tenant_id)?;
+        tenant(inner.caller.as_ref(), &stored.spec.tenant_id).map_err(|error| {
+            if error.code() == tonic::Code::PermissionDenied {
+                Status::not_found("environment not found")
+            } else {
+                error
+            }
+        })?;
+        let applied = stored.effective_access_applied().cloned();
         let Some(access) = stored.access else {
             return Err(Status::not_found("environment is not access-managed"));
         };
-        let (applied_revision, state) = access.observed_summary();
+        let applied_revision = applied
+            .as_ref()
+            .map_or(0, |observation| observation.revision);
+        let state = match &applied {
+            None => AccessUpdateState::Persisted,
+            Some(observation) if observation.revision == access.revision => {
+                AccessUpdateState::Applied
+            }
+            Some(_) => AccessUpdateState::Applying,
+        };
         let view = pb::EnvironmentAccessView {
             environment_id: inner.environment_id.clone(),
             creation_request_id: stored
@@ -642,469 +895,141 @@ impl AccessControlRpc {
                 })
                 .collect(),
             applied_revision,
-            state: pb::AccessUpdateState::from(state) as i32,
-            runtime_identity: access
-                .applied
-                .as_ref()
-                .map(|observation| pb::RuntimeIdentity {
-                    environment_id: inner.environment_id,
-                    runtime_id: observation.runtime_id.clone(),
-                    ownership_generation: observation.ownership_generation,
-                }),
+            state: access_state_name(state) as i32,
+            runtime_identity: applied.map(|observation| pb::RuntimeIdentity {
+                environment_id: inner.environment_id,
+                runtime_id: observation.runtime_id,
+                ownership_generation: observation.ownership_generation,
+            }),
         };
         Ok(Response::new(view))
     }
 
-    /// Read one change receipt with an optional bounded wait (call 3). The
-    /// receipt belongs to (tenant, environment, operation); missing or expired
-    /// receipts answer 404 without leaking existence. Terminal states return
-    /// immediately; a bounded wait that expires returns the last observed
-    /// state with `timed_out` set. The wait is a short-poll loop that holds no
-    /// locks and writes nothing (decision 3-B).
-    async fn get_access_update_inner(
+    /// Batch-read resolved configurations for the authenticated live node's
+    /// reconciliation. Entries whose lifetime, assignment or revision no
+    /// longer match are omitted; the next catalog cycle retries them.
+    async fn batch_get_access_config_inner(
         &self,
-        request: Request<pb::GetAccessUpdateRequest>,
-    ) -> std::result::Result<Response<pb::AccessUpdateObservation>, Status> {
-        if self.peers.authenticate(&request)? != Principal::ApiServer {
-            return Err(Status::permission_denied("API Server required"));
-        }
-        let inner = request.into_inner();
-        if inner.wait_seconds > MAX_ACCESS_WAIT_SECONDS {
-            return Err(Status::invalid_argument(
-                "waitSeconds must be between 0 and 120",
-            ));
-        }
-        validate_access_request_id(&inner.operation_id).map_err(status)?;
-        let stored = self.load_access_environment(&inner.environment_id).await?;
-        let tenant_id = stored.spec.tenant_id.clone();
-        tenant(inner.caller.as_ref(), &tenant_id)?;
-        let Some(access) = stored.access.as_ref() else {
-            return Err(Status::not_found("environment is not access-managed"));
-        };
-        let mut receipt = self
-            .receipt_for_operation(
-                &tenant_id,
-                &inner.environment_id,
-                &inner.operation_id,
-                access,
-            )
-            .await?
-            .ok_or_else(|| Status::not_found("access update not found"))?;
-        if receipt.environment_id != inner.environment_id {
-            // Key scoping already ties receipts to one environment; the
-            // recheck keeps the answer honest against storage mistakes.
-            return Err(Status::not_found("access update not found"));
-        }
-        if receipt.state == AccessUpdateState::Applying {
-            self.coordinator.0.changed.notify_waiters();
-        }
-        let deadline = tokio::time::Instant::now()
-            .checked_add(Duration::from_secs(u64::from(inner.wait_seconds)))
-            .ok_or_else(|| Status::invalid_argument("waitSeconds is too large"))?;
-        while !receipt.state.terminal() && tokio::time::Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            tokio::time::sleep(remaining.min(ACCESS_WAIT_POLL)).await;
-            match self
-                .session
-                .access_update_receipt(&tenant_id, &inner.environment_id, &inner.operation_id)
-                .await
-                .map_err(status)?
-            {
-                Some(next) => receipt = next,
-                // The receipt expired mid-wait; the change outcome is no
-                // longer observable on this path.
-                None => return Err(Status::not_found("access update not found")),
-            }
-            if receipt.state == AccessUpdateState::Applying {
-                self.coordinator.0.changed.notify_waiters();
-            }
-        }
-        let timed_out = !receipt.state.terminal();
-        // Observation at answer time: one more environment read so the
-        // answer reflects confirmations that landed during the wait.
-        let stored = self.load_access_environment(&inner.environment_id).await?;
-        let observation_access = stored.access.as_ref();
-        let (applied_revision, _) = observation_access
-            .map(|access| access.observed_summary())
-            .unwrap_or((0, AccessUpdateState::Persisted));
-        let observation = pb::AccessUpdateObservation {
-            operation_id: receipt.operation_id,
-            desired_revision: receipt.desired_revision,
-            state: pb::AccessUpdateState::from(receipt.state) as i32,
-            reason: receipt.reason,
-            applied_revision,
-            runtime_identity: observation_access.and_then(|access| {
-                access
-                    .applied
-                    .as_ref()
-                    .map(|observation| pb::RuntimeIdentity {
-                        environment_id: inner.environment_id.clone(),
-                        runtime_id: observation.runtime_id.clone(),
-                        ownership_generation: observation.ownership_generation,
-                    })
-            }),
-            timed_out,
-        };
-        Ok(Response::new(observation))
-    }
-
-    /// Stream this node's resolved access configuration (module M8). The
-    /// authenticated node principal leases the stream on its live session;
-    /// the first frame of each session carries every environment for the
-    /// node, later frames carry only changes. A successfully sent frame
-    /// advances its current-revision receipts from persisted to applying;
-    /// RecordAccessApplied confirms the terminal outcome.
-    async fn watch_access_config(
-        &self,
-        request: Request<pb::WatchAccessConfigRequest>,
-    ) -> std::result::Result<
-        Response<
-            tokio_stream::wrappers::ReceiverStream<
-                std::result::Result<pb::AccessConfigFrame, Status>,
-            >,
-        >,
-        Status,
-    > {
+        request: Request<pb::BatchGetAccessConfigRequest>,
+    ) -> std::result::Result<Response<pb::BatchGetAccessConfigResponse>, Status> {
         let Principal::Node(node_id) = self.peers.authenticate(&request)? else {
             return Err(Status::permission_denied("node principal required"));
         };
         let inner = request.into_inner();
-        let session_id = inner.node_session_id;
         {
             let state = self.coordinator.0.state.lock().await;
             state.healthy().map_err(status)?;
             state
-                .live_claimant(&node_id, &session_id, self.coordinator.0.heartbeat_timeout)
+                .live_claimant(
+                    &node_id,
+                    &inner.node_session_id,
+                    self.coordinator.0.heartbeat_timeout,
+                )
                 .map_err(|_| Status::permission_denied("node session is not live"))?;
         }
-        let mut closing = self.coordinator.0.closing.subscribe();
-        if *closing.borrow() {
-            return Err(Status::unavailable("Coordinator shutting down"));
-        }
-        let lease = access_lease(self.coordinator.0.heartbeat_timeout);
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let service = self.clone();
-        tokio::spawn(async move {
-            let forward = async {
-                let mut last_sent: BTreeMap<String, u64> = BTreeMap::new();
-                // Environments whose last sent frame advanced their receipt
-                // to applying: only these need reconciliation reads, so
-                // settled environments are never queried again.
-                let mut pending: BTreeMap<String, (String, u64, String)> = BTreeMap::new();
-                loop {
-                    let mut updates: Vec<(String, String, EnvironmentAccess)> = Vec::new();
-                    {
-                        let state = service.coordinator.0.state.lock().await;
-                        let healthy = state.healthy().and_then(|()| {
-                            state.live_claimant(
-                                &node_id,
-                                &session_id,
-                                service.coordinator.0.heartbeat_timeout,
-                            )
-                        });
-                        if healthy.is_err() {
-                            break;
-                        }
-                        for entry in state.lifecycle.environments.snapshot().values() {
-                            if entry.assignment.node_id == node_id {
-                                if let Some(access) = &entry.access {
-                                    updates.push((
-                                        entry.spec.id.clone(),
-                                        entry.spec.tenant_id.clone(),
-                                        access.clone(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    let now = match now_unix_ms() {
-                        Ok(now) => now,
-                        Err(error) => {
-                            let error = status(error);
-                            // Without a clock the lease cannot be stated; the
-                            // stream ends and the node resynchronizes later.
-                            let _ = tx.send(Err(error)).await;
-                            return;
-                        }
-                    };
-                    let mut environments = Vec::with_capacity(updates.len());
-                    let mut sent: BTreeMap<String, (String, u64, String)> = BTreeMap::new();
-                    for (environment_id, tenant_id, access) in &updates {
-                        if last_sent.get(environment_id) == Some(&access.revision) {
-                            let Some((pending_tenant, pending_revision, pending_operation)) =
-                                pending.get(environment_id)
-                            else {
-                                continue;
-                            };
-                            if *pending_revision != access.revision {
-                                pending.remove(environment_id);
-                                continue;
-                            }
-                            let reconcile = match service
-                                .session
-                                .access_update_receipt(
-                                    pending_tenant,
-                                    environment_id,
-                                    pending_operation,
-                                )
-                                .await
-                            {
-                                Ok(Some(receipt)) => {
-                                    receipt.state == AccessUpdateState::Applying
-                                        && receipt.desired_revision == access.revision
-                                }
-                                Ok(None) => false,
-                                Err(error) => {
-                                    adx_observability::warn!(
-                                        %error,
-                                        environment_id = %environment_id,
-                                        "access receipt reconciliation read failed"
-                                    );
-                                    continue;
-                                }
-                            };
-                            if !reconcile {
-                                pending.remove(environment_id);
-                                continue;
-                            }
-                        }
-                        match assemble_access_config(
-                            &service.session,
-                            environment_id,
-                            tenant_id,
-                            access,
-                        )
-                        .await
-                        {
-                            Ok(config) => environments.push(config),
-                            Err(error) => {
-                                // Resolution failed; the stream ends and the
-                                // node resynchronizes on reconnect.
-                                let _ = tx.send(Err(error)).await;
-                                return;
-                            }
-                        }
-                        sent.insert(
-                            environment_id.clone(),
-                            (
-                                tenant_id.clone(),
-                                access.revision,
-                                access.operation_id.clone(),
-                            ),
-                        );
-                    }
-                    let mut removed = Vec::new();
-                    for environment_id in last_sent.keys() {
-                        if !updates.iter().any(|(id, _, _)| id == environment_id) {
-                            environments.push(pb::AccessConfigEnvironment {
-                                environment_id: environment_id.clone(),
-                                access_revision: 0,
-                                removed: true,
-                                policies: Vec::new(),
-                                bindings: Vec::new(),
-                            });
-                            removed.push(environment_id.clone());
-                        }
-                    }
-                    let frame = pb::AccessConfigFrame {
-                        session_valid_until_unix_ms: now.saturating_add(lease.as_millis() as u64),
-                        environments,
-                    };
-                    if tx.send(Ok(frame)).await.is_err() {
-                        break;
-                    }
-                    for (environment_id, (tenant_id, revision, operation_id)) in &sent {
-                        match service
-                            .session
-                            .advance_access_receipt_for_revision(
-                                tenant_id,
-                                environment_id,
-                                *revision,
-                                operation_id,
-                                AccessUpdateState::Applying,
-                                None,
-                            )
-                            .await
-                        {
-                            Ok(Some(receipt))
-                                if receipt.state == AccessUpdateState::Applying
-                                    && receipt.desired_revision == *revision =>
-                            {
-                                pending.insert(
-                                    environment_id.clone(),
-                                    (tenant_id.clone(), *revision, operation_id.clone()),
-                                );
-                            }
-                            Ok(_) => {
-                                pending.remove(environment_id);
-                            }
-                            Err(error) => {
-                                // A receipt that could not record the sent frame
-                                // ends the stream; the node reconnects for a full
-                                // frame and the current-revision guard retries.
-                                let _ = tx.send(Err(status(error))).await;
-                                return;
-                            }
-                        }
-                    }
-                    for environment_id in removed {
-                        last_sent.remove(&environment_id);
-                        pending.remove(&environment_id);
-                    }
-                    for (environment_id, (_, revision, _)) in sent {
-                        last_sent.insert(environment_id, revision);
-                    }
-                    tokio::select! {
-                        _ = tx.closed() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => (),
-                        _ = service.coordinator.0.changed.notified() => (),
-                    }
-                }
+        let mut environments = Vec::new();
+        for requested in inner.requests {
+            let Ok(stored) = self.session.get(&requested.environment_id).await else {
+                continue;
             };
-            tokio::select! {
-                _ = closing.wait_for(|value| *value) => {},
-                _ = forward => {},
+            let creation_request_id = stored
+                .creation
+                .as_ref()
+                .map(|creation| creation.request_id.clone())
+                .unwrap_or_default();
+            let Some(access) = stored.access.as_ref() else {
+                continue;
+            };
+            if stored.assignment.node_id != node_id
+                || stored.creation_generation != requested.creation_generation
+                || creation_request_id != requested.creation_request_id
+                || access.revision != requested.access_revision
+            {
+                continue;
             }
-        });
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
-        )))
+            if let Ok(config) = assemble_access_config(
+                &self.session,
+                &stored.spec.id,
+                &stored.spec.tenant_id,
+                stored.creation_generation,
+                &creation_request_id,
+                access,
+            )
+            .await
+            {
+                environments.push(config);
+            }
+        }
+        Ok(Response::new(pb::BatchGetAccessConfigResponse {
+            environments,
+        }))
     }
 
-    /// Execution-side confirmation of one access revision (module M8).
-    /// Identity, session and revision guards reject stale or foreign reports
-    /// silently; only authentication failures and malformed inputs surface
-    /// as errors.
-    async fn record_access_applied(
+    /// Record effective application results reported by a node after
+    /// reconciliation or recovery. The environment's current execution and
+    /// lifetime are rechecked atomically by storage before each update.
+    async fn report_access_applied_inner(
         &self,
-        request: Request<pb::RecordAccessAppliedRequest>,
-    ) -> std::result::Result<Response<pb::RecordAccessAppliedResponse>, Status> {
+        request: Request<pb::ReportAccessAppliedRequest>,
+    ) -> std::result::Result<Response<pb::ReportAccessAppliedResponse>, Status> {
         let Principal::Node(node_id) = self.peers.authenticate(&request)? else {
             return Err(Status::permission_denied("node principal required"));
         };
-        let report = request.into_inner();
-        // A report arriving on a session that is no longer live belongs to a
-        // replaced runtime; its generation fence already settled the outcome.
+        let inner = request.into_inner();
         {
             let state = self.coordinator.0.state.lock().await;
-            if state
+            state.healthy().map_err(status)?;
+            state
                 .live_claimant(
                     &node_id,
-                    &report.node_session_id,
+                    &inner.node_session_id,
                     self.coordinator.0.heartbeat_timeout,
                 )
-                .is_err()
+                .map_err(|_| Status::permission_denied("node session is not live"))?;
+        }
+        for report in inner.reports {
+            let Ok(stored) = self.session.get(&report.environment_id).await else {
+                continue;
+            };
+            let creation_request_id = stored
+                .creation
+                .as_ref()
+                .map(|creation| creation.request_id.clone())
+                .unwrap_or_default();
+            if stored.assignment.node_id != node_id
+                || stored.creation_generation != report.creation_generation
+                || creation_request_id != report.creation_request_id
             {
-                return Ok(Response::new(pb::RecordAccessAppliedResponse {}));
+                continue;
             }
-        }
-        let stored = match self.session.get(&report.environment_id).await {
-            Ok(stored) => stored,
-            Err(adx_core::Error::NotFound) => {
-                // Deleted environments and memory-window creations have no
-                // durable access node; late confirmations are ignored.
-                return Ok(Response::new(pb::RecordAccessAppliedResponse {}));
-            }
-            Err(error) => return Err(status(error)),
-        };
-        if stored.assignment.node_id != node_id {
-            return Err(Status::permission_denied(
-                "environment is not assigned to this node",
-            ));
-        }
-        if report.ownership_generation != stored.assignment.generation
-            || report.desired_revision == 0
-            || !valid_runtime_id(
-                &stored.spec.id,
-                stored.assignment.generation,
-                &report.runtime_id,
-            )
-        {
-            // A replaced generation or malformed identity has nothing left
-            // to confirm for the current access state.
-            return Ok(Response::new(pb::RecordAccessAppliedResponse {}));
-        }
-        let Some(access) = &stored.access else {
-            return Ok(Response::new(pb::RecordAccessAppliedResponse {}));
-        };
-        if report.desired_revision != access.revision {
-            // The report is for a superseded revision; the newer change owns
-            // the outstanding receipt.
-            return Ok(Response::new(pb::RecordAccessAppliedResponse {}));
-        }
-        let tenant_id = stored.spec.tenant_id.clone();
-        let _ = self
-            .receipt_for_operation(
-                &tenant_id,
-                &report.environment_id,
-                &access.operation_id,
-                access,
-            )
-            .await?;
-        if report.applied {
-            // Write the observation before the terminal receipt: a visible
-            // Applied state must already carry its confirmation. A failed
-            // step returns an error so the node's finite retry repeats the
-            // idempotent observation and receipt advance.
             let observation = AccessAppliedObservation {
-                revision: report.desired_revision,
-                runtime_id: report.runtime_id.clone(),
+                revision: report.access_revision,
+                runtime_id: report.runtime_id,
                 ownership_generation: report.ownership_generation,
                 applied_at_unix_ms: now_unix_ms().map_err(status)?,
             };
-            let recorded = self
+            if self
                 .session
-                .record_access_observation(&report.environment_id, observation.clone())
-                .await
-                .map_err(status)?;
-            if !recorded {
-                // A newer revision replaced the access node while the report
-                // was in flight; its receipt owns the outcome.
-                return Ok(Response::new(pb::RecordAccessAppliedResponse {}));
-            }
-            self.session
-                .advance_access_receipt_for_revision(
-                    &tenant_id,
-                    &report.environment_id,
-                    report.desired_revision,
-                    &access.operation_id,
-                    AccessUpdateState::Applied,
-                    None,
+                .record_access_observation(
+                    &stored.spec.tenant_id,
+                    stored.creation_generation,
+                    &creation_request_id,
+                    &stored.spec.id,
+                    observation.clone(),
                 )
                 .await
-                .map_err(status)?;
+                .map_err(status)?
             {
-                let state = self.coordinator.0.state.lock().await;
-                state
-                    .lifecycle
-                    .environments
-                    .update(&report.environment_id, |record| {
-                        let Some(record) = record else { return };
-                        let record = Arc::make_mut(record);
-                        // Only the current revision's memory mirror gains the
-                        // observation; a staler mirror waits for its own recovery.
-                        if let Some(access) = record.access.as_mut() {
-                            if access.revision == observation.revision {
-                                access.applied = Some(observation);
-                            }
-                        }
-                    });
-            }
-            self.coordinator.0.changed.notify_waiters();
-        } else {
-            self.session
-                .advance_access_receipt_for_revision(
-                    &tenant_id,
-                    &report.environment_id,
-                    report.desired_revision,
-                    &access.operation_id,
-                    AccessUpdateState::Failed,
-                    sanitized_reason(report.reason.clone()),
+                self.sync_memory_from_storage(
+                    &stored.spec.id,
+                    &stored.spec.tenant_id,
+                    stored.creation_generation,
+                    &creation_request_id,
                 )
-                .await
-                .map_err(status)?;
+                .await;
+            }
         }
-        Ok(Response::new(pb::RecordAccessAppliedResponse {}))
+        Ok(Response::new(pb::ReportAccessAppliedResponse {}))
     }
 }
 
@@ -1178,43 +1103,32 @@ impl pb::access_control_service_server::AccessControlService for AccessControlRp
             // Zero means any attached version of this policy id.
             policy_version: reference.version,
             ttl_seconds: None,
-            reason: inner.reason,
+            reason: sanitized_reason(inner.reason),
         };
         self.change_access(&input, false).await
     }
 
+    async fn batch_get_access_config(
+        &self,
+        request: Request<pb::BatchGetAccessConfigRequest>,
+    ) -> std::result::Result<Response<pb::BatchGetAccessConfigResponse>, Status> {
+        self.batch_get_access_config_inner(request).await
+    }
+
+    async fn report_access_applied(
+        &self,
+        request: Request<pb::ReportAccessAppliedRequest>,
+    ) -> std::result::Result<Response<pb::ReportAccessAppliedResponse>, Status> {
+        self.report_access_applied_inner(request).await
+    }
+
     /// Access view of one environment (call 3 read model): the expected
-    /// configuration plus the last applied observation.
+    /// configuration plus the last effective applied result.
     async fn get_environment_access(
         &self,
         request: Request<pb::GetEnvironmentAccessRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentAccessView>, Status> {
         self.get_environment_access_inner(request).await
-    }
-
-    /// Receipt status of one access change, optionally waiting up to
-    /// `wait_seconds` for a terminal state.
-    type WatchAccessConfigStream =
-        tokio_stream::wrappers::ReceiverStream<std::result::Result<pb::AccessConfigFrame, Status>>;
-    async fn watch_access_config(
-        &self,
-        request: Request<pb::WatchAccessConfigRequest>,
-    ) -> std::result::Result<Response<Self::WatchAccessConfigStream>, Status> {
-        self.watch_access_config(request).await
-    }
-
-    async fn record_access_applied(
-        &self,
-        request: Request<pb::RecordAccessAppliedRequest>,
-    ) -> std::result::Result<Response<pb::RecordAccessAppliedResponse>, Status> {
-        self.record_access_applied(request).await
-    }
-
-    async fn get_access_update(
-        &self,
-        request: Request<pb::GetAccessUpdateRequest>,
-    ) -> std::result::Result<Response<pb::AccessUpdateObservation>, Status> {
-        self.get_access_update_inner(request).await
     }
 }
 

@@ -1,14 +1,13 @@
 //! Call-2 environment access management over the real storage pipeline:
 //! grant/revoke adjudication order, idempotent replays, the reference cap,
-//! the access view's expected side, the bounded receipt wait, the node
-//! watch stream, and execution-side confirmations.
+//! lifecycle anchoring, the access view, node-side batch reads and reports,
+//! and the InspectNode access catalog.
 use super::*;
 use adx_coordinator::rpc::AccessControlRpc;
 use adx_core::access_control::{
-    AccessPolicyRequest, AccessUpdateState, EnvironmentAccessRequest, HttpMatch, PolicyDefinition,
-    PolicyRule,
+    AccessPolicyRequest, EnvironmentAccessRequest, HttpMatch, PolicyDefinition, PolicyRule,
 };
-use adx_core::{Assignment, EnvironmentState};
+use adx_core::{Assignment, EnvironmentRecord, EnvironmentState, Runtime};
 use adx_protocol::control::access_control_service_server::AccessControlService;
 use adx_protocol::control::coordinator_service_server::CoordinatorService;
 use tokio_stream::StreamExt;
@@ -92,7 +91,8 @@ fn managed_spec(id: &str, policies: &[(&str, u64)]) -> EnvironmentSpec {
 }
 
 /// Register the node in storage and install one access-managed environment
-/// with revision 1 anchored to creation request `create-1`.
+/// with revision 1 anchored to creation request `create-1` and a Running
+/// execution `{id}-1`.
 async fn seed_managed(session: &Session, id: &str, policies: &[(&str, u64)]) {
     session
         .register_session(
@@ -133,7 +133,7 @@ async fn seed_managed(session: &Session, id: &str, policies: &[(&str, u64)]) {
             failure: None,
             restart_attempts: 0,
             restart_pending: false,
-            runtime: adx_core::Runtime {
+            runtime: Runtime {
                 id: format!("{id}-1"),
                 ip: Some("10.0.0.2".parse().unwrap()),
                 control_token_hash: Some([1; 32]),
@@ -163,6 +163,70 @@ async fn access_control(session: Session) -> (CoordinatorRpc, AccessControlRpc) 
     .unwrap();
     let service = AccessControlRpc::new(session, Peers::network(), coordinator.clone());
     (coordinator, service)
+}
+
+/// Drive one Adxlet session to a live, routable claim: the coordinator
+/// requires the register, inspect, register cycle before node RPCs accept a
+/// session lease.
+async fn live_node_at(rpc: &CoordinatorRpc, node_id: &str, session_id: &str, address: &str) {
+    let report = |sequence: u64, reconciling: bool| pb::RegisterNodeRequest {
+        node_id: node_id.into(),
+        node_address: address.into(),
+        proxy_address: "127.0.0.1:9001".into(),
+        session_id: session_id.into(),
+        heartbeat_sequence: sequence,
+        reconciling,
+        accepting_allocations: !reconciling,
+        capacity: Some(spec("x").resources.into()),
+        runtime_classes: vec!["runc".into()],
+        ..Default::default()
+    };
+    rpc.register_node(node_request(report(1, true), node_id))
+        .await
+        .unwrap();
+    rpc.inspect_node(node_request(
+        pb::InspectNodeRequest {
+            node_id: node_id.into(),
+            session_id: session_id.into(),
+            references_version: String::new(),
+        },
+        node_id,
+    ))
+    .await
+    .unwrap();
+    rpc.register_node(node_request(report(2, false), node_id))
+        .await
+        .unwrap();
+}
+
+async fn live_node(rpc: &CoordinatorRpc, node_id: &str, session_id: &str) {
+    live_node_at(rpc, node_id, session_id, "127.0.0.1:9000").await;
+}
+
+async fn inspect_access(
+    rpc: &CoordinatorRpc,
+    node_id: &str,
+    session_id: &str,
+) -> Vec<pb::NodeAccessInspection> {
+    let mut stream = rpc
+        .inspect_node(node_request(
+            pb::InspectNodeRequest {
+                node_id: node_id.into(),
+                session_id: session_id.into(),
+                references_version: String::new(),
+            },
+            node_id,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut assembly = adx_protocol::inspection::Assembly::default();
+    loop {
+        let page = stream.next().await.unwrap().unwrap();
+        if let Some(complete) = assembly.push(page).unwrap() {
+            return complete.access;
+        }
+    }
 }
 
 #[tokio::test]
@@ -265,40 +329,6 @@ async fn tenant_tokens_publish_into_their_own_tenant_namespace() {
         .is_none());
 }
 
-/// Drive one Adxlet session to a live, routable claim: the coordinator
-/// requires the register, inspect, register cycle before node RPCs accept a
-/// session lease.
-async fn live_node(rpc: &CoordinatorRpc, node_id: &str, session_id: &str) {
-    let report = |sequence: u64, reconciling: bool| pb::RegisterNodeRequest {
-        node_id: node_id.into(),
-        node_address: "127.0.0.1:9000".into(),
-        proxy_address: "127.0.0.1:9001".into(),
-        session_id: session_id.into(),
-        heartbeat_sequence: sequence,
-        reconciling,
-        accepting_allocations: !reconciling,
-        capacity: Some(spec("x").resources.into()),
-        runtime_classes: vec!["runc".into()],
-        ..Default::default()
-    };
-    rpc.register_node(node_request(report(1, true), node_id))
-        .await
-        .unwrap();
-    rpc.inspect_node(node_request(
-        pb::InspectNodeRequest {
-            node_id: node_id.into(),
-            session_id: session_id.into(),
-            references_version: String::new(),
-        },
-        node_id,
-    ))
-    .await
-    .unwrap();
-    rpc.register_node(node_request(report(2, false), node_id))
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 #[ignore = "requires isolated Redis; run control-rpc suite"]
 async fn grant_and_revoke_adjudicate_in_requirement_order() {
@@ -373,6 +403,23 @@ async fn grant_and_revoke_adjudicate_in_requirement_order() {
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert!(error.message().contains("stale access revision"), "{error}");
 
+    // The creation request ID cannot be reused as a change request ID.
+    let error = service
+        .grant_access(api_request(grant("t-access", "create-1", 1, "code-pr", 2)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::AlreadyExists);
+    assert_eq!(
+        session
+            .get("t-access")
+            .await
+            .unwrap()
+            .access
+            .unwrap()
+            .revision,
+        1
+    );
+
     // Fresh grant: replace the seeded attachment with version 2.
     let accepted = service
         .grant_access(api_request(grant("t-access", "g-1", 1, "code-pr", 2)))
@@ -382,6 +429,7 @@ async fn grant_and_revoke_adjudicate_in_requirement_order() {
     assert_eq!(accepted.operation_id, "g-1");
     assert_eq!(accepted.desired_revision, 2);
     assert_eq!(accepted.state, pb::AccessUpdateState::Persisted as i32);
+    assert_eq!(accepted.applied_revision, 0);
     assert!(!accepted.idempotent);
     let stored = session.get("t-access").await.unwrap();
     let access = stored.access.clone().unwrap();
@@ -394,9 +442,9 @@ async fn grant_and_revoke_adjudicate_in_requirement_order() {
             expires_at_unix_ms: None,
         }]
     );
-    assert_eq!(access.operation_id, "g-1");
 
-    // Identical replays return the accepted receipt without a new revision.
+    // Identical replays return the original target revision without a new
+    // revision.
     let replay = service
         .grant_access(api_request(grant("t-access", "g-1", 1, "code-pr", 2)))
         .await
@@ -453,16 +501,8 @@ async fn grant_and_revoke_adjudicate_in_requirement_order() {
     assert!(!removed.idempotent);
     let stored = session.get("t-access").await.unwrap();
     assert!(stored.access.clone().unwrap().policy_refs.is_empty());
-    let receipt = session
-        .access_update_receipt("tenant", "t-access", "r-1")
-        .await
-        .unwrap()
-        .expect("revoke receipt");
-    assert_eq!(receipt.state, AccessUpdateState::Persisted);
-    // Sanitizing drops control characters without inventing separators.
-    assert_eq!(receipt.reason.as_deref(), Some("rotationdone"));
 
-    // Revoke replay finds its receipt even though the attachment is gone.
+    // Revoke replay finds its durable index even though the attachment is gone.
     let replay = service
         .revoke_access(api_request(revoke(
             "t-access",
@@ -529,6 +569,98 @@ async fn grant_enforces_the_policy_reference_cap() {
         )))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn idempotent_replays_precede_scope_and_capacity_checks() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    for index in 0..16 {
+        session
+            .append_policy_version("tenant", &policy(&format!("cap-{index}")), "administrator")
+            .await
+            .unwrap();
+    }
+    seed_managed(&session, "t-idem", &[]).await;
+    let (_, service) = access_control(session.clone()).await;
+
+    // Grant, revoke, then fill the environment to the policy reference cap.
+    service
+        .grant_access(api_request(grant("t-idem", "g-0", 1, "cap-0", 1)))
+        .await
+        .unwrap();
+    service
+        .revoke_access(api_request(revoke("t-idem", "r-0", 2, "cap-0", 0, None)))
+        .await
+        .unwrap();
+    let mut revision = 3;
+    for index in 0..16 {
+        let accepted = service
+            .grant_access(api_request(grant(
+                "t-idem",
+                &format!("fill-{index}"),
+                revision,
+                &format!("cap-{index}"),
+                1,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        revision = accepted.desired_revision;
+    }
+
+    // Replaying the old grant succeeds despite the full cap and the policy no
+    // longer being attached: idempotency is checked before any new-operation
+    // scope or capacity rules.
+    let replay = service
+        .grant_access(api_request(grant("t-idem", "g-0", 1, "cap-0", 1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(replay.idempotent);
+    assert_eq!(replay.operation_id, "g-0");
+    assert_eq!(replay.desired_revision, 2);
+
+    // Same request ID with different content still fails validation.
+    let error = service
+        .grant_access(api_request(grant("t-idem", "g-0", 1, "cap-0", 2)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn concurrent_same_request_id_changes_write_once() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    session
+        .append_policy_version("tenant", &policy("code-pr"), "administrator")
+        .await
+        .unwrap();
+    seed_managed(&session, "t-same", &[("code-pr", 1)]).await;
+    let (_, service) = access_control(session.clone()).await;
+
+    let left = service.grant_access(api_request(grant("t-same", "same-op", 1, "code-pr", 1)));
+    let right = service.grant_access(api_request(grant("t-same", "same-op", 1, "code-pr", 1)));
+    let (left, right) = tokio::join!(left, right);
+    let left = left.unwrap().into_inner();
+    let right = right.unwrap().into_inner();
+    assert_eq!(left.desired_revision, 2);
+    assert_eq!(right.desired_revision, 2);
+    assert_eq!(left.operation_id, "same-op");
+    assert_eq!(right.operation_id, "same-op");
+    assert_eq!(
+        session
+            .get("t-same")
+            .await
+            .unwrap()
+            .access
+            .unwrap()
+            .revision,
+        2
+    );
 }
 
 #[tokio::test]
@@ -604,8 +736,8 @@ async fn access_views_answer_the_expected_side_and_scope_reads() {
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::NotFound);
 
-    // Cross-tenant reads answer with the shared tenant ruling, matching
-    // every other environment read path.
+    // Non-administrator cross-tenant reads answer 404 so they cannot probe
+    // environment existence; administrators keep access.
     let foreign = Some(pb::CallerContext {
         tenant_id: "other".into(),
         administrator: false,
@@ -614,496 +746,322 @@ async fn access_views_answer_the_expected_side_and_scope_reads() {
         .get_environment_access(view_request("t-view", foreign))
         .await
         .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
-}
-
-#[tokio::test]
-#[ignore = "requires isolated Redis; run control-rpc suite"]
-async fn access_update_reads_and_waits_receipts() {
-    let rig = common::Redis::new().await;
-    let session = rig.store().await.begin(1).await.unwrap();
-    session
-        .append_policy_version("tenant", &policy("code-pr"), "administrator")
-        .await
-        .unwrap();
-    session
-        .append_policy_version(
-            "tenant",
-            &policy_with_host("code-pr", "git.example.com"),
-            "administrator",
-        )
-        .await
-        .unwrap();
-    seed_managed(&session, "t-wait", &[("code-pr", 1)]).await;
-    let (_, service) = access_control(session.clone()).await;
-    service
-        .grant_access(api_request(grant("t-wait", "u-1", 1, "code-pr", 2)))
-        .await
-        .unwrap();
-
-    let update_request = |environment: &str,
-                          operation: &str,
-                          wait_seconds: u32,
-                          caller: Option<pb::CallerContext>| {
-        api_request(pb::GetAccessUpdateRequest {
-            environment_id: environment.into(),
-            caller,
-            operation_id: operation.into(),
-            wait_seconds,
-        })
-    };
-
-    // The trust boundary rejects out-of-range waits and malformed ids before
-    // any storage read.
-    let error = service
-        .get_access_update(update_request("t-wait", "u-1", 121, caller()))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert!(error.message().contains("0 and 120"), "{error}");
-    let error = service
-        .get_access_update(update_request("t-wait", "bad op", 0, caller()))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-
-    // wait 0 reads once: the persisted receipt answers immediately with
-    // timed_out set.
-    let observation = service
-        .get_access_update(update_request("t-wait", "u-1", 0, caller()))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(observation.operation_id, "u-1");
-    assert_eq!(observation.desired_revision, 2);
-    assert_eq!(observation.state, pb::AccessUpdateState::Persisted as i32);
-    assert_eq!(observation.applied_revision, 0);
-    assert!(observation.runtime_identity.is_none());
-    assert!(observation.timed_out);
-
-    // A bounded wait that nothing advances expires with the same honesty.
-    let started = std::time::Instant::now();
-    let observation = service
-        .get_access_update(update_request("t-wait", "u-1", 1, caller()))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(started.elapsed() >= Duration::from_secs(1));
-    assert_eq!(observation.state, pb::AccessUpdateState::Persisted as i32);
-    assert!(observation.timed_out);
-
-    // Missing receipts, unmanaged environments and cross-tenant reads never
-    // leak a receipt.
-    let error = service
-        .get_access_update(update_request("t-wait", "missing", 0, caller()))
-        .await
-        .unwrap_err();
     assert_eq!(error.code(), tonic::Code::NotFound);
-    let error = service
-        .get_access_update(update_request("t-plain", "u-1", 0, caller()))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::NotFound);
-    let foreign = Some(pb::CallerContext {
+    let admin = Some(pb::CallerContext {
         tenant_id: "other".into(),
-        administrator: false,
+        administrator: true,
     });
-    let error = service
-        .get_access_update(update_request("t-wait", "u-1", 0, foreign))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
-
-    // A receipt reaching a terminal state mid-wait ends the wait. The runtime
-    // report path is a later module's contract, so the advance goes through
-    // the storage receipt API directly; the environment-level observation
-    // honestly stays absent on this path.
-    let advancing = session.clone();
-    let advancer = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        advancing
-            .advance_access_receipt("tenant", "t-wait", "u-1", AccessUpdateState::Applied, None)
+    assert_eq!(
+        service
+            .get_environment_access(view_request("t-view", admin))
             .await
             .unwrap()
-            .unwrap();
-    });
-    let observation = tokio::time::timeout(
-        Duration::from_secs(5),
-        service.get_access_update(update_request("t-wait", "u-1", 4, caller())),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .into_inner();
-    advancer.await.unwrap();
-    assert_eq!(observation.state, pb::AccessUpdateState::Applied as i32);
-    assert!(!observation.timed_out);
-    assert_eq!(observation.applied_revision, 0);
-    assert!(observation.runtime_identity.is_none());
+            .into_inner()
+            .environment_id,
+        "t-view"
+    );
 }
 
 #[tokio::test]
 #[ignore = "requires isolated Redis; run control-rpc suite"]
-async fn watch_streams_resolved_frames_and_marks_applying() {
+async fn node_batch_reads_and_reports_obey_session_execution_and_revision() {
     let rig = common::Redis::new().await;
     let session = rig.store().await.begin(1).await.unwrap();
     session
         .append_policy_version("tenant", &policy("code-pr"), "administrator")
         .await
         .unwrap();
-    session
-        .append_policy_version(
-            "tenant",
-            &policy_with_host("code-pr", "git.example.com"),
-            "administrator",
-        )
-        .await
-        .unwrap();
-    seed_managed(&session, "t-watch", &[("code-pr", 1)]).await;
+    seed_managed(&session, "t-node", &[("code-pr", 1)]).await;
     let (coordinator, service) = access_control(session.clone()).await;
     live_node(&coordinator, "node", "boot").await;
     service
-        .grant_access(api_request(grant("t-watch", "w-1", 1, "code-pr", 2)))
+        .grant_access(api_request(grant("t-node", "n-1", 1, "code-pr", 1)))
         .await
         .unwrap();
+    // grant resolved to revision 2 even though the provider is unchanged.
+    let access = session.get("t-node").await.unwrap().access.unwrap();
+    assert_eq!(access.revision, 2);
 
-    // A foreign session cannot lease the node configuration stream.
-    let error = service
-        .watch_access_config(node_request(
-            pb::WatchAccessConfigRequest {
-                node_session_id: "foreign".into(),
-            },
-            "node",
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
-
-    let mut frames = service
-        .watch_access_config(node_request(
-            pb::WatchAccessConfigRequest {
-                node_session_id: "boot".into(),
-            },
-            "node",
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-
-    let first = tokio::time::timeout(Duration::from_secs(5), frames.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(first.session_valid_until_unix_ms > 0);
-    assert_eq!(first.environments.len(), 1);
-    let environment = &first.environments[0];
-    assert_eq!(environment.environment_id, "t-watch");
-    assert_eq!(environment.access_revision, 2);
-    assert!(!environment.removed);
-    assert_eq!(environment.policies.len(), 1);
-    assert_eq!(environment.policies[0].id, "code-pr");
-    assert_eq!(environment.policies[0].version, 2);
-    let resolved = environment.policies[0]
-        .definition
-        .as_ref()
-        .expect("policy definition resolved");
-    assert!(!resolved.rules.is_empty());
-    assert!(environment.bindings.is_empty());
-
-    // A revision leaving the coordinator counts as applying; the stream
-    // advances receipts after handing the frame to the channel, so the
-    // state settles shortly after the frame is observed.
-    let mut receipt = None;
-    for _ in 0..250 {
-        receipt = session
-            .access_update_receipt("tenant", "t-watch", "w-1")
-            .await
-            .unwrap();
-        if receipt
-            .as_ref()
-            .is_some_and(|r| r.state == AccessUpdateState::Applying)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        receipt.expect("grant receipt").state,
-        AccessUpdateState::Applying
-    );
-
-    // A later grant pushes exactly one changed environment.
-    service
-        .grant_access(api_request(grant("t-watch", "w-2", 2, "code-pr", 1)))
-        .await
-        .unwrap();
-    let second = tokio::time::timeout(Duration::from_secs(5), frames.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(second.environments.len(), 1);
-    assert_eq!(second.environments[0].access_revision, 3);
-    assert_eq!(second.environments[0].policies[0].version, 1);
-
-    // The newer change supersedes the previous receipt; the stream keeps
-    // advancing the newest revision towards applying.
-    let mut receipt = None;
-    for _ in 0..250 {
-        receipt = session
-            .access_update_receipt("tenant", "t-watch", "w-2")
-            .await
-            .unwrap();
-        if receipt
-            .as_ref()
-            .is_some_and(|r| r.state == AccessUpdateState::Applying)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        receipt.expect("current grant receipt").state,
-        AccessUpdateState::Applying
-    );
-    assert_eq!(
-        session
-            .access_update_receipt("tenant", "t-watch", "w-1")
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        AccessUpdateState::Superseded
-    );
-
-    // While the receipt stays applying, reconciliation re-sends the same
-    // revision without waiting for a new access change.
-    let resent = tokio::time::timeout(Duration::from_secs(5), frames.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(resent.environments.len(), 1);
-    assert_eq!(resent.environments[0].environment_id, "t-watch");
-    assert_eq!(resent.environments[0].access_revision, 3);
-    drop(frames);
-}
-
-#[tokio::test]
-#[ignore = "requires isolated Redis; run control-rpc suite"]
-async fn record_applied_confirms_only_the_current_revision() {
-    let rig = common::Redis::new().await;
-    let session = rig.store().await.begin(1).await.unwrap();
-    session
-        .append_policy_version("tenant", &policy("code-pr"), "administrator")
-        .await
-        .unwrap();
-    session
-        .append_policy_version(
-            "tenant",
-            &policy_with_host("code-pr", "git.example.com"),
-            "administrator",
-        )
-        .await
-        .unwrap();
-    seed_managed(&session, "t-record", &[("code-pr", 1)]).await;
-    let (coordinator, service) = access_control(session.clone()).await;
-    live_node(&coordinator, "node", "boot").await;
-    service
-        .grant_access(api_request(grant("t-record", "p-1", 1, "code-pr", 2)))
-        .await
-        .unwrap();
-    service
-        .grant_access(api_request(grant("t-record", "p-2", 2, "code-pr", 1)))
-        .await
-        .unwrap();
-    let report = |session_id: &str, revision: u64, applied: bool, reason: Option<String>| {
+    let batch = |session_id: &str, revision: u64| {
         node_request(
-            pb::RecordAccessAppliedRequest {
-                environment_id: "t-record".into(),
+            pb::BatchGetAccessConfigRequest {
                 node_session_id: session_id.into(),
-                runtime_id: "t-record-1".into(),
-                ownership_generation: 1,
-                desired_revision: revision,
-                applied,
-                reason,
+                requests: vec![pb::AccessConfigRequest {
+                    environment_id: "t-node".into(),
+                    creation_generation: 1,
+                    creation_request_id: "create-1".into(),
+                    access_revision: revision,
+                }],
+            },
+            "node",
+        )
+    };
+    // A replaced session and a non-matching revision are denied/omitted.
+    let error = service
+        .batch_get_access_config(batch("foreign", 2))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    assert!(service
+        .batch_get_access_config(batch("boot", 1))
+        .await
+        .unwrap()
+        .into_inner()
+        .environments
+        .is_empty());
+
+    let configs = service
+        .batch_get_access_config(batch("boot", 2))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(configs.environments.len(), 1);
+    let config = &configs.environments[0];
+    assert_eq!(config.environment_id, "t-node");
+    assert_eq!(config.access_revision, 2);
+    assert_eq!(config.creation_generation, 1);
+    assert_eq!(config.creation_request_id, "create-1");
+    assert_eq!(config.policies.len(), 1);
+    assert_eq!(config.policies[0].version, 1);
+
+    let report = |session_id: &str, runtime_id: &str, ownership_generation: u64, revision: u64| {
+        node_request(
+            pb::ReportAccessAppliedRequest {
+                node_session_id: session_id.into(),
+                reports: vec![pb::AccessAppliedReport {
+                    environment_id: "t-node".into(),
+                    creation_generation: 1,
+                    creation_request_id: "create-1".into(),
+                    runtime_id: runtime_id.into(),
+                    ownership_generation,
+                    access_revision: revision,
+                }],
             },
             "node",
         )
     };
 
-    // A report on a replaced session is silently ignored.
+    // Foreign sessions, replaced runtimes, wrong generations and stale
+    // revisions are silently ignored.
     service
-        .record_access_applied(report("foreign", 3, true, None))
+        .report_access_applied(report("foreign", "t-node-1", 1, 2))
         .await
-        .unwrap();
-    // Unknown environments are ignored, not errors.
-    service
-        .record_access_applied({
-            let mut request = report("boot", 3, true, None);
-            request.get_mut().environment_id = "missing".into();
-            request
-        })
-        .await
-        .unwrap();
-    // A superseded revision has nothing left to confirm; the earlier grant's
-    // receipt already moved to superseded when the newer change won.
-    service
-        .record_access_applied(report("boot", 2, true, None))
-        .await
-        .unwrap();
-    assert_eq!(
-        session
-            .access_update_receipt("tenant", "t-record", "p-1")
+        .unwrap_err();
+    for (runtime, generation, revision) in [
+        ("other-runtime", 1, 2),
+        ("t-node-1", 2, 2),
+        ("t-node-1", 1, 1),
+    ] {
+        service
+            .report_access_applied(report("boot", runtime, generation, revision))
             .await
-            .unwrap()
-            .expect("first grant receipt")
-            .state,
-        AccessUpdateState::Superseded
-    );
-
-    // The current revision's runtime confirmation lands on receipt and node.
-    service
-        .record_access_applied(report("boot", 3, true, None))
-        .await
-        .unwrap();
-    let receipt = session
-        .access_update_receipt("tenant", "t-record", "p-2")
+            .unwrap();
+    }
+    assert!(session
+        .get("t-node")
         .await
         .unwrap()
-        .expect("current grant receipt");
-    assert_eq!(receipt.state, AccessUpdateState::Applied);
-    let stored = session.get("t-record").await.unwrap();
-    let observation = stored.access.clone().unwrap().applied.unwrap();
-    assert_eq!(observation.revision, 3);
-    assert_eq!(observation.runtime_id, "t-record-1");
+        .access
+        .unwrap()
+        .applied
+        .is_none());
 
-    // Terminal receipts stay terminal; a failed follow-up cannot reopen one.
+    // The current execution's report records the observation and is visible
+    // through the view and InspectNode access catalog.
     service
-        .record_access_applied(report("boot", 3, false, Some("fence \u{2} refused".into())))
+        .report_access_applied(report("boot", "t-node-1", 1, 2))
         .await
         .unwrap();
-    let receipt = session
-        .access_update_receipt("tenant", "t-record", "p-2")
+    let applied = session
+        .get("t-node")
         .await
         .unwrap()
+        .access
+        .unwrap()
+        .applied
         .unwrap();
-    assert_eq!(receipt.state, AccessUpdateState::Applied);
-    assert!(receipt.reason.is_none());
+    assert_eq!(applied.revision, 2);
+    assert_eq!(applied.runtime_id, "t-node-1");
+    let view = service
+        .get_environment_access(api_request(pb::GetEnvironmentAccessRequest {
+            environment_id: "t-node".into(),
+            caller: caller(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(view.applied_revision, 2);
+    assert_eq!(view.state, pb::AccessUpdateState::Applied as i32);
+    assert_eq!(view.runtime_identity.unwrap().runtime_id, "t-node-1");
+
+    let catalog = inspect_access(&coordinator, "node", "boot").await;
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].environment_id, "t-node");
+    assert_eq!(catalog[0].creation_generation, 1);
+    assert_eq!(catalog[0].creation_request_id, "create-1");
+    assert_eq!(catalog[0].desired_revision, 2);
+    assert_eq!(catalog[0].applied_revision, 2);
+    assert_eq!(catalog[0].runtime_id.as_deref(), Some("t-node-1"));
+    assert_eq!(catalog[0].ownership_generation, 1);
 }
+
+#[derive(Clone)]
+struct DirectNode(Arc<Mutex<Vec<pb::ApplyAccessConfigRequest>>>);
+
+macro_rules! direct_node_unused {
+    ($($name:ident($request:ident) -> $response:ident),* $(,)?) => {
+        #[tonic::async_trait]
+        impl pb::node_service_server::NodeService for DirectNode {
+            async fn apply_access_config(
+                &self,
+                request: tonic::Request<pb::ApplyAccessConfigRequest>,
+            ) -> std::result::Result<tonic::Response<pb::ApplyAccessConfigResponse>, tonic::Status> {
+                let request = request.into_inner();
+                self.0.lock().unwrap().push(request.clone());
+                let config = request.config.expect("resolved access configuration");
+                Ok(tonic::Response::new(pb::ApplyAccessConfigResponse {
+                    applied_revision: config.access_revision,
+                    runtime_id: request.runtime_id,
+                    ownership_generation: request.ownership_generation,
+                }))
+            }
+            $(
+                async fn $name(
+                    &self,
+                    _: tonic::Request<pb::$request>,
+                ) -> std::result::Result<tonic::Response<pb::$response>, tonic::Status> {
+                    Err(tonic::Status::unimplemented("unused node RPC"))
+                }
+            )*
+        }
+    };
+}
+
+direct_node_unused!(
+    get_environment_control(NodeGetEnvironmentControlRequest) -> EnvironmentControlRecord,
+    batch_get_environment_control(NodeBatchGetEnvironmentControlRequest) -> BatchGetEnvironmentControlResponse,
+    update_environment_control(NodeUpdateEnvironmentControlRequest) -> EnvironmentControlRecord,
+    apply_node_upgrade_control(NodeUpgradeControl) -> NodeUpgradeInspection,
+    inspect_node_upgrade(NodeUpgradeInspectRequest) -> NodeUpgradeInspection,
+    check_node_recovery_admission(NodeRecoveryAdmissionRequest) -> NodeRecoveryAdmissionResponse,
+    wake_node_reconciliation(WakeNodeReconciliationRequest) -> WakeNodeReconciliationResponse,
+    create_local_environment(LocalEnvironmentCreateRequest) -> EnvironmentResult,
+    recover_environment(RecoverEnvironmentRequest) -> EnvironmentResult,
+    get_session(GetNodeSessionRequest) -> GetNodeSessionResponse,
+    create_environment(StartAssignedEnvironmentRequest) -> EnvironmentResult,
+    delete_environment(DeleteEnvironmentRequest) -> EnvironmentResult,
+    pause_environment(PauseEnvironmentRequest) -> EnvironmentResult,
+    resume_environment(ResumeEnvironmentRequest) -> EnvironmentResult,
+    ensure_environment_running(EnsureEnvironmentRunningRequest) -> EnvironmentResult,
+    update_network_policy(UpdateNetworkPolicyRequest) -> EnvironmentResult,
+    reload_environment(ReloadEnvironmentRequest) -> EnvironmentResult,
+    create_snapshot(CreateSnapshotRequest) -> CreateSnapshotResponse,
+    collect_snapshot(CollectSnapshotRequest) -> CollectSnapshotResponse,
+    collect_checkpoint_cleanup(CollectCheckpointCleanupRequest) -> CollectCheckpointCleanupResponse,
+);
 
 #[tokio::test]
 #[ignore = "requires isolated Redis; run control-rpc suite"]
-async fn receipts_heal_missing_creation_and_stale_superseded_entries() {
+async fn grant_applies_resolved_config_with_directed_node_rpc() {
     let rig = common::Redis::new().await;
     let session = rig.store().await.begin(1).await.unwrap();
     session
         .append_policy_version("tenant", &policy("code-pr"), "administrator")
         .await
         .unwrap();
-    session
-        .append_policy_version(
-            "tenant",
-            &policy_with_host("code-pr", "git.example.com"),
-            "administrator",
-        )
-        .await
-        .unwrap();
-    seed_managed(&session, "t-heal", &[("code-pr", 1)]).await;
-    let (_, service) = access_control(session.clone()).await;
-    let update = |operation: &str| {
-        api_request(pb::GetAccessUpdateRequest {
-            environment_id: "t-heal".into(),
-            caller: caller(),
-            operation_id: operation.into(),
-            wait_seconds: 0,
-        })
-    };
-    let mut redis = redis::Client::open(rig.url.as_str())
-        .unwrap()
-        .get_multiplexed_async_connection()
-        .await
-        .unwrap();
+    seed_managed(&session, "t-direct", &[("code-pr", 1)]).await;
+    let (coordinator, service) = access_control(session.clone()).await;
 
-    // Simulate a create whose publication landed but whose initial receipt
-    // write never ran: reading the creation receipt heals it from the node.
-    let keys: Vec<String> = redis::cmd("KEYS")
-        .arg("*access-update:tenant:t-heal:*")
-        .query_async(&mut redis)
-        .await
-        .unwrap();
-    for key in &keys {
-        let _: usize = redis::cmd("DEL")
-            .arg(key)
-            .query_async(&mut redis)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let applied = Arc::new(Mutex::new(Vec::new()));
+    let node = DirectNode(applied.clone());
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(pb::node_service_server::NodeServiceServer::new(node))
+            .serve_with_incoming(TcpListenerStream::new(listener))
             .await
             .unwrap();
-    }
-    let healed = service
-        .get_access_update(update("create-1"))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(healed.operation_id, "create-1");
-    assert_eq!(healed.desired_revision, 1);
-    assert_eq!(healed.state, pb::AccessUpdateState::Persisted as i32);
-    assert!(healed.timed_out);
+    });
+    live_node_at(&coordinator, "node", "boot", &address).await;
 
-    // Simulate a superseded write that failed transiently: a stale
-    // non-terminal receipt of an older operation is repaired on read.
-    service
-        .grant_access(api_request(grant("t-heal", "p-1", 1, "code-pr", 2)))
-        .await
-        .unwrap();
-    service
-        .grant_access(api_request(grant("t-heal", "p-2", 2, "code-pr", 1)))
-        .await
-        .unwrap();
-    assert_eq!(
-        session
-            .access_update_receipt("tenant", "t-heal", "p-1")
-            .await
-            .unwrap()
-            .expect("old receipt")
-            .state,
-        AccessUpdateState::Superseded
-    );
-    let keys: Vec<String> = redis::cmd("KEYS")
-        .arg("*access-update:tenant:t-heal:p-1")
-        .query_async(&mut redis)
-        .await
-        .unwrap();
-    assert_eq!(keys.len(), 1);
-    let key = keys[0].clone();
-    let raw: String = redis::cmd("GET")
-        .arg(&key)
-        .query_async(&mut redis)
-        .await
-        .unwrap();
-    let stale = raw.replace("\"state\":\"superseded\"", "\"state\":\"persisted\"");
-    assert_ne!(stale, raw, "receipt state must be serialized as lowercase");
-    let _: String = redis::cmd("SET")
-        .arg(&key)
-        .arg(stale)
-        .query_async(&mut redis)
-        .await
-        .unwrap();
-    let repaired = service
-        .get_access_update(update("p-1"))
+    let accepted = service
+        .grant_access(api_request(grant("t-direct", "d-1", 1, "code-pr", 1)))
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(repaired.state, pb::AccessUpdateState::Superseded as i32);
-    assert_eq!(
-        session
-            .access_update_receipt("tenant", "t-heal", "p-1")
-            .await
-            .unwrap()
-            .expect("repaired receipt")
-            .state,
-        AccessUpdateState::Superseded
-    );
+    assert_eq!(accepted.operation_id, "d-1");
+    assert_eq!(accepted.desired_revision, 2);
+    assert_eq!(accepted.applied_revision, 2);
+    assert_eq!(accepted.state, pb::AccessUpdateState::Applied as i32);
+    assert!(!accepted.idempotent);
+
+    let requests = applied.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    let assignment = request.assignment.as_ref().expect("assignment");
+    assert_eq!(assignment.environment_id, "t-direct");
+    assert_eq!(assignment.node_id, "node");
+    assert_eq!(assignment.generation, 1);
+    assert_eq!(request.node_session_id, "boot");
+    assert_eq!(request.creation_generation, 1);
+    assert_eq!(request.creation_request_id, "create-1");
+    assert_eq!(request.runtime_id, "t-direct-1");
+    assert_eq!(request.ownership_generation, 1);
+    let config = request.config.as_ref().expect("resolved config");
+    assert_eq!(config.environment_id, "t-direct");
+    assert_eq!(config.access_revision, 2);
+    assert_eq!(config.creation_generation, 1);
+    assert_eq!(config.creation_request_id, "create-1");
+    assert_eq!(config.policies.len(), 1);
+    assert_eq!(config.policies[0].id, "code-pr");
+    assert_eq!(config.policies[0].version, 1);
+    assert!(config.bindings.is_empty());
+
+    let stored = session.get("t-direct").await.unwrap();
+    let observation = stored.access.unwrap().applied.unwrap();
+    assert_eq!(observation.revision, 2);
+    assert_eq!(observation.runtime_id, "t-direct-1");
+    assert_eq!(observation.ownership_generation, 1);
+
+    // A replay returns the already-applied state without another node RPC.
+    let replay = service
+        .grant_access(api_request(grant("t-direct", "d-1", 1, "code-pr", 1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(replay.idempotent);
+    assert_eq!(replay.applied_revision, 2);
+    assert_eq!(replay.state, pb::AccessUpdateState::Applied as i32);
+    assert_eq!(applied.lock().unwrap().len(), 1);
+    server.abort();
+
+    // A later change whose node delivery fails stays persisted with the
+    // previous effective observation intact (applying), never clearing the
+    // last successful observation of the current execution.
+    let pending = service
+        .grant_access(api_request(grant("t-direct", "d-2", 2, "code-pr", 1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pending.desired_revision, 3);
+    assert_eq!(pending.applied_revision, 2);
+    assert_eq!(pending.state, pb::AccessUpdateState::Applying as i32);
+    let stored = session.get("t-direct").await.unwrap();
+    let access = stored.access.unwrap();
+    assert_eq!(access.revision, 3);
+    assert_eq!(access.applied.unwrap().revision, 2);
+    let view = service
+        .get_environment_access(api_request(pb::GetEnvironmentAccessRequest {
+            environment_id: "t-direct".into(),
+            caller: caller(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(view.revision, 3);
+    assert_eq!(view.applied_revision, 2);
+    assert_eq!(view.state, pb::AccessUpdateState::Applying as i32);
 }
 
 fn policy(id: &str) -> PolicyDefinition {

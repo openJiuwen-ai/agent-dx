@@ -13,6 +13,7 @@ from jsonschema.exceptions import SchemaError
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACTS = ROOT / 'platform/api/openapi'
 METHODS = {'get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'trace'}
+PATH_ITEM_FIELDS = {'$ref', 'summary', 'description', 'servers', 'parameters'}
 
 
 class UniqueLoader(yaml.SafeLoader):
@@ -93,6 +94,14 @@ def control_routes():
     return routes
 
 
+def implemented_access_routes():
+    source = (ROOT / 'gateway/apiserver/src/http.rs').read_text()
+    routes = set()
+    if 'if path == "/api/access/v1/policies"' in source:
+        routes.add(('POST', '/api/access/v1/policies'))
+    return routes
+
+
 def runtime_actions():
     source = (ROOT / 'platform/runtime/execd/src/runtime/dispatch.rs').read_text()
     table = source.split('fn normalize_environment_action(', 1)[1].split('pub(crate) fn dispatch_runtime_action_with_trace', 1)[0]
@@ -115,18 +124,36 @@ def create_fields():
     return result
 
 
-def audit(control, data, *, routes=None, actions=None):
+def audit(control, data, access=None, *, routes=None, actions=None, access_routes=None):
     errors = []
-    for label, doc in [('environment', control), ('data-plane', data)]:
+    docs = [('environment', control), ('data-plane', data)]
+    if access is not None:
+        docs.append(('access', access))
+    for label, doc in docs:
         ids = []
         for path, entry in doc['paths'].items():
+            if not isinstance(entry, dict):
+                errors.append(f'{label}: path item must be an object: {path}')
+                continue
+            for field in entry:
+                if field not in METHODS and field not in PATH_ITEM_FIELDS:
+                    errors.append(f'{label}: unsupported path item field {field}: {path}')
             for method, operation in entry.items():
-                if method in METHODS:
+                if method not in METHODS:
+                    continue
+                if not isinstance(operation, dict):
+                    errors.append(f'{label}: operation must be an object: {method.upper()} {path}')
+                    continue
+                if not operation.get('responses'):
+                    errors.append(f'{label}: operation declares no responses: {method.upper()} {path}')
+                if 'operationId' in operation:
                     ids.append(operation['operationId'])
-                    for parameter in operation.get('parameters', []):
-                        parameter = resolve(doc, parameter['$ref']) if '$ref' in parameter else parameter
-                        if parameter['in'] == 'path' and f"{{{parameter['name']}}}" not in path:
-                            errors.append(f'{label}: unmatched path parameter {parameter["name"]}: {path}')
+                else:
+                    errors.append(f'{label}: missing operationId: {method.upper()} {path}')
+                for parameter in operation.get('parameters', []):
+                    parameter = resolve(doc, parameter['$ref']) if '$ref' in parameter else parameter
+                    if parameter['in'] == 'path' and f"{{{parameter['name']}}}" not in path:
+                        errors.append(f'{label}: unmatched path parameter {parameter["name"]}: {path}')
         if len(ids) != len(set(ids)):
             errors.append(f'{label}: duplicate operationId')
         valid_refs = True
@@ -148,6 +175,16 @@ def audit(control, data, *, routes=None, actions=None):
     documented = {(method.upper(), path) for path, entry in control['paths'].items() for method in entry if method in METHODS}
     for method, path in sorted((control_routes() if routes is None else routes) - documented):
         errors.append(f'missing control operation: {method} {path}')
+    if access is not None:
+        documented_access = {
+            (method.upper(), path)
+            for path, entry in access['paths'].items()
+            for method in entry
+            if method in METHODS
+        }
+        source_access = implemented_access_routes() if access_routes is None else access_routes
+        for method, path in sorted(source_access - documented_access):
+            errors.append(f'missing access operation: {method} {path}')
     for name in sorted(create_fields() - control['components']['schemas']['CreateEnvironmentRequest']['properties'].keys()):
         errors.append(f'missing create field: {name}')
     schemas = data['components']['schemas']
@@ -177,11 +214,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
-    control, data = load('environment.yaml'), load('data-plane.yaml')
+    control, data, access = load('environment.yaml'), load('data-plane.yaml'), load('access.yaml')
     result = {
         'control_operations': sum(method in METHODS for entry in control['paths'].values() for method in entry),
+        'access_operations': sum(method in METHODS for entry in access['paths'].values() for method in entry),
         'runtime_actions': len(runtime_actions()),
-        'errors': audit(control, data),
+        'errors': audit(control, data, access),
     }
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

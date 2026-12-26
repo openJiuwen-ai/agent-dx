@@ -83,6 +83,7 @@ async fn full_reference_build_keeps_the_event_loop_responsive() {
     let complete = adx_protocol::inspection::Complete {
         records: vec![],
         snapshots: vec![],
+        access: vec![],
         delta: delta(),
         coordinator_epoch: 1,
         references_version: "1/2/3".into(),
@@ -127,6 +128,7 @@ async fn journal_assignment_scan_keeps_the_event_loop_responsive() {
     let catalog = adx_protocol::inspection::Complete {
         records,
         snapshots: vec![],
+        access: vec![],
         delta: Default::default(),
         coordinator_epoch: 1,
         references_version: "1/2/3".into(),

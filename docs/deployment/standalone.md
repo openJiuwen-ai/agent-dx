@@ -220,6 +220,10 @@ SDK 中的 runtime 及资源数值应与已准备的 sandboxd 后端匹配。例
 
 Kubernetes 同样在 Pod 内运行进程，但部署与验收应使用独立的 [K8s 驱动](../../build/e2e/kubernetes/README.md)；其 namespace、镜像身份、用例结果与清理记录单独保存。
 
+### 策略访问与存储 schema
+
+控制目录的共享 `header` 使用 schema 1/2 围栏：不含托管访问状态时保持 schema 1，新旧 Coordinator 可读写普通环境；首次持久化策略发布或 policy-access 托管环境时在同一写入中升级到 schema 2，旧 Coordinator 会拒绝继续操作该目录。启用策略访问前必须升级全部 Coordinator 副本，混部期间旧副本不得处理带 `policyAccess` 的创建或策略发布。带托管数据后禁止回退旧版本；schema 2 不自动降级，需要回退时使用启用前的一致存储快照恢复。
+
 ## Failed 记录保留
 
 Coordinator 服务配置 `failed_retention_seconds` 默认为 600 秒，必须大于零。终态 Failed 在保留期后自动清理。普通实例的路由和受管出站配置确认撤销后可提前归还预留，物理停止由既有对账继续确认。正在重启或恢复的实例沿用各自的生命周期。具体契约见 [Failed Environment GC](../testing/failed-environment-gc.md)。

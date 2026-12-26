@@ -327,6 +327,12 @@ impl CoordinatorRpc {
                             .as_ref()
                             .and_then(|intent| intent.run_timeout_seconds),
                         record.access.clone(),
+                        record.creation_generation,
+                        record
+                            .creation
+                            .as_ref()
+                            .map(|creation| creation.request_id.clone())
+                            .unwrap_or_default(),
                     ))
                 })
                 .collect()
@@ -335,11 +341,13 @@ impl CoordinatorRpc {
         // the recovery target receives the freshest configuration.
         let session_store = self.0.state.lock().await.session.clone();
         let mut assembled = Vec::with_capacity(work.len());
-        for (node, record, timeout, access) in work {
+        for (node, record, timeout, access, creation_generation, creation_request_id) in work {
             let start_access = super::access_control::assemble_start_access(
                 &session_store,
                 &record.spec.id,
                 &record.spec.tenant_id,
+                creation_generation,
+                &creation_request_id,
                 access.as_ref(),
             )
             .await

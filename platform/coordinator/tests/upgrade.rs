@@ -71,6 +71,15 @@ impl SourceNode {
 }
 #[tonic::async_trait]
 impl pb::node_service_server::NodeService for SourceNode {
+    async fn apply_access_config(
+        &self,
+        _request: tonic::Request<pb::ApplyAccessConfigRequest>,
+    ) -> std::result::Result<tonic::Response<pb::ApplyAccessConfigResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "access configuration application is not available on this node build",
+        ))
+    }
+
     async fn inspect_node_upgrade(
         &self,
         request: Request<pb::NodeUpgradeInspectRequest>,
