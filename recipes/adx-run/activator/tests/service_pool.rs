@@ -1,10 +1,10 @@
 use adx_activator::Activator;
 use adx_agent_core::{
     activator::{AliasUpdate, ServiceSelector},
+    affinity::{AdmissionRequest, AffinityScope},
     environment::{
         CreateEnvironment, Environment, EnvironmentError, EnvironmentObservation, EnvironmentPhase,
     },
-    session::{AdmissionRequest, SessionScope},
     Protocol, TemplateDraft,
 };
 use adx_agent_store::{AgentState, MemoryRepository, ServiceMember, ServiceMemberPhase};
@@ -152,9 +152,9 @@ async fn reserve(
     state: &AgentState,
     request: &AdmissionRequest,
     deadline: u64,
-) -> adx_agent_core::session::Receipt {
+) -> adx_agent_core::affinity::Receipt {
     match state.try_admit_service(request, deadline).await.unwrap() {
-        adx_agent_core::session::Admission::Reserved(receipt) => receipt,
+        adx_agent_core::affinity::Admission::Reserved(receipt) => receipt,
         other => panic!(
             "expected reservation for {}, got {other:?}",
             request.request_id
@@ -169,13 +169,13 @@ fn ready_member(platform: &Platform, id: &str) -> String {
     running.runtime_id.clone().unwrap()
 }
 
-fn call(id: &str, session: &str, ttl: Option<u32>) -> AdmissionRequest {
+fn call(id: &str, affinity: &str, ttl: Option<u32>) -> AdmissionRequest {
     AdmissionRequest {
-        scope: SessionScope {
+        scope: AffinityScope {
             tenant: "tenant".into(),
             template: "chat".into(),
             alias: "prod".into(),
-            session: session.into(),
+            affinity: affinity.into(),
         },
         request_id: id.into(),
         owner: "fixture".into(),
@@ -288,7 +288,7 @@ async fn pool_reuses_stable_id_and_admits_ready_runtime_without_gateway() {
 
 #[tokio::test(start_paused = true)]
 async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
-    use adx_agent_core::{session::Admission, transport::RequestProgress};
+    use adx_agent_core::{affinity::Admission, transport::RequestProgress};
     use std::sync::atomic::AtomicU64;
     let clock = Arc::new(AtomicU64::new(1000));
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
@@ -476,13 +476,13 @@ async fn failed_member_waits_for_forwarding_then_replaces_at_fixed_target() {
     let old = first_member(&state, &update).await;
     ready_member(&platform, &old.environment_id);
     service.reconcile_service_pools().await.unwrap();
-    let request = call("original", "session", Some(600));
+    let request = call("original", "affinity", Some(600));
     let deadline = adx_agent_core::unix_time_millis() + 30000;
     let receipt = reserve(&state, &request, deadline).await;
     state
         .transition_receipt(
             &receipt,
-            adx_agent_core::session::ReceiptUpdateKind::Forwarding,
+            adx_agent_core::affinity::ReceiptUpdateKind::Forwarding,
             deadline,
         )
         .await
@@ -500,12 +500,12 @@ async fn failed_member_waits_for_forwarding_then_replaces_at_fixed_target() {
     for _ in 0..3 {
         service.reconcile_service_pools().await.unwrap();
     }
-    assert!(state.session(&request.scope).await.unwrap().is_none());
+    assert!(state.affinity(&request.scope).await.unwrap().is_none());
     let replacement = first_member(&state, &update).await;
     assert_ne!(replacement.environment_id, old.environment_id);
     ready_member(&platform, &replacement.environment_id);
     service.reconcile_service_pools().await.unwrap();
-    let new = reserve(&state, &call("next", "session", None), deadline).await;
+    let new = reserve(&state, &call("next", "affinity", None), deadline).await;
     assert_ne!(new.mapping.runtime_id, receipt.mapping.runtime_id);
 }
 
@@ -513,8 +513,8 @@ async fn failed_member_waits_for_forwarding_then_replaces_at_fixed_target() {
 async fn missing_environment_recovers_service_after_idempotent_delete() {
     use adx_agent_core::{
         activator::AliasRequest,
+        affinity::{Admission, ReceiptPhase, ReceiptUpdateKind},
         service_pool::{PoolQuery, PoolQueryKind},
-        session::{Admission, ReceiptPhase, ReceiptUpdateKind},
     };
     let clock = Arc::new(std::sync::atomic::AtomicU64::new(
         adx_agent_core::unix_time_millis(),

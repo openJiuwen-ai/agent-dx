@@ -42,7 +42,7 @@ pub struct ServiceMember {
     pub drain_started_unix_ms: Option<u64>,
     pub phase: ServiceMemberPhase,
     pub running_requests: u32,
-    pub sessions: u32,
+    pub affinities: u32,
     pub idle_since_ms: Option<u64>,
     pub created_ms: u64,
     pub ready_ms: Option<u64>,
@@ -426,7 +426,7 @@ impl AgentState {
                 return Ok(None);
             };
             if member.generation != saved.generation
-                || member.sessions != 0
+                || member.affinities != 0
                 || member.running_requests != 0
                 || !matches!(
                     member.phase,
@@ -568,7 +568,7 @@ impl AgentState {
             drain_started_unix_ms: None,
             phase: ServiceMemberPhase::Starting,
             running_requests: 0,
-            sessions: 0,
+            affinities: 0,
             idle_since_ms: None,
             created_ms: self.store.time_ms().await?,
             ready_ms: None,

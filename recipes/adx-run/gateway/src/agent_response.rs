@@ -72,12 +72,12 @@ pub(crate) fn error_response(error: Error, trace: Option<&str>) -> Response<Prox
         trace,
     )
 }
-pub(crate) fn session_error_response(error: Error) -> Response<ProxyBody> {
+pub(crate) fn affinity_error_response(error: Error) -> Response<ProxyBody> {
     let (status, code, reason, retry, outcome) = match error {
         Error::Invalid(_) => (
             StatusCode::BAD_REQUEST,
             "INVALID_ARGUMENT",
-            "invalid_session_access",
+            "invalid_affinity_access",
             "never",
             "not_started",
         ),
@@ -98,7 +98,7 @@ pub(crate) fn session_error_response(error: Error) -> Response<ProxyBody> {
         Error::Conflict(_) => (
             StatusCode::CONFLICT,
             "CONFLICT",
-            "session_conflict",
+            "affinity_conflict",
             "never",
             "not_started",
         ),
@@ -112,7 +112,7 @@ pub(crate) fn session_error_response(error: Error) -> Response<ProxyBody> {
         _ => (
             StatusCode::SERVICE_UNAVAILABLE,
             "UNAVAILABLE",
-            "session_unavailable",
+            "affinity_unavailable",
             "after_backoff",
             "not_started",
         ),

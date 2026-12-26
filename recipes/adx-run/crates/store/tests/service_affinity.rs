@@ -1,10 +1,10 @@
 #![cfg(feature = "test-memory")]
-#[path = "service_session/admission.rs"]
+#[path = "service_affinity/admission.rs"]
 mod admission;
 mod support;
 use adx_agent_core::{
     activator::{AliasUpdate, ServiceSelector},
-    session::{Admission, AdmissionRequest, Receipt, SessionPhase, SessionScope},
+    affinity::{Admission, AdmissionRequest, AffinityPhase, AffinityScope, Receipt},
     Protocol,
 };
 use adx_agent_store::{
@@ -18,11 +18,11 @@ use std::sync::{
 use std::time::Duration;
 use support::{allocate, read_pool, redis_clients, shared_draft, LoseCommitReply};
 
-async fn saved_session(
+async fn saved_affinity(
     state: &AgentState,
     request: &AdmissionRequest,
-) -> adx_agent_core::session::Session {
-    state.session(&request.scope).await.unwrap().unwrap()
+) -> adx_agent_core::affinity::Affinity {
+    state.affinity(&request.scope).await.unwrap().unwrap()
 }
 
 async fn member_for(state: &AgentState, receipt: &Receipt) -> ServiceMember {
@@ -98,16 +98,16 @@ async fn ready_pool(state: &AgentState, tenant: &str, alias: &str) {
 fn request(
     tenant: &str,
     alias: &str,
-    session: &str,
+    affinity: &str,
     id: &str,
     ttl: Option<u32>,
 ) -> AdmissionRequest {
     AdmissionRequest {
-        scope: SessionScope {
+        scope: AffinityScope {
             tenant: tenant.into(),
             template: "chat".into(),
             alias: alias.into(),
-            session: session.into(),
+            affinity: affinity.into(),
         },
         request_id: id.into(),
         owner: "test-ingress".into(),
@@ -151,7 +151,7 @@ async fn test_concurrency(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
     let (first, second) = tokio::join!(reserve(&a, &one, deadline), reserve(&b, &two, deadline));
     assert_eq!(first.mapping, second.mapping);
     assert_ne!(first.admission_id, second.admission_id);
-    let saved = saved_session(&a, &one).await;
+    let saved = saved_affinity(&a, &one).await;
     assert_eq!(saved.in_flight, 2);
     assert!(matches!(
         b.try_admit_service(&one, deadline).await.unwrap(),
@@ -165,11 +165,11 @@ async fn test_concurrency(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
     }
     complete(&a, &one, &first).await;
     complete(&b, &one, &first).await;
-    assert_eq!(saved_session(&a, &one).await.in_flight, 1);
+    assert_eq!(saved_affinity(&a, &one).await.in_flight, 1);
     let last = request("tenant", "prod", "S1", "last", Some(0));
     let closing = reserve(&b, &last, deadline).await;
     tokio::join!(complete(&a, &two, &second), complete(&b, &last, &closing));
-    assert!(a.session(&one.scope).await.unwrap().is_none());
+    assert!(a.affinity(&one.scope).await.unwrap().is_none());
     let next = request("tenant", "prod", "S1", "next", None);
     let fresh = reserve(&a, &next, deadline).await;
     assert_ne!(fresh.mapping.revision, first.mapping.revision);
@@ -180,14 +180,14 @@ async fn test_concurrency(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
 }
 
 #[tokio::test]
-async fn alias_sessions_share_a_mapping_and_isolate_scopes() {
+async fn alias_affinities_share_a_mapping_and_isolate_scopes() {
     let repository = Arc::new(MemoryRepository::default());
     test_concurrency(repository.clone(), repository).await;
 }
 
 #[tokio::test]
 #[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
-async fn alias_sessions_with_two_independent_redis_clients() {
+async fn alias_affinities_with_two_independent_redis_clients() {
     let (a, b) = redis_clients().await;
     test_concurrency(a, b).await;
 }
@@ -232,25 +232,25 @@ async fn ttl_uses_latest_admission_and_store_time() {
     let second = reserve(&a, &two, deadline).await;
     time.store(2000, Ordering::SeqCst);
     complete(&a, &two, &second).await;
-    assert_eq!(saved_session(&a, &one).await.idle_deadline_unix_ms, None);
+    assert_eq!(saved_affinity(&a, &one).await.idle_deadline_unix_ms, None);
     time.store(3000, Ordering::SeqCst);
     complete(&a, &one, &first).await;
     assert_eq!(
-        saved_session(&a, &one).await.idle_deadline_unix_ms,
+        saved_affinity(&a, &one).await.idle_deadline_unix_ms,
         Some(33_000)
     );
     let three = request("tenant", "prod", "S1", "three", None);
     time.store(32_000, Ordering::SeqCst);
     let third = reserve(&a, &three, deadline).await;
-    assert_eq!(saved_session(&a, &one).await.effective_ttl_seconds, 30);
+    assert_eq!(saved_affinity(&a, &one).await.effective_ttl_seconds, 30);
     let four = request("tenant", "prod", "S1", "four", Some(0));
     let fourth = reserve(&a, &four, deadline).await;
     let five = request("tenant", "prod", "S1", "five", Some(120));
     assert!(a.try_admit_service(&five, deadline).await.is_err());
     complete(&a, &four, &fourth).await;
-    assert_eq!(saved_session(&a, &one).await.phase, SessionPhase::Closing);
+    assert_eq!(saved_affinity(&a, &one).await.phase, AffinityPhase::Closing);
     complete(&a, &three, &third).await;
-    assert!(a.session(&one.scope).await.unwrap().is_none());
+    assert!(a.affinity(&one.scope).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -260,9 +260,9 @@ async fn zero_ttl_releases_the_mapping_but_retains_the_receipt() {
     let last = request("tenant", "prod", "S1", "last", Some(0));
     let original = reserve(&state, &last, deadline).await;
     complete(&state, &last, &original).await;
-    assert!(state.session(&last.scope).await.unwrap().is_none());
+    assert!(state.affinity(&last.scope).await.unwrap().is_none());
     let old = member_for(&state, &original).await;
-    assert_eq!((old.sessions, old.running_requests), (0, 0));
+    assert_eq!((old.affinities, old.running_requests), (0, 0));
     assert_eq!(old.phase, ServiceMemberPhase::Ready);
 
     // The previous member is still usable, but the second has more free slots.
@@ -282,7 +282,7 @@ async fn zero_ttl_releases_the_mapping_but_retains_the_receipt() {
     assert_ne!(fresh.mapping.member_id, original.mapping.member_id);
     assert_ne!(fresh.mapping.revision, original.mapping.revision);
     complete(&state, &last, &original).await;
-    assert_eq!(saved_session(&state, &next).await.in_flight, 1);
+    assert_eq!(saved_affinity(&state, &next).await.in_flight, 1);
     assert_eq!(member_for(&state, &fresh).await.running_requests, 1);
     assert!(matches!(
         state.try_admit_service(&last, deadline).await.unwrap(),
@@ -295,7 +295,7 @@ async fn zero_ttl_releases_the_mapping_but_retains_the_receipt() {
 }
 
 #[tokio::test]
-async fn queued_requests_cannot_follow_a_zero_ttl_session_into_its_next_mapping() {
+async fn queued_requests_cannot_follow_a_zero_ttl_affinity_into_its_next_mapping() {
     let (state, _) = timed_pool(1000).await;
     let deadline = 10_000;
     let mut held = Vec::new();
@@ -316,7 +316,7 @@ async fn queued_requests_cannot_follow_a_zero_ttl_session_into_its_next_mapping(
     complete(&state, &held[0].request, &held[0]).await;
     let final_receipt = reserve(&state, &last, deadline).await;
     complete(&state, &last, &final_receipt).await;
-    assert!(state.session(&last.scope).await.unwrap().is_none());
+    assert!(state.affinity(&last.scope).await.unwrap().is_none());
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(1), queued)
             .await
@@ -328,7 +328,7 @@ async fn queued_requests_cannot_follow_a_zero_ttl_session_into_its_next_mapping(
 }
 
 #[tokio::test]
-async fn idle_expiry_reopens_the_same_session_id_with_one_new_mapping() {
+async fn idle_expiry_reopens_the_same_affinity_id_with_one_new_mapping() {
     let (state, time) = timed_pool(1000).await;
     let original = request("tenant", "prod", "S1", "first", Some(1));
     let deadline = 10_000;
@@ -350,11 +350,11 @@ async fn idle_expiry_reopens_the_same_session_id_with_one_new_mapping() {
         Admission::Duplicate(receipt) if receipt.admission_id == first.admission_id
     ));
     complete(&state, &original, &first).await;
-    let session = saved_session(&state, &original).await;
-    assert_eq!(session.mapping, one.mapping);
-    assert_eq!(session.in_flight, 2);
+    let affinity = saved_affinity(&state, &original).await;
+    assert_eq!(affinity.mapping, one.mapping);
+    assert_eq!(affinity.in_flight, 2);
     let member = member_for(&state, &one).await;
-    assert_eq!(member.sessions, 1);
+    assert_eq!(member.affinities, 1);
     assert_eq!(member.running_requests, 2);
 }
 
@@ -452,7 +452,7 @@ impl Repository for DeferCommitReply {
 #[tokio::test]
 async fn duplicate_completion_racing_with_zero_ttl_rebind_is_idempotent() {
     let paused = Arc::new(PauseRead {
-        prefix: "service-session:",
+        prefix: "service-affinity:",
         inner: Arc::new(MemoryRepository::default()),
         armed: Default::default(),
         skip: Default::default(),
@@ -476,9 +476,9 @@ async fn duplicate_completion_racing_with_zero_ttl_rebind_is_idempotent() {
     let fresh = reserve(&state, &next, deadline).await;
     paused.resume.notify_one();
     delayed.await;
-    let session = saved_session(&state, &next).await;
-    assert_eq!(session.mapping, fresh.mapping);
-    assert_eq!(session.in_flight, 1);
+    let affinity = saved_affinity(&state, &next).await;
+    assert_eq!(affinity.mapping, fresh.mapping);
+    assert_eq!(affinity.in_flight, 1);
 }
 
 #[tokio::test]
@@ -493,12 +493,12 @@ async fn idle_sweep_deletes_the_mapping_while_admission_rechecks_it() {
     time.store(3000, Ordering::SeqCst);
     let member = member_for(&state, &receipt).await;
     state.sweep_service_activity(&member).await.unwrap();
-    assert_eq!(saved_session(&state, &original).await.in_flight, 1);
+    assert_eq!(saved_affinity(&state, &original).await.in_flight, 1);
 
     complete(&state, &original, &receipt).await;
     time.store(3999, Ordering::SeqCst);
     state.sweep_service_activity(&member).await.unwrap();
-    assert!(state.session(&original.scope).await.unwrap().is_some());
+    assert!(state.affinity(&original.scope).await.unwrap().is_some());
 
     time.store(4000, Ordering::SeqCst);
     let paused = Arc::new(PauseRead {
@@ -512,13 +512,13 @@ async fn idle_sweep_deletes_the_mapping_while_admission_rechecks_it() {
     let admission = AgentState::new(paused.clone());
     let next = request("tenant", "prod", "S1", "second", Some(1));
     let sweep = async {
-        // Admission has read the old Session. Finish the sweep before it loads the member.
+        // Admission has read the old affinity key. Finish the sweep before it loads the member.
         paused.paused.notified().await;
         state.sweep_service_activity(&member).await.unwrap();
         state.sweep_service_activity(&member).await.unwrap();
-        assert!(state.session(&original.scope).await.unwrap().is_none());
+        assert!(state.affinity(&original.scope).await.unwrap().is_none());
         let member = member_for(&state, &receipt).await;
-        assert_eq!(member.sessions, 0);
+        assert_eq!(member.affinities, 0);
         assert_eq!(member.running_requests, 0);
         paused.resume.notify_one();
     };
@@ -535,7 +535,7 @@ async fn idle_sweep_deletes_the_mapping_while_admission_rechecks_it() {
 }
 
 #[tokio::test]
-async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
+async fn saturated_member_cannot_take_a_ninth_request_or_move_an_affinity() {
     let (a, _) = timed_pool(10_000).await;
     let slot = |i: usize| request("tenant", "prod", "S1", &format!("slot-{i}"), Some(120));
     let original = slot(0);
@@ -551,8 +551,8 @@ async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
             Admission::Full { until: 12000 }
         ));
     }
-    assert!(a.session(&other.scope).await.unwrap().is_none());
-    assert_eq!(saved_session(&a, &ninth).await.effective_ttl_seconds, 120);
+    assert!(a.affinity(&other.scope).await.unwrap().is_none());
+    assert_eq!(saved_affinity(&a, &ninth).await.effective_ttl_seconds, 120);
     let member = member_for(&a, &receipt).await;
     a.observe_service_member(&member, ServiceMemberPhase::Draining, Some("runtime"))
         .await
@@ -581,7 +581,7 @@ async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
 
 #[tokio::test]
 async fn renewed_forwarding_survives_old_cutoff_and_unknown_end_releases_once() {
-    use adx_agent_core::session::{ReceiptPhase, ReceiptUpdateKind as Update};
+    use adx_agent_core::affinity::{ReceiptPhase, ReceiptUpdateKind as Update};
     let (a, time) = timed_pool(1000).await;
     let req = request("tenant", "prod", "active", "one", Some(0));
     let receipt = reserve(&a, &req, 200_000).await;
@@ -605,7 +605,7 @@ async fn renewed_forwarding_survives_old_cutoff_and_unknown_end_releases_once() 
         a.transition_receipt(&receipt, kind, 200_000).await.unwrap();
     }
     assert_eq!(member_for(&a, &receipt).await.running_requests, 0);
-    assert!(a.session(&req.scope).await.unwrap().is_none());
+    assert!(a.affinity(&req.scope).await.unwrap().is_none());
     assert!(
         matches!(a.try_admit_service(&req,200_000).await.unwrap(), Admission::Duplicate(saved) if saved.phase==ReceiptPhase::Suspect)
     );
@@ -613,7 +613,7 @@ async fn renewed_forwarding_survives_old_cutoff_and_unknown_end_releases_once() 
 
 #[tokio::test]
 async fn expired_forwarding_releases_capacity_once_without_replay() {
-    use adx_agent_core::session::ReceiptUpdateKind;
+    use adx_agent_core::affinity::ReceiptUpdateKind;
     let (a, time) = timed_pool(1000).await;
     let one = request("tenant", "prod", "reserve", "one", Some(0));
     let two = request("tenant", "prod", "forward", "two", Some(0));
@@ -625,14 +625,14 @@ async fn expired_forwarding_releases_capacity_once_without_replay() {
     let member = member_for(&a, &second).await;
     time.store(20_000, Ordering::SeqCst);
     a.sweep_service_activity(&member).await.unwrap();
-    assert!(a.session(&one.scope).await.unwrap().is_none());
-    assert!(a.session(&two.scope).await.unwrap().is_none());
+    assert!(a.affinity(&one.scope).await.unwrap().is_none());
+    assert!(a.affinity(&two.scope).await.unwrap().is_none());
     assert_eq!(member_for(&a, &second).await.running_requests, 0);
     a.sweep_service_activity(&member).await.unwrap();
     complete(&a, &two, &second).await;
     assert!(matches!(
         a.try_admit_service(&two, 200_000).await.unwrap(),
-        Admission::Duplicate(saved) if !saved.unsent && saved.phase == adx_agent_core::session::ReceiptPhase::Suspect
+        Admission::Duplicate(saved) if !saved.unsent && saved.phase == adx_agent_core::affinity::ReceiptPhase::Suspect
     ));
     for receipt in [&first, &second] {
         assert!(a
@@ -674,15 +674,15 @@ async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
         assert_eq!(new.mapping.version, "2");
         assert_ne!(new.mapping.environment_id, previous.mapping.environment_id);
     }
-    for (session, expected) in [("old", 5000), ("new", 3000)] {
-        let later = request("tenant", "prod", session, "overflow", Some(0));
+    for (affinity, expected) in [("old", 5000), ("new", 3000)] {
+        let later = request("tenant", "prod", affinity, "overflow", Some(0));
         let Admission::Full { until } = state.try_admit_service(&later, deadline).await.unwrap()
         else {
             panic!("full selected version")
         };
         assert_eq!(until, 10000 + expected);
         assert_eq!(
-            saved_session(&state, &later).await.effective_ttl_seconds,
+            saved_affinity(&state, &later).await.effective_ttl_seconds,
             30
         );
     }
@@ -710,22 +710,22 @@ async fn unknown_admission_uses_exact_receipt_and_does_not_reapply_a_retry() {
     let mut changed = request.clone();
     changed.request_id = "new-request".into();
     assert!(b.try_admit_service(&changed, deadline).await.is_err());
-    let saved = saved_session(&b, &request).await;
+    let saved = saved_affinity(&b, &request).await;
     assert_eq!(saved.in_flight, 1);
-    assert_eq!(saved.phase, SessionPhase::Closing);
+    assert_eq!(saved.phase, AffinityPhase::Closing);
     complete(&b, &request, &original).await;
-    assert!(a.session(&request.scope).await.unwrap().is_none());
+    assert!(a.affinity(&request.scope).await.unwrap().is_none());
 }
 
 #[tokio::test]
-async fn waiting_sessions_are_live_deduplicated_scoped_and_never_count_pinned_traffic() {
+async fn waiting_affinities_are_live_deduplicated_scoped_and_never_count_pinned_traffic() {
     let (state, time) = timed_pool(10_000).await;
     for n in 0..8 {
         let r = request("tenant", "prod", "hot", &n.to_string(), None);
         reserve(&state, &r, 100_000).await;
     }
-    for (session, id) in [("hot", "wait"), ("a", "one"), ("a", "two"), ("b", "three")] {
-        let req = request("tenant", "prod", session, id, None);
+    for (affinity, id) in [("hot", "wait"), ("a", "one"), ("a", "two"), ("b", "three")] {
+        let req = request("tenant", "prod", affinity, id, None);
         assert!(matches!(
             state.try_admit_service(&req, 100_000).await.unwrap(),
             Admission::Full { .. }
@@ -766,7 +766,7 @@ async fn failover_requires_isolation_and_settlement() {
     a.sweep_service_activity(&member_for(&a, &first).await)
         .await
         .unwrap();
-    assert_eq!(saved_session(&a, &one).await.mapping, first.mapping);
+    assert_eq!(saved_affinity(&a, &one).await.mapping, first.mapping);
     assert!(matches!(
         a.try_admit_service(&next, deadline).await.unwrap(),
         Admission::Full { until: 3000 }
@@ -783,7 +783,7 @@ async fn failover_requires_isolation_and_settlement() {
         Admission::Full { until: 3000 }
     ));
     complete(&a, &next, &second).await;
-    assert!(a.session(&one.scope).await.unwrap().is_none());
+    assert!(a.affinity(&one.scope).await.unwrap().is_none());
     let rebound = reserve(&a, &fresh, deadline).await;
     assert_eq!(rebound.mapping.runtime_id, "runtime2");
     // A request arriving before the next sweep also releases an idle mapping.
@@ -795,7 +795,7 @@ async fn failover_requires_isolation_and_settlement() {
         matches!(a.try_admit_service(&one, deadline).await.unwrap(), Admission::Duplicate(r) if r.mapping == first.mapping)
     );
     complete(&a, &next, &second).await;
-    assert_eq!(saved_session(&a, &fresh).await.in_flight, 1);
+    assert_eq!(saved_affinity(&a, &fresh).await.in_flight, 1);
 }
 
 #[tokio::test]
@@ -865,7 +865,7 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
 
 #[tokio::test]
 async fn unknown_reservation_is_not_retryable_even_after_member_fence() {
-    use adx_agent_core::session::ReceiptUpdateKind;
+    use adx_agent_core::affinity::ReceiptUpdateKind;
     let a = AgentState::new(Arc::new(MemoryRepository::default()));
     ready_pool(&a, "tenant", "prod").await;
     let mut r = request("tenant", "prod", "retry-suspect", "operation", None);
@@ -926,7 +926,7 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
         .complete_service_request(&external, &first.admission_id)
         .await
         .is_err());
-    assert_eq!(saved_session(&a, &r).await.in_flight, 1);
+    assert_eq!(saved_affinity(&a, &r).await.in_flight, 1);
 }
 
 #[tokio::test]
@@ -972,9 +972,12 @@ async fn retry_commit_outcome_unknown_does_not_report_old_receipt_as_duplicate()
         panic!("the late admission must leave a visible receipt");
     };
     assert_eq!(saved.attempt, 2);
-    assert_eq!(saved.phase, adx_agent_core::session::ReceiptPhase::Reserved);
+    assert_eq!(
+        saved.phase,
+        adx_agent_core::affinity::ReceiptPhase::Reserved
+    );
     assert_ne!(saved.admission_id, first.admission_id);
-    assert_eq!(saved_session(&state, &original).await.in_flight, 1);
+    assert_eq!(saved_affinity(&state, &original).await.in_flight, 1);
     assert_eq!(member_for(&state, &saved).await.running_requests, 1);
 }
 
@@ -1018,7 +1021,7 @@ async fn retry_wait_timeout_ignores_settled_unsent_prior_receipt() {
                 if saved.admission_id == first.admission_id
                     && saved.attempt == 1
                     && saved.unsent
-                    && saved.phase == adx_agent_core::session::ReceiptPhase::Completed
+                    && saved.phase == adx_agent_core::affinity::ReceiptPhase::Completed
         ));
 
         let mut retry = first_request;
@@ -1117,7 +1120,11 @@ async fn fenced_unforwarded_retry_is_settled_only_with_remaining_budget() {
         .settle_fenced_unforwarded_attempt(&first, deadline)
         .await
         .unwrap());
-    assert!(state.session(&first_request.scope).await.unwrap().is_none());
+    assert!(state
+        .affinity(&first_request.scope)
+        .await
+        .unwrap()
+        .is_none());
     assert!(matches!(
         state
             .try_admit_service(&first_request, deadline)
@@ -1125,7 +1132,7 @@ async fn fenced_unforwarded_retry_is_settled_only_with_remaining_budget() {
             .unwrap(),
         Admission::Duplicate(saved)
             if saved.attempt == 1
-                && saved.phase == adx_agent_core::session::ReceiptPhase::Completed
+                && saved.phase == adx_agent_core::affinity::ReceiptPhase::Completed
                 && saved.unsent
     ));
 
@@ -1135,7 +1142,7 @@ async fn fenced_unforwarded_retry_is_settled_only_with_remaining_budget() {
     state
         .transition_receipt(
             &first,
-            adx_agent_core::session::ReceiptUpdateKind::Forwarding,
+            adx_agent_core::affinity::ReceiptUpdateKind::Forwarding,
             deadline,
         )
         .await
@@ -1153,7 +1160,7 @@ async fn fenced_unforwarded_retry_is_settled_only_with_remaining_budget() {
             .unwrap(),
         Admission::Duplicate(saved)
             if saved.attempt == 1
-                && saved.phase == adx_agent_core::session::ReceiptPhase::Forwarding
+                && saved.phase == adx_agent_core::affinity::ReceiptPhase::Forwarding
     ));
 }
 
@@ -1449,7 +1456,7 @@ async fn stopped_with_waiter(
         .unwrap();
     assert_eq!(stopped.phase, ServiceMemberPhase::Draining);
     controller.sweep_service_activity(&stopped).await.unwrap();
-    assert!(ingress.session(&one.scope).await.unwrap().is_none());
+    assert!(ingress.affinity(&one.scope).await.unwrap().is_none());
     assert_eq!(
         ingress
             .waiting_counts(&read_pool(ingress, "prod").await)
@@ -1463,7 +1470,7 @@ async fn stopped_with_waiter(
         .is_err());
     assert!(ingress.cancel_wait(&directed).await.unwrap());
     let member = member_for(controller, &receipt).await;
-    assert_eq!((member.running_requests, member.sessions), (0, 0));
+    assert_eq!((member.running_requests, member.affinities), (0, 0));
     (waiting, member, until)
 }
 
@@ -1489,12 +1496,12 @@ async fn stopped_member_is_released_on_waiter_cancellation_or_timeout() {
             .await
             .unwrap()
             .is_some());
-        assert!(state.session(&waiter.scope).await.unwrap().is_none());
+        assert!(state.affinity(&waiter.scope).await.unwrap().is_none());
     }
 }
 
 #[tokio::test]
-async fn directed_request_reuses_existing_session_on_draining_member() {
+async fn directed_request_reuses_existing_affinity_on_draining_member() {
     let (state, _) = timed_pool(10_000).await;
     let first = request("tenant", "prod", "S1", "first", Some(120));
     let receipt = reserve(&state, &first, 100_000).await;
@@ -1518,7 +1525,7 @@ async fn directed_request_reuses_existing_session_on_draining_member() {
 }
 
 #[tokio::test]
-async fn directed_request_for_existing_session_waits_when_member_unavailable() {
+async fn directed_request_for_existing_affinity_waits_when_member_unavailable() {
     let (state, _) = timed_pool(10_000).await;
     let first = request("tenant", "prod", "S1", "first", Some(120));
     let receipt = reserve(&state, &first, 100_000).await;
@@ -1544,7 +1551,7 @@ async fn directed_request_for_existing_session_waits_when_member_unavailable() {
 }
 
 #[tokio::test]
-async fn directed_new_session_rejects_retired_pool_version_before_draining() {
+async fn directed_new_affinity_rejects_retired_pool_version_before_draining() {
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(Arc::new(
         AtomicU64::new(10_000),
     ))));
@@ -1568,7 +1575,7 @@ async fn directed_new_session_rejects_retired_pool_version_before_draining() {
     let old_still_ready = member_for(&state, &old_receipt).await;
     assert_eq!(old_still_ready.phase, ServiceMemberPhase::Ready);
 
-    // 新 Session 指定旧版本成员必须被拒绝，不能建立映射
+    // 新亲和指定旧版本成员必须被拒绝，不能建立映射
     let mut fresh_directed = request("tenant", "prod", "fresh", "fresh-0", Some(120));
     fresh_directed.member_id = Some(old_member.binding.binding_id.clone());
     assert!(matches!(
@@ -1576,12 +1583,12 @@ async fn directed_new_session_rejects_retired_pool_version_before_draining() {
         Err(adx_agent_store::Error::Unavailable(_))
     ));
     assert!(state
-        .session(&fresh_directed.scope)
+        .affinity(&fresh_directed.scope)
         .await
         .unwrap()
         .is_none());
 
-    // 已有 Session 仍可按旧亲和访问原成员
+    // 已有亲和仍可按旧绑定访问原成员
     let mut existing_directed = request("tenant", "prod", "existing", "old-1", Some(120));
     existing_directed.member_id = Some(old_member.binding.binding_id.clone());
     let reserved = reserve(&state, &existing_directed, 1_000_000).await;
@@ -1600,7 +1607,7 @@ async fn full_pool_cutover_and_stopped_waiter_across_redis_clients() {
     let controller = AgentState::new(b);
     let (waiter, member, _) = stopped_with_waiter(&ingress, &controller).await;
     assert!(ingress.cancel_wait(&waiter).await.unwrap());
-    assert!(controller.session(&waiter.scope).await.unwrap().is_none());
+    assert!(controller.affinity(&waiter.scope).await.unwrap().is_none());
     assert!(controller
         .begin_service_member_delete(&member)
         .await
@@ -1644,7 +1651,7 @@ async fn fifo_covers_new_and_bound_requests_competing_for_one_slot() {
 #[tokio::test]
 #[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
 async fn two_redis_sweepers_reclaim_only_the_expired_forward() {
-    use adx_agent_core::session::{ReceiptPhase, ReceiptUpdateKind};
+    use adx_agent_core::affinity::{ReceiptPhase, ReceiptUpdateKind};
     let (x, y) = redis_clients().await;
     let (a, b) = (AgentState::new(x), AgentState::new(y));
     ready_pool(&a, "tenant", "prod").await;
@@ -1671,7 +1678,7 @@ async fn two_redis_sweepers_reclaim_only_the_expired_forward() {
         matches!(b.try_admit_service(&old, deadline).await.unwrap(), Admission::Duplicate(r) if r.phase == ReceiptPhase::Suspect)
     );
     assert_eq!(member_for(&a, &live).await.running_requests, 1);
-    assert_eq!(saved_session(&b, &new).await.in_flight, 1);
+    assert_eq!(saved_affinity(&b, &new).await.in_flight, 1);
     complete(&b, &new, &live).await;
     assert_eq!(member_for(&a, &live).await.running_requests, 0);
 }

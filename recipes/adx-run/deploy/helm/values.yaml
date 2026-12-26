@@ -22,7 +22,7 @@ run:
   timeout_seconds: 120
   # Draining member alert threshold for the Activator operational scan (seconds).
   drain_alert_seconds: 60
-  # Set shared_pool: {} to enable Session routing.
+  # Set shared_pool: {} to enable Affinity routing.
 
 secrets:
   core: runtime-credentials

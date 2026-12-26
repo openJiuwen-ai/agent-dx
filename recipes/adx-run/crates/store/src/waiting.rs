@@ -1,9 +1,9 @@
-//! The bounded queue is one CAS record per alias. Session ownership changes and
+//! The bounded queue is one CAS record per alias. Affinity key ownership changes and
 //! removal from this queue commit in the same transaction as the receipt.
 use crate::{state::put, AgentState, Check, Error, Key, PoolIntent, Result, Transaction};
 use adx_agent_core::{
+    affinity::{Admission, AdmissionRequest, AffinityScope, Receipt},
     error::Error as AdmissionError,
-    session::{Admission, AdmissionRequest, Receipt, SessionScope},
     transport::RequestProgress,
 };
 use serde::{Deserialize, Serialize};
@@ -16,14 +16,14 @@ use tokio::sync::Notify;
 
 #[derive(Clone, Copy)]
 pub(crate) struct QueueLimits {
-    pub session: usize,
+    pub affinity: usize,
     pub pool: usize,
 }
 
 impl Default for QueueLimits {
     fn default() -> Self {
         Self {
-            session: 32,
+            affinity: 32,
             pool: 1000,
         }
     }
@@ -41,7 +41,7 @@ impl QueueLimits {
         };
         let defaults = Self::default();
         Ok(Self {
-            session: limit("ADX_RUN_SESSION_QUEUE_LIMIT", defaults.session)?,
+            affinity: limit("ADX_RUN_SESSION_QUEUE_LIMIT", defaults.affinity)?,
             pool: limit("ADX_RUN_POOL_QUEUE_LIMIT", defaults.pool)?,
         })
     }
@@ -58,7 +58,7 @@ pub(crate) type LocalWaiters = BTreeMap<PoolKey, LocalQueue>;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Waiter {
-    pub session: String,
+    pub affinity: String,
     pub id: String,
     pub owner: String,
     pub pinned: Option<String>,
@@ -69,7 +69,7 @@ pub(crate) struct Waiter {
 }
 impl Waiter {
     fn key(&self) -> RequestKey {
-        [self.session.clone(), self.id.clone(), self.owner.clone()]
+        [self.affinity.clone(), self.id.clone(), self.owner.clone()]
     }
     fn renew(&mut self, now: u64) -> bool {
         if self.live_until > now.saturating_add(300) {
@@ -79,7 +79,7 @@ impl Waiter {
         true
     }
     pub fn matches(&self, r: &AdmissionRequest) -> bool {
-        self.session == r.scope.session && self.id == r.request_id
+        self.affinity == r.scope.affinity && self.id == r.request_id
     }
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -99,10 +99,10 @@ impl Queue {
         n != self.items.len()
     }
     // Admission and capacity planning select the current alias version. Keep the original deadline.
-    pub fn unpin(&mut self, session: &str, now: u64) -> bool {
+    pub fn unpin(&mut self, affinity: &str, now: u64) -> bool {
         let mut changed = false;
         for w in &mut self.items {
-            if w.session == session && !w.directed && w.pinned.take().is_some() {
+            if w.affinity == affinity && !w.directed && w.pinned.take().is_some() {
                 changed = true;
             }
         }
@@ -119,7 +119,7 @@ impl Queue {
         counts
     }
     // FIFO order survives first binding. A waiter on another member does
-    // not compete for this slot. New sessions can use any active member.
+    // not compete for this slot. New affinity keys can use any active member.
     pub fn earlier(&self, request: &AdmissionRequest) -> &[Waiter] {
         let pos = self
             .items
@@ -131,7 +131,7 @@ impl Queue {
     pub fn admitted(&mut self, r: &AdmissionRequest, id: &str) {
         let mut consumed = false;
         self.items.retain_mut(|w| {
-            if w.session != r.scope.session {
+            if w.affinity != r.scope.affinity {
                 return true;
             }
             consumed |= w.pinned.is_none();
@@ -212,7 +212,7 @@ impl AgentState {
         }
         let mut deadline = request_deadline;
         let mut waiting = None;
-        let mut scan = crate::session::AdmissionScan::default();
+        let mut scan = crate::affinity::AdmissionScan::default();
         let mut cancellation = CancelWait {
             state: self,
             request: None,
@@ -229,7 +229,7 @@ impl AgentState {
                 Admission::QueueFull => return Err(AdmissionError::AdmissionQueueFull),
                 Admission::Duplicate(receipt) => {
                     if request.retry_of.as_deref() == Some(receipt.admission_id.as_str())
-                        && receipt.phase == adx_agent_core::session::ReceiptPhase::Reserved
+                        && receipt.phase == adx_agent_core::affinity::ReceiptPhase::Reserved
                     {
                         return Err(AdmissionError::NotReady(
                             "waiting for old runtime evidence".into(),
@@ -310,7 +310,7 @@ impl AgentState {
             .items
             .iter()
             .filter(|w| w.pinned.is_none())
-            .map(|w| &w.session)
+            .map(|w| &w.affinity)
             .collect::<BTreeSet<_>>();
         Ok((new.len(), pinned))
     }
@@ -330,7 +330,7 @@ impl AgentState {
             let removed = q.items.remove(pos);
             let now = self.store.time_ms().await?;
             q.prune(now);
-            if removed.pinned.is_none() && !q.items.iter().any(|w| w.session == removed.session) {
+            if removed.pinned.is_none() && !q.items.iter().any(|w| w.affinity == removed.affinity) {
                 q.changed(now);
             }
             let write = put(&check.key, &q)?;
@@ -381,7 +381,7 @@ impl AgentState {
         let next = Arc::new(Notify::new());
         local.pending.insert(
             [
-                r.scope.session.clone(),
+                r.scope.affinity.clone(),
                 r.request_id.clone(),
                 r.owner.clone(),
             ],
@@ -389,7 +389,7 @@ impl AgentState {
         );
         next
     }
-    pub(crate) async fn renew_waiters(&self, scope: &SessionScope, q: &mut Queue, now: u64) {
+    pub(crate) async fn renew_waiters(&self, scope: &AffinityScope, q: &mut Queue, now: u64) {
         if let Some(local) = self.waiters.lock().await.get(&scope.pool_key()) {
             for w in &mut q.items {
                 if local
@@ -454,7 +454,7 @@ mod tests {
     #[test]
     fn queue_limits_default_and_override_independently() {
         let defaults = QueueLimits::read(|_| None).unwrap();
-        assert_eq!((defaults.session, defaults.pool), (32, 1000));
+        assert_eq!((defaults.affinity, defaults.pool), (32, 1000));
         let custom = QueueLimits::read(|key| {
             Some(
                 if key == "ADX_RUN_SESSION_QUEUE_LIMIT" {
@@ -466,7 +466,7 @@ mod tests {
             )
         })
         .unwrap();
-        assert_eq!((custom.session, custom.pool), (5, 17));
+        assert_eq!((custom.affinity, custom.pool), (5, 17));
         for invalid in ["", "zero", "0", "-1", "4294967296"] {
             assert!(QueueLimits::read(|_| Some(invalid.into())).is_err());
         }

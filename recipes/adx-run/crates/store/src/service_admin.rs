@@ -1,9 +1,9 @@
-//! Scoped administration for the durable alias pool and its sessions.
-use crate::{session::receipt_key, AgentState, Error, Result, ServiceMemberPhase};
+//! Scoped administration for the durable alias pool and its affinities.
+use crate::{affinity::receipt_key, AgentState, Error, Result, ServiceMemberPhase};
 use adx_agent_core::{
     activator::AliasRequest,
+    affinity::{AffinityScope, Receipt},
     service_pool::{PoolQuery, PoolQueryKind},
-    session::{Receipt, SessionScope},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -53,12 +53,12 @@ fn keys(scope: &AliasRequest) -> Result<[&str; 3]> {
     Ok([&scope.tenant, &scope.template, &scope.alias])
 }
 
-fn scoped_session(scope: &AliasRequest, session: &str) -> Result<SessionScope> {
-    let scope = SessionScope {
+fn scoped_affinity(scope: &AliasRequest, affinity: &str) -> Result<AffinityScope> {
+    let scope = AffinityScope {
         tenant: scope.tenant.clone(),
         template: scope.template.clone(),
         alias: scope.alias.clone(),
-        session: session.into(),
+        affinity: affinity.into(),
     };
     scope.validate().map_err(Error::Invalid)?;
     Ok(scope)
@@ -75,7 +75,7 @@ impl AgentState {
                 let mut states = BTreeMap::<String, BTreeMap<ServiceMemberPhase, u32>>::new();
                 let mut serving = 0u64;
                 let mut cleanup = 0u64;
-                let mut sessions = 0_u64;
+                let mut affinities = 0_u64;
                 let mut in_flight = 0_u64;
                 for member in self.observed_members(&pool).await? {
                     let version = member.binding.template_ref.name();
@@ -86,7 +86,7 @@ impl AgentState {
                         .or_default() += 1;
                     serving += u64::from(member.ready_for_admission() || member.draining_ready);
                     cleanup += u64::from(member.phase == ServiceMemberPhase::Deleting);
-                    sessions += u64::from(member.sessions);
+                    affinities += u64::from(member.affinities);
                     in_flight += u64::from(member.running_requests);
                 }
                 let (unbound, pinned) = self.waiting_counts(&pool).await?;
@@ -101,7 +101,7 @@ impl AgentState {
                 let mut status = json!(&pool);
                 status["target_by_version"] = json!({(version):pool.target});
                 json!({ "pool": status, "committed_slots": pool.committed_slots(), "serving_members": serving, "cleanup_pending":cleanup, "states": states,
-                    "ready_shortfall": missing, "sessions": sessions, "in_flight": in_flight, "waiting_sessions":unbound,"pinned_waiters":pinned })
+                    "ready_shortfall": missing, "affinities": affinities, "in_flight": in_flight, "waiting_affinities":unbound,"pinned_waiters":pinned })
             }
             PoolQueryKind::Members {
                 page_size,
@@ -128,18 +128,18 @@ impl AgentState {
                 page.truncate(*page_size);
                 json!({ "members": page.into_iter().map(|(_, member)| member).collect::<Vec<_>>(), "next_page_token": next })
             }
-            PoolQueryKind::Session { session_id } => {
-                let scope = scoped_session(&request.scope, session_id)?;
-                let Some(session) = self.session(&scope).await? else {
+            PoolQueryKind::Affinity { affinity_id } => {
+                let scope = scoped_affinity(&request.scope, affinity_id)?;
+                let Some(affinity) = self.affinity(&scope).await? else {
                     return Ok(None);
                 };
-                json!({ "session": session })
+                json!({ "affinity": affinity })
             }
             PoolQueryKind::Receipt {
-                session_id,
+                affinity_id,
                 request_id,
             } => {
-                let scope = scoped_session(&request.scope, session_id)?;
+                let scope = scoped_affinity(&request.scope, affinity_id)?;
                 adx_agent_core::identifier(request_id, "request ID").map_err(Error::Invalid)?;
                 let key = receipt_key(&scope, request_id)?;
                 let Some((_, receipt)) = self.load::<Receipt>(&key).await? else {

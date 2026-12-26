@@ -2030,7 +2030,7 @@ async fn offline_api(discovery: bool) -> Arc<AgentApi> {
 #[tokio::test]
 async fn instance_access_authenticates_without_activator_and_keeps_fixed_target() {
     let (gateway, _) = fixture().await;
-    // Discovery needs its own initial sync, but no Session connection at startup.
+    // Discovery needs its own initial sync, but no affinity connection at startup.
     assert!(!offline_api(true).await.ready());
     let ext = AgentExtension::new(offline_api(false).await);
     for path in ["/agent/http/chat", "/agent/ws/chat"] {
@@ -2179,7 +2179,7 @@ async fn unified_reference_traffic_reuses_the_requested_version_or_alias_scope()
     }
 }
 
-struct SessionRetryRepository {
+struct AffinityRetryRepository {
     inner: MemoryRepository,
     armed: std::sync::atomic::AtomicBool,
     receipt_present: std::sync::atomic::AtomicBool,
@@ -2191,7 +2191,7 @@ struct SessionRetryRepository {
     fail_receipt_read: std::sync::atomic::AtomicBool,
 }
 
-impl SessionRetryRepository {
+impl AffinityRetryRepository {
     fn new() -> Self {
         Self {
             inner: MemoryRepository::default(),
@@ -2208,7 +2208,7 @@ impl SessionRetryRepository {
 }
 
 #[async_trait::async_trait]
-impl adx_agent_store::Repository for SessionRetryRepository {
+impl adx_agent_store::Repository for AffinityRetryRepository {
     async fn time_ms(&self) -> adx_agent_store::Result<u64> {
         self.inner.time_ms().await
     }
@@ -2272,26 +2272,26 @@ impl adx_agent_store::Repository for SessionRetryRepository {
     }
 }
 
-struct SessionRetryFixture {
+struct AffinityRetryFixture {
     state: AgentState,
-    control: Arc<SessionRetryRepository>,
+    control: Arc<AffinityRetryRepository>,
     gateway: Arc<Ingress>,
     members: Vec<adx_agent_store::ServiceMember>,
-    scope: adx_agent_core::session::SessionScope,
+    scope: adx_agent_core::affinity::AffinityScope,
     request_id: String,
     backend_hits: Arc<std::sync::atomic::AtomicUsize>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-impl SessionRetryFixture {
-    async fn receipt(&self) -> adx_agent_core::session::Receipt {
+impl AffinityRetryFixture {
+    async fn receipt(&self) -> adx_agent_core::affinity::Receipt {
         let key = adx_agent_store::Key::new(
             "service-receipt",
             &[
                 &self.scope.tenant,
                 &self.scope.template,
                 &self.scope.alias,
-                &self.scope.session,
+                &self.scope.affinity,
                 &self.request_id,
             ],
         )
@@ -2307,7 +2307,7 @@ impl SessionRetryFixture {
     async fn receipts_for_request(
         &self,
         request_id: &str,
-    ) -> Vec<adx_agent_core::session::Receipt> {
+    ) -> Vec<adx_agent_core::affinity::Receipt> {
         let keys = adx_agent_store::Repository::catalog_keys(
             &self.control.inner,
             "service-receipt",
@@ -2321,14 +2321,14 @@ impl SessionRetryFixture {
             .unwrap()
             .into_iter()
             .map(|(_, record)| record.decode().unwrap())
-            .filter(|receipt: &adx_agent_core::session::Receipt| {
+            .filter(|receipt: &adx_agent_core::affinity::Receipt| {
                 receipt.request.request_id == request_id
             })
             .collect()
     }
 }
 
-async fn session_retry_fixture() -> SessionRetryFixture {
+async fn affinity_retry_fixture() -> AffinityRetryFixture {
     let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = backend_listener.local_addr().unwrap().port();
     let backend_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2358,7 +2358,7 @@ async fn session_retry_fixture() -> SessionRetryFixture {
             }
         })
     };
-    let control = Arc::new(SessionRetryRepository::new());
+    let control = Arc::new(AffinityRetryRepository::new());
     let state = AgentState::new(control.clone());
     let alias = shared_pool_with_port(&state, 2, 1, port).await;
     let members = state
@@ -2415,7 +2415,7 @@ async fn session_retry_fixture() -> SessionRetryFixture {
                 ))
                 .await,
             ))
-            .with_sessions(state.clone()),
+            .with_affinities(state.clone()),
         ),
         request_timeout: std::time::Duration::from_secs(5),
         execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
@@ -2433,16 +2433,16 @@ async fn session_retry_fixture() -> SessionRetryFixture {
         )
         .with_extension(Arc::new(AgentExtension::new(api))),
     );
-    SessionRetryFixture {
+    AffinityRetryFixture {
         state,
         control,
         gateway,
         members,
-        scope: adx_agent_core::session::SessionScope {
+        scope: adx_agent_core::affinity::AffinityScope {
             tenant: "tenant".into(),
             template: "chat".into(),
             alias: "stable".into(),
-            session: "retry-window-session".into(),
+            affinity: "retry-window-affinity".into(),
         },
         request_id: "retry-window-request".into(),
         backend_hits,
@@ -2450,15 +2450,15 @@ async fn session_retry_fixture() -> SessionRetryFixture {
     }
 }
 
-async fn spawn_session_request(
-    fixture: &SessionRetryFixture,
+async fn spawn_affinity_request(
+    fixture: &AffinityRetryFixture,
 ) -> tokio::task::JoinHandle<(StatusCode, Bytes)> {
-    spawn_session_request_with_headers(fixture, Some(fixture.scope.session.clone()), None).await
+    spawn_affinity_request_with_headers(fixture, Some(fixture.scope.affinity.clone()), None).await
 }
 
-async fn spawn_session_request_with_headers(
-    fixture: &SessionRetryFixture,
-    session: Option<String>,
+async fn spawn_affinity_request_with_headers(
+    fixture: &AffinityRetryFixture,
+    affinity: Option<String>,
     binding_id: Option<String>,
 ) -> tokio::task::JoinHandle<(StatusCode, Bytes)> {
     let (mut sender, serving, client) =
@@ -2468,8 +2468,8 @@ async fn spawn_session_request_with_headers(
         let mut request = Request::get("/agent/http/echo?target=urn:adx:template:chat:stable")
             .header("x-adx-auth", "Bearer tenant")
             .header("x-request-id", request_id);
-        if let Some(session) = session {
-            request = request.header("x-adx-session", session);
+        if let Some(affinity) = affinity {
+            request = request.header("x-adx-affinity", affinity);
         }
         if let Some(binding_id) = binding_id {
             request = request.header("x-adx-binding-id", binding_id);
@@ -2545,8 +2545,8 @@ async fn shared_pool_with_port(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
-async fn two_ingresses_admit_distinct_sessions_under_load() {
-    use adx_agent_core::session::SessionScope;
+async fn two_ingresses_admit_distinct_affinities_under_load() {
+    use adx_agent_core::affinity::AffinityScope;
     use adx_agent_store::RedisRepository;
     use futures_util::{stream, StreamExt};
     use std::time::{Duration, Instant};
@@ -2576,7 +2576,7 @@ async fn two_ingresses_admit_distinct_sessions_under_load() {
         let extension = AgentExtension::new(Arc::new(AgentApi {
             managed: Arc::new(
                 adx_agent_api::managed::ManagedService::new(control.clone())
-                    .with_sessions(AgentState::ingress(connect().await).unwrap()),
+                    .with_affinities(AgentState::ingress(connect().await).unwrap()),
             ),
             request_timeout: Duration::from_secs(60),
             execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
@@ -2592,7 +2592,7 @@ async fn two_ingresses_admit_distinct_sessions_under_load() {
             tokio::spawn(async move {
                 let mut request =
                     Request::get("/agent/http/echo?target=urn:adx:template:chat:stable")
-                        .header("x-adx-session", format!("s-{i}"))
+                        .header("x-adx-affinity", format!("s-{i}"))
                         .header("x-adx-auth", "Bearer tenant")
                         .body(())
                         .unwrap();
@@ -2602,7 +2602,7 @@ async fn two_ingresses_admit_distinct_sessions_under_load() {
                     .unwrap();
                 assert!(request
                     .extensions()
-                    .get::<crate::session_access::PreparedSession>()
+                    .get::<crate::affinity_access::PreparedAffinity>()
                     .is_some());
                 start.elapsed().as_micros()
             })
@@ -2620,39 +2620,39 @@ async fn two_ingresses_admit_distinct_sessions_under_load() {
     );
     let mut ids = std::collections::BTreeSet::new();
     for i in 0..REQUESTS {
-        let scope = SessionScope {
+        let scope = AffinityScope {
             tenant: "tenant".into(),
             template: "chat".into(),
             alias: "stable".into(),
-            session: format!("s-{i}"),
+            affinity: format!("s-{i}"),
         };
-        let session = state.session(&scope).await.unwrap().unwrap();
-        assert_eq!(session.in_flight, 1);
-        assert!(ids.insert(session.mapping.member_id));
+        let affinity = state.affinity(&scope).await.unwrap().unwrap();
+        assert_eq!(affinity.in_flight, 1);
+        assert!(ids.insert(affinity.mapping.member_id));
     }
 }
 
 #[tokio::test]
 async fn fenced_member_before_forwarding_reenters_same_request_on_backup() {
-    let fixture = session_retry_fixture().await;
+    let fixture = affinity_retry_fixture().await;
     fixture.control.armed.store(true, Ordering::SeqCst);
-    let response = spawn_session_request(&fixture).await;
+    let response = spawn_affinity_request(&fixture).await;
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         fixture.control.paused.notified(),
     )
     .await
     .expect("request must pause after connecting and before Forwarding");
-    let session = fixture
+    let affinity = fixture
         .state
-        .session(&fixture.scope)
+        .affinity(&fixture.scope)
         .await
         .unwrap()
         .unwrap();
     let old = fixture
         .members
         .iter()
-        .find(|member| member.environment_id == session.mapping.environment_id)
+        .find(|member| member.environment_id == affinity.mapping.environment_id)
         .unwrap()
         .clone();
     let backup = fixture
@@ -2672,7 +2672,7 @@ async fn fenced_member_before_forwarding_reenters_same_request_on_backup() {
     assert_eq!(fixture.backend_hits.load(Ordering::SeqCst), 1);
     let current = fixture
         .state
-        .session(&fixture.scope)
+        .affinity(&fixture.scope)
         .await
         .unwrap()
         .unwrap();
@@ -2685,14 +2685,14 @@ async fn fenced_member_before_forwarding_reenters_same_request_on_backup() {
 
 #[tokio::test]
 async fn fenced_directed_member_is_not_replaced_on_retry() {
-    for with_session in [true, false] {
-        let fixture = session_retry_fixture().await;
+    for with_affinity in [true, false] {
+        let fixture = affinity_retry_fixture().await;
         let old = fixture.members[0].clone();
         let backup = fixture.members[1].clone();
         fixture.control.armed.store(true, Ordering::SeqCst);
-        let response = spawn_session_request_with_headers(
+        let response = spawn_affinity_request_with_headers(
             &fixture,
-            with_session.then(|| fixture.scope.session.clone()),
+            with_affinity.then(|| fixture.scope.affinity.clone()),
             Some(old.binding.binding_id.clone()),
         )
         .await;
@@ -2712,8 +2712,8 @@ async fn fenced_directed_member_is_not_replaced_on_retry() {
             admitted.request.member_id.as_deref(),
             Some(old.binding.binding_id.as_str())
         );
-        assert_eq!(admitted.request.transient, !with_session);
-        assert_eq!(admitted.request.ttl_seconds, (!with_session).then_some(0));
+        assert_eq!(admitted.request.transient, !with_affinity);
+        assert_eq!(admitted.request.ttl_seconds, (!with_affinity).then_some(0));
         fixture.state.fence_service_member(&old).await.unwrap();
         fixture.control.resume.notify_one();
         let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5), response)
@@ -2731,14 +2731,14 @@ async fn fenced_directed_member_is_not_replaced_on_retry() {
         assert_eq!(receipt.attempt, 1);
         assert_eq!(
             receipt.phase,
-            adx_agent_core::session::ReceiptPhase::Completed
+            adx_agent_core::affinity::ReceiptPhase::Completed
         );
         assert!(receipt.unsent);
         assert_eq!(receipt.mapping.member_id, old.binding.binding_id);
         assert_ne!(receipt.mapping.member_id, backup.binding.binding_id);
         assert!(fixture
             .state
-            .session(&receipt.request.scope)
+            .affinity(&receipt.request.scope)
             .await
             .unwrap()
             .is_none());
@@ -2747,9 +2747,9 @@ async fn fenced_directed_member_is_not_replaced_on_retry() {
 
 #[tokio::test]
 async fn forwarding_conflict_without_fenced_runtime_does_not_retry() {
-    let fixture = session_retry_fixture().await;
+    let fixture = affinity_retry_fixture().await;
     fixture.control.armed.store(true, Ordering::SeqCst);
-    let response = spawn_session_request(&fixture).await;
+    let response = spawn_affinity_request(&fixture).await;
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         fixture.control.paused.notified(),
@@ -2772,9 +2772,9 @@ async fn forwarding_conflict_without_fenced_runtime_does_not_retry() {
 
 #[tokio::test]
 async fn lost_forwarding_reply_is_not_retried_as_unforwarded() {
-    let fixture = session_retry_fixture().await;
+    let fixture = affinity_retry_fixture().await;
     fixture.control.armed.store(true, Ordering::SeqCst);
-    let response = spawn_session_request(&fixture).await;
+    let response = spawn_affinity_request(&fixture).await;
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         fixture.control.paused.notified(),
@@ -2797,8 +2797,8 @@ async fn lost_forwarding_reply_is_not_retried_as_unforwarded() {
 }
 
 #[tokio::test]
-async fn shared_alias_uses_session_only_when_requested() {
-    use adx_agent_core::session::SessionScope;
+async fn shared_alias_uses_affinity_only_when_requested() {
+    use adx_agent_core::affinity::AffinityScope;
 
     let backend = Arc::new(Backend::default());
     let (gateway, _, _) = fixture_with_backend(backend.clone()).await;
@@ -2818,18 +2818,18 @@ async fn shared_alias_uses_session_only_when_requested() {
     let extension = AgentExtension::new(Arc::new(AgentApi {
         managed: Arc::new(
             adx_agent_api::managed::ManagedService::new(client.clone())
-                .with_sessions(state.clone()),
+                .with_affinities(state.clone()),
         ),
         request_timeout: std::time::Duration::from_secs(3),
         execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
         execd_access: false,
     }));
 
-    for (protocol, ttl, session) in [("http", None, "S1"), ("ws", Some("120"), "S2")] {
+    for (protocol, ttl, affinity) in [("http", None, "S1"), ("ws", Some("120"), "S2")] {
         let mut builder = Request::get(format!(
             "/agent/{protocol}/echo?target=urn:adx:template:chat:stable&sessionId=a%2fb&v=1&sessionId=b+"
         ))
-        .header("x-adx-session", session)
+        .header("x-adx-affinity", affinity)
         .header("x-adx-auth", "Bearer tenant");
         if protocol == "ws" {
             builder = builder
@@ -2837,7 +2837,7 @@ async fn shared_alias_uses_session_only_when_requested() {
                 .header("upgrade", "websocket");
         }
         if let Some(ttl) = ttl {
-            builder = builder.header("x-adx-session-ttl-seconds", ttl);
+            builder = builder.header("x-adx-affinity-ttl-seconds", ttl);
         }
         let mut request = builder.body(()).unwrap();
         prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls)
@@ -2845,19 +2845,19 @@ async fn shared_alias_uses_session_only_when_requested() {
             .unwrap();
         assert!(request
             .extensions()
-            .get::<crate::session_access::PreparedSession>()
+            .get::<crate::affinity_access::PreparedAffinity>()
             .is_some());
         assert_eq!(
             request.uri().query(),
             Some("sessionId=a%2fb&v=1&sessionId=b+")
         );
-        assert!(!request.headers().contains_key("x-adx-session"));
+        assert!(!request.headers().contains_key("x-adx-affinity"));
         let saved = state
-            .session(&SessionScope {
+            .affinity(&AffinityScope {
                 tenant: "tenant".into(),
                 template: "chat".into(),
                 alias: "stable".into(),
-                session: session.into(),
+                affinity: affinity.into(),
             })
             .await
             .unwrap()
@@ -2879,7 +2879,7 @@ async fn shared_alias_uses_session_only_when_requested() {
         let mut ordinary =
             Request::get("/agent/http/echo?target=urn:adx:template:chat:legacy&sessionId=business")
                 .header("x-adx-auth", "Bearer tenant")
-                .header("x-adx-session-ttl-seconds", "invalid")
+                .header("x-adx-affinity-ttl-seconds", "invalid")
                 .body(())
                 .unwrap();
         prepare_agent_data(ext, &gateway, &mut ordinary, IngressSecurity::Tls)
@@ -2915,7 +2915,7 @@ async fn shared_alias_uses_session_only_when_requested() {
         assert_eq!(
             request
                 .extensions()
-                .get::<crate::session_access::PreparedSession>()
+                .get::<crate::affinity_access::PreparedAffinity>()
                 .is_some(),
             id == Some(member.binding.binding_id.as_str())
         );

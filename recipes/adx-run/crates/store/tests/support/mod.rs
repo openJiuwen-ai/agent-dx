@@ -1,4 +1,4 @@
-//! Shared fixtures for the alias and session store contracts.
+//! Shared fixtures for the alias and affinity store contracts.
 mod common;
 pub use common::{read_pool, shared_draft};
 

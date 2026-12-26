@@ -94,11 +94,11 @@ pub enum PoolQueryKind {
         page_size: usize,
         page_token: Option<String>,
     },
-    Session {
-        session_id: String,
+    Affinity {
+        affinity_id: String,
     },
     Receipt {
-        session_id: String,
+        affinity_id: String,
         request_id: String,
     },
 }

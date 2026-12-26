@@ -29,7 +29,7 @@
 2. `adx-activator` 解析实际模板版本和服务端口，为该身份创建或复用绑定，并通过 Environment API 申请运行环境。
 3. 环境就绪后，入口把请求转发给镜像中的业务服务。再次访问时沿用同一模板目标和绑定 ID。
 
-共享服务模板可通过别名启用实例池。Run Ingress 在显式配置的 Session 存储中为 HTTP、SSE 和 WebSocket 转发预留并结算名额。Activator 从 Redis 恢复池状态，按池汇集新会话需求，隔离失效成员并补足可服务容量。Environment 生命周期由 Core 管理。共享会话由 `X-ADX-Session` 请求头指定。仅带业务查询参数 `sessionId` 的请求沿用普通 AgentBinding 路径。[共享别名的 Session 请求](reference.md#共享别名的-session-请求)
+共享服务模板可通过别名启用实例池。Run Ingress 在显式配置的亲和键存储中为 HTTP、SSE 和 WebSocket 转发预留并结算名额。Activator 从 Redis 恢复池状态，按池汇集新亲和需求，隔离失效成员并补足可服务容量。Environment 生命周期由 Core 管理。共享亲和键由 `X-ADX-Affinity` 请求头指定。仅带业务查询参数 `sessionId` 的请求沿用普通 AgentBinding 路径。[共享别名的亲和键请求](reference.md#共享别名的亲和键请求)
 
 需要先创建 Agent、再发送业务请求时，调用 `activate` 显式创建绑定并启动运行环境，用 `status` 查询运行情况，用 `pause` 和 `resume` 暂停或恢复。调用方还可以通过 `/agent/files` 和 `/agent/exec` 读写 Environment 内的文件、执行命令。接口见 [显式激活、状态、暂停与恢复](reference.md#显式激活状态暂停与恢复) 和 [文件与命令访问](reference.md#文件与命令访问)。
 

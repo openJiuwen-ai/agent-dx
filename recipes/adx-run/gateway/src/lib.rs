@@ -12,5 +12,5 @@ pub use extension::AgentExtension;
 #[cfg(test)]
 mod agent_api_tests;
 
+mod affinity_access;
 mod service_admin;
-mod session_access;
