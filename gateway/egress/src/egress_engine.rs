@@ -34,7 +34,7 @@ impl Denial {
 
 const REASON_LIMIT: usize = 256;
 
-fn sanitize(reason: String) -> String {
+pub(crate) fn sanitize(reason: String) -> String {
     let filtered: String = reason
         .chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ' || *c == '\t')

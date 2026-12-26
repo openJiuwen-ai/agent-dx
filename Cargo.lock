@@ -186,6 +186,7 @@ dependencies = [
  "tokio-stream",
  "tonic 0.12.3",
  "tower 0.5.3",
+ "uuid",
 ]
 
 [[package]]
@@ -294,6 +295,7 @@ dependencies = [
  "adx-observability",
  "adx-protocol",
  "http",
+ "hyper-util",
  "rustls",
  "rustls-pemfile",
  "rustls-webpki",
@@ -303,6 +305,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tonic 0.12.3",
+ "tower 0.5.3",
  "uuid",
 ]
 
