@@ -119,18 +119,38 @@ impl GrpcDfsMeta {
         ))
     }
 
+    pub(super) fn call_timer(&self, method: &'static str) -> Option<afs_metrics::HistogramTimer> {
+        self.read_work.as_ref().map(|metrics| {
+            metrics
+                .meta_calls
+                .with_label_values(&[method])
+                .start_timer()
+        })
+    }
+
     /// Blocks the calling thread, under its `call_deadline` scope if any.
     pub(super) fn run<T>(
         &self,
+        method: &'static str,
         future: impl std::future::Future<Output = std::result::Result<T, tonic::Status>>,
     ) -> afs_error::Result<T> {
-        crate::node::bridge::block_on(&self.runtime, self.run_async(future))
+        let _duration = self.call_timer(method);
+        crate::node::bridge::block_on(&self.runtime, self.run_with_deadline(future))
     }
 
     /// One request under the configured timeout, shortened by the polling
     /// thread's `call_deadline` scope. `block_on` polls on the calling thread, so
     /// a synchronous caller's scope applies here.
     pub(super) async fn run_async<T>(
+        &self,
+        method: &'static str,
+        future: impl std::future::Future<Output = std::result::Result<T, tonic::Status>>,
+    ) -> afs_error::Result<T> {
+        let _duration = self.call_timer(method);
+        self.run_with_deadline(future).await
+    }
+
+    async fn run_with_deadline<T>(
         &self,
         future: impl std::future::Future<Output = std::result::Result<T, tonic::Status>>,
     ) -> afs_error::Result<T> {
@@ -218,14 +238,17 @@ impl GrpcDfsMeta {
                     })
                     .collect();
                 let reply = self
-                    .run(self.client().validate_read_grants(
-                        afs_protocol::meta::ValidateDfsReadGrantsRequest {
-                            receiver_node_id: request.receiver_node_id,
-                            receiver_node_epoch: request.receiver_node_epoch,
-                            peer_node_id: request.peer_node_id,
-                            validations,
-                        },
-                    ))?
+                    .run(
+                        "afs.meta.v1.DfsMeta/ValidateReadGrants",
+                        self.client().validate_read_grants(
+                            afs_protocol::meta::ValidateDfsReadGrantsRequest {
+                                receiver_node_id: request.receiver_node_id,
+                                receiver_node_epoch: request.receiver_node_epoch,
+                                peer_node_id: request.peer_node_id,
+                                validations,
+                            },
+                        ),
+                    )?
                     .into_inner();
                 reply
                     .authorizations
@@ -263,17 +286,19 @@ impl GrpcDfsMeta {
         request: crate::dfs::ValidateDfsHolderGrant,
     ) -> afs_error::Result<crate::dfs::DfsAuthorizedHolderRead> {
         self.record_read_rpc("validate_holder_grant");
-        let reply =
-            self.run(self.client().validate_holder_grant(
-                afs_tracing::request_with_current_context(
-                    afs_protocol::meta::ValidateDfsHolderGrantRequest {
-                        receiver_node_id: request.receiver_node_id,
-                        receiver_node_epoch: request.receiver_node_epoch,
-                        peer_node_id: request.peer_node_id,
-                        grant: Some(request.grant.into()),
-                    },
-                ),
-            ))?
+        let reply = self
+            .run(
+                "afs.meta.v1.DfsMeta/ValidateHolderGrant",
+                self.client()
+                    .validate_holder_grant(afs_tracing::request_with_current_context(
+                        afs_protocol::meta::ValidateDfsHolderGrantRequest {
+                            receiver_node_id: request.receiver_node_id,
+                            receiver_node_epoch: request.receiver_node_epoch,
+                            peer_node_id: request.peer_node_id,
+                            grant: Some(request.grant.into()),
+                        },
+                    )),
+            )?
             .into_inner();
         Ok(crate::dfs::DfsAuthorizedHolderRead {
             grant: required(reply.grant, "ValidateDfsHolderGrantReply.grant")?.into(),
@@ -287,17 +312,19 @@ impl GrpcDfsMeta {
         request: crate::dfs::DfsVersionHoldersRequest,
     ) -> afs_error::Result<Vec<crate::dfs::VersionHolder>> {
         self.record_read_rpc("get_version_holders");
-        let reply =
-            self.run(self.client().get_version_holders(
-                afs_tracing::request_with_current_context(
-                    afs_protocol::meta::GetDfsVersionHoldersRequest {
-                        caller_id: request.caller_id,
-                        namespace_id: request.namespace_id.0,
-                        file_version_id: request.file_version_id.0,
-                        layout_root_id: request.layout_root_id.0,
-                    },
-                ),
-            ))?
+        let reply = self
+            .run(
+                "afs.meta.v1.DfsMeta/GetVersionHolders",
+                self.client()
+                    .get_version_holders(afs_tracing::request_with_current_context(
+                        afs_protocol::meta::GetDfsVersionHoldersRequest {
+                            caller_id: request.caller_id,
+                            namespace_id: request.namespace_id.0,
+                            file_version_id: request.file_version_id.0,
+                            layout_root_id: request.layout_root_id.0,
+                        },
+                    )),
+            )?
             .into_inner();
         reply
             .holders
@@ -319,6 +346,7 @@ impl GrpcDfsMeta {
     ) -> afs_error::Result<Vec<crate::dfs::DfsExternalAuthorizedRead>> {
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/ValidateExternalReadGrants",
                 self.client().validate_external_read_grants(
                     afs_tracing::request_with_current_context(
                         afs_protocol::meta::ValidateExternalReadGrantsRequest {
@@ -344,6 +372,7 @@ impl GrpcDfsMeta {
         &self,
         request: crate::dfs::AuthorizeCurrentExternalRead,
     ) -> afs_error::Result<Option<crate::dfs::AuthorizeCurrentExternalReadReply>> {
+        let _duration = self.call_timer("afs.meta.v1.DfsMeta/AuthorizeCurrentExternalRead");
         let response = crate::node::bridge::block_on(&self.runtime, async {
             Ok::<_, Error>(
                 tokio::time::timeout(
@@ -395,6 +424,7 @@ impl GrpcDfsMeta {
         &self,
         request: crate::dfs::AuthorizeExternalVersionRead,
     ) -> afs_error::Result<crate::dfs::AuthorizeExternalVersionReadReply> {
+        let _duration = self.call_timer("afs.meta.v1.DfsMeta/AuthorizeExternalVersionRead");
         let response = crate::node::bridge::block_on(&self.runtime, async {
             Ok::<_, Error>(
                 tokio::time::timeout(
@@ -442,6 +472,7 @@ impl GrpcDfsMeta {
     ) -> afs_error::Result<crate::dfs::ReplicaWriteGrant> {
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/ValidateReplicaWrite",
                 self.client()
                     .validate_replica_write(wire_validate_replica_write_request(request)),
             )?
@@ -454,15 +485,18 @@ impl GrpcDfsMeta {
         request: crate::dfs::ClaimReplicationTask,
     ) -> afs_error::Result<Option<crate::dfs::ReplicationClaim>> {
         let reply = self
-            .run(self.client().claim_replication_task(
-                afs_protocol::meta::ClaimDfsReplicationTaskRequest {
-                    caller_id: request.caller_id,
-                    caller_session_id: request.caller_session_id,
-                    caller_node_epoch: request.caller_node_epoch,
-                    operation_id: request.operation_id.0,
-                    lease_seconds: request.lease_seconds,
-                },
-            ))?
+            .run(
+                "afs.meta.v1.DfsMeta/ClaimReplicationTask",
+                self.client().claim_replication_task(
+                    afs_protocol::meta::ClaimDfsReplicationTaskRequest {
+                        caller_id: request.caller_id,
+                        caller_session_id: request.caller_session_id,
+                        caller_node_epoch: request.caller_node_epoch,
+                        operation_id: request.operation_id.0,
+                        lease_seconds: request.lease_seconds,
+                    },
+                ),
+            )?
             .into_inner();
         if !reply.claimed {
             return Ok(None);
@@ -477,17 +511,20 @@ impl GrpcDfsMeta {
         request: crate::dfs::EnsureReplicaPlacement,
     ) -> afs_error::Result<bool> {
         let reply = self
-            .run(self.client().ensure_replica_placement(
-                afs_protocol::meta::EnsureDfsReplicaPlacementRequest {
-                    caller_id: request.caller_id,
-                    caller_session_id: request.caller_session_id,
-                    caller_node_epoch: request.caller_node_epoch,
-                    operation_id: request.operation_id.0,
-                    file_version_id: request.file_version_id.0,
-                    chunk_id: request.chunk_id.0,
-                    target_node_id: request.target_node_id,
-                },
-            ))?
+            .run(
+                "afs.meta.v1.DfsMeta/EnsureReplicaPlacement",
+                self.client().ensure_replica_placement(
+                    afs_protocol::meta::EnsureDfsReplicaPlacementRequest {
+                        caller_id: request.caller_id,
+                        caller_session_id: request.caller_session_id,
+                        caller_node_epoch: request.caller_node_epoch,
+                        operation_id: request.operation_id.0,
+                        file_version_id: request.file_version_id.0,
+                        chunk_id: request.chunk_id.0,
+                        target_node_id: request.target_node_id,
+                    },
+                ),
+            )?
             .into_inner();
         Ok(reply.ready)
     }
@@ -498,6 +535,7 @@ impl GrpcDfsMeta {
     ) -> afs_error::Result<crate::dfs::ReplicationTask> {
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/ReportReplicationTask",
                 self.client().report_replication_task(
                     afs_protocol::meta::ReportDfsReplicationTaskRequest {
                         caller_id: request.caller_id,
@@ -523,18 +561,21 @@ impl GrpcDfsMeta {
         &self,
         request: crate::dfs::ReportChunkCorruption,
     ) -> afs_error::Result<()> {
-        self.run(self.client().report_chunk_corruption(
-            afs_protocol::meta::ReportDfsChunkCorruptionRequest {
-                caller_id: request.caller_id,
-                caller_session_id: request.caller_session_id,
-                caller_node_epoch: request.caller_node_epoch,
-                operation_id: request.operation_id.0,
-                chunk_id: request.chunk_id.0,
-                device_id: request.device_id,
-                device_epoch: request.device_epoch,
-                catalog_revision: request.catalog_revision,
-            },
-        ))?;
+        self.run(
+            "afs.meta.v1.DfsMeta/ReportChunkCorruption",
+            self.client().report_chunk_corruption(
+                afs_protocol::meta::ReportDfsChunkCorruptionRequest {
+                    caller_id: request.caller_id,
+                    caller_session_id: request.caller_session_id,
+                    caller_node_epoch: request.caller_node_epoch,
+                    operation_id: request.operation_id.0,
+                    chunk_id: request.chunk_id.0,
+                    device_id: request.device_id,
+                    device_epoch: request.device_epoch,
+                    catalog_revision: request.catalog_revision,
+                },
+            ),
+        )?;
         Ok(())
     }
 

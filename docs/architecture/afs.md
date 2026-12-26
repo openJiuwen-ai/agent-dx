@@ -366,6 +366,8 @@ Meta 的 `GET /v1/store` 给出实体计数、历史水位与 GC 摘要（含 `g
 | 阶段 | 指标 | 进程 | 含义 |
 | --- | --- | --- | --- |
 | S1 | `afs_meta_rpc_requests_total{method}` | Meta | 按 gRPC 方法计数（结构成本） |
+| S1 | `afs_meta_rpc_duration_seconds{method}` | Meta | 从接收请求到响应体结束或取消的耗时 |
+| S1 | `afs_dfs_meta_call_seconds{method}` | DFS Node | 一次 Meta 调用的经过时间，包含通道等待与回复解码。两端的桶均覆盖 10 µs 至 1 s，失败与取消也计入 |
 | S1 | `afs_dfs_inode_lock_contended_total`、`afs_dfs_inode_lock_wait_nanoseconds_total` | Node | inode 写状态锁的等待次数与累计时长 |
 | S2（R55） | `afs_meta_dfs_gc_generation`、`_waiting_nodes`、`_pending_chunks`、`_generation_age_seconds`、`_dropped_nodes_total`、`_retired_references_total`（前缀 `afs_meta_dfs_gc`） | Meta | 当前代、等待节点、待删 chunk、等待时长、剔除节点与退休引用 |
 | S2（R59） | `afs_dfs_peer_read_events_total` 的 `suspect_copy_invalid`、`suspect_copy_not_confirmed` | Node | 持有方复核确认坏副本／未确认（后者持续增长说明链路有问题） |
