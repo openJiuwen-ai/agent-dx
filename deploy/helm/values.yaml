@@ -102,6 +102,11 @@ node:
   # execd_cache_bytes: 0  # Disable Execd history or set at least 134217728 bytes (128 MiB).
   checkpoint_storage:
     enabled: false
+  # Set false for full restore with the same runtime.
+  demand_restore: true
+  # Optional map of runsc sha256 digests to pre-installed binary paths inside
+  # the Node container, rendered into the sandboxd [plugin.runtime.runsc.history] table.
+  runsc_history: {}
 
 node_identities:
   capacity: 1

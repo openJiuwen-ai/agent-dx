@@ -161,6 +161,29 @@ OCI layers and lowerdir chains after their last sandbox reference is released.
 An empty value uses the sandboxd default of `30m`. Set `"0s"` to disable
 time-based eviction. Disk pressure can still evict unreferenced entries.
 
+## Node demand restore
+
+Use a Node image with a demand-capable runsc and a sandboxd that selects
+the captured runsc version. The current release pins predate these changes.
+Upgrade both runtime bundles before deploying this chart. Node startup checks
+the default runsc flags even when demand restore is disabled.
+
+Once the new bundles are pinned, build with
+`ADX_WITH_SANDBOXD=1 make platform-release`. Copy the complete
+`runtime/sandboxd/` tree to `/opt/adx/backend/` in the Node image.
+
+- New sandboxes use the default runsc. With `node.demand_restore: true`
+  (default), it reads pages on access from a separate uncompressed page file.
+  Keep that file available while the sandbox runs. Set the option to
+  `false` to load all pages with the same runsc.
+- For upgrades, add the [amd64](examples/runsc-history-amd64.yaml) or
+  [arm64](examples/runsc-history-arm64.yaml) values file for the packaged
+  historical builds. These sandboxes keep their original runsc across
+  restores, clones and subsequent pauses. Older runsc builds load all pages.
+- Keep the original RootFS and required Execd versions. Retain the original
+  nodes for checkpoints with no recorded runsc digest or a missing build.
+  Nodes configured with history reject those checkpoints.
+
 ## Node checkpoint recovery
 
 For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_binaries.runsc` to the absolute path of the runsc binary in the Node image. sandboxd runs that binary, and adxlet measures it alongside the configured EROFS payload to publish recovery compatibility information. If the path is omitted, sandboxd uses `/opt/adx/backend/runsc` and adxlet keeps its existing recovery defaults. Set `node.max_concurrent_checkpoints` to limit concurrent lifecycle checkpoints per Node. Preserve these settings and the compatible payload when upgrading Nodes with existing checkpoints.

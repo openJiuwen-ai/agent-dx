@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
 
-from package_manifest import GVISOR_BINARIES
+from package_manifest import GVISOR_BINARIES, RUNSC_HISTORY
 
 PIN = Path(__file__).resolve().parents[2] / "third_party/sandboxd/artifacts.json"
 TARGETS = {"x86_64-unknown-linux-gnu": ("amd64", 62), "aarch64-unknown-linux-gnu": ("arm64", 183)}
@@ -66,8 +66,17 @@ def unpack(archive, payload, machine):
 
 
 def download(target, output, pin=PIN):
-    artifact = artifact_for(target, pin)
-    _, machine = TARGETS[target]
+    install_bundle(output, artifact_for(target, pin), TARGETS[target][1])
+
+
+def download_release(target, output):
+    download(target, output)
+    history = json.loads(PIN.with_name("runsc-history.json").read_text())[target]
+    for version in RUNSC_HISTORY[target]:
+        install_bundle(output.parent / "history" / version / "runsc", history[version], TARGETS[target][1])
+
+
+def install_bundle(output, artifact, machine):
     destinations = [output.parent / name for name in ("gvisor-bin", "containerd-shim-runsc-v1")] + [output]
     if any(path.exists() or path.is_symlink() for path in destinations):
         raise ValueError("gVisor output already exists")
@@ -113,4 +122,4 @@ if __name__ == "__main__":
     parser.add_argument("--target", choices=TARGETS, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    download(args.target, args.output)
+    download_release(args.target, args.output)

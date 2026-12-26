@@ -97,6 +97,8 @@ struct Config {
     #[serde(default)]
     execd_cache_bytes: Option<u64>,
     #[serde(default)]
+    runsc_history: Vec<String>,
+    #[serde(default)]
     execd_command: Vec<String>,
     #[serde(default)]
     execd_env: HashMap<String, String>,
@@ -516,7 +518,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(backend) => Some(Jiuwenbox::connect(backend, runtime_config.clone()).await?),
         None => None,
     };
-    let sandboxd = match config.sandboxd_socket {
+    let mut sandboxd = match config.sandboxd_socket {
         Some(socket) => Some(tokio::select! {
             result = connect_when_ready(socket, runtime_config,
                 Duration::from_secs(config.runtime_ready_timeout_seconds),
@@ -526,6 +528,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
     let sandboxd_configured = sandboxd.is_some();
+    if let Some(backend) = &mut sandboxd {
+        backend.bind_runsc_versions(config.runsc_history).await?;
+    }
     let runtime = Arc::new(RuntimeRouter::new(sandboxd, jiuwenbox)?);
     // The sandboxd network plugin may create the configured bridge during
     // initialization. Bind only after backend readiness, before admitting work.
@@ -640,7 +645,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Do not gate ordinary node admission on an optional Egress listener.
     let mut labels = config.labels;
-    labels.retain(|key, _| !key.starts_with("ADX_RECOVERY_") && key != "ADX_CHECKPOINT_SCOPE");
+    labels.retain(|key, _| {
+        !key.starts_with("ADX_RECOVERY_")
+            && !key.starts_with("ADX_RUNSC_")
+            && key != "ADX_CHECKPOINT_SCOPE"
+    });
     labels.extend(runtime.recovery_labels());
     if let Some(scope) = checkpoint_scopes.first() {
         labels.insert("ADX_CHECKPOINT_SCOPE".into(), scope.clone());

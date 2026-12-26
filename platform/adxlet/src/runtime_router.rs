@@ -114,6 +114,17 @@ impl RuntimeDriver for RuntimeRouter {
         self.sandboxd.as_ref().and_then(RuntimeDriver::vm_artifacts)
     }
 
+    async fn qualify_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        target: crate::RecoveryTarget<'_>,
+        profile: &mut std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.class(&spec.runtime_class)?
+            .qualify_profile(spec, target, profile)
+            .await
+    }
+
     fn runtime_rootfs_identity(&self) -> Option<crate::RuntimeRootfsIdentity> {
         self.sandboxd
             .as_ref()

@@ -57,6 +57,19 @@ kubectl -n adx-demo get pods,services
 
 默认的 `ingress.mode: standalone` 创建独立的通用 Ingress。等待 `redis`、`coordinator`、`apiserver`、`ingress` 和 `adx-node-0` 就绪。该示例的 Redis 和 Node 使用 `emptyDir`，Pod 被替换时会丢失各自的本地状态。需要持久存储或 SFS 时，按 [Core Chart 配置](../../deploy/helm/README.md) 配置相应存储后再承载业务。
 
+### 恢复快照时按需加载内存
+
+部署前需要同时更新 Node 镜像中的 sandboxd 和 runsc。当前主线锁定的旧制品尚不具备这项能力。
+准备镜像和历史版本的步骤见 [Node 运行时配置](../../deploy/helm/README.md#node-demand-restore)。
+
+新建沙箱默认开启内存按需加载。恢复时，runsc 从快照里按访问顺序读取内存页，沙箱运行期间需要保留内存页文件。
+将 `node.demand_restore` 设为 `false` 可切换为全量读取，两种模式使用同一套新版运行时。
+
+升级前已经暂停的沙箱需要继续用原来的 runsc 恢复。请按节点架构加载
+[amd64](../../deploy/helm/examples/runsc-history-amd64.yaml) 或
+[arm64](../../deploy/helm/examples/runsc-history-arm64.yaml) 的历史版本配置，并保留对应的根文件系统和 Execd。
+如果快照没有记录 runsc 版本，或新节点缺少该版本，请保留原节点用于恢复。
+
 ## 启动第一个 Environment
 
 在另一个终端保持端口转发运行：
