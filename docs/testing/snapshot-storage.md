@@ -194,7 +194,33 @@ local-only 沿用异步写回语义，不强制 fsync，也不承诺主机断电
 API Server 即使配置 `local_first`，带 `snapshotId` 的创建也直接进入 Coordinator，
 避免任意入口节点绕过偏好。SDK 调用保持 `Environment.create(snapshot_id, ...)`。
 
-Snapshot 使用中删除立即返回 HTTP 409：
+分布式文件系统上的普通 Snapshot 只有在捕获时验证并记录了延迟回收能力，才支持带活跃引用的逻辑删除。删除请求通过 Redis CAS 关闭新引用，
+公开列表不再展示该快照，按 ID 查询返回 HTTP 404。已获取恢复引用的执行仍可重试，节点可继续读取原制品。名称可重新使用，底层 UUID 不重复使用。Coordinator 在
+所有恢复、执行与失联节点的保护引用释放后才能回收。Golden 和模板绑定沿用原有规则。
+
+在双挂载模式下，先初始化同一前缀的 `store-id` 和 `store-scope`，再启动匹配的 sandboxd。
+给 runsc 配置 `checkpoint_mode = "incremental"`，`checkpoint_rw_root` 指向该前缀，
+`checkpoint_ro_root` 指向独立只读客户端上的同一前缀。保持本机可写层和重试目录私有。
+adxlet 从现有运行时能力查询读取 `checkpoint_input_policy`，在捕获前持久化本次执行的预留引用。
+未声明时保留捕获文件到执行结束。独立输出不需要新增执行引用，已有的恢复引用仍受保护。
+双挂载处理器通过 `DECLARED_V1` 宣告能力，要求请求携带 `x-checkpoint-retention: execution-v2`。
+确认双方版本匹配后再启用。此前实验快照、未完成捕获、运行实例和未清理的旧记录须先排空。
+
+处理器在预留制品根目录写入不可变的 `checkpoint-dependencies.json`。
+版本 1 绑定 `execution`（sandboxd 实例 ID）、`scope`（`fs:<UUID>`）和 `output`（本次预留 UUID）。
+`retained` 和 `released` 都是必填数组，只允许引用本次执行在同一存储范围持有的制品。
+`retained` 可包含新输出。只有已封存的旧输入可以列入 `released`。
+两者均为空时没有新增依赖或明确释放项。省略 ID 不能撤销任何旧引用。
+`binding` 是运行时私有字段。adxlet 只在封存结果和预留一致时更新本次执行的持有集合。
+普通快照记录 `deferred_reclamation`，Coordinator 重启后继续依据该记录处理删除。
+旧记录、未启用能力的处理器、本地快照和模板继续采用原有删除限制。
+
+运行时报告成功而声明缺失或无效时，不发布恢复点。可复用快照请求可在原持有者上重试读取声明。
+应用主动请求会收到失败回执，原输入与已交付的目录继续受保护。运行中捕获的回复丢失或超时时，
+保留未封存的目录直到确认执行停止，期间拒绝再次捕获。不要据此重试捕获或清理目录。
+停机式保存只在收到可重试的确认后沿用原目录和期限。隔离失联节点后再释放其持有的制品。
+
+其他 Snapshot 使用中删除立即返回 HTTP 409。
 
 ```json
 {"code":409,"message":"snapshot is in use","error":{"code":"SNAPSHOT_IN_USE","retry":"never","outcome":"not_started","requestId":"request-id","sandbox_ids":["sandbox-a","sandbox-b"],"template_ids":["node/base"]}}

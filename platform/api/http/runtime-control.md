@@ -136,12 +136,23 @@ A lost commit or finish response is retried without invoking Checkpoint again.
 A Journaled result leaves the caller pending until cluster publication succeeds.
 A client disconnect does not cancel accepted work. A restored runtime discards
 its inherited source request, refreshes identity and rearms the Unix listener.
-Backend result uncertainty is never translated into success or a second capture;
-Adxlet retires the uncertain execution. External pause/snapshot requests
+Backend result uncertainty never authorizes success or a second capture.
+With a declared, pre-reserved shared output, adxlet keeps the live writer and
+the unsealed reservation until confirmed termination. New captures remain blocked.
+Without this protection adxlet retires the uncertain execution. External pause/snapshot requests
 cannot prepare a different operation while a local request is pending.
 
-On Adxlet restart, a prepared workload request without a matching committed
-recovery point is retired during reconciliation before routes become ready. A
+For captures with a declared input contract, a successful handoff can precede a missing or
+invalid execution-input receipt. Adxlet reports failure to Execd and does
+not publish a recovery point. It retains the new directory as a live input
+alongside the existing holds. If it cannot protect the input, it retires
+the writer before releasing the reservation. An unconfirmed stop keeps
+the reservation for reconciliation.
+
+On restart, a prepared workload request without a matching committed recovery
+point is rejected during reconciliation before routes become ready. A running
+execution with a protected shared reservation keeps its inputs. Other
+unprotected requests follow the existing retirement path. A
 committed point survives and its completion acknowledgement may be retried.
 If Coordinator has already marked that execution Failed, reconciliation keeps
 it Failed, confirms physical cleanup, and publishes the released inputs at a

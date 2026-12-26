@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 mod authority;
+mod capture_inputs;
 mod events;
 use events::RuntimeFence;
 
@@ -1523,7 +1524,10 @@ impl Controller {
         access: crate::checkpoint::RestoreAccess,
     ) {
         self.record.execution_artifacts.retain(|a| {
-            a.size_bytes != 0 || a.storage != artifact.storage || a.location != artifact.location
+            a.size_bytes != 0
+                || a.storage != artifact.storage
+                || a.scope != artifact.scope
+                || a.location != artifact.location
         });
         if !self.record.execution_artifacts.contains(&artifact) {
             self.record.execution_artifacts.push(artifact.clone());
@@ -1588,6 +1592,9 @@ impl Controller {
             .execution_artifacts
             .iter()
             .chain(self.protection_pending.iter().map(|input| &input.artifact))
+            // Startup can supply the same reservation through both the record
+            // and PrepareRecovery. Keep its inventory hold without opening it.
+            .filter(|artifact| artifact.size_bytes != 0)
             .cloned()
             .collect::<Vec<_>>()
         {
@@ -1725,12 +1732,7 @@ impl Controller {
         {
             return self.replay_or_sync().await;
         }
-        if self
-            .record
-            .execution_artifacts
-            .iter()
-            .any(|a| a.size_bytes == 0)
-        {
+        if self.has_reservation() && !self.recover_running_reservation().await? {
             // Capture RPC outcome was not durably sealed. Stop the writer before dropping its reservation.
             self.cleanup(EgressTeardown::Terminal).await?;
             self.record.runtime.ip = None;

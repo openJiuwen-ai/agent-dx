@@ -420,7 +420,7 @@ AFS 当前不能直接沿用运行时默认 `AsyncDirect`。ADX 启动会固定�
 - `shared-mounts.json`：外部文件系统写者、两个只读消费者；暂停恢复后共享数据保持最新值、私有状态恢复，Environment 删除后共享目录仍保留。当前锁定 Firecracker 构建拒绝 RW host-path；本用例不能当作 RW 挂载支持证据。
 - `direct-storage.json`：提供 helper 时，先做直接 Full 恢复，再改写 64 MiB、做 Incremental 恢复，每次对全部 512 MiB 校验 SHA-256。
 - AFS `gc-file-lifecycle.json`、`gc-observations.json`：GC 实际运行期间 COW / open-unlink 可读，AFS Node session 更换后读者仍受保护，关闭读者并经过保护期后 Meta 与物理 chunk 回落。
-- Snapshot 使用中删除应返回 `SNAPSHOT_IN_USE` 和使用者 Sandbox 列表；该契约的定向测试见 `platform/coordinator/tests/storage/artifact_lifecycle.rs`，完整 FC Snapshot 场景见[FC 验收说明](../../build/e2e/firecracker/README.md)。不要把本存储套件六项扩写为已经覆盖所有 Snapshot API / TTL / 应答丢失场景。
+- 带有已验证延迟回收能力的共享文件系统普通快照在使用中删除后，新实例不能再使用该 ID。验证已有实例仍可读，最后一个引用释放后再回收数据。其他 Snapshot 使用中删除应返回 `SNAPSHOT_IN_USE` 和使用者 Sandbox 列表；该契约的定向测试见 `platform/coordinator/tests/storage/artifact_lifecycle.rs`，完整 FC Snapshot 场景见[FC 验收说明](../../build/e2e/firecracker/README.md)。不要把本存储套件六项扩写为已经覆盖所有 Snapshot API / TTL / 应答丢失场景。
 
 ### 7.1 最终通过条件
 

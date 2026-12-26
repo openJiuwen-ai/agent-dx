@@ -277,6 +277,11 @@ impl Controller {
             }
             return Err(Error::Conflict);
         }
+        if self.has_reservation() {
+            return Err(Error::Unavailable(
+                "prior capture outcome unconfirmed".into(),
+            ));
+        }
         let path = store.begin_capture().await?;
         self.capture_preparation = Some((
             CompletedOperation {

@@ -170,6 +170,15 @@ impl<'a> From<&'a EnvironmentSpec> for RuntimeLaunch<'a> {
     }
 }
 
+/// Negotiated before a running capture. Missing declarations are errors
+/// only when the driver promised a durable artifact contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CapturePolicy {
+    Keep,
+    Independent,
+    DeclaredV1 { execution: String },
+}
+
 #[async_trait]
 pub trait RuntimeDriver: Send + Sync {
     fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
@@ -192,10 +201,18 @@ pub trait RuntimeDriver: Send + Sync {
         true
     }
 
-    /// Whether a running capture keeps its newly written files as runtime input.
-    /// Drivers can distinguish capture output from asynchronous restore input.
-    fn retains_capture_files(&self, runtime_class: &str) -> bool {
-        self.retains_checkpoint_files(runtime_class)
+    /// Check support and select the input contract using the same probe.
+    async fn running_capture_policy(
+        &self,
+        class: &str,
+        _runtime_id: &str,
+    ) -> Result<CapturePolicy> {
+        self.checkpoint_supported(class).await?;
+        Ok(if self.retains_checkpoint_files(class) {
+            CapturePolicy::Keep
+        } else {
+            CapturePolicy::Independent
+        })
     }
 
     /// Backend sandbox identifier for the runtime, when the backend exposes one.

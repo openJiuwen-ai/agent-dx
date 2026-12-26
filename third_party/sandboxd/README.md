@@ -9,7 +9,8 @@
 - License: Apache-2.0; source and license copied verbatim.
 
 Adxlet generates its client from the additive protocol pinned in
-`source.json.client_protocol` (inclusionAI/sandboxd at `8e4938e76597`).
+`source.json.client_protocol` (inclusionAI/sandboxd at `60d51bea62e5`).
+The client also reads `RuntimeInfo.checkpoint_input_policy` to negotiate the [capture dependency contract](../../docs/testing/snapshot-storage.md). An older inventory cannot opt a snapshot into deferred reclamation. Drain older dual-view executions before deploying the new contract.
 An advertised `RuntimeInfo.supports_host_path_creation` delegates Local bind
 creation on start and restore. Older servers keep the Adxlet leaf-only path.
 See [worker storage setup](../../docs/deployment/standalone.md#hostpath).

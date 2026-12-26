@@ -1871,13 +1871,6 @@ impl RuntimeDriver for Sandboxd {
         self.rootfs_identity.clone()
     }
 
-    // Keep RuntimeDriver's conservative input retention: sandboxd can enable
-    // runsc background page loading independently of adxlet configuration.
-    // Firecracker also retains its caller-owned incremental memory base.
-    fn retains_capture_files(&self, runtime_class: &str) -> bool {
-        runtime_class != "runsc"
-    }
-
     async fn stats(&self, runtime_id: &str) -> Result<crate::metrics::RuntimeUsage> {
         let value = Sandboxd::stats(self, runtime_id).await?;
         Ok(crate::metrics::RuntimeUsage {
@@ -1887,15 +1880,24 @@ impl RuntimeDriver for Sandboxd {
         })
     }
     async fn checkpoint_supported(&self, runtime: &str) -> Result<()> {
-        match self.capabilities(runtime).await? {
-            Some(info)
-                if info.supports_checkpoint_restore
-                    && !info.checkpoint_handoff_path.is_empty()
-                    && !info.restore_env_path.is_empty() =>
-            {
-                Ok(())
-            }
-            _ => Err(Error::UnsupportedCapability(
+        self.checkpoint_capabilities(runtime).await.map(drop)
+    }
+
+    async fn running_capture_policy(
+        &self,
+        class: &str,
+        runtime_id: &str,
+    ) -> Result<crate::CapturePolicy> {
+        use crate::CapturePolicy;
+        use proto::CheckpointInputPolicy;
+        let info = self.checkpoint_capabilities(class).await?;
+        match CheckpointInputPolicy::try_from(info.checkpoint_input_policy) {
+            Ok(CheckpointInputPolicy::Unspecified) => Ok(CapturePolicy::Keep),
+            Ok(CheckpointInputPolicy::Independent) => Ok(CapturePolicy::Independent),
+            Ok(CheckpointInputPolicy::DeclaredV1) => Ok(CapturePolicy::DeclaredV1 {
+                execution: self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?,
+            }),
+            Err(_) => Err(Error::UnsupportedCapability(
                 UnsupportedCapability::CheckpointRestore,
             )),
         }
@@ -2154,6 +2156,20 @@ impl RuntimeDriver for Sandboxd {
 }
 
 impl Sandboxd {
+    async fn checkpoint_capabilities(&self, runtime: &str) -> Result<proto::RuntimeInfo> {
+        match self.capabilities(runtime).await? {
+            Some(info)
+                if info.supports_checkpoint_restore
+                    && !info.checkpoint_handoff_path.is_empty()
+                    && !info.restore_env_path.is_empty() =>
+            {
+                Ok(info)
+            }
+            _ => Err(Error::UnsupportedCapability(
+                UnsupportedCapability::CheckpointRestore,
+            )),
+        }
+    }
     async fn capture_checkpoint(
         &self,
         runtime_id: &str,
@@ -2174,7 +2190,7 @@ impl Sandboxd {
             return Err(Error::Conflict);
         }
         let id = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
-        let mut request = Request::new(proto::CheckpointRequest {
+        let capture = proto::CheckpointRequest {
             id,
             checkpoint_dir: path
                 .to_str()
@@ -2187,15 +2203,42 @@ impl Sandboxd {
             compress: false,
             leave_running,
             snapshot_type: "Full".into(),
-        });
-        // The caller passes the remaining operation budget. Do not add a new
-        // transport allowance that would extend the user-visible deadline.
-        request.set_timeout(duration);
+        };
+        let deadline = tokio::time::Instant::now() + duration;
+        let request = move |remaining: Duration| {
+            let mut body = capture.clone();
+            body.timeout_seconds = body.timeout_seconds.min(
+                u32::try_from(remaining.as_secs())
+                    .unwrap_or(u32::MAX)
+                    .max(1),
+            );
+            let mut req = Request::new(body);
+            req.metadata_mut().insert(
+                "x-checkpoint-retention",
+                tonic::metadata::MetadataValue::from_static("execution-v2"),
+            );
+            req.set_timeout(remaining);
+            req
+        };
         let mut client = self.client.clone();
         // Retain the operation guard on caller cancellation, as with Start.
         *state = StartState::Uncertain;
         tokio::spawn(async move {
-            match client.checkpoint(request).await {
+            // Only an acknowledged pending stop permits replay. A lost
+            // transport reply never authorizes a second capture.
+            let mut result = client.checkpoint(request(duration)).await;
+            if !leave_running
+                && result.as_ref().is_err_and(|s| {
+                    s.code() == Code::FailedPrecondition
+                        && s.message().starts_with("CHECKPOINT_RETRY_RESERVED:")
+                })
+            {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !remaining.is_zero() {
+                    result = client.checkpoint(request(remaining)).await;
+                }
+            }
+            match result {
                 Ok(_) => {
                     *state = StartState::Settled;
                     Ok(())

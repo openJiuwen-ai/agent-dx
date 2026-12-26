@@ -204,9 +204,6 @@ impl RuntimeDriver for Backend {
     fn retains_checkpoint_files(&self, _: &str) -> bool {
         true
     }
-    fn retains_capture_files(&self, _: &str) -> bool {
-        true
-    }
     async fn inventory(&self) -> Result<Vec<adxlet::RuntimeObservation>> {
         Ok(self
             .running

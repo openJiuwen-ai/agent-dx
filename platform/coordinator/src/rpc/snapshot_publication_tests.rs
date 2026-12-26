@@ -416,6 +416,91 @@ async fn snapshot_artifact_ownership_tracks_committed_deletion() {
 
 #[tokio::test]
 #[ignore = "requires isolated real Redis"]
+async fn withdrawn_snapshot_is_hidden_but_an_admitted_restore_keeps_its_input() {
+    use adx_core::snapshots::Reference;
+
+    let (_redis, rpc, session, mut snapshot, _) = fixture().await;
+    snapshot.artifact.scope = "fs:a6718340-43ac-421e-94a3-1753df70835f".into();
+    snapshot.artifact.location = "59fe98f8-6244-478a-9a85-13fca7db06e8".into();
+    snapshot.deferred_reclamation = true;
+    let saved = session.publish_snapshot(snapshot).await.unwrap();
+    let caller = Some(pb::CallerContext {
+        tenant_id: "tenant".into(),
+        administrator: false,
+    });
+    let get = || {
+        api_request(pb::GetSnapshotRequest {
+            id: saved.id.clone(),
+            caller: caller.clone(),
+            node_session_id: String::new(),
+        })
+    };
+    rpc.get_snapshot(get()).await.unwrap();
+    let reader = Reference::Restore {
+        environment_id: "in-flight".into(),
+    };
+    // Model a central request between reservation and durable assignment.
+    let admission = rpc.create_guard("environment:in-flight".into()).await;
+    session
+        .acquire_snapshot(&saved.id, "tenant", reader.clone())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        rpc.delete_snapshot(api_request(pb::DeleteSnapshotRequest {
+            id: saved.id.clone(),
+            caller: caller.clone(),
+        }))
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        rpc.get_snapshot(get()).await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+    assert!(session
+        .list_snapshots("tenant", None)
+        .await
+        .unwrap()
+        .is_empty());
+    let node = rpc
+        .get_snapshot(node_request(pb::GetSnapshotRequest {
+            id: saved.id.clone(),
+            node_session_id: "boot".into(),
+            caller: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(node.state, pb::SnapshotState::Deleting as i32);
+    assert_eq!(rpc.collect_snapshots().await.unwrap(), 0);
+    let retained = session.get_snapshot(&saved.id).await.unwrap();
+    assert!(retained.references.contains(&reader));
+    assert!(!retained.collectable());
+    assert!(matches!(
+        session
+            .acquire_snapshot(
+                &saved.id,
+                "tenant",
+                Reference::Restore {
+                    environment_id: "late".into(),
+                },
+            )
+            .await,
+        Err(Error::Conflict)
+    ));
+    // Losing the original reservation response must not require a second pin.
+    assert_eq!(
+        session
+            .acquire_snapshot(&saved.id, "tenant", reader)
+            .await
+            .unwrap(),
+        retained
+    );
+    drop(admission);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
 async fn last_agent_owner_release_collects_retired_golden_bytes() {
     use adx_checkpoint_storage::reclaim::{ObjectReclaimer, Reclaimers};
     use adx_core::snapshots::{Reference, SnapshotKind};

@@ -480,7 +480,14 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                 };
                 match &principal {
                     Principal::ApiServer => {
-                        tenant(r.caller.as_ref(), &snapshot.template.tenant_id)?
+                        tenant(r.caller.as_ref(), &snapshot.template.tenant_id)?;
+                        // Withdraw the public handle at the delete CAS. Nodes still
+                        // need the descriptor to complete an admitted restore.
+                        if snapshot.state == SnapshotState::Deleting
+                            && snapshot.deferred_reclamation
+                        {
+                            return Err(Status::not_found("snapshot not found"));
+                        }
                     }
                     Principal::Node(id)
                         if ready(&state, id)
@@ -684,8 +691,8 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                     .clone();
                 let mut attempted = false;
                 loop {
-                    let (snapshot, tombstone) =
-                        session.lookup_snapshot(&r.id).await.map_err(status)?;
+                    let (_owners, snapshot, tombstone) =
+                        session.begin_snapshot_delete(&r.id).await.map_err(status)?;
                     let Some((snapshot, raw)) = snapshot else {
                         return deletion_ack(r.id, r.caller.as_ref(), tombstone);
                     };
@@ -697,38 +704,41 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                     if attempted {
                         return Err(status(Error::Conflict));
                     }
-                    let mut users = std::collections::BTreeSet::new();
-                    let mut templates = std::collections::BTreeSet::new();
-                    for reference in &snapshot.references {
-                        match reference {
-                            adx_core::snapshots::Reference::Restore { environment_id }
-                            | adx_core::snapshots::Reference::AgentBinding {
-                                environment_id, ..
-                            } => {
-                                users.insert(environment_id.clone());
-                            }
-                            adx_core::snapshots::Reference::AgentTemplate { name, version } => {
-                                templates.insert(format!("{name}@{version}"));
-                            }
-                            adx_core::snapshots::Reference::Template {
-                                node_id,
-                                template_id,
-                            } => {
-                                templates.insert(format!("{node_id}/{template_id}"));
+                    if !snapshot.can_defer_reclamation() {
+                        let mut users = std::collections::BTreeSet::new();
+                        let mut templates = std::collections::BTreeSet::new();
+                        for reference in &snapshot.references {
+                            match reference {
+                                adx_core::snapshots::Reference::Restore { environment_id }
+                                | adx_core::snapshots::Reference::AgentBinding {
+                                    environment_id,
+                                    ..
+                                } => {
+                                    users.insert(environment_id.clone());
+                                }
+                                adx_core::snapshots::Reference::AgentTemplate { name, version } => {
+                                    templates.insert(format!("{name}@{version}"));
+                                }
+                                adx_core::snapshots::Reference::Template {
+                                    node_id,
+                                    template_id,
+                                } => {
+                                    templates.insert(format!("{node_id}/{template_id}"));
+                                }
                             }
                         }
-                    }
-                    users.extend(
-                        session
-                            .snapshot_input_users(&snapshot.artifact)
-                            .await
-                            .map_err(status)?,
-                    );
-                    if !users.is_empty() || !templates.is_empty() {
-                        return Err(status(Error::SnapshotInUse {
-                            sandbox_ids: users.into_iter().collect(),
-                            template_ids: templates.into_iter().collect(),
-                        }));
+                        users.extend(
+                            session
+                                .snapshot_input_users(&snapshot.artifact)
+                                .await
+                                .map_err(status)?,
+                        );
+                        if !users.is_empty() || !templates.is_empty() {
+                            return Err(status(Error::SnapshotInUse {
+                                sandbox_ids: users.into_iter().collect(),
+                                template_ids: templates.into_iter().collect(),
+                            }));
+                        }
                     }
                     match session.delete_observed_snapshot(snapshot, &raw).await {
                         Ok(next) => return Ok(Response::new(next.try_into().map_err(status)?)),

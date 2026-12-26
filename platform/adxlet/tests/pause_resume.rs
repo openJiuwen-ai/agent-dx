@@ -21,11 +21,14 @@ use std::{
 mod egress;
 #[path = "pause_resume/publication_budget.rs"]
 mod publication_budget;
+#[path = "pause_resume/shared_runsc.rs"]
+mod shared_runsc;
 #[path = "pause_resume/upgrade_idle.rs"]
 mod upgrade_idle;
 
 #[derive(Default)]
 struct Backend {
+    declared_capture: std::sync::atomic::AtomicBool,
     journal_after_capture: Mutex<bool>,
     snapshot_journal_failures: Mutex<usize>,
     snapshot_hold_error: Mutex<Option<Error>>,
@@ -145,8 +148,26 @@ impl RuntimeDriver for Backend {
     fn retains_checkpoint_files(&self, runtime_class: &str) -> bool {
         *self.background_restore.lock().unwrap() || runtime_class != "runsc"
     }
-    fn retains_capture_files(&self, runtime_class: &str) -> bool {
-        runtime_class != "runsc"
+    async fn running_capture_policy(
+        &self,
+        class: &str,
+        runtime_id: &str,
+    ) -> Result<adxlet::CapturePolicy> {
+        self.checkpoint_supported(class).await?;
+        Ok(
+            if self
+                .declared_capture
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                adxlet::CapturePolicy::DeclaredV1 {
+                    execution: runtime_id.into(),
+                }
+            } else if class == "runsc" {
+                adxlet::CapturePolicy::Independent
+            } else {
+                adxlet::CapturePolicy::Keep
+            },
+        )
     }
     async fn inventory(&self) -> Result<Vec<adxlet::RuntimeObservation>> {
         Ok(self

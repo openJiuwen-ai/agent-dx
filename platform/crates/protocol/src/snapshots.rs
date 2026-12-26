@@ -33,6 +33,7 @@ impl TryFrom<Snapshot> for pb::ReusableSnapshot {
             recovery_profile: s.recovery_profile.into_iter().collect(),
             source_node_id: s.source_node_id,
             source_runtime_id: s.source_runtime_id,
+            deferred_reclamation: s.deferred_reclamation,
             artifact: Some(pb::CheckpointArtifact {
                 storage: s.artifact.storage,
                 scope: s.artifact.scope,
@@ -137,6 +138,7 @@ impl TryFrom<pb::ReusableSnapshot> for Snapshot {
             recovery_profile: s.recovery_profile.into_iter().collect(),
             source_node_id: s.source_node_id,
             source_runtime_id: s.source_runtime_id,
+            deferred_reclamation: s.deferred_reclamation,
             artifact: CheckpointArtifact {
                 storage: artifact.storage,
                 scope: artifact.scope,
