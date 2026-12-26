@@ -3,10 +3,10 @@ CARGO ?= cargo
 JOBS ?= 2
 OUT ?= $(CURDIR)/out
 
-.PHONY: help console-frontend fmt-check build lint test helm-test e2e-test release check
+.PHONY: help console-frontend fmt-check build lint test helm-test sdk-test e2e-test release check
 
 help:
-	@echo 'fmt-check | build | lint | test | helm-test | e2e-test | check | release'
+	@echo 'fmt-check | build | lint | test | helm-test | sdk-test | e2e-test | check | release'
 
 fmt-check:
 	$(CARGO) fmt --manifest-path $(CURDIR)/Cargo.toml --all -- --check
@@ -44,10 +44,15 @@ test:
 helm-test:
 	$(PYTHON) -m unittest discover -s $(CURDIR)/deploy/helm/tests -v
 
+# The SDK tests need httpx and websockets: sdk-deps.sh builds the interpreter
+# they run on (a venv from the pinned set in build/ci/sdk-requirements.txt).
+sdk-test:
+	"$$(PYTHON="$(PYTHON)" bash $(CURDIR)/build/ci/sdk-deps.sh)" -m unittest discover -s $(CURDIR)/sdk/python/tests -v
+
 e2e-test:
 	PYTHONPATH=$(CURDIR)/e2e:$(CURDIR)/../../build $(PYTHON) -m unittest discover -s $(CURDIR)/e2e/tests -v
 
-check: build lint test helm-test
+check: build lint test helm-test sdk-test
 	npm --prefix $(CONSOLE_FRONTEND) run lint
 	npm --prefix $(CONSOLE_FRONTEND) test
 
