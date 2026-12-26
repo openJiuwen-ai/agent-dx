@@ -399,12 +399,29 @@ impl Adxlet {
                 .len(),
         )
         .unwrap_or(u64::MAX);
-        let accepting = self.accepting_allocations() && !self.is_draining();
+        let online = self.node_allocation_blocker().is_none() && !self.is_draining();
         let admission = self
             .services
             .admission
             .lock()
             .expect("shared state lock poisoned");
+        // Pressure can close scheduling without making a healthy Pod unready.
+        // Check every blocker: pressure may coexist with maintenance or a fault.
+        let (accepting, pressure_only) = {
+            use adx_protocol::control::NodeAdmissionBlocker as Blocker;
+            let mut blockers = admission.allocation_blockers().peekable();
+            let accepting = online && blockers.peek().is_none();
+            let pressure_only = online
+                && !accepting
+                && blockers.all(|b| {
+                    matches!(
+                        b,
+                        Blocker::MemoryPressure | Blocker::DiskPressure | Blocker::PressureRecovery
+                    )
+                });
+            (accepting, pressure_only)
+        };
+        let mut ready = accepting;
         let fresh = admission
             .valid_until
             .is_some_and(|until| tokio::time::Instant::now() < until);
@@ -451,7 +468,56 @@ impl Adxlet {
                 .expect("pressure board lock poisoned");
             let board = snapshot.state.clone();
             let disks = snapshot.disks.clone();
+            let host = snapshot.host_memory_percent;
+            let sandbox = snapshot.sandbox_memory;
             drop(snapshot);
+            // PressureRecovery also covers missing or incomplete disk rounds.
+            ready |= pressure_only
+                && board.observed_at_unix_seconds != 0
+                && board.consecutive_failures == 0;
+            if let Some(percent) = host {
+                text.gauge(
+                    "adx_node_host_memory_pressure_percent",
+                    &[],
+                    u64::from(percent),
+                );
+            }
+            if let Some(gauge) = sandbox {
+                let fresh = gauge.fresh();
+                if let Some(sample) = fresh {
+                    for (event, value) in
+                        [("max", sample.max_events), ("oom_kill", sample.oom_kills)]
+                    {
+                        if let Some(count) = value {
+                            text.counter(
+                                "adx_node_sandbox_memory_events_total",
+                                "Cumulative memory.events counts from the sandbox cgroup subtree.",
+                                &[("event", event.to_owned())],
+                                count,
+                            );
+                        }
+                    }
+                }
+                let usage = fresh.and_then(|sample| sample.usage);
+                text.gauge(
+                    "adx_node_sandbox_memory_sample_available",
+                    &[],
+                    u64::from(usage.is_some()),
+                );
+                if let Some(sample) = usage {
+                    for (name, bytes) in [
+                        ("adx_node_sandbox_memory_pressure_percent", sample.estimated),
+                        ("adx_node_sandbox_memory_usage_percent", sample.current),
+                        (
+                            "adx_node_sandbox_memory_working_set_percent",
+                            sample.working_set,
+                        ),
+                    ] {
+                        let percent = bytes as f64 * 100.0 / sample.limit as f64;
+                        output.push_str(&format!("# TYPE {name} gauge\n{name} {percent}\n"));
+                    }
+                }
+            }
             for (index, disk) in disks.iter().enumerate() {
                 let labels = [("disk", index.to_string())];
                 text.gauge(
@@ -495,6 +561,11 @@ impl Adxlet {
                 u64::from(board.consecutive_failures),
             );
         }
+        text.gauge(
+            "adx_node_ready",
+            &[],
+            u64::from(ready && fresh && devices_fresh),
+        );
         output.push_str(&text.finish());
         output
     }

@@ -1,7 +1,11 @@
 //! Background observations and the latest values used by node reports.
 use adx_core::{volumes::StorageMount, Error, Result};
 use adx_protocol::control as pb;
-use adxlet::{resources::Observation, Adxlet};
+use adxlet::{
+    resources::{Observation, SandboxMemory},
+    Adxlet,
+};
+use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, future::Future, time::Duration};
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -120,6 +124,55 @@ impl SandboxdHealth {
             )
         }
     }
+}
+
+/// A watch notification requests a sample. Only a change of parent or a
+/// health interruption invalidates a read already in flight.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct SandboxParent<'a> {
+    path: Option<&'a Path>,
+    generation: u64,
+}
+
+pub fn publish_sandbox_parent<'a>(
+    manager: &Adxlet,
+    parents: &watch::Sender<SandboxParent<'a>>,
+    path: Option<&'a Path>,
+) {
+    let mut next = *parents.borrow();
+    if next.path != path {
+        next.path = path;
+        next.generation = next.generation.wrapping_add(1);
+        manager.clear_sandbox_memory();
+    }
+    parents.send_replace(next);
+}
+
+pub async fn observe_sandbox_memory<F: Future<Output = Result<SandboxMemory>>>(
+    manager: &Adxlet,
+    mut parents: watch::Receiver<SandboxParent<'_>>,
+    period: Duration,
+    mut read: impl FnMut(PathBuf) -> F,
+) -> Result<()> {
+    while parents.changed().await.is_ok() {
+        let parent = *parents.borrow_and_update();
+        let Some(path) = parent.path else {
+            continue;
+        };
+        let result = read(path.to_owned()).await;
+        if *parents.borrow() != parent {
+            continue;
+        }
+        let sample = match result {
+            Ok(sample) => Some(sample),
+            Err(error) => {
+                adx_observability::debug!(%error, "sandbox memory sample unavailable");
+                None
+            }
+        };
+        manager.set_sandbox_memory(sample, period);
+    }
+    Ok(())
 }
 
 /// Keep one sample in flight, publishing each completed round before the next.

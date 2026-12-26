@@ -674,8 +674,23 @@ struct DiskGauge {
     last: Option<(u8, u64)>,
 }
 
+#[derive(Clone, Copy)]
+struct SandboxMemoryGauge {
+    sample: Option<resources::SandboxMemory>,
+    max_age: Duration,
+}
+
+impl SandboxMemoryGauge {
+    fn fresh(self) -> Option<resources::SandboxMemory> {
+        self.sample
+            .filter(|s| s.started_at.elapsed() < self.max_age)
+    }
+}
+
 #[derive(Default)]
 struct PressureBoard {
+    host_memory_percent: Option<u8>,
+    sandbox_memory: Option<SandboxMemoryGauge>,
     state: resources::NodePressureState,
     disks: Vec<DiskGauge>,
 }
@@ -1236,17 +1251,64 @@ impl Adxlet {
             .maintenance = maintenance;
     }
 
-    /// Publishes one pressure observation round to all consumers. The
-    /// admission bit keeps the historical two-state formula, the board is
-    /// written unconditionally so it always shows the present, and the
-    /// payload-free signal rings only when either resource level is high.
-    pub fn set_pressure_state(&self, update: &resources::PressureUpdate) {
-        self.publish_pressure(update, update.state.high_resources(), None);
+    /// Withdraw sandbox metrics as soon as the sandboxd health check fails.
+    pub fn clear_sandbox_memory(&self) {
+        self.services
+            .pressure
+            .write()
+            .expect("pressure board lock poisoned")
+            .sandbox_memory = None;
     }
 
-    pub fn set_disk_pressure(&self, gate: &mut PressureGate, samples: DiskSamples) {
+    /// Cache the latest sandbox sample for the next node pressure round.
+    /// A failed read withdraws numeric values without failing host sampling.
+    pub fn set_sandbox_memory(&self, sample: Option<resources::SandboxMemory>, period: Duration) {
+        let mut board = self
+            .services
+            .pressure
+            .write()
+            .expect("pressure board lock poisoned");
+        board.sandbox_memory = Some(SandboxMemoryGauge {
+            sample,
+            max_age: period.saturating_mul(2),
+        });
+    }
+
+    // Use only estimated pressure. Raw usage, working set and memory.events
+    // are diagnostics and must never drive the gate or wake a Pause candidate.
+    fn effective_memory_percent(&self, host: u8) -> u8 {
+        let sandbox = self
+            .services
+            .pressure
+            .read()
+            .expect("pressure board lock poisoned")
+            .sandbox_memory;
+        sandbox
+            .and_then(SandboxMemoryGauge::fresh)
+            .and_then(|sample| sample.usage)
+            .map_or(host, |usage| host.max(usage.pressure_percent()))
+    }
+
+    /// Apply the same hysteresis to the combined reading for admission,
+    /// heartbeat reporting and pressure-triggered Pause.
+    pub fn record_pressure(&self, gate: &mut PressureGate, mut sample: resources::Pressure) {
+        let host = sample.memory_percent;
+        sample.memory_percent = self.effective_memory_percent(host);
+        let update = gate.update(sample);
+        self.publish_pressure(&update, update.state.high_resources(), Some(host), None);
+    }
+
+    pub fn set_pressure_state(&self, update: &resources::PressureUpdate) {
+        self.publish_pressure(update, update.state.high_resources(), None, None);
+    }
+
+    pub fn set_disk_pressure(&self, gate: &mut PressureGate, mut samples: DiskSamples) {
+        let host = samples.memory.as_ref().ok().copied();
+        if let Ok(memory) = &mut samples.memory {
+            *memory = self.effective_memory_percent(*memory);
+        }
         let (update, high) = gate.record_disks(&samples);
-        self.publish_pressure(&update, high, Some(&samples));
+        self.publish_pressure(&update, high, host, Some(&samples));
     }
 
     // Partial observations can close admission without changing the last
@@ -1255,6 +1317,7 @@ impl Adxlet {
         &self,
         update: &resources::PressureUpdate,
         [memory_high, disk_high]: [bool; 2],
+        host_memory_percent: Option<u8>,
         samples: Option<&DiskSamples>,
     ) {
         use NodeAdmissionBlocker as Blocker;
@@ -1281,6 +1344,9 @@ impl Adxlet {
             .write()
             .expect("pressure board lock poisoned");
         board.state = update.state.clone();
+        if board.state.memory.enabled && board.state.consecutive_failures == 0 {
+            board.host_memory_percent = host_memory_percent;
+        }
         if let Some(samples) = samples {
             for (i, gauge) in board.disks.iter_mut().enumerate() {
                 let usage = samples.disks.get(i).and_then(|r| r.as_ref().ok()).copied();
