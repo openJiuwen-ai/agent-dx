@@ -8,7 +8,7 @@ use adx_protocol::{
     auth::Peers,
     control::{self as pb, environment_directory_service_server::EnvironmentDirectoryService},
 };
-use std::sync::atomic::Ordering;
+use std::{future::Future, sync::atomic::Ordering};
 use tokio_stream::StreamExt;
 use tonic::Request;
 
@@ -86,7 +86,13 @@ async fn directory(publisher: &RoutePublisher) -> pb::EnvironmentDirectoryFrame 
         .into_inner();
     complete_directory(stream).await
 }
-async fn fixture() -> (
+
+// Only the transport timing cases need a short real-time deadline.
+const TRANSPORT_TIMEOUT: Duration = Duration::from_millis(250);
+
+async fn fixture(
+    timeout: Duration,
+) -> (
     common::Redis,
     Proxy,
     adx_coordinator::storage::Session,
@@ -94,7 +100,7 @@ async fn fixture() -> (
 ) {
     let redis = common::Redis::new().await;
     let proxy = Proxy::new(&redis.url).await;
-    let store = RedisStore::connect(&proxy.url, "test", Duration::from_millis(250))
+    let store = RedisStore::connect(&proxy.url, "test", timeout)
         .await
         .unwrap();
     let session = store.begin(1).await.unwrap();
@@ -107,7 +113,7 @@ async fn fixture() -> (
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn transport_recovery_replaces_a_response_stalled_connection() {
-    let (_redis, proxy, session, _publisher) = fixture().await;
+    let (_redis, proxy, session, _publisher) = fixture(TRANSPORT_TIMEOUT).await;
     proxy.stall(1);
     assert!(matches!(
         session.get("absent").await,
@@ -122,7 +128,7 @@ async fn transport_recovery_replaces_a_response_stalled_connection() {
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn transport_recovery_repairs_an_applied_write_with_a_lost_response() {
-    let (_redis, proxy, session, publisher) = fixture().await;
+    let (_redis, proxy, session, publisher) = fixture(TRANSPORT_TIMEOUT).await;
     let record = record("applied-before-timeout");
     proxy.stall_mutation(1);
     assert!(matches!(
@@ -153,7 +159,7 @@ async fn transport_recovery_repairs_an_applied_write_with_a_lost_response() {
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn transport_recovery_fences_a_delayed_write_before_publishing_absence() {
-    let (_redis, proxy, session, publisher) = fixture().await;
+    let (_redis, proxy, session, publisher) = fixture(TRANSPORT_TIMEOUT).await;
     let record = record("delayed-before-redis");
     proxy.stall_mutation(2);
     assert!(matches!(
@@ -184,7 +190,7 @@ async fn transport_recovery_fences_a_delayed_write_before_publishing_absence() {
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn transport_recovery_fences_a_cancelled_write_without_waiting_for_its_timeout() {
-    let (_redis, proxy, session, publisher) = fixture().await;
+    let (_redis, proxy, session, publisher) = fixture(TRANSPORT_TIMEOUT).await;
     let record = record("cancelled-before-redis");
     proxy.stall_mutation(2);
     let writer = tokio::spawn({
@@ -229,7 +235,7 @@ fn deleted(mut record: EnvironmentRecord) -> EnvironmentRecord {
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn cached_lifecycle_commit_recovers_after_redis_restart() {
-    let (mut redis, proxy, session, publisher) = fixture().await;
+    let (mut redis, proxy, session, publisher) = fixture(common::Redis::COMMAND_TIMEOUT).await;
     let running = record("cached-before-restart");
     // Publication supplies the lifecycle CAS facts; refresh must also finish
     // catalog catch-up before those facts can actually be reused.
@@ -285,10 +291,35 @@ async fn cached_lifecycle_commit_recovers_after_redis_restart() {
     assert!(directory(&publisher).await.upserts.is_empty());
 }
 
+async fn write_with_lost_response(
+    proxy: &Proxy,
+    write: impl Future<Output = adx_core::Result<EnvironmentRecord>>,
+) -> EnvironmentRecord {
+    let held = proxy.gate.reached.notified();
+    proxy.stall_mutation(1);
+    tokio::pin!(write);
+    tokio::select! {
+        reply = tokio::time::timeout(common::Redis::COMMAND_TIMEOUT, held) => {
+            reply.expect("proxy did not receive the Redis mutation reply");
+        }
+        _ = &mut write => panic!("write completed before the proxy held its reply"),
+    }
+    assert!(proxy.gate.mutation_seen.load(Ordering::Acquire));
+
+    // Give setup and recovery the usual real-Redis budget. Expire only the
+    // blocked exchange, after Redis has executed EVAL and returned its reply.
+    tokio::time::pause();
+    tokio::time::advance(common::Redis::COMMAND_TIMEOUT).await;
+    tokio::time::resume();
+    let result = write.await.unwrap();
+    proxy.release();
+    result
+}
+
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn cached_initial_publication_resolves_lost_response_without_duplicate_creation() {
-    let (_redis, proxy, session, publisher) = fixture().await;
+    let (_redis, proxy, session, publisher) = fixture(common::Redis::COMMAND_TIMEOUT).await;
     // Warm the header from an authoritative read after node registration; this
     // next absent identity must use the same live catalog and transport.
     session
@@ -298,16 +329,14 @@ async fn cached_initial_publication_resolves_lost_response_without_duplicate_cre
     publisher.refresh().await.unwrap();
     let before = session.business_counters().await.unwrap();
     let original = record("cached-initial-lost-response");
-    proxy.stall_mutation(1);
     assert_eq!(
-        session
-            .publish_initial(original.clone(), "lost-initial", "")
-            .await
-            .unwrap(),
+        write_with_lost_response(
+            &proxy,
+            session.publish_initial(original.clone(), "lost-initial", ""),
+        )
+        .await,
         original
     );
-    assert!(proxy.gate.mutation_seen.load(Ordering::Acquire));
-    proxy.release();
     publisher.refresh().await.unwrap();
     assert_eq!(directory(&publisher).await.upserts.len(), 2);
     let after = session.business_counters().await.unwrap();
@@ -330,7 +359,7 @@ async fn cached_initial_publication_resolves_lost_response_without_duplicate_cre
 }
 
 async fn cached_commit_with_lost_response(retire: bool) {
-    let (_redis, proxy, session, publisher) = fixture().await;
+    let (_redis, proxy, session, publisher) = fixture(common::Redis::COMMAND_TIMEOUT).await;
     let mut next = record("cached-before-lost-response");
     session
         .publish_initial(next.clone(), "cached-request", "")
@@ -342,18 +371,16 @@ async fn cached_commit_with_lost_response(retire: bool) {
     } else {
         next.revision += 1;
     }
-    proxy.stall_mutation(1);
     // The first EVAL applies, but its response never reaches the caller. The
     // same call must fence that client and resolve next_result/the receipt.
     assert_eq!(
-        session
-            .commit_releasing(next.clone(), "node-session", &[])
-            .await
-            .unwrap(),
+        write_with_lost_response(
+            &proxy,
+            session.commit_releasing(next.clone(), "node-session", &[]),
+        )
+        .await,
         next
     );
-    assert!(proxy.gate.mutation_seen.load(Ordering::Acquire));
-    proxy.release();
     publisher.refresh().await.unwrap();
     let frame = directory(&publisher).await;
     if retire {
@@ -396,7 +423,7 @@ async fn cached_deleted_commit_resolves_an_applied_write_with_lost_response() {
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn cached_lifecycle_commit_does_not_retry_a_healthy_command_rejection() {
-    let (redis, _proxy, session, _publisher) = fixture().await;
+    let (redis, _proxy, session, _publisher) = fixture(common::Redis::COMMAND_TIMEOUT).await;
     let running = record("cached-before-command-rejection");
     session
         .publish_initial(running.clone(), "cached-request", "")
