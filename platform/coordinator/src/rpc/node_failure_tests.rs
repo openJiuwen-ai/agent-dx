@@ -273,6 +273,64 @@ async fn node_failure_redis_delay_keeps_state_and_control_reads_available() {
 
 #[tokio::test]
 #[ignore = "requires real Redis; run control-rpc suite"]
+async fn node_retirement_only_releases_the_expired_unregistered_session() {
+    let registration = |session: &str| {
+        request(
+            "node",
+            pb::RegisterNodeRequest {
+                session_id: session.into(),
+                reconciling: true,
+                accepting_allocations: false,
+                ..report("node")
+            },
+        )
+    };
+    for (expired, unregistered, session, allowed) in [
+        (true, true, "boot", true),
+        (false, true, "boot", false),
+        (true, false, "boot", false),
+        (true, true, "other", false),
+    ] {
+        // The retained Environment prevents collection of the departed node.
+        let (_rig, rpc) = inspect_node_tests::fixture(false).await;
+        rpc.unregister_node(request(
+            "node",
+            pb::UnregisterNodeRequest {
+                node_id: "node".into(),
+                session_id: "boot".into(),
+            },
+        ))
+        .await
+        .unwrap();
+        if allowed {
+            rpc.register_node(registration("replacement"))
+                .await
+                .unwrap();
+            let replay = rpc.register_node(registration("boot")).await.unwrap_err();
+            assert_eq!(replay.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(replay.message(), "retired node session");
+            continue;
+        }
+        // Remove one piece of departure evidence at a time while the
+        // heartbeat is fresh, including a retirement for a different session.
+        {
+            let mut state = rpc.0.state.lock().await;
+            let node = state.nodes.get_mut("node").unwrap();
+            node.retirement.as_mut().unwrap().unregistered = unregistered;
+            node.session.as_mut().unwrap().id = session.into();
+            state.live.get_mut("node").unwrap().expired = expired;
+        }
+        let error = rpc
+            .register_node(registration("replacement"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.message(), "another node process is still registered");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires real Redis; run control-rpc suite"]
 async fn pending_old_failure_cannot_invalidate_a_recovered_replacement_session() {
     let (_rig, rpc) = inspect_node_tests::fixture(false).await;
     let node = rpc.0.state.lock().await.nodes["node"].node.clone();

@@ -413,6 +413,7 @@ async fn running_journal_restores_cpu_and_device_reservations_before_publication
         RestorePoint,
     };
     use adxlet::checkpoint::{CheckpointAccess, LocalCheckpointStore};
+    use tonic::Code;
     let root = tempfile::tempdir().unwrap();
     let backend = Arc::new(Backend::default());
     let sink = Arc::new(Sink::default());
@@ -515,11 +516,36 @@ async fn running_journal_restores_cpu_and_device_reservations_before_publication
         assert!(!authority.registration.accepting_allocations);
     }
     sink.fail.store(false, Ordering::SeqCst);
-    for _ in 0..5 {
-        let _ = authority
-            .cycle_with_journal(&restored, Some(&journal))
-            .await;
-    }
+    // A comparison started during the outage can finish after publication
+    // resumes. Even a successful cycle can leave comparisons in flight.
+    let mut reconcile = async || {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let replaying = journal.pending().await.unwrap() != 0;
+            let mut interval = tokio::time::interval(Duration::from_millis(10));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                restored.wait_for_reconciliation(&mut interval).await;
+                let result = authority
+                    .cycle_with_journal(&restored, Some(&journal))
+                    .await;
+                if let Err(status) = result {
+                    match (status.code(), status.message(), replaying) {
+                        (Code::Aborted, "node authority catalog advanced", _)
+                        | (Code::Unavailable, "environment publication pending", true) => continue,
+                        _ => panic!("unexpected reconciliation error: {status}"),
+                    }
+                }
+                if journal.pending().await.unwrap() == 0
+                    && restored.inspect_upgrade().await.unwrap().authority_tasks == 0
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("journal publication and authority comparisons must settle");
+    };
+    reconcile().await;
     assert_eq!(journal.pending().await.unwrap(), 0);
     assert_eq!(restored.used().cpu_millis, 4);
     assert!(!backend
@@ -539,10 +565,7 @@ async fn running_journal_restores_cpu_and_device_reservations_before_publication
             Duration::from_secs(60),
         )
         .unwrap();
-    authority
-        .cycle_with_journal(&restored, Some(&journal))
-        .await
-        .unwrap();
+    reconcile().await;
     assert!(restored.accepting_allocations());
     let mut fresh = record("fresh", EnvironmentState::Pending);
     fresh.spec.scheduling.devices = resumed.spec.scheduling.devices.clone();
