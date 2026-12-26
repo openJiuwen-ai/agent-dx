@@ -140,6 +140,7 @@ adxlet 在准备、启动、readiness、路由及发布阶段更新 `observation
 control_unhealthy、unknown。保留原退出码，不按 137 等单一退出码推断 OOM；用户命令非零退出
 不属于 runtime 退出。runtime_class 只有 runsc、firecracker、runc、other。
 现有 sandboxd adapter 的 OOM 分类依赖 backend 明确的 OOM 消息；没有这份证据时保留一般退出分类。
+支持镜像挂载故障上报的 sandboxd 在 Wait 的兼容头返回 `image_mount_lost`，adxlet 将它映射为 `runtime_stopped`，并在失败详情中指出根镜像挂载已断开。
 
 ## Redis 字段与原子性
 

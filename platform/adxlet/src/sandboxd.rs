@@ -2223,6 +2223,9 @@ fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::
     use adx_core::RuntimeFailureReason::{Exited, OomKilled, RuntimeStopped};
     let result = response.get_ref();
     let (reason, message) = match response.metadata().get("sandboxd-exit-reason") {
+        Some(value) if value == "image_mount_lost" => {
+            (RuntimeStopped, "sandbox root image mount was disconnected")
+        }
         Some(value) if value == "runtime_stopped" => (
             RuntimeStopped,
             "environment backend stopped before reporting the workload exit status",
