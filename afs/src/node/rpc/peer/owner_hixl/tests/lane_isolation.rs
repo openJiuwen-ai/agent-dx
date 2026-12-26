@@ -719,11 +719,8 @@ async fn shared_reads_and_prewarm_cache_unsupported_negotiation_by_home_generati
     let client = fixture.client.cloned_client().unwrap();
 
     for offset in [0, SLOT] {
-        let error = start_read(&fixture, offset as u64)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
+        let data = start_read(&fixture, offset as u64).await.unwrap().unwrap();
+        assert_eq!(data, content()[offset..offset + READ_BYTES]);
         assert_eq!(fixture.negotiations(), 1);
     }
     assert!(
@@ -741,7 +738,7 @@ async fn shared_reads_and_prewarm_cache_unsupported_negotiation_by_home_generati
     assert_eq!(fixture.negotiations(), 1);
     assert_eq!(fixture.connects(), 0);
     assert_eq!(fixture.native_read_batches(), 0);
-    assert_eq!(fixture.grpc_reads(), 0);
+    assert_eq!(fixture.grpc_reads(), 2);
 
     route.home_session_id = "home-session-b".to_owned();
     let new_access = root_access(&route);
@@ -854,6 +851,7 @@ async fn prewarm_makes_secondary_ready_for_foreground_while_primary_connect_is_b
         })
         .await;
     let request = FetchRequest {
+        direct: false,
         home: "node-a".to_owned(),
         client: fixture.client.cloned_client().unwrap(),
         access: root_access(&grant()),
@@ -898,16 +896,22 @@ async fn unsupported_prewarm_drains_the_other_inflight_grant() {
     let pool = fixture.reader.home_pool("node-a").unwrap();
     fixture
         .wait_until("unsupported recorded with the other grant in flight", |f| {
-            pool.unsupported(&grant().home_session_id) && f.negotiations() == 2
+            pool.health().blocked() && f.negotiations() == 2
         })
         .await;
     assert!(!warm.is_finished());
     drop(paused);
     assert!(!warm.await.unwrap().unwrap());
 
-    // Once the capability cache expires, reuse the grant that finished. Only
-    // the refused lane may negotiate again.
-    pool.set_unsupported(None);
+    // Simulate successful data probes. The completed grant remains usable.
+    let now = Instant::now() + Duration::from_secs(6);
+    for when in [now, now + Duration::from_secs(1)] {
+        let mut health = pool.health();
+        let token = health
+            .probe(&grant().home_session_id, Scope::Read, when)
+            .unwrap();
+        health.finish(token, Outcome::Success, when);
+    }
     let client = fixture.client.cloned_client().unwrap();
     assert!(
         fixture
@@ -998,6 +1002,7 @@ async fn stalled_foreground_release_leaves_time_for_secondary_read() {
     let started = Instant::now();
     let deadline = started + Duration::from_millis(250);
     let request = FetchRequest {
+        direct: false,
         home: "node-a".to_owned(),
         client,
         access,

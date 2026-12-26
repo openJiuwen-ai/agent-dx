@@ -1390,9 +1390,25 @@ cargo test --locked -p afs --lib node::data_plane
 cargo test --locked -p afs --test config_contract --test node_health_contract
 ```
 
-直接 I/O 预检回归：Home 提供缓冲写但未声明 `direct_io_supported` 时，检查 `O_RDWR | O_DIRECT | O_TRUNC | O_DSYNC` 在发送 Open 前失败，原 4089 字节保持不变；在同一个会话上继续验证缓冲读写。对未声明直接 I/O 能力或没有 HIXL 服务的 Home，用 `O_RDONLY | O_CREAT | O_DIRECT` 分别带和不带 `O_EXCL` 创建，确认返回 `EOPNOTSUPP`，Home 无新文件。先用非对齐偏移和长度确认测试文件系统拒绝非对齐直接 I/O（`EINVAL`），不以 tmpfs 的结果代替。
+以下验收项区分 Linux 回环和双机实测。`cargo test -p afs --lib --features hixl owner_hixl` 使用真实 OwnerFiles gRPC 回环和内存模拟设备，覆盖建链、探测、回执和隔离；双机故障注入与硬件链路的验证范围见下文。记录两端构建 feature、配置模式、启动首选、实际正文通道、RPC 次数及 Home 文件内容；不要用配置解析或 `/health` 就绪代替设备传输证据。
 
-强制 HIXL 的 Create 回环测试通过 `OwnerFiles.Create` 创建 `.git/index.lock`，验证只写和读写句柄使用 HIXL 正文传输、普通 gRPC 正文读写计数为零，并检查写能力缺失时 Home 未执行可写创建。`O_DIRECT` 回环测试核对 Home 收到的打开标志、截断行为、禁用内联和快照复用，以及 `auto` 保持原有路径。FUSE 的 `unsupported_transfer_on_create_and_open_does_not_trigger_kernel_fallback` 测试检查 `Create` 和 `Open` 对不支持的传输返回 `EOPNOTSUPP`。在真实挂载上用 `O_CREAT | O_EXCL | O_RDWR | O_DIRECT` 创建远端普通文件，使用对齐缓冲区写入并读回，执行 `fsync`，验证重复排他创建返回 `EEXIST`、缓冲重开与 Home 文件内容一致，并核对 HIXL 与普通 gRPC 正文计数。分别用 gRPC 和显式 HIXL，在 Home 上关闭、开启 `ownerfs_peer_forward_o_direct`，通过 `/proc/<pid>/fdinfo` 核对只读和可写句柄的 `O_DIRECT` 位。使用要求直接 I/O 对齐的文件系统，比较非对齐长度、偏移、文件尾短读和 EOF 的返回结果。
+| 场景 | 验收条件 |
+| --- | --- |
+| 设备和启动 | 空清单两种模式都不调 SDK，显式 `hixl` 报错。仅配置设备 6 时只启动该卡且只初始化一次。重复、负数 ID、认证错误、清理不完整均不得继续。`auto` 在空清单或已确认不可用且整组已清理时，分别验证有、无 RDMA 的选择。区分设备数查询成功为零与查询错误，覆盖 ACL 返回码与 HIXL `UNSUPPORTED` 重合、失败句柄滞留和第二卡失败。核对 `/health` 返回的失败步骤、原因和清理状态，不显示原始错误全文。 |
+| UB CTP 和 feature | 分别用 `ownerfs`、`ownerfs,hixl` 运行 `config_contract`。默认链路为 RoCE；显式 `transport = "ub-ctp"` 才可解析 UB 配置。无 `hixl` 时显式模式报错，`auto` 不能启动原生 HIXL。拒绝中转池、FabricMem、独立监听端口及非法链路优先级。另在 A5 核对超节点 ID 和实际链路。 |
+| 通道隔离 | 同时提供 RDMA 与 HIXL，`auto` 就绪后配置仍显示 `auto`，OwnerFs 工厂和 Reader 均首选 HIXL，降级不经过 RDMA。启用 DFS 时独立验证 DFS；显式 `hixl` 加 DFS 必须拒绝。 |
+| 派发边界 | 分别在建链、Prepare 前后、消费后继窗口、DMA、Commit 和部分正文交付后注入失败。仅确认未派发且无未决操作时允许一次 gRPC；已发 Prepare 后跨通道重放次数为零。核对原期限、票据归还与未知 DMA 隔离。 |
+| 健康探测 | 分开注入单 Home 建链失败和单方向故障。冷却时不派发故障方向的业务 HIXL；仅协商、一次成功、旧代次迟到均不恢复。验证同方向两次独立数据探测后，后续 I/O 才能切回，业务文件内容不变。 |
+| 写回执 | 分别丢弃 Commit 和 gRPC Write 的回复。查询不带正文，命中保留短写字节数；并发同 ID 只执行一次，改参数或摘要拒绝。查询未命中、重启或执行未决不得再次追加；探测恢复不能解除写保护。 |
+| 回执会话容量 | 模拟 3072 个持有方代次，检查活跃回执保留、旧 ID 查询未知、迟到追加拒绝、在途写入完成后方可回收。并发首次准入不得重复执行。覆盖无句柄持有方的 Meta 查询失败和旧代次封禁。 |
+| Home 池容量 | 访问端占用全部 64 个池；读写正文各走一次 gRPC，HIXL 协商为零，`home_pool_full` 读写各计一次且无重复正文事件。另验证历史熔断池可回收，第 65 个 Home 能正常协商，冷却中、正在探测和未决 DMA 的池继续受到保护。 |
+| 跨窗口读 | 缓存前缀后遇到下个窗口许可超时或预取拒绝，既不报告 EOF 也不跨通道拼接；核对 `partial_unavailable` 读结果和选路事件各计一次，正常 EOF 和整次回退不计此错误；释放许可后独立重读可返回完整数据。 |
+| 协商后清理 | 建链耗尽期限或等待建链时取消，使用真实回环 RPC 检查 Home 存活会话数归零；延迟 Close 响应后仍能收到确认。 |
+| 探测配额 | 占满本地 Home 窗口许可，核对无新协商、无探测失败或恢复事件，退避不翻倍。对照校验失败，仍须记录故障和指数退避。 |
+
+直接 I/O 预检回归：Home 缺少 `direct_io_supported` 时，分别检查可写截断和排他创建。允许降级时只发送一次原始文件操作；拒绝时不得创建或截断。先用非对齐偏移和长度确认测试文件系统拒绝非对齐直接 I/O（`EINVAL`），不以 tmpfs 的结果代替。
+
+强制 HIXL 的 Create 回环测试通过 `OwnerFiles.Create` 创建 `.git/index.lock`，验证只写和读写句柄使用 HIXL 正文传输、普通 gRPC 正文读写计数为零，并核对写能力缺失时的预检与文件操作次数。`O_DIRECT` 回环测试核对 Home 收到的打开标志、截断行为、禁用内联和快照复用，以及 `auto` 选中 HIXL 后与显式模式采用相同策略。FUSE 的 `unsupported_transfer_on_create_and_open_does_not_trigger_kernel_fallback` 测试检查 `Create` 和 `Open` 对不支持的传输返回 `EOPNOTSUPP`。在真实挂载上用 `O_CREAT | O_EXCL | O_RDWR | O_DIRECT` 创建远端普通文件，使用对齐缓冲区写入并读回，执行 `fsync`，验证重复排他创建返回 `EEXIST`、缓冲重开与 Home 文件内容一致，并核对 HIXL 与普通 gRPC 正文计数。分别用 gRPC 和显式 HIXL，在 Home 上关闭、开启 `ownerfs_peer_forward_o_direct`，通过 `/proc/<pid>/fdinfo` 核对只读和可写句柄的 `O_DIRECT` 位。使用要求直接 I/O 对齐的文件系统，比较非对齐长度、偏移、文件尾短读和 EOF 的返回结果。
 
 组件测试也覆盖重启后同号会话拒绝旧 Close、默认按需读在同一 fd 上看到远端覆盖和追加，以及写等待者超时后迟到的设备完成不能触发 Commit。RoCE、HCCS、多 lane 和 FUSE 真挂载各需独立 Linux 运行证据。组件测试验证软件契约。HIXL 回归还覆盖释放 RPC 短暂失败后的重试、禁用快照读时的 Auto OPEN、批量目录路径失效、Commit 响应超时后回收回执，以及关闭文件时有界地清理写槽。
 
@@ -1412,3 +1428,19 @@ cargo test --locked -p afs --test config_contract --test node_health_contract
 FabricMem 的原生夹具检查 ADXL 分配和注册期间的临时 CPU 亲和、失败时的掩码恢复，以及 ACL VMM 不改变亲和的行为。
 
 写路径检查顺序写、短写、追加、读回和 fsync。断链时检查目标槽隔离，Commit 回包丢失时以同一票据确认文件只追加一次。
+
+#### OwnerFs HIXL 启动环境验证
+
+使用配套 CANN 头文件运行 `cargo test -p afs-transport --features hixl --test hixl_native_bridge -- --include-ignored`。原生夹具使 ACL 不同调用返回与 HIXL `UNSUPPORTED` 相同的数值，并检查零可见设备时不绑定、共享进程租约只探测一次、失败释放与多卡回滚。Rust 用例另核对无标记或未知步骤拒绝降级。
+
+Atlas 650E 双机使用真实 Meta、Node、mTLS 和 OwnerFs FUSE 挂载。访问端指定不存在的原生模块时，`auto` 报告 `module_missing` 并通过 gRPC 完成远端读、覆盖写和追加，显式 `hixl` 则在挂载前退出。另一轮仅在访问端测试进程中替换 ACL 初始化、设备数量查询和释放，模拟成功返回零设备；原生模块保持不变，核对 `no_visible_device`、`cleanup=complete` 及 gRPC 正文。正常对照使用真实 SDK 和 UB CTP，正文走 HIXL。各成功轮均在 Home 核对文件长度和摘要。
+
+无驱动构建容器的独立加载检查发现 `libascend_hal.so` 缺失，未进入 ACL 查询。这不是设备数为零的实测，也不证明任意驱动错误都能安全回退。
+
+#### OwnerFs HIXL 双机回退验证
+
+Atlas 650E 双机验证使用独立 mTLS、真实 OwnerFs FUSE 挂载和 UB CTP 直传。访问节点在挂载点读写，Home 独立核对文件长度与摘要。未修改的原生模块覆盖正常读写和仅提供 gRPC 的 Home。另用访问端专用的实验模块在调用 SDK 建链前、准备窗口后且派发 DMA 前分别注入拒绝；生产模块不包含这些注入点。
+
+- 连续三次建链失败触发一次共享熔断，后续正文通过 gRPC 传输。撤销故障后，读写方向各通过两次独立探测，原文件描述符恢复 HIXL 读写。
+- 单独暂停读或写时，另一方向继续使用 HIXL。窗口准备后的失败返回应用，不跨通道重放；核对追加内容没有重复。两端退出前接收槽、导出槽使用数和隔离字节数均为零。
+- 以上是功能验证，不代表真实物理断链、SDK 派发后未决 DMA、Commit 回包丢失或引擎重建的双机验证，也不作为性能基准。

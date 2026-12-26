@@ -35,6 +35,9 @@ use tokio_stream::wrappers::TcpListenerStream;
 #[path = "tests/lane_isolation.rs"]
 mod lane_isolation;
 
+#[path = "tests/probes.rs"]
+mod probes;
+
 #[path = "tests/cleanup_ticket.rs"]
 mod cleanup_ticket;
 
@@ -55,6 +58,8 @@ struct MemoryReader {
     corrupt: AtomicBool,
     /// While set, `connect` waits, like a native connect still in progress.
     hold_connect: AtomicBool,
+    fail_connect: AtomicBool,
+    expire_connect: Arc<AtomicBool>,
     connects: AtomicUsize,
     disconnects: AtomicUsize,
     fail_disconnect: AtomicBool,
@@ -103,12 +108,27 @@ impl TransferLane for MemoryReader {
         Ok(())
     }
 
-    fn connect(&self, peer: &str, _deadline: Instant) -> Result<(), HixlError> {
+    fn connect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError> {
         assert_eq!(peer, self.peer_engine);
         while self.hold_connect.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.connects.fetch_add(1, Ordering::SeqCst);
+        if self.expire_connect.load(Ordering::SeqCst) {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            return Err(native_error(
+                HixlPhase::Connect,
+                HixlErrorKind::DeadlineExceeded,
+                "connect expired",
+            ));
+        }
+        if self.fail_connect.load(Ordering::SeqCst) {
+            return Err(native_error(
+                HixlPhase::Connect,
+                HixlErrorKind::NativeFailure,
+                "injected connect failure",
+            ));
+        }
         Ok(())
     }
 
@@ -245,6 +265,10 @@ impl TransferRuntime for MemoryRuntime {
         1
     }
 
+    fn lane_running(&self, lane: usize) -> bool {
+        lane == 0 && self.0.quarantines.load(Ordering::SeqCst) == 0
+    }
+
     fn lane(&self, lane: usize) -> Option<Arc<dyn TransferLane>> {
         (lane == 0).then(|| self.0.clone() as Arc<dyn TransferLane>)
     }
@@ -280,6 +304,15 @@ struct FileHandler {
 }
 
 impl OwnerFilesHandler for FileHandler {
+    fn authorize_data_write(
+        &self,
+        peer: &str,
+        access: &crate::node::vfs::ownerfs::root::PresentedRootAccess,
+        file: &RemoteFile,
+    ) -> afs_error::Result<()> {
+        self.source.authorize_write(peer, access, file).map(|_| ())
+    }
+
     fn copy_file_range(
         &self,
         _: &str,
@@ -421,6 +454,7 @@ struct Fixture {
     channel: tonic::transport::Channel,
     reject_next_negotiation: Arc<AtomicBool>,
     reject_next_read_prepare: Arc<AtomicBool>,
+    lose_write_reply: Arc<AtomicBool>,
     read_release_probe: Arc<StdMutex<Option<ReadReleaseProbe>>>,
     client: Arc<OwnerPeerClient>,
     exports: Arc<MemoryExports>,
@@ -514,6 +548,18 @@ impl Fixture {
                     .map(|metric| metric.get_counter().get_value() as u64)
             })
             .unwrap_or(0)
+    }
+
+    fn assert_partial_unavailable(&self, expected: u64) {
+        assert_eq!(self.reads("partial_unavailable"), expected);
+        let metrics = afs_metrics::encode_text(&self.registry).unwrap();
+        let series =
+            r#"afs_ownerfs_hixl_route_events_total{op="read",reason="partial_unavailable"} "#;
+        let count = metrics.lines().find_map(|line| line.strip_prefix(series));
+        assert_eq!(
+            count.map_or(0, |value| value.parse::<u64>().unwrap()),
+            expected
+        );
     }
 
     /// Negotiations this reader sent, successful or not.
@@ -619,6 +665,8 @@ fn memory_reader(
         batches: AtomicUsize::new(0),
         corrupt: AtomicBool::new(false),
         hold_connect: AtomicBool::new(false),
+        fail_connect: AtomicBool::new(false),
+        expire_connect: Arc::default(),
         connects: AtomicUsize::new(0),
         disconnects: AtomicUsize::new(0),
         fail_disconnect: AtomicBool::new(false),
@@ -754,8 +802,11 @@ async fn fixture_with_runtime(
     let reject_negotiation = reject_next_negotiation.clone();
     let reject_next_read_prepare = Arc::new(AtomicBool::new(false));
     let reject_read_prepare = reject_next_read_prepare.clone();
+    let lose_write_reply = Arc::new(AtomicBool::new(false));
+    let lose_write = lose_write_reply.clone();
     let read_release_probe = Arc::new(StdMutex::new(None::<ReadReleaseProbe>));
     let probe_read_release = read_release_probe.clone();
+    let delay_close = native.expire_connect.clone();
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .layer(tower::layer::layer_fn(
@@ -771,6 +822,8 @@ async fn fixture_with_runtime(
                     let probe_read_release = probe_read_release.clone();
                     let reject_negotiation = reject_negotiation.clone();
                     let reject_read_prepare = reject_read_prepare.clone();
+                    let lose_write = lose_write.clone();
+                    let delay_close = delay_close.clone();
                     tower::service_fn(move |request: axum::http::Request<tonic::body::Body>| {
                         use tower::ServiceExt;
                         let lose_prepare_reply =
@@ -809,11 +862,26 @@ async fn fixture_with_runtime(
                         let probe_read_release = probe_read_release.clone();
                         let inspect_release = probe_read_release.lock().unwrap().is_some();
                         let path = request.uri().path();
+                        let slow_close =
+                            path.ends_with("/CloseHixl") && delay_close.load(Ordering::SeqCst);
+                        let lose_inline =
+                            path.ends_with("/Write") && lose_write.swap(false, Ordering::SeqCst);
                         let negotiation_refused = path.ends_with("/NegotiateHixl")
                             && reject_negotiation.swap(false, Ordering::SeqCst);
                         let prepare_refused = path.ends_with("/PrepareReadHixl")
                             && reject_read_prepare.swap(false, Ordering::SeqCst);
                         async move {
+                            if slow_close {
+                                // A zero-budget RPC can still get one poll on loopback.
+                                // Make the response require a nonzero cleanup budget.
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                            if lose_inline {
+                                let _ = inner.oneshot(request).await?;
+                                return Ok(
+                                    tonic::Status::unavailable("lost inline reply").into_http()
+                                );
+                            }
                             if negotiation_refused || prepare_refused {
                                 let (code, message) = if negotiation_refused {
                                     (
@@ -986,6 +1054,7 @@ async fn fixture_with_runtime(
         client: Arc::new(client),
         reject_next_negotiation,
         reject_next_read_prepare,
+        lose_write_reply,
         read_release_probe,
         exports,
         source,
@@ -1287,6 +1356,7 @@ async fn sequential_reads_fill_growing_windows_and_stop_at_eof() {
     assert_eq!(fixture.exports.exports.load(Ordering::SeqCst), 15);
     assert_eq!(fixture.grpc_reads(), 0);
     assert!(fixture.reads("window_hit") > 40);
+    fixture.assert_partial_unavailable(0);
     fixture.wait_released().await;
 }
 
@@ -1389,6 +1459,7 @@ async fn eight_windows_on_one_wire_split_a_128_slot_export_pool() {
     fixture.native.hold_read.store(true, Ordering::SeqCst);
     for _ in 0..WINDOWS {
         let request = FetchRequest {
+            direct: false,
             home: "node-a".to_owned(),
             client: client.clone(),
             access: access.clone(),
@@ -1621,6 +1692,7 @@ async fn one_wire_with_eight_admissions_can_prepare_a_128_mib_group() {
         .with_client(move |client| open(&client, libc::O_RDONLY))
         .await;
     let request = FetchRequest {
+        direct: false,
         home: "node-a".to_owned(),
         client: fixture.client.cloned_client().unwrap(),
         access: root_access(&grant()),
@@ -1660,7 +1732,7 @@ async fn auto_hixl_reads_single_bytes_on_small_and_writable_opens() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn home_without_capability_falls_back_only_in_auto_mode() {
+async fn home_without_capability_uses_grpc_in_both_modes_without_reopening() {
     let fixture = fixture(policy(DataMode::Auto), false).await;
     // A warm first asks the Home once; it must not make the reads retry or
     // open a native connection that the Home cannot serve.
@@ -1685,9 +1757,21 @@ async fn home_without_capability_falls_back_only_in_auto_mode() {
     assert_eq!(fixture.connects(), 0);
 
     let fixture = self::fixture(policy(DataMode::Hixl), false).await;
-    let error = fixture.read_error("file", 0, 1000).await;
-    assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
-    assert_eq!(fixture.grpc_reads(), 0);
+    fixture
+        .with_open(libc::O_RDWR, |client, file| {
+            assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
+            assert_eq!(client.write(&grant(), &file, 0, b"abc").unwrap(), 3);
+            assert_eq!(
+                client.read_reply(&grant(), &file, 0, 3).unwrap().as_ref(),
+                b"abc"
+            );
+        })
+        .await;
+    assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.handler.grpc_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.grpc_reads(), 2);
+    assert_eq!(fixture.negotiations(), 1);
+    assert_eq!(fixture.native_writes(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1723,29 +1807,26 @@ async fn refused_prepare_propagates_even_after_a_partial_window_hit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn auto_fills_only_the_tail_after_an_unsupported_prepare() {
+async fn unsupported_prepare_never_splices_grpc_after_a_partial_read() {
     for reply in [false, true] {
         let fixture = fixture(policy(DataMode::Auto), true).await;
         fixture
             .exports
             .fail_export_unsupported_at
             .store(2, Ordering::SeqCst);
-        let data = fixture
+        let error = fixture
             .with_open(libc::O_RDONLY, move |client, file| {
                 assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
                 if reply {
-                    client
-                        .read_reply(&grant(), &file, 4000, 1000)
-                        .unwrap()
-                        .to_vec()
+                    client.read_reply(&grant(), &file, 4000, 1000).unwrap_err()
                 } else {
-                    read(&client, &file, 4000, 1000).unwrap()
+                    read(&client, &file, 4000, 1000).unwrap_err()
                 }
             })
             .await;
-        assert_eq!(data, content()[4000..5000]);
+        assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
         assert_eq!(fixture.native_read_batches(), 1);
-        assert_eq!(fixture.grpc_reads(), 1);
+        assert_eq!(fixture.grpc_reads(), 0);
         let recovered = fixture
             .with_open(libc::O_RDONLY, |client, file| {
                 read(&client, &file, (2 * SLOT) as u64, 1000).unwrap()
@@ -1754,7 +1835,7 @@ async fn auto_fills_only_the_tail_after_an_unsupported_prepare() {
         assert_eq!(recovered, content()[2 * SLOT..2 * SLOT + 1000]);
         assert_eq!(fixture.negotiations(), 2);
         assert_eq!(fixture.native_read_batches(), 2);
-        assert_eq!(fixture.grpc_reads(), 1);
+        assert_eq!(fixture.grpc_reads(), 0);
         fixture.wait_released().await;
     }
 }
@@ -1868,19 +1949,22 @@ async fn auto_direct_open_preserves_home_flags_and_ordinary_transport() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn failed_explicit_hixl_negotiation_prevents_truncating_home_open() {
+async fn unsupported_preflight_truncates_once_with_original_flags() {
     for flags in [libc::O_RDWR | libc::O_TRUNC, libc::O_RDONLY | libc::O_TRUNC] {
         let fixture = fixture(policy(DataMode::Hixl), false).await;
-        let error = fixture
-            .with_client(move |client| {
-                client
-                    .open(&grant(), OsStr::new("file"), flags, None)
-                    .unwrap_err()
+        fixture
+            .with_open(flags, |client, file| {
+                assert!(read(&client, &file, 0, 64).unwrap().is_empty());
             })
             .await;
-        assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
-        assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 0);
-        assert_eq!(*fixture.source.data.lock().unwrap(), content());
+        assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fixture.handler.open_flags.load(Ordering::SeqCst),
+            flags as u32
+        );
+        assert!(fixture.source.data.lock().unwrap().is_empty());
+        assert_eq!(fixture.grpc_reads(), 1);
+        assert_eq!(fixture.negotiations(), 1);
     }
 }
 
@@ -2205,6 +2289,7 @@ async fn dropping_the_fetch_waiter_keeps_exports_until_the_native_read_finishes(
             .await
     };
     let request = FetchRequest {
+        direct: false,
         home: "node-a".to_owned(),
         client: fixture.client.cloned_client().unwrap(),
         access: root_access(&grant()),
@@ -2763,31 +2848,41 @@ async fn every_cached_window_is_charged_to_the_host_budget() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_full_home_table_evicts_idle_pools_and_otherwise_reports_backpressure() {
+async fn a_full_home_table_evicts_idle_pools_and_bypasses_before_dispatch() {
     let fixture = fixture(policy(DataMode::Auto), true).await;
     let reader = fixture.client.hixl_read_session().unwrap().reader.clone();
     for index in 0..MAX_OWNER_HIXL_HOMES {
         let pool = reader.home_pool(&format!("idle-home-{index}")).unwrap();
-        pool.set_unsupported(
-            Instant::now()
-                .checked_add(UNSUPPORTED_RETRY)
-                .map(|until| ("old".to_owned(), until)),
-        );
-        assert!(pool.unsupported("old"));
-        assert!(!pool.unsupported("new"));
+        pool.health().activate("old");
+        assert!(!pool.health().blocked());
     }
     assert!(
         reader.home_pool("new-home").is_some(),
-        "idle unsupported pools must make room"
+        "idle pools must make room"
     );
     let busy = (0..MAX_OWNER_HIXL_HOMES)
         .map(|index| reader.home_pool(&format!("busy-home-{index}")))
         .collect::<Vec<_>>();
     assert!(busy.iter().all(Option::is_some));
     assert!(reader.home_pool("one-too-many").is_none());
-    let error = fixture.read_error("file", 0, 1000).await;
-    assert_eq!(error.code(), afs_error::NODE_TRANSFER_RESOURCE_EXHAUSTED);
-    assert_eq!(fixture.grpc_reads(), 0);
+    fixture
+        .with_open(libc::O_RDWR, |client, file| {
+            assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
+            assert_eq!(client.write(&grant(), &file, 0, b"abc").unwrap(), 3);
+            client.release(&grant(), file).unwrap();
+        })
+        .await;
+    assert_eq!(fixture.grpc_reads(), 1);
+    assert_eq!(fixture.handler.grpc_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.negotiations(), 0);
+    let text = afs_metrics::encode_text(&fixture.registry).unwrap();
+    for op in ["read", "write"] {
+        let prefix = format!(r#"afs_ownerfs_hixl_route_events_total{{op="{op}","#);
+        let expected = format!(r#"{prefix}reason="home_pool_full"}} 1"#);
+        let mut events = text.lines().filter(|line| line.starts_with(&prefix));
+        assert_eq!(events.next(), Some(expected.as_str()));
+        assert_eq!(events.next(), None, "duplicate route event for {op}");
+    }
     drop(busy);
 }
 
@@ -2924,6 +3019,7 @@ async fn lost_read_prepare_replies_release_window_and_batch_without_native_reads
         .await;
     let rpc = fixture.client.cloned_client().unwrap();
     let window_request = || FetchRequest {
+        direct: false,
         home: "node-a".to_owned(),
         client: rpc.clone(),
         access: root_access(&grant()),
@@ -3018,6 +3114,7 @@ async fn unsupported_batch_leaves_the_session_available_for_a_window() {
         .clone()
         .fetch(
             FetchRequest {
+                direct: false,
                 home: "node-a".to_owned(),
                 client: rpc,
                 access: root_access(&grant()),
@@ -3199,7 +3296,7 @@ async fn large_files_and_disabled_batches_keep_their_paths() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn batch_files_fall_back_per_mode_when_home_lacks_hixl() {
+async fn batch_files_use_grpc_when_home_lacks_hixl() {
     let fixture = batch_fixture(batch_policy(DataMode::Auto), false).await;
     let data = fixture
         .with_client(move |client| read_file(&client, "d/f00"))
@@ -3208,8 +3305,12 @@ async fn batch_files_fall_back_per_mode_when_home_lacks_hixl() {
     assert!(fixture.grpc_reads() > 0);
 
     let fixture = batch_fixture(batch_policy(DataMode::Hixl), false).await;
-    let error = fixture.read_error("d/f00", 0, 1000).await;
-    assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
+    let data = fixture
+        .with_client(|client| read_file(&client, "d/f00"))
+        .await;
+    assert_eq!(data, batch_content(0));
+    assert!(fixture.grpc_reads() > 0);
+    assert_eq!(fixture.negotiations(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3741,7 +3842,8 @@ async fn writer_without_home_hixl_declines_before_prepare() {
                     &file,
                     0,
                     b"abc",
-                    crate::node::vfs::types::WriteOptions::default()
+                    crate::node::vfs::types::WriteOptions::default(),
+                    "1",
                 )
                 .unwrap(),
                 None,
@@ -4888,4 +4990,337 @@ async fn batch_prepare_transport_error_does_not_fall_back_to_grpc() {
     assert_eq!(error.kind(), afs_error::ErrorKind::Unavailable);
     assert_eq!(fixture.grpc_reads(), 0);
     assert_eq!(fixture.native_read_batches(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_native_connect_failures_bypass_hixl_and_recover_on_same_open() {
+    let fixture = fixture(policy(DataMode::Hixl), true).await;
+    fixture.native.fail_connect.store(true, Ordering::SeqCst);
+    let file = fixture
+        .with_open(libc::O_RDONLY, |client, file| {
+            for _ in 0..5 {
+                assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
+            }
+            file
+        })
+        .await;
+    assert_eq!(fixture.connects(), 3);
+    let routes = fixture.reader.route_status();
+    assert_eq!(routes["homes_with_paused_reads"], 1);
+    assert_eq!(routes["homes_with_paused_writes"], 1);
+    assert_eq!(fixture.grpc_reads(), 5);
+    fixture.native.fail_connect.store(false, Ordering::SeqCst);
+    let pool = fixture.reader.home_pool("node-a").unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while pool
+            .health()
+            .admit(&grant().home_session_id, Scope::Read)
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture
+        .with_client(move |client| {
+            assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
+            client.release(&grant(), file).unwrap();
+        })
+        .await;
+    assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.grpc_reads(), 5);
+    assert_eq!(fixture.native_read_batches(), 3);
+    let routes = fixture.reader.route_status();
+    assert_eq!(routes["homes_with_paused_reads"], 0);
+    assert_eq!(routes["homes_with_paused_writes"], 1);
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_append_recovers_lost_grpc_reply_without_another_write() {
+    let fixture = fixture(policy(DataMode::Hixl), false).await;
+    fixture.lose_write_reply.store(true, Ordering::SeqCst);
+    fixture
+        .with_open(libc::O_WRONLY | libc::O_APPEND, |client, file| {
+            assert_eq!(
+                client
+                    .write(&grant(), &file, FILE_BYTES as u64, b"once")
+                    .unwrap(),
+                4
+            );
+            client.release(&grant(), file).unwrap();
+        })
+        .await;
+    assert_eq!(fixture.handler.grpc_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *fixture.source.data.lock().unwrap(),
+        [content(), b"once".to_vec()].concat()
+    );
+    assert_eq!(fixture.native_writes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn queued_readers_share_a_failed_connect_without_tripping_the_next_request() {
+    let f = fixture(policy(DataMode::Hixl), true).await;
+    f.native.hold_connect.store(true, Ordering::SeqCst);
+    f.native.fail_connect.store(true, Ordering::SeqCst);
+    let pool = f.reader.home_pool("node-a").unwrap();
+    let mut requests = Vec::new();
+    for _ in 0..8 {
+        let reader = f.reader.clone();
+        let client = f.client.cloned_client().unwrap();
+        requests.push(tokio::spawn(async move {
+            reader
+                .acquire(
+                    "node-a",
+                    &client,
+                    &root_access(&grant()),
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        }));
+    }
+    let queued = tokio::time::timeout(Duration::from_secs(1), async {
+        while f.negotiations() != 1 || Arc::strong_count(&pool.permits) < 9 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    f.native.hold_connect.store(false, Ordering::SeqCst);
+    queued.unwrap();
+    for request in requests {
+        assert!(request.await.unwrap());
+    }
+    assert_eq!(f.connects(), 1);
+    assert!(!pool.health().blocked());
+    f.native.fail_connect.store(false, Ordering::SeqCst);
+    f.with_open(libc::O_RDONLY, |client, file| {
+        assert_eq!(read(&client, &file, 0, 64).unwrap(), content()[..64]);
+    })
+    .await;
+    assert_eq!(f.connects(), 2);
+    assert_eq!(f.grpc_reads(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quarantined_engine_is_not_reused_or_probed_by_new_io() {
+    let f = fixture(policy(DataMode::Hixl), true).await;
+    f.native.quarantines.store(1, Ordering::SeqCst);
+    f.with_open(libc::O_RDWR, |client, file| {
+        assert_eq!(read(&client, &file, 0, 3).unwrap(), content()[..3]);
+        assert_eq!(client.write(&grant(), &file, 0, b"abc").unwrap(), 3);
+        client.release(&grant(), file).unwrap();
+    })
+    .await;
+    assert_eq!(f.grpc_reads(), 1);
+    assert_eq!(f.handler.grpc_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(f.native_writes() + f.native_read_batches(), 0);
+    assert_eq!(f.negotiations(), 0);
+}
+
+#[tokio::test]
+async fn historical_circuits_make_room_without_evicting_a_cooldown_or_probe() {
+    let f = fixture(policy(DataMode::Hixl), true).await;
+    let now = Instant::now();
+    let past = now - HOME_POOL_IDLE * 3;
+    for i in 0..MAX_OWNER_HIXL_HOMES {
+        let pool = f.reader.home_pool(&format!("old-{i}")).unwrap();
+        let mut state = pool.health();
+        state.activate("generation");
+        let token = state.admit("generation", Scope::Link).unwrap();
+        state.finish(token, Outcome::Unsupported, if i == 0 { now } else { past });
+        if i == 1 {
+            assert!(state.probe("generation", Scope::Read, now).is_some());
+        }
+    }
+    assert!(f.reader.home_pool("new-home").is_some());
+    {
+        let homes = f.reader.homes.lock().unwrap();
+        assert!(homes.contains_key("old-0"));
+        assert!(homes.contains_key("old-1"));
+        assert!(!homes.contains_key("old-2"));
+        assert!(homes.len() <= MAX_OWNER_HIXL_HOMES);
+    }
+    let client = f.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    assert!(
+        f.reader
+            .acquire("node-a", &client, &access, now + f.reader.timeout)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(f.negotiations(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_connect_still_closes_the_negotiated_home_session() {
+    let f = fixture(policy(DataMode::Hixl), true).await;
+    f.native.expire_connect.store(true, Ordering::SeqCst);
+    let client = f.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let outcome = f
+        .reader
+        .establish("node-a", &client, &access, deadline, 0)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, routing::Establishment::ConnectFailed));
+    assert!(Instant::now() >= deadline);
+    assert_eq!(f.negotiations(), 1);
+    assert_eq!(f.connects(), 1);
+    f.wait_until("Close after the admission deadline", |f| {
+        f.home.live_sessions_for_test() == 0 && operations(&f.registry, "close") == 1
+    })
+    .await;
+    let metrics = afs_metrics::encode_text(&f.registry).unwrap();
+    assert!(
+        metrics
+            .contains(r#"afs_hixl_operation_duration_seconds_count{phase="close",result="ok"} 1"#)
+    );
+    assert_eq!(f.native_read_batches(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_connect_closes_an_unpublished_session() {
+    let f = fixture(policy(DataMode::Hixl), true).await;
+    f.native.hold_connect.store(true, Ordering::SeqCst);
+    let client = f.client.cloned_client().unwrap();
+    let reader = f.reader.clone();
+    let task = tokio::spawn(async move {
+        let _ = reader
+            .establish(
+                "node-a",
+                &client,
+                &root_access(&grant()),
+                Instant::now() + reader.timeout,
+                0,
+            )
+            .await;
+    });
+    f.wait_until("connection admission", |f| f.negotiations() == 1)
+        .await;
+    assert_eq!(f.home.live_sessions_for_test(), 1);
+    task.abort();
+    let cancelled = task.await;
+    f.native.hold_connect.store(false, Ordering::SeqCst);
+    assert!(cancelled.unwrap_err().is_cancelled());
+    f.wait_until("Close on cancellation", |f| {
+        f.home.live_sessions_for_test() == 0
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_prefix_then_declined_window_is_not_eof_or_fallback() {
+    for prefetch in [false, true] {
+        let f = fixture(policy(DataMode::Auto), true).await;
+        f.with_open(libc::O_RDONLY, move |client, file| {
+            let session = client.hixl_read_session().unwrap();
+            let entry = session.opens().get(&file.handle).unwrap().clone();
+            let epoch = entry.epoch.load(Ordering::Acquire);
+            let mut state = entry.state.lock().unwrap();
+            state.window = Some(CachedWindow {
+                offset: 0,
+                bytes: WindowBytes::Flat(Bytes::from_static(b"ab")),
+                eof: false,
+                epoch,
+            });
+            if prefetch {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                assert!(sender.send(Ok(Fetched::Fallback)).is_ok());
+                state.pending = Some(PendingWindow {
+                    requested: 2,
+                    offset: 2,
+                    epoch,
+                    receiver,
+                });
+            }
+            drop(state);
+            // Simulate a pause between the outer route check and the next window.
+            let pool = session.reader.home_pool("node-a").unwrap();
+            let mut health = pool.health();
+            let generation = &grant().home_session_id;
+            health.activate(generation);
+            let token = health.admit(generation, Scope::Read).unwrap();
+            health.finish(token, Outcome::Unsupported, Instant::now());
+            drop(health);
+            let mut buf = [0; 4];
+            let mut bytes = Bytes::new();
+            let mut target = if prefetch {
+                ReadTarget::Reply {
+                    size: 4,
+                    bytes: &mut bytes,
+                }
+            } else {
+                ReadTarget::Borrowed(&mut buf)
+            };
+            let rpc = client.cloned_client().unwrap();
+            let result = session.read(&client.runtime, &rpc, &grant(), &file, 0, &mut target);
+            let prefix = if prefetch { &bytes[..] } else { &buf[..2] };
+            assert_eq!(prefix, b"ab");
+            let Err(error) = result else {
+                panic!("a declined continuation must not report a short READ");
+            };
+            assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNAVAILABLE);
+            let state = entry.state.lock().unwrap();
+            assert!(state.window.is_none() && state.pending.is_none());
+            assert_eq!(state.next_offset, 0);
+            drop(state);
+            let mut retry = ReadTarget::Borrowed(&mut buf);
+            assert!(matches!(
+                session.read(&client.runtime, &rpc, &grant(), &file, 0, &mut retry),
+                Ok(WindowRead::Fallback)
+            ));
+        })
+        .await;
+        f.assert_partial_unavailable(1);
+        // Only the independent retry with zero served bytes declined its route.
+        assert_eq!(f.reads("fallback"), 1);
+        assert_eq!(f.grpc_reads(), 0);
+        assert_eq!(f.native_read_batches(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_prefix_then_home_permit_timeout_fails_without_splicing() {
+    let f = fixture(policy(DataMode::Auto), true).await;
+    let file = f
+        .with_open(libc::O_RDONLY, |client, file| {
+            assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
+            file
+        })
+        .await;
+    f.wait_released().await;
+    let pool = f.reader.home_pool("node-a").unwrap();
+    let held = pool.permits.acquire().await.unwrap();
+    let file = f
+        .with_client(move |client| {
+            let result = client.read_reply(&grant(), &file, 4000, 1000);
+            assert_eq!(
+                result.unwrap_err().code(),
+                afs_error::NODE_TRANSFER_UNAVAILABLE
+            );
+            file
+        })
+        .await;
+    assert_eq!(f.native_read_batches(), 1);
+    assert_eq!(f.grpc_reads(), 0);
+    f.assert_partial_unavailable(1);
+    assert_eq!(f.reads("fallback"), 0);
+    assert_eq!(f.reads("window_hit"), 0);
+    assert_eq!(f.reads("fetch"), 1);
+    drop(held);
+    f.with_client(move |client| {
+        assert_eq!(
+            read(&client, &file, 4000, 1000).unwrap(),
+            content()[4000..5000]
+        );
+        client.release(&grant(), file).unwrap();
+    })
+    .await;
+    f.assert_partial_unavailable(1);
 }

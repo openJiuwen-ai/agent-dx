@@ -161,6 +161,7 @@ async fn nine_concurrent_windows_use_four_wires_and_split_each_lanes_exports() {
     }
     for index in 0..WINDOWS {
         let request = FetchRequest {
+            direct: false,
             home: "node-a".to_owned(),
             client: client.clone(),
             access: access.clone(),

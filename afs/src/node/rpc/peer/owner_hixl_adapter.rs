@@ -2,10 +2,10 @@
 
 use super::{
     Backend, Channel, DataMode, FileAttributes, OwnerFilesClient, OwnerPeerClient, PeerError,
-    PeerResult, RemoteFile, RootGrant, WriteOptions, owner_hixl, owner_hixl_direct_unsupported,
-    owner_hixl_write_unsupported, select,
+    PeerResult, RemoteFile, RootGrant, WriteOptions, owner_hixl, owner_hixl_write_unsupported,
+    select,
 };
-use std::{ffi::OsStr, sync::Arc};
+use std::{ffi::OsStr, sync::Arc, time::Instant};
 
 impl OwnerPeerClient {
     /// Serves eligible buffered opens of `home_node_id` with HIXL writes and read-ahead
@@ -45,23 +45,19 @@ impl OwnerPeerClient {
         grant: &RootGrant,
         flags: i32,
     ) -> afs_error::Result<bool> {
-        if self.data_mode == DataMode::Hixl
-            && flags & libc::O_PATH == 0
-            && flags & (libc::O_ACCMODE | libc::O_TRUNC | libc::O_DIRECT) != libc::O_RDONLY
-        {
-            let unsupported = if flags & libc::O_DIRECT != 0 {
-                owner_hixl_direct_unsupported
-            } else {
-                owner_hixl_write_unsupported
-            };
-            self.hixl_read_session()
-                .ok_or_else(unsupported)?
-                .ensure_session_for_open(
-                    &self.runtime,
-                    &self.hixl_control_client(),
-                    grant,
-                    flags,
-                )?;
+        if self.data_mode == DataMode::Hixl && flags & libc::O_PATH == 0 {
+            let session = self
+                .hixl_read_session()
+                .ok_or_else(owner_hixl_write_unsupported)?;
+            let client = self.hixl_control_client();
+            let write = flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
+            if session.bypass(&self.runtime, &client, grant, write)
+                || ((write || flags & libc::O_DIRECT != 0)
+                    && !session.ensure_session_for_open(&self.runtime, &client, grant, flags)?)
+            {
+                session.reader.event("open", "fallback");
+                return Ok(false);
+            }
         }
         // Reusing an inline OPEN reply does not dispatch a separate gRPC READ.
         Ok(match self.hixl_read_session() {
@@ -84,6 +80,17 @@ impl OwnerPeerClient {
         }
     }
 
+    pub(super) fn bypass_hixl_read(&self, grant: &RootGrant, file: &RemoteFile) -> bool {
+        let Some(session) = self.hixl_read_session() else {
+            return false;
+        };
+        if session.bypass(&self.runtime, &self.hixl_control_client(), grant, false) {
+            self.invalidate_owner_body(&file.identity.0);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn try_hixl_read(
         &self,
         grant: &RootGrant,
@@ -92,25 +99,18 @@ impl OwnerPeerClient {
         out: &mut [u8],
     ) -> afs_error::Result<Option<usize>> {
         if let Some(hixl) = self.hixl_read_session() {
-            let client = self.hixl_control_client();
             match hixl.read(
                 &self.runtime,
-                &client,
+                &self.hixl_control_client(),
                 grant,
                 file,
                 offset,
                 &mut owner_hixl::ReadTarget::Borrowed(out),
             )? {
                 owner_hixl::WindowRead::Done(read) => return Ok(Some(read)),
-                owner_hixl::WindowRead::Fallback { served: 0 } => {}
-                owner_hixl::WindowRead::Fallback { served } => {
-                    let rest = self.read_uncached(
-                        grant,
-                        file,
-                        offset.saturating_add(served as u64),
-                        &mut out[served..],
-                    )?;
-                    return Ok(Some(served + rest));
+                owner_hixl::WindowRead::Fallback => {
+                    hixl.reader.event("read", "fallback");
+                    self.invalidate_owner_body(&file.identity.0);
                 }
             }
         }
@@ -127,6 +127,13 @@ impl OwnerPeerClient {
         let hixl = self.hixl_read_session()?;
         if size == 0 {
             return None;
+        }
+        let started = Instant::now();
+        if self.bypass_hixl_read(grant, file) {
+            return Some(
+                self.grpc_read(grant, file, offset, size, started)
+                    .map_err(|error| error.0),
+            );
         }
         if let Some(hit) = hixl.slice_window(
             &self.runtime,
@@ -159,18 +166,11 @@ impl OwnerPeerClient {
             )?;
             match result {
                 owner_hixl::WindowRead::Done(_) => Ok(bytes),
-                owner_hixl::WindowRead::Fallback { served } => {
-                    let mut out = Vec::with_capacity(size);
-                    out.extend_from_slice(&bytes);
-                    out.resize(size, 0);
-                    let rest = self.read_uncached(
-                        grant,
-                        file,
-                        offset.saturating_add(served as u64),
-                        &mut out[served..],
-                    )?;
-                    out.truncate(served + rest);
-                    Ok(out.into())
+                owner_hixl::WindowRead::Fallback => {
+                    hixl.reader.event("read", "fallback");
+                    self.invalidate_owner_body(&file.identity.0);
+                    self.grpc_read(grant, file, offset, size, started)
+                        .map_err(|error| error.0)
                 }
             }
         })())
@@ -183,11 +183,15 @@ impl OwnerPeerClient {
         offset: u64,
         data: &[u8],
         options: WriteOptions,
+        write_id: &str,
     ) -> PeerResult<Option<usize>> {
         if !data.is_empty()
             && let Some(session) = self.hixl_read_session()
             && session.is_buffered_writer(&file.handle)
         {
+            if session.bypass(&self.runtime, &self.hixl_control_client(), grant, true) {
+                return self.allow_grpc_write(file);
+            }
             match session.write(
                 &self.runtime,
                 &self.hixl_control_client(),
@@ -196,6 +200,7 @@ impl OwnerPeerClient {
                 offset,
                 data,
                 options,
+                write_id,
             ) {
                 Ok(Some(written)) => {
                     if let Some(metrics) = &self.metrics {
@@ -203,7 +208,10 @@ impl OwnerPeerClient {
                     }
                     return Ok(Some(written));
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    session.reader.event("write", "fallback");
+                    return self.allow_grpc_write(file);
+                }
                 Err(error) => {
                     if error.code() != afs_error::NODE_OWNER_WRITE_UNKNOWN {
                         self.invalidate_owner_body(&file.identity.0);
@@ -216,6 +224,88 @@ impl OwnerPeerClient {
             return Err(PeerError(owner_hixl_write_unsupported()));
         }
         Ok(None)
+    }
+
+    // The VFS owns handle-level sticky write errors. This cache fence is
+    // file-wide and must forbid a cross-transport retry, not unrelated new
+    // HIXL writes after recovery has released the original ticket.
+    fn allow_grpc_write(&self, file: &RemoteFile) -> PeerResult<Option<usize>> {
+        if self.uncertain.contains(
+            &file.owner_node_id,
+            &file.owner_session_id,
+            &file.identity.0,
+        ) {
+            return Err(PeerError::coded(
+                afs_error::NODE_OWNER_WRITE_UNKNOWN,
+                "OwnerFs previous write is unresolved",
+            ));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn grpc_write(
+        &self,
+        request: afs_protocol::node_data::OwnerWriteRequest,
+        started: Instant,
+    ) -> PeerResult<afs_protocol::node_data::OwnerWriteReply> {
+        use super::{owner_dispatched_write_status, request_with_current_context};
+        let mut client = self.cloned_client()?;
+        self.runtime.block_on(async move {
+            if request.write_id.is_empty() {
+                return client
+                    .write(request_with_current_context(request))
+                    .await
+                    .map_err(owner_dispatched_write_status)
+                    .map(|reply| reply.into_inner());
+            }
+            let deadline = tokio::time::Instant::from_std(started) + self.timeout;
+            let query = afs_protocol::node_data::OwnerQueryWriteResultRequest {
+                access: request.access.clone(),
+                handle: request.handle.clone(),
+                offset: request.offset,
+                length: request.length,
+                kill_suidgid: request.kill_suidgid,
+                write_id: request.write_id.clone(),
+                data_checksum: request.data_checksum.clone(),
+            };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(PeerError::coded(
+                    afs_error::NODE_OWNER_WRITE_NOT_EXECUTED_TIMEOUT,
+                    "OwnerFiles fallback deadline expired before Write",
+                ));
+            }
+            let mut command = request_with_current_context(request);
+            command.set_timeout(remaining);
+            let result = tokio::time::timeout_at(deadline, client.write(command))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(tonic::Status::deadline_exceeded(
+                        "OwnerFiles fallback Write timed out",
+                    ))
+                })
+                .map_err(owner_dispatched_write_status);
+            match result {
+                Ok(reply) => Ok(reply.into_inner()),
+                Err(error)
+                    if error.code() == afs_error::NODE_OWNER_WRITE_UNKNOWN
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    // A read-only lookup cannot start a write. A missing or pending
+                    // receipt never proves that a lost reply preceded file mutation.
+                    match tokio::time::timeout_at(
+                        deadline,
+                        client.query_write_result(request_with_current_context(query)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(reply)) => Ok(reply.into_inner()),
+                        _ => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        })
     }
 
     pub(super) fn body_released(&self, handle: &[u8]) {

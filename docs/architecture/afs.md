@@ -456,8 +456,11 @@ DFS 的 `copy_file_range` 通过元数据 COW 为目标创建独立 FileVersion�
 
 文件提交和完整元数据同步遇到事务 CAS 未命中时，会重新验证 head 和写租约身份；同身份续期或并发 inode 属性变化不再永久污染 writer。换主和 head 变化仍拒绝。单次处理的持续竞争返回可重试错误，保留原 operation，避免把暂时竞争带到退出 drain。
 
-Node 的 `data_mode` 选择正文通道，gRPC 始终承载控制 RPC。`auto` 按当前操作选已装配的候选，
-顺序为 HIXL、RDMA、gRPC。支持的远端缓冲读写不设文件大小或请求长度门槛。显式 `hixl` 或 `auto` 选中 HIXL 时，大小不超过 4096 字节的只读快照文件可复用 OPEN 回复中的内联正文，未命中时仍走单文件 HIXL。非快照、可写、截断、`O_DIRECT` 和 `O_PATH` 打开不使用该特例。普通 gRPC 的 OPEN 预取规则不变。
+Node 保留配置的 `data_mode`，gRPC 始终承载控制 RPC。OwnerFs 的启动首选与单次正文实际使用的通道分开。`auto` 和显式 `hixl` 共用管理员配置的设备清单、参数校验和运行时初始化，不自动选卡。空清单（`NotConfigured`）不调用 SDK；非空清单在取得 ACL 进程租约后、首次绑定前查询设备可见性，不按数量选卡。只有 `auto` 可在空清单或已确认不可用且整组安全清理时继续选择 RDMA 或 gRPC。失败步骤与状态码共同决定是否可降级，ACL 查询失败不等于零设备。启动降级没有可探测的 HIXL 实例，修复后须重启。显式 `hixl` 要求编入 HIXL 且只启用 OwnerFs。
+
+就绪（`Ready`）后复用同一运行时，OwnerFs 的客户端工厂和 Reader 均使用 `Hixl`，不为 OwnerFs 初始化 RDMA。DFS 仍按自身配置选择，`auto` 不会让 DFS 使用 HIXL。
+
+支持的远端缓冲读写不设文件大小或请求长度门槛。显式 `hixl` 或 `auto` 选中 HIXL 时，大小不超过 4096 字节的只读快照文件可复用 OPEN 回复中的内联正文，未命中时仍走单文件 HIXL。非快照、可写、截断、`O_DIRECT` 和 `O_PATH` 打开不使用该特例。普通 gRPC 的 OPEN 预取规则不变。
 OwnerFs 继续通过 `RemoteFiles` 和 `OwnerPeerClient` 访问 Home。HIXL 客户端接入 OwnerFiles 的文件操作，
 授权、目录批量、数据新鲜度和写提交归 OwnerFs。控制 RPC 仍由 OwnerFiles 认证。
 `node/data_plane/hixl` 管理原生批量搬运、导出窗口和完整性校验，分别报告未提交、已完成或未知。
@@ -465,7 +468,7 @@ OwnerFs 继续通过 `RemoteFiles` 和 `OwnerPeerClient` 访问 Home。HIXL 客�
 尚未退役的槽。提交前超时会关掉 Commit 入口。Close 校验 peer、会话编号和 Home 代际，
 重启前的 Close 无法关闭同号新会话。
 
-HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。同一超节点内的 A5 可通过 UB CTP（`transport = "ub-ctp"`）在普通 Host 窗口之间直传，两端须显式使用 `data_mode = "hixl"`。Home 排空窗口后还须等待访问端确认断链；超时则隔离资源。设备工作线程默认对每批 READ 或 WRITE 调用一次 `TransferSync`。
+HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。同一超节点内的 A5 可通过 UB CTP（`transport = "ub-ctp"`）在普通 Host 窗口之间直传，两端须显式选择 UB CTP，关闭中转池和 FabricMem；`auto` 不推断设备型号或链路。Home 排空窗口后还须等待访问端确认断链；超时则隔离资源。设备工作线程默认对每批 READ 或 WRITE 调用一次 `TransferSync`。
 
 直传 Reader 可在每条 lane 上独立限制异步 READ 的在途批数。`reader_async_depth` 为 0 时保持同步；非零时 ACL owner 线程调用 `TransferAsync`，随后在同一线程通过 `GetTransferStatus` 轮询。仅一批在途时，轮询间让出 CPU；多批在途且没有可立即处理的命令时，按最早截止时间与 20 μs 的较小值请求等待。队首没有暂存命令时，新命令可提前唤醒等待；已有暂存命令时不得绕过它。实际唤醒时刻受系统调度影响。每一批都保留自己的描述符、接收槽和截止时间，可乱序完成。只有 SDK 确认完成后，才将接收槽交给调用方复制与校验。等待方离开时，由 owner 回收已完成但无人接收的槽。提交结果不确定、轮询失败或到期仍在途时隔离该代资源，不复用可能仍有 DMA 的窗口。写入与断链须等待在途 READ 收尾。异步深度不改变预读窗口策略、对端协商或线协议。
 
@@ -497,10 +500,9 @@ Home 排空超时后隔离 runtime 并保留未确认槽，返回 `NODE_TRANSFER
 随后 Node 在服务与挂载收尾后等待 native HIXL runtime 清理。Runtime 仍校验本地接收槽和导出槽
 的占用与隔离状态，清理错误计入停机失败。HIXL 构建的进程级看门狗覆盖 SDK 清理和 C/C++ 退出处理器。
 
-双方默认提供 HIXL 缓冲写能力，仍须协商能力并校验写授权。`auto` 仅在明确不支持且可安全回退时选择下一通道，不因写失败或结果未知而重放正文。显式 HIXL 不回退。
-显式 HIXL 在可写或截断的 `Open`、`Create` 前确认写能力，能力缺失时不向 Home 发送对应请求。显式 HIXL 的 `O_DIRECT` 请求还须在 `Open`、`Create` 前确认 `OwnerNegotiateHixlReply.direct_io_supported`。只读且不截断时只需读会话和直接 I/O 能力，不要求缓冲写能力。该字段缺省为 `false`，不影响普通缓冲读写；它表示 Home 能处理直接 I/O 缓冲区，不保证底层文件系统接受任意偏移和长度。`Create` 通过 gRPC 控制面创建普通文件，返回的句柄与 `Open` 共用 HIXL 读写登记逻辑。FUSE 用 `mknod` 创建普通文件时复用 `Create`，刷新并释放临时句柄，只向调用方返回目录项。特殊节点走 gRPC `Mknod`，只返回目录项，不登记 HIXL 句柄。不支持的传输请求在 FUSE `Create` 和 `Open` 边界返回 `EOPNOTSUPP`，避免内核按 `ENOSYS` 回退到 `mknod` 并创建空文件。
+双方默认提供 HIXL 缓冲写能力，仍须协商能力并校验写授权。使用 HIXL 前，可写或截断的 `Open`、`Create` 需预检写能力，`O_DIRECT` 还需检查 `OwnerNegotiateHixlReply.direct_io_supported`。只读且不截断时只需读会话和直接 I/O 能力，不要求缓冲写能力。该字段缺省为 `false`，不影响普通缓冲读写；它表示 Home 能处理直接 I/O 缓冲区，不保证底层文件系统接受任意偏移和长度。`Create` 通过 gRPC 控制面创建普通文件，返回的句柄与 `Open` 共用 HIXL 读写登记逻辑。FUSE 用 `mknod` 创建普通文件时复用 `Create`，刷新并释放临时句柄，只向调用方返回目录项。特殊节点走 gRPC `Mknod`，只返回目录项，不登记 HIXL 句柄。不支持的传输请求在 FUSE `Create` 和 `Open` 边界返回 `EOPNOTSUPP`，避免内核按 `ENOSYS` 回退到 `mknod` 并创建空文件。
 
-显式 `hixl` 与 gRPC 将 `Open`、`Create` 的原始标志交给 Home。请求 `O_DIRECT` 时，只读句柄默认在 Home 使用缓冲 I/O，设置 `ownerfs_peer_forward_o_direct = true` 后保留 `O_DIRECT`；可写句柄始终保留 `O_DIRECT`。显式 HIXL 在访问节点绕过页缓存、OPEN 内联、快照窗口、预取和目录批读，按需传输正文。`auto` 的 `O_DIRECT` 仍走原有非 HIXL 路径。
+HIXL 与 gRPC 将 `Open`、`Create` 的原始标志交给 Home。请求 `O_DIRECT` 时，只读句柄默认在 Home 使用缓冲 I/O，设置 `ownerfs_peer_forward_o_direct = true` 后保留 `O_DIRECT`；可写句柄始终保留 `O_DIRECT`。HIXL 直接读取在访问节点绕过页缓存、OPEN 内联、快照窗口、预取和目录批读，按需传输正文。
 
 Home 对直接 I/O 的内部缓冲区按文件描述符报告的内存对齐要求分配，无法获取时按系统页大小对齐。文件偏移和长度不变，底层文件系统可拒绝未对齐的请求（例如返回 `EINVAL`）。`O_DIRECT` 不代替 `fsync`。HIXL 将写入数据直接复制到对齐的私有快照中，在同一份快照上校验和写文件；直接读先读入对齐的普通内存，再复制到导出槽，避免存储设备无法直接访问加速器映射内存。文件末尾的短读返回实际字节数。
 默认每次读从 Home 获取当前数据，避免跨节点写入后重用旧字节或 EOF。只有数据不可变、打开期间授权稳定的
@@ -509,6 +511,13 @@ Writer 以 `PrepareWriteHixl` 申请 Home 的目标槽，绑定授权、句柄�
 Writer 向槽提交 native `WRITE`，确认设备完成后以同一票据调用 `CommitWriteHixl`。Home 复验写授权、内容并执行文件写入，按实际 `written` 返回结果。
 读端未收到窗口或目录批量 Prepare 的回包时，可用本地会话、`read_id` 和代次报告 `NotSubmitted`。Home 回收已发布的槽，并拒绝同 ID 的迟到 Prepare。
 Commit 重试复用原会话及 `write_id`。设备 WRITE 完成后，Writer 用剩余期限的一半重试 Commit，余下时间用于向 Home 查询同一票据的结果。Home 可回放已有回执（包括实际短写字节数），或封住尚未执行的 Commit 并回收槽。恢复请求本身不执行文件写入。无法取得确定回执时，应用仍得到写结果未知。关闭文件时，写槽清理跳过忙碌会话，等待总计最多 100 ms，并受请求超时配置约束。空闲回收继续处理剩余窗口。本节点按 Home 会话和文件身份停用可复用的读数据，包括批量切片与 Open 预取；同一读句柄在 Home 延迟写入完成后能看到新字节。设备结果未知时隔离槽位。持久化仍由文件 `Fsync` 契约处理。
+
+**运行时降级与恢复**
+
+- 选路：显式 `hixl` 和 `auto` 选中 HIXL 后遵守同一边界。预检不支持、建链失败或熔断时，只有能证明未派发、未交付正文且没有冲突任务或未决写，才可在原期限内改走一次 gRPC。保留授权、原句柄和顺序，不经过 RDMA。已发 `Open`、`Create` 不重发。已发 Prepare、消费后继窗口、派发 DMA 或进入 Commit 后，按原会话收尾，不能重放或补齐短读、短写。缓存只覆盖前缀且后续窗口不可用时，未确认 EOF 就返回错误，不把前缀报告为成功短读。认证、校验及文件错误原样返回。
+- 健康：按引擎、Home 和会话代次区分建链、读、写故障。冷却到期后用 `ProbeHixl` 和独立窗口验证对应方向，不访问业务文件。仅协商成功或一次数据探测成功都不足以恢复；同方向两次验证通过后才允许后续独立 I/O 切回。旧代次结果不能恢复新会话，未确认结束的 DMA 仍需隔离。此处不假设引擎能自动重建。本地探测许可不足不是链路故障。表满时可回收长期无活动且已过冷却保护期的池，不解除未决 DMA 隔离。未发布到 lane 的协商会话由访问端独立限时关闭。
+- 写回执：Home 在认证和授权后，按会话和逻辑 `write_id` 识别 HIXL Commit 与 gRPC Write，校验句柄、偏移、写参数和正文摘要。同一身份不得再次执行；重复请求参数不一致时拒绝。HIXL Commit 回包丢失走原会话的票据恢复，降级 gRPC Write 回包丢失且期限仍有剩余时用 `QueryWriteResult` 查询原结果，不带正文；命中返回原字节数，包括短写。记录仍在执行、丢失或 Home 重启后证据不足时，保留 `NODE_OWNER_WRITE_UNKNOWN`，禁止重发 `O_APPEND`。探测成功不能清除此保护。进程内回执不提供跨重启的恰好一次保证。
+- 回执会话回收：gRPC Write 和 HIXL Commit 共用 Home 的回执表。首次写入将持有方进程代次纳入现有的 Meta 会话检查；回执只保存该代次的弱引用。确认旧代次失效后，Home 在同一把锁下关闭准入并撤销生命周期标记。表满时仅回收已失效且所有写入均已结束的会话，延迟到达的旧请求不能重新注册。Meta 状态未知时保留保护。
 
 DFS 的 `ChunkTransfer` 和 `ReplicaDataPlane` 继续接入 gRPC/RDMA。
 

@@ -461,6 +461,8 @@ impl Fixture {
             #[cfg(feature = "ownerfs")]
             hixl_runtime: None,
             #[cfg(feature = "ownerfs")]
+            hixl_reader: None,
+            #[cfg(feature = "ownerfs")]
             hixl_startup: Default::default(),
             #[cfg(feature = "ownerfs")]
             hixl_metrics: None,

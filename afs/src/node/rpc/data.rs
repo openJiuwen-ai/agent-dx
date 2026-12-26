@@ -89,6 +89,8 @@ mod dfs_replica_authz;
 mod hixl;
 #[cfg(feature = "ownerfs")]
 pub mod owner_hixl;
+#[cfg(feature = "ownerfs")]
+mod write_receipt;
 #[cfg(feature = "dfs")]
 use dfs_chunks::*;
 #[cfg(feature = "dfs")]
@@ -584,6 +586,15 @@ pub trait OwnerFilesHandler: Send + Sync + 'static {
         _: OwnerCopyFileRangeRequest,
     ) -> afs_error::Result<OwnerCopyFileRangeReply> {
         Err(owner_handler_unimplemented("OwnerFiles.CopyFileRange"))
+    }
+    /// Track an authorized holder until Meta fences its process generation.
+    /// Handlers without a reaper must retain receipts rather than guess expiry.
+    fn write_session_lifetime(
+        &self,
+        _peer: &str,
+        _session: &str,
+    ) -> afs_error::Result<Option<std::sync::Weak<()>>> {
+        Ok(None)
     }
     fn authorize_data_write(
         &self,
@@ -1209,6 +1220,14 @@ impl OwnerFilesHandler for OwnerFsPeerHandler {
         })
     }
 
+    fn write_session_lifetime(
+        &self,
+        peer: &str,
+        session: &str,
+    ) -> afs_error::Result<Option<std::sync::Weak<()>>> {
+        self.executor.track_write_session(peer, session).map(Some)
+    }
+
     fn authorize_data_write(
         &self,
         authenticated_peer_node_id: &str,
@@ -1712,6 +1731,7 @@ pub struct OwnerFilesService {
     authenticator: Option<Arc<dyn PeerAuthenticator>>,
     metrics: Option<super::OwnerRpcMetrics>,
     rdma_sessions: Option<RdmaSessionRegistry>,
+    receipts: write_receipt::WriteReceipts,
     hixl: Option<Arc<owner_hixl::OwnerHixlService>>,
 }
 
@@ -1727,6 +1747,7 @@ impl OwnerFilesService {
             authenticator: Some(authenticator),
             metrics: None,
             rdma_sessions: None,
+            receipts: Default::default(),
             hixl: None,
         }
     }
@@ -1735,6 +1756,7 @@ impl OwnerFilesService {
     /// report the capability as unsupported after authenticating the peer.
     #[must_use]
     pub fn with_hixl(mut self, hixl: Arc<owner_hixl::OwnerHixlService>) -> Self {
+        self.receipts = hixl.receipts.clone();
         self.hixl = Some(hixl);
         self
     }
@@ -2227,6 +2249,13 @@ impl OwnerFiles for OwnerFilesService {
         owner_hixl_rpc!(self, request, "OwnerFiles.NegotiateHixl", negotiate)
     }
 
+    async fn probe_hixl(
+        &self,
+        request: Request<afs_protocol::node_data::OwnerProbeHixlRequest>,
+    ) -> Result<Response<afs_protocol::node_data::OwnerPrepareReadHixlReply>, Status> {
+        owner_hixl_rpc!(self, request, "OwnerFiles.ProbeHixl", probe)
+    }
+
     async fn prepare_read_hixl(
         &self,
         request: Request<afs_protocol::node_data::OwnerPrepareReadHixlRequest>,
@@ -2541,6 +2570,24 @@ impl OwnerFiles for OwnerFilesService {
         Ok(Response::new(reply))
     }
 
+    async fn query_write_result(
+        &self,
+        request: Request<afs_protocol::node_data::OwnerQueryWriteResultRequest>,
+    ) -> Result<Response<OwnerWriteReply>, Status> {
+        let operation = "OwnerFiles.QueryWriteResult";
+        let handler = self.require_handler(operation)?;
+        let peer = self.owner_peer(operation, &request)?;
+        let request = request.into_inner();
+        validate_length(request.length)?;
+        let receipts = self.receipts.clone();
+        crate::node::bridge::spawn_blocking(move || {
+            receipts.lookup(handler.as_ref(), &peer, request)
+        })
+        .await
+        .map_err(|_| write_receipt::unknown())?
+        .map(Response::new)
+    }
+
     async fn write(
         &self,
         request: Request<OwnerWriteRequest>,
@@ -2553,10 +2600,10 @@ impl OwnerFiles for OwnerFilesService {
         let plane = owner_data_plane(request.plane)?;
         let transfer = transfer_mode(plane.transfer)?;
         if transfer == DataTransfer::RdmaOneSided {
-            if !request.data.is_empty() {
+            if !request.write_id.is_empty() || !request.data.is_empty() {
                 return Err(coded_status(
                     afs_error::NODE_TRANSFER_INVALID,
-                    "OwnerFiles RDMA write must not include inline data",
+                    "OwnerFiles RDMA write must not include a write ID or inline data",
                 ));
             }
             if request.data_checksum.len() != 32 {
@@ -2617,10 +2664,12 @@ impl OwnerFiles for OwnerFilesService {
         }
         let request_length = request.length;
         let started = std::time::Instant::now();
-        let reply = crate::node::bridge::spawn_blocking(move || handler.write(&peer, request))
-            .await
-            .map_err(owner_write_worker_status)?
-            .map_err(error_to_status)?;
+        let receipts = self.receipts.clone();
+        let reply = crate::node::bridge::spawn_blocking(move || {
+            receipts.inline(handler.as_ref(), &peer, request)
+        })
+        .await
+        .map_err(owner_write_worker_status)??;
         if reply.written > request_length {
             return Err(coded_status(
                 afs_error::NODE_OWNER_WRITE_UNKNOWN,

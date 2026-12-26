@@ -749,6 +749,7 @@ impl OwnerPeerClient {
             plane: Some(rdma_plane(session_id)),
             kill_suidgid: options.kill_suidgid,
             data_checksum: checksum,
+            write_id: String::new(),
         });
         request.set_timeout(self.timeout);
         let reply = client
@@ -887,11 +888,19 @@ fn owner_hixl_write_unsupported() -> afs_error::Error {
 }
 
 #[cfg(feature = "ownerfs")]
-fn owner_hixl_direct_unsupported() -> afs_error::Error {
-    afs_error::Error::coded(
-        afs_error::NODE_TRANSFER_UNSUPPORTED,
-        "OwnerFs HIXL direct I/O is unsupported",
-    )
+fn next_owner_write_id() -> PeerResult<String> {
+    // The holder session outlives all engine and transport instances.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .map(|id| id.to_string())
+    .map_err(|_| {
+        PeerError::coded(
+            afs_error::NODE_TRANSFER_RESOURCE_EXHAUSTED,
+            "OwnerFiles write identity exhausted",
+        )
+    })
 }
 
 #[cfg(feature = "ownerfs")]
@@ -904,23 +913,27 @@ impl OwnerPeerClient {
         )
     }
 
-    /// Performs an ordinary read or fills the unserved tail after a safe HIXL fallback.
+    /// An admitted HIXL fallback bypasses RDMA even when both are configured.
     fn read_uncached(
         &self,
         grant: &RootGrant,
         file: &RemoteFile,
         offset: u64,
         out: &mut [u8],
+        started: Instant,
     ) -> afs_error::Result<usize> {
-        if self.data_mode == DataMode::Hixl && !out.is_empty() {
+        if self.data_mode == DataMode::Hixl && self.hixl_read_session().is_none() && !out.is_empty()
+        {
             return Err(afs_error::Error::coded(
                 afs_error::NODE_TRANSFER_UNSUPPORTED,
                 "OwnerFs HIXL read adapter is unavailable for this handle",
             ));
         }
-        let started = std::time::Instant::now();
         let result = (|| -> PeerResult<usize> {
-            if !out.is_empty() && self.ordinary_backend() == Backend::Rdma {
+            if !out.is_empty()
+                && self.hixl_read_session().is_none()
+                && self.ordinary_backend() == Backend::Rdma
+            {
                 let negotiated = self.runtime.block_on(self.negotiate_owner_rdma(grant));
                 match negotiated {
                     Ok(window) => {
@@ -942,7 +955,7 @@ impl OwnerPeerClient {
                     Err(error) => return Err(error),
                 }
             }
-            let data = self.grpc_read(grant, file, offset, out.len())?;
+            let data = self.grpc_read(grant, file, offset, out.len(), started)?;
             out[..data.len()].copy_from_slice(&data);
             Ok(data.len())
         })();
@@ -958,6 +971,7 @@ impl OwnerPeerClient {
         file: &RemoteFile,
         offset: u64,
         length: usize,
+        started: Instant,
     ) -> PeerResult<prost::bytes::Bytes> {
         let read = |index| async move {
             self.channels
@@ -972,7 +986,7 @@ impl OwnerPeerClient {
                 .await
         };
         let reply = self.runtime.block_on(async {
-            let deadline = tokio::time::Instant::now() + self.timeout;
+            let deadline = tokio::time::Instant::from_std(started) + self.timeout;
             let mut index = self.channels.next_read();
             let mut retried = false;
             loop {
@@ -1790,8 +1804,9 @@ impl RemoteFiles for OwnerPeerClient {
         out: &mut [u8],
     ) -> afs_error::Result<usize> {
         validate_length(out.len()).map_err(|error| error.0)?;
-        if out.is_empty() {
-            return self.read_uncached(grant, file, offset, out);
+        let started = Instant::now();
+        if out.is_empty() || self.bypass_hixl_read(grant, file) {
+            return self.read_uncached(grant, file, offset, out, started);
         }
         if let Some(read) = self.with_prefetched_read(file, offset, out.len(), |data| {
             out[..data.len()].copy_from_slice(data);
@@ -1802,7 +1817,7 @@ impl RemoteFiles for OwnerPeerClient {
         if let Some(read) = self.try_hixl_read(grant, file, offset, out)? {
             return Ok(read);
         }
-        self.read_uncached(grant, file, offset, out)
+        self.read_uncached(grant, file, offset, out, started)
     }
 
     fn read_reply(
@@ -1828,7 +1843,7 @@ impl RemoteFiles for OwnerPeerClient {
                 return Ok(data);
             }
             let started = std::time::Instant::now();
-            let result = self.grpc_read(grant, file, offset, size);
+            let result = self.grpc_read(grant, file, offset, size, started);
             if let Some(metrics) = &self.metrics {
                 metrics.observe("client", "read", started.elapsed());
             }
@@ -1897,10 +1912,17 @@ impl RemoteFiles for OwnerPeerClient {
         validate_length(data.len()).map_err(|error| error.0)?;
         let started = std::time::Instant::now();
         let result = (|| -> PeerResult<usize> {
-            if let Some(written) = self.try_hixl_write(grant, file, offset, data, options)? {
+            let write_id = if !data.is_empty() && self.hixl_read_session().is_some() {
+                next_owner_write_id()?
+            } else {
+                String::new()
+            };
+            if let Some(written) =
+                self.try_hixl_write(grant, file, offset, data, options, &write_id)?
+            {
                 return Ok(written);
             }
-            if !data.is_empty() && self.ordinary_backend() == Backend::Rdma {
+            if !data.is_empty() && write_id.is_empty() && self.ordinary_backend() == Backend::Rdma {
                 let negotiated = self.runtime.block_on(self.negotiate_owner_rdma(grant));
                 match negotiated {
                     Ok(window) => {
@@ -1923,27 +1945,22 @@ impl RemoteFiles for OwnerPeerClient {
                 }
             }
             let len = data.len();
-            let mut client = self.cloned_client()?;
-            let reply = self.runtime.block_on(async move {
-                client
-                    .write(request_with_current_context(OwnerWriteRequest {
-                        access: Some(root_access(grant)),
-                        handle: Some(file_handle(file)),
-                        offset,
-                        data: data.to_vec(),
-                        length: len as u32,
-                        plane: Some(grpc_plane()),
-                        kill_suidgid: options.kill_suidgid,
-                        data_checksum: if data.is_empty() {
-                            Vec::new()
-                        } else {
-                            blake3::hash(data).as_bytes().to_vec()
-                        },
-                    }))
-                    .await
-                    .map_err(owner_dispatched_write_status)
-                    .map(|reply| reply.into_inner())
-            })?;
+            let request = OwnerWriteRequest {
+                access: Some(root_access(grant)),
+                handle: Some(file_handle(file)),
+                offset,
+                data: data.to_vec(),
+                length: len as u32,
+                plane: Some(grpc_plane()),
+                kill_suidgid: options.kill_suidgid,
+                write_id,
+                data_checksum: if data.is_empty() {
+                    Vec::new()
+                } else {
+                    blake3::hash(data).as_bytes().to_vec()
+                },
+            };
+            let reply = self.grpc_write(request, started)?;
             if reply.written as usize > len {
                 return Err(PeerError::coded(
                     afs_error::NODE_OWNER_WRITE_UNKNOWN,

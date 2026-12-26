@@ -1476,42 +1476,58 @@ tls_identity_private_key='/tmp/node.key'
 id='node-192-0-2-10'
 cluster_nodes=['192.0.2.10','192.0.2.11']";
 
-#[cfg(all(feature = "ownerfs", feature = "hixl"))]
+#[cfg(feature = "ownerfs")]
 #[test]
 fn ub_ctp_resolves_engine_but_not_device_ports() {
     use afs_transport::hixl::{LinkPriority, ReadTransport};
-    let prefix = &OWNERFS_AUTO_PREFIX.replace("data_mode='auto'", "data_mode='hixl'");
+    let explicit = OWNERFS_AUTO_PREFIX.replace("data_mode='auto'", "data_mode='hixl'");
     let table = format!(
         "transport='ub-ctp'\nreader_async_depth=2\nownerfs_snapshot_reads=true\ntrusted_peers=['node-192-0-2-11']\nlink_priority='PEER2PEER'\n{HIXL_DEVICE}\n{HIXL_DEVICE_ID_ONLY}"
     );
-    let cfg = resolve_hixl_table(prefix, &table).unwrap();
-    let lanes = cfg.hixl.runtime_options_per_device().unwrap();
-    assert_eq!(lanes[1].engine_id, "192.0.2.10:20007");
-    for lane in lanes {
-        assert_eq!(lane.reader_async_depth, 2);
-        assert!(lane.reader_shared_slots);
-        assert_eq!(lane.transport, ReadTransport::UbCtp);
-        assert_eq!(lane.link_priority, Some(LinkPriority::Peer2Peer));
-        assert_eq!(lane.device_listen_port, None);
-        assert_eq!((lane.receive_slots, lane.export_slots), (256, 256));
+    for mode in ["grpc", "rdma"] {
+        let prefix =
+            OWNERFS_AUTO_PREFIX.replace("data_mode='auto'", &format!("data_mode='{mode}'"));
+        assert!(resolve_hixl_table(&prefix, &table).is_err());
     }
-    assert!(resolve_hixl_table(OWNERFS_AUTO_PREFIX, &table).is_err());
-    for value in ["peer2peer", "PEER2NET ", "", "PEER2HOST"] {
-        assert!(resolve_hixl_table(prefix, &table.replace("PEER2PEER", value)).is_err());
-    }
-    for key in [
-        "buffer_pool=true",
-        "fabric_mem=true",
-        "fabric_mem_task_streams=1",
+    for (prefix, mode) in [
+        (OWNERFS_AUTO_PREFIX, DataMode::Auto),
+        (explicit.as_str(), DataMode::Hixl),
     ] {
-        assert!(resolve_hixl_table(prefix, &format!("{key}\n{table}")).is_err());
+        let resolved = resolve_hixl_table(prefix, &table);
+        if mode == DataMode::Hixl && !cfg!(feature = "hixl") {
+            assert!(resolved.unwrap_err().message().contains("not compiled"));
+            continue;
+        }
+        let cfg = resolved.unwrap();
+        assert_eq!(cfg.data_mode, mode);
+        assert!(resolve_hixl_table(prefix, &table.replace("node-192-0-2-11", "other")).is_err());
+        let lanes = cfg.hixl.runtime_options_per_device().unwrap();
+        assert_eq!(lanes[1].engine_id, "192.0.2.10:20007");
+        for lane in lanes {
+            assert_eq!(lane.reader_async_depth, 2);
+            assert!(lane.reader_shared_slots);
+            assert_eq!(lane.transport, ReadTransport::UbCtp);
+            assert_eq!(lane.link_priority, Some(LinkPriority::Peer2Peer));
+            assert_eq!(lane.device_listen_port, None);
+            assert_eq!((lane.receive_slots, lane.export_slots), (256, 256));
+        }
+        for value in ["peer2peer", "PEER2NET ", "", "PEER2HOST"] {
+            assert!(resolve_hixl_table(prefix, &table.replace("PEER2PEER", value)).is_err());
+        }
+        for key in [
+            "buffer_pool=true",
+            "fabric_mem=true",
+            "fabric_mem_task_streams=1",
+        ] {
+            assert!(resolve_hixl_table(prefix, &format!("{key}\n{table}")).is_err());
+        }
+        for port in [0, 24000] {
+            assert!(
+                resolve_hixl_table(prefix, &format!("{table}\ndevice_listen_port={port}")).is_err()
+            );
+        }
+        assert!(resolve_hixl_table(prefix, &table.replace("ub-ctp", "roce")).is_err());
     }
-    for port in [0, 24000] {
-        assert!(
-            resolve_hixl_table(prefix, &format!("{table}\ndevice_listen_port={port}")).is_err()
-        );
-    }
-    assert!(resolve_hixl_table(prefix, &table.replace("ub-ctp", "roce")).is_err());
 }
 
 #[cfg(feature = "ownerfs")]

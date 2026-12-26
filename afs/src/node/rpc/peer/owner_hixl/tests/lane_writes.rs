@@ -56,105 +56,63 @@ async fn explicit_hixl_create_tracks_buffered_and_direct_handles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn explicit_hixl_create_rejects_unsupported_io_before_home_mutation() {
+async fn unsupported_preflight_creates_once_and_uses_original_handle() {
     for flags in [
         libc::O_WRONLY,
         libc::O_RDONLY | libc::O_TRUNC,
         libc::O_RDWR | libc::O_DIRECT,
+        libc::O_RDONLY | libc::O_DIRECT,
     ] {
         let fixture = fixture(policy(DataMode::Hixl), false).await;
-        let error = fixture
-            .with_client(move |client| create_lock(&client, flags).unwrap_err())
-            .await;
-        assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
-        assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 0);
-        assert_eq!(*fixture.source.data.lock().unwrap(), content());
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn direct_preflight_requires_home_support_before_open_or_create() {
-    let original = vec![42; 4089];
-    let truncate = libc::O_RDWR | libc::O_DIRECT | libc::O_TRUNC | libc::O_DSYNC;
-    for (create, flags) in [
-        (false, truncate),
-        (false, libc::O_RDONLY | libc::O_DIRECT),
-        (true, truncate),
-        (true, libc::O_RDONLY | libc::O_DIRECT),
-    ] {
-        let mut source = MemorySource::new(original.clone(), SLOT);
-        source.direct_io_supported = false;
-        let fixture = fixture_with(policy(DataMode::Hixl), true, source).await;
-        let result = fixture
+        fixture
             .with_client(move |client| {
-                if create {
-                    create_lock(&client, flags)
+                let file = create_lock(&client, flags).unwrap();
+                if flags & libc::O_ACCMODE != libc::O_RDONLY {
+                    assert_eq!(client.write(&grant(), &file, 0, b"xyz").unwrap(), 3);
                 } else {
-                    client
-                        .open(&grant(), OsStr::new("file"), flags, None)
-                        .map(|(file, _)| file)
+                    let _ = read(&client, &file, 0, 4096).unwrap();
                 }
+                client.release(&grant(), file).unwrap();
             })
             .await;
-        assert_eq!(fixture.source.data.lock().unwrap().len(), original.len());
-        assert_eq!(*fixture.source.data.lock().unwrap(), original);
-        assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 1);
         assert_eq!(
-            result.unwrap_err().code(),
-            afs_error::NODE_TRANSFER_UNSUPPORTED
+            fixture.handler.open_flags.load(Ordering::SeqCst),
+            (flags | libc::O_CREAT | libc::O_EXCL) as u32
         );
-        assert_eq!(fixture.native_writes(), 0);
+        assert_eq!(fixture.native_writes() + fixture.native_read_batches(), 0);
+        assert_eq!(
+            fixture.handler.grpc_writes.load(Ordering::SeqCst) + fixture.grpc_reads(),
+            1
+        );
+        assert_eq!(fixture.negotiations(), 1);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn direct_preflight_keeps_buffered_writes_on_the_same_session() {
+async fn direct_preflight_only_bypasses_direct_handles_on_incapable_home() {
     let mut source = MemorySource::new(content(), SLOT);
     source.direct_io_supported = false;
     let fixture = fixture_with(policy(DataMode::Hixl), true, source).await;
     fixture
         .with_client(|client| {
-            let file = open(&client, libc::O_RDWR);
-            let error = create_lock(&client, libc::O_WRONLY | libc::O_DIRECT).unwrap_err();
-            assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
-            assert_eq!(client.write(&grant(), &file, 0, b"abc").unwrap(), 3);
-            assert_eq!(read(&client, &file, 0, 3).unwrap(), b"abc");
-            client.release(&grant(), file).unwrap();
+            let buffered = open(&client, libc::O_RDWR);
+            let direct = create_lock(&client, libc::O_RDWR | libc::O_DIRECT).unwrap();
+            assert_eq!(client.write(&grant(), &direct, 0, b"abc").unwrap(), 3);
+            assert_eq!(read(&client, &direct, 0, 3).unwrap(), b"abc");
+            assert_eq!(client.write(&grant(), &buffered, 0, b"def").unwrap(), 3);
+            assert_eq!(read(&client, &buffered, 0, 3).unwrap(), b"def");
+            client.release(&grant(), direct).unwrap();
+            client.release(&grant(), buffered).unwrap();
         })
         .await;
     assert_eq!(fixture.negotiations(), 1);
-    assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 2);
     assert_eq!(fixture.native_writes(), 1);
+    assert_eq!(fixture.native_read_batches(), 1);
+    assert_eq!(fixture.handler.grpc_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.grpc_reads(), 1);
     fixture.wait_released().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn direct_preflight_checks_read_only_create_before_home_mutation() {
-    for enabled in [false, true] {
-        let fixture = fixture(policy(DataMode::Hixl), enabled).await;
-        fixture
-            .with_client(move |client| {
-                let result = create_lock(&client, libc::O_RDONLY | libc::O_DIRECT);
-                if enabled {
-                    let file = result.unwrap();
-                    assert_eq!(read(&client, &file, 0, 4096).unwrap(), content()[..4096]);
-                    client.release(&grant(), file).unwrap();
-                } else {
-                    assert_eq!(
-                        result.unwrap_err().code(),
-                        afs_error::NODE_TRANSFER_UNSUPPORTED
-                    );
-                }
-            })
-            .await;
-        assert_eq!(
-            fixture.handler.opens.load(Ordering::SeqCst),
-            usize::from(enabled)
-        );
-        assert_eq!(fixture.grpc_reads(), 0);
-        assert_eq!(fixture.native_writes(), 0);
-        fixture.wait_released().await;
-    }
 }
 
 // One request slot is enough to consume both directions sequentially. The
@@ -202,6 +160,7 @@ async fn a_writer_uses_the_same_wire_while_another_window_is_reading() {
     let pause = lane_isolation::PauseFirstRead::new(&fixture.native);
     let read_task = tokio::spawn(fixture.reader.clone().fetch(
         FetchRequest {
+            direct: false,
             home: "node-a".to_owned(),
             client: fixture.client.cloned_client().unwrap(),
             access: root_access(&grant()),

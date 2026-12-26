@@ -171,7 +171,7 @@ impl HixlConfig {
     }
 
     pub(crate) fn enabled(&self, mode: DataMode, ownerfs: bool) -> bool {
-        mode == DataMode::Hixl || (mode == DataMode::Auto && ownerfs && !self.devices.is_empty())
+        ownerfs && matches!(mode, DataMode::Auto | DataMode::Hixl) && !self.devices.is_empty()
     }
 
     /// Resolve endpoints once so startup, peer negotiation and health use identical values.
@@ -310,9 +310,12 @@ impl HixlConfig {
             bound_peers,
         } = deployment;
         if self.transport == HixlTransport::UbCtp {
-            if data_mode != DataMode::Hixl || self.buffer_pool || self.fabric_mem {
+            if !matches!(data_mode, DataMode::Auto | DataMode::Hixl)
+                || self.buffer_pool
+                || self.fabric_mem
+            {
                 return Err(invalid(
-                    "ub-ctp requires data_mode = hixl, buffer_pool = false and fabric_mem = false",
+                    "ub-ctp requires data_mode = auto or hixl, buffer_pool = false and fabric_mem = false",
                 ));
             }
         } else if self.link_priority.is_some() {
@@ -350,7 +353,7 @@ impl HixlConfig {
             .validate(&self.runtime_options_per_device()?)
             .map_err(|error| invalid(error.to_string()))?;
 
-        if !enabled {
+        if !enabled && data_mode != DataMode::Hixl {
             return Ok(());
         }
         if role != Role::Node || !ownerfs {
@@ -361,6 +364,9 @@ impl HixlConfig {
         }
         if data_mode == DataMode::Hixl && !cfg!(feature = "ownerfs") {
             return Err(invalid("HIXL requires an OwnerFs build"));
+        }
+        if lanes == 0 {
+            return Err(Self::missing_devices());
         }
         if self.ownerfs_sessions_per_home < lanes {
             return Err(invalid(format!(
@@ -403,15 +409,14 @@ impl HixlConfig {
         Ok(())
     }
 
+    pub(crate) fn missing_devices() -> afs_error::Error {
+        invalid("enabled HIXL requires at least one entry in hixl.devices")
+    }
+
     fn validate_device_set(&self, enabled: bool) -> Result<()> {
         const MAX_HIXL_DEVICES: usize = 16;
 
         let device_count = self.devices.len();
-        if enabled && device_count == 0 {
-            return Err(invalid(
-                "enabled HIXL requires at least one entry in hixl.devices",
-            ));
-        }
         if device_count > MAX_HIXL_DEVICES {
             return Err(invalid(format!(
                 "hixl supports at most {MAX_HIXL_DEVICES} devices"
@@ -690,6 +695,20 @@ mod hixl_config_tests {
             config.validate(Role::Node, ownerfs_deployment()).unwrap();
             assert_eq!(config.read_group_max_inflight(), depth);
         }
+    }
+
+    #[test]
+    fn ownerfs_modes_only_enable_configured_devices() {
+        for mode in [DataMode::Auto, DataMode::Hixl] {
+            assert!(!HixlConfig::default().enabled(mode, true));
+            assert!(!ownerfs_config().enabled(mode, false));
+            assert!(ownerfs_config().enabled(mode, true));
+        }
+        let config = HixlConfig {
+            transport: HixlTransport::UbCtp,
+            ..ownerfs_config()
+        };
+        config.validate(Role::Node, ownerfs_deployment()).unwrap();
     }
 
     #[test]
