@@ -1,4 +1,6 @@
-use adx_core::scheduling::{NODE_HOST_UUID_LABEL, NODE_INLINE_ACCESS_LABEL};
+use adx_core::scheduling::{
+    NODE_EGRESS_ACCESS_LABEL, NODE_HOST_UUID_LABEL, NODE_INLINE_ACCESS_LABEL,
+};
 use adx_process::{read_config, shutdown};
 use adx_protocol::control as pb;
 use adx_transport::rpc::{RpcChannel, RpcClient};
@@ -475,6 +477,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(egress) => Some(Arc::new(adxlet::egress_control::EgressControl::new(
             egress.control_socket().to_path_buf(),
             timeout,
+            sink.clone(),
         )?)),
         None => None,
     };
@@ -495,12 +498,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(backend) => Some(Jiuwenbox::connect(backend, runtime_config.clone()).await?),
         None => None,
     };
+    let access_targets = Arc::new(adxlet::egress_targets::AccessTargets::new());
     let sandboxd_configured = config.sandboxd_socket.is_some();
     let sandboxd = match config.sandboxd_socket {
         Some(socket) => Some(tokio::select! {
             result = connect_when_ready(socket, runtime_config,
                 Duration::from_secs(config.runtime_ready_timeout_seconds),
-                period) => result?,
+                period) => result?.with_access_targets(access_targets.clone()),
             _ = shutdown() => return Ok(()),
         }),
         None => None,
@@ -552,6 +556,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?
     .with_max_concurrent_checkpoints(config.max_concurrent_checkpoints)?
     .with_health_check(config.execd_health_failure_threshold)?;
+    manager = manager.with_access_targets(access_targets)?;
     if let Some(control) = &egress_control {
         manager = manager.with_egress(control.clone())?;
     }
@@ -626,6 +631,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     labels.remove(NODE_HOST_UUID_LABEL);
     labels.remove(NODE_INLINE_ACCESS_LABEL);
+    labels.remove(NODE_EGRESS_ACCESS_LABEL);
     match read_host_uuid(Path::new(DMI_HOST_UUID_PATH)) {
         Ok(host_uuid) => {
             labels.insert(NODE_HOST_UUID_LABEL.into(), host_uuid.to_string());
@@ -907,6 +913,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     adx_observability::info!("adxlet RPC listener ready");
+    // Access watch: the Coordinator's resolved access configuration streams
+    // into the Egress data plane over the control socket. The data plane
+    // keeps its own frame lease, so no lease timer runs here; the node's
+    // adoption replay rebuilds the data plane's entries when a watch
+    // session starts.
+    let watch_control = egress_control.clone();
+    let watch_node = manager.clone();
+    let watch_sink = sink.clone();
+    let access_watch = async move {
+        if let Some(control) = watch_control {
+            adxlet::egress_watch::AccessWatch::new(control, watch_node, watch_sink, period)
+                .run()
+                .await;
+        }
+    };
     let control_server = async {
         if let (Some(listener), Some((_, hub))) = (stream_listener, &stream_setup) {
             hub.clone().serve(listener).await?;
@@ -927,6 +948,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = claim_retries => {}
             _ = monitoring => {}
             _ = log_gc => {}
+            _ = access_watch => {}
             result = admin => result.map_err(|error| -> Box<dyn std::error::Error> { error })?,
         }
         Ok::<(), Box<dyn std::error::Error>>(())

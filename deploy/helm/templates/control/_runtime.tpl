@@ -11,6 +11,9 @@
 {{- if .export_environment_labels }}{{ $_ := set $config "metrics" . }}{{ end -}}
 {{- end -}}
 {{- if $v.coordinator.autoscaling_listen }}{{ $_ := set $config "autoscaling_listen" $v.coordinator.autoscaling_listen }}{{ end -}}
+{{- if and (hasKey $v.coordinator "access_control") (kindIs "map" $v.coordinator.access_control) -}}
+{{- $_ := set $config "access_control" $v.coordinator.access_control -}}
+{{- end -}}
 {{- if eq $v.internal_security "network" -}}
 {{- $_ := set $config "advertised_address" "http://${POD_IP}:17000" -}}
 {{- end -}}

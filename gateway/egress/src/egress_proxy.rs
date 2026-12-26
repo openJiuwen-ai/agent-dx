@@ -33,8 +33,19 @@ use crate::egress_engine::{Decision, EgressRequest};
 use crate::egress_manager::EgressManager;
 use crate::egress_pool::{Lookups, IDLE};
 use crate::egress_source::{SourceMapping, SourceResolver};
+use crate::wire::{find_head_end, parse_chunk_size, trim_ascii_bytes, ResponseFraming};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::timeout;
+
+#[cfg(test)]
+fn response_framing(parsed: &ParsedResponse, head_request: bool) -> ResponseFraming {
+    crate::wire::response_framing(
+        parsed.status,
+        head_request,
+        parsed.chunked,
+        parsed.content_length,
+    )
+}
 
 fn io_error(error: std::io::Error) -> Error {
     Error::Unavailable(error.to_string())
@@ -181,34 +192,92 @@ async fn handle(proxy: Arc<EgressProxy>, stream: TcpStream, peer: SocketAddr) ->
         write_simple(&mut stream, 451, "unmapped source").await?;
         return Ok(());
     };
-    let (client_rd, client_wr) = stream.into_split();
-    handle_managed(&proxy, client_rd, client_wr, peer, mapping, upstream_addr).await
+    let mut stream = stream;
+    let mut buf = Vec::with_capacity(2048);
+    let read = timeout(
+        proxy.head_read_timeout,
+        read_head_into(&mut stream, &mut buf),
+    )
+    .await;
+    match read {
+        Ok(Ok(HeadRead::Complete)) => {
+            let (client_rd, client_wr) = stream.into_split();
+            handle_split(
+                &proxy,
+                client_rd,
+                client_wr,
+                buf,
+                true,
+                SplitExchange {
+                    peer,
+                    mapping,
+                    upstream_addr,
+                },
+            )
+            .await
+        }
+        Ok(Ok(HeadRead::Tls)) => {
+            write_simple(&mut stream, 502, "HTTPS_UNSUPPORTED").await?;
+            Ok(())
+        }
+        Ok(Ok(HeadRead::CleanEof)) => Ok(()),
+        Ok(Err(error)) => {
+            let rejection = ProtocolRejection::unidentified(&error.to_string());
+            refuse_protocol_stream(&mut stream, &rejection).await
+        }
+        Err(_) => {
+            let rejection = ProtocolRejection::first_packet_timeout(&proxy.head_read_timeout);
+            refuse_protocol_stream(&mut stream, &rejection).await
+        }
+    }
 }
 
-/// Serve multiple HTTP/1.1 requests on one managed client connection. Every
-/// request cycle repeats the source-mapping check, rule adjudication and
-/// destination checks before leasing a transport. Never reuse a decision.
-async fn handle_managed(
-    proxy: &Arc<EgressProxy>,
-    mut client_rd: OwnedReadHalf,
-    mut client_wr: OwnedWriteHalf,
+type ClientRead = OwnedReadHalf;
+type ClientWrite = OwnedWriteHalf;
+type Upstream = TcpStream;
+
+/// How handling one allowed request leaves the client connection.
+enum AllowedFlow {
+    Continue,
+    Close,
+    DrainClose,
+}
+
+/// Serve HTTP/1.1 requests on one managed connection.
+/// Every request repeats source mapping, adjudication, destination checks
+/// and header assembly before acquiring an upstream connection; revoked
+/// checks cover DNS, connect and the exchange.
+struct SplitExchange {
     peer: SocketAddr,
     mapping: SourceMapping,
     upstream_addr: SocketAddr,
+}
+
+async fn handle_split(
+    proxy: &Arc<EgressProxy>,
+    mut client_rd: ClientRead,
+    mut client_wr: ClientWrite,
+    mut buf: Vec<u8>,
+    mut first_request: bool,
+    exchange: SplitExchange,
 ) -> Result<()> {
-    let mut buf = Vec::with_capacity(2048);
-    let mut first_request = true;
+    let SplitExchange {
+        peer,
+        mapping,
+        upstream_addr,
+    } = exchange;
     loop {
-        match read_request_head(
+        let head = read_request_head(
             proxy,
             &mut client_rd,
             &mut client_wr,
             &mut buf,
             first_request,
         )
-        .await?
-        {
-            RequestHead::Request => first_request = false,
+        .await?;
+        first_request = false;
+        match head {
+            RequestHead::Request => {}
             RequestHead::Tls => {
                 deny_and_close(&mut client_rd, &mut client_wr, 502, "HTTPS_UNSUPPORTED").await?;
                 return Ok(());
@@ -216,10 +285,16 @@ async fn handle_managed(
             RequestHead::Closed => return Ok(()),
         }
         let Some(current) = proxy.source.resolve(peer.ip()) else {
+            let revision = proxy
+                .manager
+                .installed_revision(&mapping.environment_id)
+                .await
+                .unwrap_or_default();
             reject_request(
                 &mut client_rd,
                 &mut client_wr,
                 &mapping.environment_id,
+                revision,
                 "",
                 451,
                 "unmapped source",
@@ -228,10 +303,16 @@ async fn handle_managed(
             return Ok(());
         };
         if current != mapping {
+            let revision = proxy
+                .manager
+                .installed_revision(&mapping.environment_id)
+                .await
+                .unwrap_or_default();
             reject_request(
                 &mut client_rd,
                 &mut client_wr,
                 &mapping.environment_id,
+                revision,
                 "source_mapping_changed",
                 403,
                 "egress denied",
@@ -252,18 +333,31 @@ async fn handle_managed(
             method: parsed.method.clone(),
             path: parsed.path.clone(),
         };
-        let Some((pool, mut revoked, decision)) =
-            proxy.manager.binding(&mapping, peer.ip(), &request).await
+        let Some(connection) = proxy
+            .manager
+            .execute_on_connection(&mapping, peer.ip(), &request, "http")
+            .await
         else {
             return deny_and_close(&mut client_rd, &mut client_wr, 451, "unmapped source").await;
         };
-        let authorization = match decision {
+        let crate::egress_manager::ConnectionOutcome {
+            pool,
+            mut revoked,
+            outcome,
+        } = connection;
+        let authorization = match outcome.decision {
             Decision::Allow(authorization) => authorization,
             Decision::Deny(_) => {
+                let revision = proxy
+                    .manager
+                    .installed_revision(&mapping.environment_id)
+                    .await
+                    .unwrap_or_default();
                 reject_request(
                     &mut client_rd,
                     &mut client_wr,
                     &mapping.environment_id,
+                    revision,
                     "rule_denied",
                     403,
                     "egress denied",
@@ -272,152 +366,202 @@ async fn handle_managed(
                 return Ok(());
             }
         };
-        // Host port must name the connection's real destination port (an
-        // omitted port means 80). Then resolve the matched exact host and
-        // require the original destination IP to be one of its resolved
-        // addresses.
-        let host_port = parsed.host_port.unwrap_or(DEFAULT_PORT);
-        if host_port != upstream_addr.port() {
-            reject_request(
-                &mut client_rd,
-                &mut client_wr,
-                &mapping.environment_id,
-                "host_port_mismatch",
-                403,
-                "egress denied",
-            )
-            .await?;
-            return Ok(());
-        }
-        let resolve =
-            proxy
-                .dns
-                .resolve(proxy.resolver.as_ref(), &parsed.host, upstream_addr.port());
-        let resolved = tokio::select! {
-            biased;
-            _ = revoked.changed() => return Ok(()),
-            result = timeout(Duration::from_secs(10), resolve) => match result {
-                Ok(Ok(addresses)) => addresses,
-                failure => {
-                    let reason = if failure.is_err() { "dns_timeout" } else { "host_unresolved" };
-                    reject_request(&mut client_rd, &mut client_wr, &mapping.environment_id,
-                        reason, 403, "egress denied").await?;
-                    return Ok(());
-                }
+        let result: Result<AllowedFlow> = async {
+            let host_port = parsed.host_port.unwrap_or(DEFAULT_PORT);
+            if host_port != upstream_addr.port() {
+                reject_request(
+                    &mut client_rd,
+                    &mut client_wr,
+                    &mapping.environment_id,
+                    authorization.access_revision,
+                    "host_port_mismatch",
+                    403,
+                    "egress denied",
+                )
+                .await?;
+                return Ok(AllowedFlow::Close);
             }
-        };
-        if !resolved
-            .iter()
-            .any(|address| address.to_canonical() == upstream_addr.ip().to_canonical())
-        {
-            reject_request(
-                &mut client_rd,
-                &mut client_wr,
-                &mapping.environment_id,
-                "destination_mismatch",
-                403,
-                "egress denied",
-            )
-            .await?;
-            return Ok(());
-        }
-        let outgoing_head =
-            match compose_forward_head(&buf, &parsed, &authorization.set_request_headers) {
+            let resolve = proxy.dns.resolve(
+                proxy.resolver.as_ref(),
+                &parsed.host,
+                upstream_addr.port(),
+            );
+            let resolved = tokio::select! {
+                biased;
+                _ = revoked.changed() => return Ok(AllowedFlow::Close),
+                result = timeout(Duration::from_secs(10), resolve) => match result {
+                    Ok(Ok(addresses)) => addresses,
+                    failure => {
+                        let reason = if failure.is_err() { "dns_timeout" } else { "host_unresolved" };
+                        reject_request(
+                            &mut client_rd,
+                            &mut client_wr,
+                            &mapping.environment_id,
+                            authorization.access_revision,
+                            reason,
+                            403,
+                            "egress denied",
+                        )
+                        .await?;
+                        return Ok(AllowedFlow::Close);
+                    }
+                }
+            };
+            if !resolved
+                .iter()
+                .any(|address| address.to_canonical() == upstream_addr.ip().to_canonical())
+            {
+                reject_request(
+                    &mut client_rd,
+                    &mut client_wr,
+                    &mapping.environment_id,
+                    authorization.access_revision,
+                    "destination_mismatch",
+                    403,
+                    "egress denied",
+                )
+                .await?;
+                return Ok(AllowedFlow::Close);
+            }
+            let outgoing_head = match compose_forward_head_ext(
+                &buf,
+                &parsed,
+                &authorization.set_request_headers,
+                false,
+            ) {
                 Ok(head) => head,
                 Err(()) => {
                     reject_request(
                         &mut client_rd,
                         &mut client_wr,
                         &mapping.environment_id,
+                        authorization.access_revision,
                         "header_set_failed",
                         403,
                         "egress denied",
                     )
                     .await?;
-                    return Ok(());
+                    return Ok(AllowedFlow::Close);
                 }
             };
-        let header_names: Vec<&str> = authorization
-            .set_request_headers
-            .keys()
-            .map(String::as_str)
-            .collect();
-        adx_observability::info!(
-            event = "egress_access_allowed",
-            environment_id = %mapping.environment_id,
-            policy_revision = 1u64,
-            rule_index = ?authorization.rule_index,
-            header_names = ?header_names,
-            "egress request allowed"
-        );
+            let header_names: Vec<&str> = authorization
+                .set_request_headers
+                .keys()
+                .map(String::as_str)
+                .collect();
+            adx_observability::info!(
+                event = "egress_access_allowed",
+                environment_id = %mapping.environment_id,
+                policy_revision = authorization.access_revision,
+                rule_index = ?authorization.rule_index,
+                header_names = ?header_names,
+                "egress request allowed"
+            );
 
-        buf.drain(..parsed.head_end);
-        let head_request = parsed.method == "HEAD";
-        let client_request_close = parsed.connection_close;
+            let host = parsed.host.clone();
+            let request_body = parsed.body;
+            let head_request = parsed.method == "HEAD";
+            let client_request_close = parsed.connection_close;
+            buf.drain(..parsed.head_end);
 
-        let transfer = async {
-            let Ok(Ok(_slot)) = timeout(Duration::from_secs(2), pool.active.acquire()).await else {
-                return reject_request(
-                    &mut client_rd,
-                    &mut client_wr,
-                    &mapping.environment_id,
-                    "capacity",
-                    503,
-                    "egress busy",
-                )
-                .await
-                .map(|_| false);
-            };
-            let idle = pool.take(&parsed.host, upstream_addr);
-            adx_observability::debug!(event = "egress_upstream", reused = idle.is_some());
-            let mut upstream = if let Some(stream) = idle {
-                stream
-            } else {
-                match connect(upstream_addr).await {
-                    Ok(s) => s,
-                    Err(error) => {
-                        adx_observability::warn!(kind=?error.kind(), errno=?error.raw_os_error(), "egress connect failed");
-                        return reject_request(
+            let transfer = async {
+                let outcome: Result<bool> = async {
+                    if proxy.source.resolve(peer.ip()).as_ref() != Some(&mapping) {
+                        reject_request(
                             &mut client_rd,
                             &mut client_wr,
                             &mapping.environment_id,
-                            "",
-                            502,
-                            "upstream unreachable",
+                            authorization.access_revision,
+                            "source_mapping_changed",
+                            403,
+                            "egress denied",
                         )
-                        .await
-                        .map(|_| false);
+                        .await?;
+                        return Ok(false);
                     }
+                    let _slot;
+                    let Ok(Ok(slot)) = timeout(Duration::from_secs(2), pool.active.acquire()).await
+                    else {
+                        reject_request(
+                            &mut client_rd,
+                            &mut client_wr,
+                            &mapping.environment_id,
+                            authorization.access_revision,
+                            "capacity",
+                            503,
+                            "egress busy",
+                        )
+                        .await?;
+                        return Ok(false);
+                    };
+                    _slot = Some(slot);
+                    let idle = pool.take(&host, upstream_addr);
+                    adx_observability::debug!(event = "egress_upstream", reused = idle.is_some());
+                    let mut upstream = if let Some(stream) = idle {
+                        stream
+                    } else {
+                        match connect(upstream_addr).await {
+                            Ok(s) => s,
+                            Err(error) => {
+                                adx_observability::warn!(kind=?error.kind(), errno=?error.raw_os_error(), "egress connect failed");
+                                reject_request(
+                                    &mut client_rd,
+                                    &mut client_wr,
+                                    &mapping.environment_id,
+                                    authorization.access_revision,
+                                    "",
+                                    502,
+                                    "upstream unreachable",
+                                )
+                                .await?;
+                                return Ok(false);
+                            }
+                        }
+                    };
+                    // Do not retry after handing bytes to a socket, even on a stale idle connection.
+                    let exchange = forward_exchange(
+                        &mut client_rd,
+                        &mut client_wr,
+                        &mut upstream,
+                        ExchangeInput {
+                            outgoing_head,
+                            body: request_body,
+                            buffered: &mut buf,
+                            head_request,
+                            client_request_close,
+                        },
+                    )
+                    .await;
+                    let outcome = exchange?;
+                    if outcome.reusable {
+                        pool.put(host, upstream_addr, upstream, &proxy.idle_budget);
+                    }
+                    Ok(outcome.keep_client)
                 }
+                .await;
+                outcome
             };
-            // Do not retry after handing bytes to a socket, even on a stale idle connection.
-            let outcome = forward_exchange(
-                &mut client_rd,
-                &mut client_wr,
-                &mut upstream,
-                ExchangeInput {
-                    outgoing_head,
-                    body: parsed.body,
-                    buffered: &mut buf,
-                    head_request,
-                    client_request_close,
-                },
-            )
-            .await?;
-            if outcome.reusable {
-                pool.put(parsed.host, upstream_addr, upstream, &proxy.idle_budget);
+            let result = tokio::select! {
+                biased;
+                _ = revoked.changed() => Ok(false),
+                selected = transfer => selected,
+            };
+            let keep = result?;
+            Ok(if keep {
+                AllowedFlow::Continue
+            } else {
+                AllowedFlow::DrainClose
+            })
+        }
+        .await;
+        match result? {
+            AllowedFlow::Continue => {}
+            AllowedFlow::Close => return Ok(()),
+            AllowedFlow::DrainClose => {
+                let _ = client_wr.shutdown().await;
+                drain_reader(&mut client_rd).await;
+                return Ok(());
             }
-            Ok(outcome.keep_client)
-        };
-        let keep = tokio::select! {
-            biased;
-            _ = revoked.changed() => return Ok(()),
-            result = transfer => result?,
-        };
-        if !keep {
-            let _ = client_wr.shutdown().await;
-            drain_reader(&mut client_rd).await;
-            return Ok(());
         }
     }
 }
@@ -442,21 +586,22 @@ async fn reject_request<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     rd: &mut R,
     wr: &mut W,
     environment_id: &str,
+    policy_revision: u64,
     reason: &'static str,
     status: u16,
     text: &str,
 ) -> Result<()> {
     if !reason.is_empty() {
-        log_denied(environment_id, reason);
+        log_denied(environment_id, policy_revision, reason);
     }
     deny_and_close(rd, wr, status, text).await
 }
 
-fn log_denied(environment_id: &str, reason: &'static str) {
+fn log_denied(environment_id: &str, policy_revision: u64, reason: &'static str) {
     adx_observability::info!(
         event = "egress_access_denied",
         environment_id = %environment_id,
-        policy_revision = 1u64,
+        policy_revision,
         reason,
         "egress request denied"
     );
@@ -482,10 +627,10 @@ enum HeadRead {
     CleanEof,
 }
 
-async fn read_request_head(
+async fn read_request_head<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     proxy: &Arc<EgressProxy>,
-    rd: &mut OwnedReadHalf,
-    wr: &mut OwnedWriteHalf,
+    rd: &mut R,
+    wr: &mut W,
     buf: &mut Vec<u8>,
     first_request: bool,
 ) -> Result<RequestHead> {
@@ -547,6 +692,19 @@ fn rejection_status(category: &str) -> u16 {
         "HTTP_HOST_INVALID" | "HTTP_CONTENT_LENGTH_INVALID" => 400,
         _ => 501,
     }
+}
+
+async fn refuse_protocol_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    rejection: &ProtocolRejection,
+) -> Result<()> {
+    adx_observability::warn!(category = rejection.category, reason = %rejection.reason, "egress request refused");
+    write_simple(
+        stream,
+        rejection_status(rejection.category),
+        rejection.category,
+    )
+    .await
 }
 
 async fn refuse_protocol_split<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -628,7 +786,7 @@ async fn write_simple<W: AsyncRead + AsyncWrite + Unpin>(
 
 const BODY_UPLOAD_FINISH_GRACE: Duration = Duration::from_millis(100);
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum RequestBody {
     Length(u64),
     Chunked,
@@ -649,12 +807,12 @@ struct ExchangeOutcome {
 
 /// Read exactly one body, leaving pipelined bytes for fresh authorization.
 async fn forward_exchange(
-    client_rd: &mut OwnedReadHalf,
-    client_wr: &mut OwnedWriteHalf,
-    upstream: &mut TcpStream,
+    client_rd: &mut ClientRead,
+    client_wr: &mut ClientWrite,
+    upstream: &mut Upstream,
     input: ExchangeInput<'_>,
 ) -> Result<ExchangeOutcome> {
-    let (mut up_rd, mut up_wr) = upstream.split();
+    let (mut up_rd, mut up_wr) = tokio::io::split(&mut *upstream);
     progress(up_wr.write_all(&input.outgoing_head)).await?;
     let mut response_buf = Vec::with_capacity(2048);
     let uploaded = Notify::new();
@@ -731,13 +889,6 @@ async fn read_head_into<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>) -> 
     }
 }
 
-enum ResponseFraming {
-    NoBody,
-    Length(u64),
-    Chunked,
-    UntilClose,
-}
-
 struct ParsedResponse {
     persistent: bool,
     status: u16,
@@ -750,10 +901,10 @@ struct ParsedResponse {
 /// Relay upstream responses for one request. Informational responses are
 /// forwarded and skipped until the final response head; body framing is parsed
 /// so the client connection can be kept alive only when its boundary is known.
-async fn relay_upstream_response(
-    up_rd: &mut tokio::net::tcp::ReadHalf<'_>,
+async fn relay_upstream_response<R: AsyncRead + Unpin>(
+    up_rd: &mut R,
     response_buf: &mut Vec<u8>,
-    client_wr: &mut OwnedWriteHalf,
+    client_wr: &mut ClientWrite,
     head_request: bool,
     client_request_close: bool,
     uploaded: &Notify,
@@ -777,7 +928,12 @@ async fn relay_upstream_response(
             response_buf.drain(..head_end);
             continue;
         }
-        let framing = response_framing(&parsed, head_request);
+        let framing = crate::wire::response_framing(
+            parsed.status,
+            head_request,
+            parsed.chunked,
+            parsed.content_length,
+        );
         let close_client = client_request_close || matches!(framing, ResponseFraming::UntilClose);
         let normalized =
             normalize_response_head(&response_buf[..head_end], &parsed, close_client, false)?;
@@ -805,18 +961,6 @@ async fn relay_upstream_response(
                 && !matches!(framing, ResponseFraming::UntilClose)
                 && response_buf.is_empty(),
         });
-    }
-}
-
-fn response_framing(parsed: &ParsedResponse, head_request: bool) -> ResponseFraming {
-    if head_request || parsed.status == 204 || parsed.status == 304 {
-        ResponseFraming::NoBody
-    } else if parsed.chunked {
-        ResponseFraming::Chunked
-    } else if let Some(length) = parsed.content_length {
-        ResponseFraming::Length(length)
-    } else {
-        ResponseFraming::UntilClose
     }
 }
 
@@ -893,18 +1037,6 @@ fn response_head_lines(head: &[u8]) -> Result<Vec<&[u8]>> {
         }
     }
     Ok(lines)
-}
-
-fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .unwrap_or(bytes.len());
-    let end = bytes
-        .iter()
-        .rposition(|byte| !byte.is_ascii_whitespace())
-        .map_or(start, |index| index + 1);
-    &bytes[start..end]
 }
 
 fn parse_response_head(head: &[u8]) -> Result<ParsedResponse> {
@@ -1188,22 +1320,8 @@ async fn relay_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     loop {
         let line = read_crlf_line(rd, buf, 8192).await?;
         let content = &line[..line.len() - 2];
-        let size_part = match content.iter().position(|byte| *byte == b';') {
-            Some(pos) => &content[..pos],
-            None => content,
-        };
-        let size_part = if request {
-            content
-        } else {
-            trim_ascii_bytes(size_part)
-        };
-        if size_part.is_empty() || !size_part.iter().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(Error::Invalid("invalid chunk size".into()));
-        }
-        let size_text = std::str::from_utf8(size_part)
-            .map_err(|_| Error::Invalid("invalid chunk size".into()))?;
-        let size = u64::from_str_radix(size_text, 16)
-            .map_err(|_| Error::Invalid("invalid chunk size".into()))?;
+        let size = parse_chunk_size(content, request)
+            .ok_or_else(|| Error::Invalid("invalid chunk size".into()))?;
         if request && size == 0 {
             // Do not forward trailers: only the adjudicated head may set headers.
             if read_crlf_line(rd, buf, 8192).await? != b"\r\n" {
@@ -1229,10 +1347,6 @@ async fn relay_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         progress(wr.write_all(b"\r\n")).await?;
     }
-}
-
-fn find_head_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
 fn looks_like_tls(buf: &[u8]) -> bool {
@@ -1486,10 +1600,11 @@ fn parse_request_head(buf: &[u8]) -> std::result::Result<ParsedRequest, Protocol
 /// Any validation or UTF-8 failure returns `Err`, and the caller refuses the
 /// whole request without forwarding and without falling back to the client's
 /// original headers.
-fn compose_forward_head(
+fn compose_forward_head_ext(
     buf: &[u8],
     parsed: &ParsedRequest,
     headers: &BTreeMap<String, String>,
+    force_close: bool,
 ) -> std::result::Result<Vec<u8>, ()> {
     for (name, value) in headers {
         validate_request_header(name, value).map_err(|_| ())?;
@@ -1531,6 +1646,9 @@ fn compose_forward_head(
     for (name, value) in headers {
         out.extend_from_slice(&header_line(name, value.as_bytes()));
     }
+    if force_close {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
     out.extend_from_slice(b"\r\n");
     Ok(out)
 }
@@ -1548,6 +1666,7 @@ fn header_line(name: &str, value: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::egress_source::SourceRegistry;
+    use crate::wire::chunked_body_end;
     use adx_core::inline_access::{EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy};
     use adx_core::runtime::RuntimeIdentity;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -1728,44 +1847,6 @@ mod tests {
                 .expect("EOF timeout")
                 .unwrap();
             assert_eq!(n, 0, "expected connection close");
-        }
-    }
-
-    fn crlf_end(buf: &[u8], start: usize) -> Option<usize> {
-        buf[start..]
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .map(|pos| start + pos)
-    }
-
-    fn chunked_body_end(body: &[u8]) -> Option<usize> {
-        let mut pos = 0;
-        loop {
-            let line_end = crlf_end(body, pos)?;
-            let line = &body[pos..line_end];
-            let size_part = match line.iter().position(|byte| *byte == b';') {
-                Some(index) => &line[..index],
-                None => line,
-            };
-            let size_text = std::str::from_utf8(trim_ascii_bytes(size_part)).ok()?;
-            let size = usize::from_str_radix(size_text, 16).ok()?;
-            pos = line_end + 2;
-            if size == 0 {
-                loop {
-                    let trailer_end = crlf_end(body, pos)?;
-                    let empty = trailer_end == pos;
-                    pos = trailer_end + 2;
-                    if empty {
-                        return Some(pos);
-                    }
-                }
-            }
-            let next = pos.checked_add(size)?.checked_add(2)?;
-            if body.len() < next {
-                return None;
-            }
-            assert_eq!(&body[pos + size..next], b"\r\n");
-            pos = next;
         }
     }
 
@@ -2556,7 +2637,7 @@ mod tests {
         let parsed = parse_request_head(raw).unwrap();
         let mut headers = BTreeMap::new();
         headers.insert("X-API-Key".to_string(), "bad\r\nInjected: yes".to_string());
-        assert!(compose_forward_head(raw, &parsed, &headers).is_err());
+        assert!(compose_forward_head_ext(raw, &parsed, &headers, false).is_err());
         assert!(parse_request_head(
             b"POST / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n"
         )

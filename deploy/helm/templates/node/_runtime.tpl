@@ -11,10 +11,32 @@
 {{- range $key := list "checkpoint_runtime_binaries" "max_concurrent_checkpoints" "execd_cache_bytes" -}}
 {{- if hasKey $n $key }}{{ $_ := set $node $key (index $n $key) }}{{ end -}}
 {{- end -}}
+{{- $egressEnv := dict -}}
 {{- if hasKey $n "egress" -}}
 {{- $eg := deepCopy $n.egress -}}
 {{- $_ := set $eg "endpoint" (include "adx.runtime.egressEndpoint" $eg) -}}
+{{- if eq $n.mode "standalone" -}}
+{{- $nodeEgress := dict -}}
+{{- if hasKey $eg "control_socket" -}}
+{{- $_ := set $nodeEgress "control_socket" $eg.control_socket -}}
+{{- end -}}
+{{- $_ := set $node "egress" $nodeEgress -}}
+{{- $_ := set $egressEnv "ADX_EGRESS_ENDPOINT" $eg.endpoint -}}
+{{- if hasKey $eg "control_socket" -}}
+{{- $_ := set $egressEnv "ADX_EGRESS_CONTROL_SOCKET" $eg.control_socket -}}
+{{- end -}}
+{{- if hasKey $eg "lease_tick_seconds" -}}
+{{- $_ := set $egressEnv "ADX_EGRESS_LEASE_TICK_SECONDS" (printf "%v" $eg.lease_tick_seconds) -}}
+{{- end -}}
+{{- if hasKey $eg "head_read_timeout_seconds" -}}
+{{- $_ := set $egressEnv "ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS" (printf "%v" $eg.head_read_timeout_seconds) -}}
+{{- end -}}
+{{- if hasKey $eg "internal_endpoints" -}}
+{{- $_ := set $egressEnv "ADX_EGRESS_INTERNAL_ENDPOINTS" (join "," $eg.internal_endpoints) -}}
+{{- end -}}
+{{- else -}}
 {{- $_ := set $node "egress" $eg -}}
+{{- end -}}
 {{- end -}}
 {{- $env := dict "ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE" "mtls" "ADX_DATA_PLANE_RELAY_BIND" "0.0.0.0:18443" "ADX_DATA_PLANE_RELAY_ADVERTISE_ADDRESS" "${ADX_NODE_HOST}:18443" "ADX_DATA_PLANE_RELAY_HEALTH_BIND" "0.0.0.0:19443" "ADX_DATA_PLANE_ALLOWED_TARGET_CIDRS" $n.sandbox_target_cidr "ADX_DATA_PLANE_ALLOWED_INGRESS_CIDRS" "0.0.0.0/0" "ADX_DATA_PLANE_RELAY_TLS_CERT" "/node-identity/tls.pem" "ADX_DATA_PLANE_RELAY_TLS_KEY" "/node-identity/tls.key" "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA" "/secrets/ca.pem" "ADX_DATA_PLANE_RELAY_ACTIVITY_UDS_DIR" "/work/proxy" -}}
 {{- if eq $v.internal_security "network" -}}
@@ -28,6 +50,9 @@
 {{- if eq $n.mode "standalone" -}}
 {{- $_ := set $node "proxy_mode" "standalone" -}}
 {{- $_ := set $nodeService "env" (dict) -}}
+{{- range $key, $value := $egressEnv -}}
+{{- $_ := set $env $key $value -}}
+{{- end -}}
 {{- $services = append $services (dict "id" "relay" "role" "relay" "env" $env) -}}
 {{- end -}}
 {{- $deployment := dict "schema_version" 1 "package_dir" "/opt/adx" "state_dir" "/work/supervisor-${POD_UID}" "redis_url" "${ADX_NODE_REDIS_URL}" "namespace" $v.platform_namespace "restart_delay_ms" 1000 "stop_timeout_seconds" 90 "shutdown_mode" $n.shutdown_mode "runtime_profile" $profile "services" $services -}}
