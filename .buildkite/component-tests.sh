@@ -35,7 +35,8 @@ if [[ $component == platform ]]; then
   cargo test --locked -j "${JOBS:-4}" --package=adx-coordinator --lib -- --ignored --test-threads=1 \
     rpc::recovery::tests::
   cargo test --locked -j "${JOBS:-4}" --package=adx-coordinator --test on_demand \
-    -- --ignored --exact planned_migration_running_bind_to_new_version
+    -- --ignored --exact planned_migration_running_bind_to_new_version \
+    source_session::retries_assigned_migration_after_source_departure_or_restart
   bash build/release/tests/execd_history.sh
   echo '--- :test_tube: Redis snapshot retirement and inventory recovery'
   cargo test --locked --package=adx-coordinator --lib --test snapshots -j "${JOBS:-4}" \
@@ -83,6 +84,6 @@ if [[ $component == platform ]]; then
   # Retirement covers durable offline recovery and authenticated normal exit.
   # These real-Redis regressions are ignored by the ordinary component suite.
   export ADX_TEST_EVIDENCE="$PWD/out/buildkite/logs/node-retirement"
-  cargo test --locked --package=adx-coordinator --test storage --test rpc \
+  cargo test --locked --package=adx-coordinator --lib --test storage --test rpc \
     -j "${JOBS:-4}" node_retirement -- --ignored
 fi
