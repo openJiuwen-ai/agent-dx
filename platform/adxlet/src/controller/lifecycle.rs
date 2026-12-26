@@ -915,6 +915,7 @@ impl Controller {
         } else {
             self.services.operation_timeout
         };
+        let deadline = tokio::time::Instant::now() + initialization_timeout;
         let restore_started = Instant::now();
         let mut execution_admitted = false;
         let submissions = self.submissions.clone();
@@ -935,17 +936,20 @@ impl Controller {
             self.record.runtime.ip = Some(
                 self.services
                     .runtime
-                    .restore_from(
+                    .restore_from_with_deadline(
                         launch,
                         &self.record.runtime.id,
                         self.record.assignment.generation,
                         &self.record.assignment.devices,
-                        path,
-                        self.record
-                            .checkpoint
-                            .as_ref()
-                            .or(self.record.snapshot_source.as_ref())
-                            .and_then(|cp| cp.origin.as_ref()),
+                        crate::RestoreSource::checkpoint(
+                            path,
+                            self.record
+                                .checkpoint
+                                .as_ref()
+                                .or(self.record.snapshot_source.as_ref())
+                                .ok_or(Error::Conflict)?,
+                        ),
+                        deadline,
                     )
                     .await?,
             );
@@ -976,7 +980,7 @@ impl Controller {
             _ = submissions.cancelled() => Err(ResumeFailure::from(Error::Unavailable(
                 "restore interrupted by accepted deletion".into(),
             ))),
-            result = tokio::time::timeout(initialization_timeout, initialization) => result.unwrap_or_else(|_| {
+            result = tokio::time::timeout_at(deadline, initialization) => result.unwrap_or_else(|_| {
             let error = Error::Unavailable("restore initialization timed out".into());
             Err(if execution_admitted {
                 error.into()

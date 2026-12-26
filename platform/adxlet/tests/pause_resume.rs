@@ -77,6 +77,7 @@ struct Backend {
     idle_race: Mutex<bool>,
     recovery_profile: Mutex<Option<BTreeMap<String, String>>>,
     measurement_error: Mutex<Option<Error>>,
+    restored_runsc: Mutex<Option<String>>,
     fail_prepare: Mutex<bool>,
     fail_abort: Mutex<bool>,
     fail_remove: Mutex<bool>,
@@ -246,6 +247,19 @@ impl RuntimeDriver for Backend {
             *self.unavailable_commit.lock().unwrap() = true;
         }
         Ok(())
+    }
+    async fn restore_from_with_deadline(
+        &self,
+        launch: adxlet::RuntimeLaunch<'_>,
+        id: &str,
+        generation: u64,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        source: adxlet::RestoreSource<'_>,
+        _deadline: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        *self.restored_runsc.lock().unwrap() = source.runsc_sha256.map(str::to_owned);
+        self.restore_from(launch, id, generation, devices, source.path, source.origin)
+            .await
     }
     async fn restore_from(
         &self,
@@ -746,6 +760,19 @@ async fn restarted_node_prunes_from_authority_without_waiting_for_instance_publi
     assert!(!orphan.exists());
     assert!(Path::new(&retained).exists());
     assert!(foreign.exists());
+}
+
+#[tokio::test]
+async fn normal_resume_passes_the_runsc_that_created_the_checkpoint() {
+    let (_tmp, backend, node, spec, assignment) = fixture();
+    let digest = "d".repeat(64);
+    *backend.recovery_profile.lock().unwrap() =
+        Some([("ADX_RECOVERY_RUNTIME_runsc".into(), digest.clone())].into());
+    let h = node.environment(spec, assignment).unwrap();
+    let created = h.create().await.unwrap();
+    let paused = h.pause(pause(created.record.revision)).await.unwrap();
+    h.resume(resume(paused.record.revision)).await.unwrap();
+    assert_eq!(*backend.restored_runsc.lock().unwrap(), Some(digest));
 }
 
 #[tokio::test]

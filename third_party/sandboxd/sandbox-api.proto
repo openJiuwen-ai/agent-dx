@@ -289,6 +289,8 @@ message StartRequest {
   // an explicit message containing zero values selects root (0:0).
   // UID/GID 4294967295 are reserved by Linux and are rejected.
   ProcessUser process_user = 24;
+  // Requested runsc binary digest. Required for multi-version restore.
+  string runsc_sha256 = 25;
 }
 
 // StartResponse is returned after sandbox start.
@@ -301,6 +303,8 @@ message StartResponse {
   string id = 3;
   // SandboxIP is the address assigned to the sandbox network endpoint.
   string sandbox_ip = 4;
+  // Selected runsc binary digest.
+  string runsc_sha256 = 5;
 }
 
 // CheckpointRequest describes a synchronous checkpoint operation.
@@ -426,6 +430,8 @@ message SandboxStatus {
   ProcessUser process_user = 16;
   // ExitReason is unspecified until sandboxd has recorded exit evidence.
   SandboxExitReason exit_reason = 17;
+  // Selected runsc binary digest.
+  string runsc_sha256 = 18;
 }
 
 // KeyValue represents a string key-value pair.
@@ -482,6 +488,8 @@ message SandboxMetadata {
   string stderr = 7;
   // MetricLabels contains sandbox metadata intended for metric dimensions.
   map<string, string> metric_labels = 8;
+  // Selected runsc binary digest.
+  string runsc_sha256 = 9;
 }
 
 // SandboxMetadataList contains persisted sandbox metadata entries.
@@ -534,6 +542,8 @@ message RuntimeInfo {
   bool selective_egress_v1 = 6;
   // The server handles HostPath directory creation on Start, including restore.
   bool supports_host_path_creation = 7;
+  // Installed runsc SHA-256 digests, default first. Empty in legacy mode.
+  repeated string runsc_sha256 = 8;
 }
 
 // ListAvailableRuntimesResponse contains the available runtime class snapshot.

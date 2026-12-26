@@ -1411,12 +1411,21 @@ impl Controller {
     async fn recovery_profile(
         &self,
         tree: Option<crate::execd_history::VerifiedTree>,
+        target: crate::RecoveryTarget<'_>,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         let runtime = self.services.runtime.clone();
         let spec = self.record.spec.clone();
-        tokio::task::spawn_blocking(move || runtime.recovery_profile(&spec, tree.as_ref()))
-            .await
-            .map_err(|e| Error::Unavailable(format!("measure checkpoint dependencies: {e}")))?
+        let mut profile =
+            tokio::task::spawn_blocking(move || runtime.recovery_profile(&spec, tree.as_ref()))
+                .await
+                .map_err(|e| {
+                    Error::Unavailable(format!("measure checkpoint dependencies: {e}"))
+                })??;
+        self.services
+            .runtime
+            .qualify_profile(&self.record.spec, target, &mut profile)
+            .await?;
+        Ok(profile)
     }
 
     async fn capture_profile(
@@ -1426,14 +1435,15 @@ impl Controller {
         let checkpoint = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
         let store = &checkpoint.store;
         store.validate_policy(policy)?;
+        let target = crate::RecoveryTarget::Capture(&self.record.runtime.id);
         let Some((history, bind)) = self
             .execd_history()
             .filter(|_| policy != CheckpointStorage::Local && store.storage_alias() != "local")
         else {
-            return self.recovery_profile(None).await;
+            return self.recovery_profile(None, target).await;
         };
         let tree = history.prepare(store, bind, false).await?;
-        let mut profile = self.recovery_profile(tree).await?;
+        let mut profile = self.recovery_profile(tree, target).await?;
         profile.insert(
             RECOVERY_EXECD_HISTORY.into(),
             history.root.display().to_string(),
@@ -1445,18 +1455,23 @@ impl Controller {
         let bind = self.record.spec.execd_bind();
         let incompatible =
             || Error::Invalid("checkpoint recovery profile is unavailable or incompatible".into());
-        if cp.recovery_profile.is_empty() {
+        let expected = &cp.recovery_profile;
+        // A runsc digest alone cannot establish rootfs portability.
+        if expected
+            .keys()
+            .all(|key| key == "ADX_RECOVERY_RUNTIME_runsc")
+        {
             let transferred = cp.origin.as_ref().is_some_and(|origin| {
                 origin.environment_id == self.record.spec.id
                     && origin.ownership_generation != self.record.assignment.generation
             });
-            return if !transferred && bind.is_none() {
-                Ok(())
-            } else {
-                Err(incompatible())
-            };
+            if transferred || bind.is_some() {
+                return Err(incompatible());
+            }
+            if expected.is_empty() {
+                return Ok(());
+            }
         }
-        let expected = &cp.recovery_profile;
         // Check identity before fetching a shared archive. All other restores
         // use the driver's normal measurement and retry semantics.
         let archived = bind.filter(|b| b.history_compatible(expected));
@@ -1471,7 +1486,9 @@ impl Controller {
                     .await?,
             );
         }
-        let mut measured = self.recovery_profile(tree).await?;
+        let mut measured = self
+            .recovery_profile(tree, crate::RecoveryTarget::Restore(expected))
+            .await?;
         if archived.is_some() {
             measured.insert(
                 RECOVERY_EXECD_HISTORY.into(),
@@ -2234,12 +2251,12 @@ impl Controller {
                                     &self.record.runtime.id,
                                     self.record.assignment.generation,
                                     &self.record.assignment.devices,
-                                    crate::RestoreSource {
-                                        path: &self.recovery_files.as_ref().expect(
+                                    crate::RestoreSource::checkpoint(
+                                        &self.recovery_files.as_ref().expect(
                                             "recovery file is stored immediately before restore",
                                         ).files,
-                                        origin: cp.origin.as_ref(),
-                                    },
+                                        &cp,
+                                    ),
                                     self.create_deadline.unwrap_or_else(|| {
                                         tokio::time::Instant::now()
                                             + self.services.operation_timeout
