@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import platform
 import shutil
@@ -19,6 +20,7 @@ import sys
 import time
 from pathlib import Path
 from subprocess import TimeoutExpired
+from urllib.parse import urljoin
 
 META_IP = "10.203.0.30"
 NODE_A_IP = "10.203.0.40"
@@ -31,6 +33,21 @@ NODE_REST = 26501
 WORKSPACE = "workspace"
 WORKLOAD_UID = 501
 WORKLOAD_GID = 501
+QUOTA_LIMIT = 8 * 1024**2
+ROOT_ID = "root-" + WORKSPACE.encode().hex()
+
+
+def physical_home(storage: Path, epoch: int) -> Path:
+    """Use the live catalog record, not the first directory matching a stale generation."""
+    record = json.loads((storage / ".ownerfs-roots" / (ROOT_ID + ".json")).read_text())
+    if (record["root_id"], record["name_hex"], record["epoch"]) != (ROOT_ID, WORKSPACE.encode().hex(), epoch):
+        raise ValueError("OwnerFs catalog identity differs from Meta")
+    if record["data_dir"] not in (WORKSPACE, f"{ROOT_ID}-e{epoch}"):
+        raise ValueError("unexpected OwnerFs Home data directory")
+    path = storage / record["data_dir"]
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError(f"expected a native Home directory: {path}")
+    return path
 
 
 class PreflightError(RuntimeError):
@@ -200,6 +217,8 @@ class Scenario:
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.logs = []
         self.network = TestNetwork()
+        self.verify_quota = False
+        self.nfs = None
 
     def check(self, name: str, condition: bool, detail: object | None = None) -> None:
         self.checks.append({"name": name, "passed": bool(condition), "detail": detail})
@@ -306,7 +325,7 @@ class Scenario:
             },
             "scope": (
                 "one Linux VM, local-file Meta, two distinct Node processes over "
-                "mTLS TCP, OwnerFs only, functional 64KiB checks; no performance "
+                "mTLS TCP, OwnerFs only, functional checks; no performance "
                 "or distributed lock claim"
             ),
         }
@@ -451,6 +470,9 @@ tls_encryption_enabled = true
 ''',
                 encoding="utf-8",
             )
+        if self.verify_quota:
+            with (etc / "node-a.toml").open("a") as config:
+                config.write(f"ownerfs_quota_enforced = true\nownerfs_quota_default_limit_bytes = {QUOTA_LIMIT}\n")
         for role, cfg in [("meta", etc / "meta.toml"), ("node", etc / "node-a.toml"), ("node", etc / "node-b.toml")]:
             self.command(
                 [self.binary_dir / f"afs-{role}", "--config", cfg, "--print-config"],
@@ -587,6 +609,26 @@ workspace = "{WORKSPACE}"
             hashlib.sha256(payload).hexdigest(),
         )
 
+    def home_identity(self) -> tuple[int, int, int]:
+        status, raw = self.network.http("meta", META_REST, urljoin("/v1/roots/", ROOT_ID))
+        record = json.loads(raw)
+        self.check("Meta serves the expected Home", status == 200 and record["status"] == "serving"
+                   and record["root_id"] == ROOT_ID and record["home_node_id"] == node_id_for_ip(NODE_A_IP), record)
+        epoch = record["root_epoch"]
+        source = physical_home(self.root / "node-a/state/ownerfs", epoch)
+        info = source.stat()
+        return epoch, info.st_dev, info.st_ino
+
+    def verify_paths(self, home: Path, remote: Path, phase: str) -> None:
+        command = [_executable("python3"), "-B", Path(__file__).with_name("path_probe.py"),
+                   home, remote, str(WORKLOAD_UID), str(WORKLOAD_GID)]
+        if self.verify_quota:
+            command.extend(["--quota", str(QUOTA_LIMIT)])
+        if self.nfs:
+            command.extend(["--nfs", *self.nfs])
+        proof = self.command(command, timeout=90, check_name="application paths " + phase)
+        self.write_json("paths-" + phase + ".json", json.loads(proof))
+
     def run(self) -> None:
         self.preflight()
         self.write_identity()
@@ -610,19 +652,18 @@ workspace = "{WORKSPACE}"
             self.start("node-b")
             home = self.root / "node-a/egress" / WORKSPACE
 
-            physical = list((self.root / "node-a/state/ownerfs").glob("root-776f726b7370616365-e*"))
-            self.check("one physical Home epoch", len(physical) == 1, [str(path) for path in physical])
+            physical_identity = self.home_identity()
             found = json.loads(
                 self.command(
                     ["findmnt", "-J", "--mountpoint", home, "-o", "TARGET,SOURCE,FSTYPE,ID"],
                     check_name="find bind mount",
                 )
             )["filesystems"][0]
-            home_stat, physical_stat = home.stat(), physical[0].stat()
+            home_stat = home.stat()
             self.check(
                 "real ext4 source bind",
                 found.get("fstype") == "ext4"
-                and (home_stat.st_dev, home_stat.st_ino) == (physical_stat.st_dev, physical_stat.st_ino),
+                and (home_stat.st_dev, home_stat.st_ino) == physical_identity[1:],
                 found,
             )
             local_mount = json.loads(
@@ -696,10 +737,7 @@ workspace = "{WORKSPACE}"
             for folder in [home, remote]:
                 self.user("f=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY);os.fsync(f);os.close(f)", folder)
 
-            physical_identity = (
-                physical[0].stat().st_dev,
-                physical[0].stat().st_ino,
-            )
+            self.verify_paths(home, remote, "before")
             proof = home / "cross.bin"
             proof_stat = proof.stat()
             proof_identity = (
@@ -716,17 +754,10 @@ workspace = "{WORKSPACE}"
             self.stop("meta")
             for name in ["meta", "node-a", "node-b"]:
                 self.start(name)
-            recovered_physical = list((self.root / "node-a/state/ownerfs").glob("root-776f726b7370616365-e*"))
-            self.check(
-                "restart preserves one physical Home inode",
-                len(recovered_physical) == 1
-                and (
-                    recovered_physical[0].stat().st_dev,
-                    recovered_physical[0].stat().st_ino,
-                )
-                == physical_identity,
-                [str(path) for path in recovered_physical],
-            )
+            recovered = self.home_identity()
+            self.check("restart preserves physical Home and epoch", recovered == physical_identity, recovered)
+            self.check("restart restores the bind", (home.stat().st_dev, home.stat().st_ino) == recovered[1:])
+            self.verify_paths(home, remote, "after")
             recovered_stat = proof.stat()
             self.check(
                 "restart preserves proof inode ownership mode and size",
@@ -771,7 +802,7 @@ workspace = "{WORKSPACE}"
                     "waits": self.receipts,
                     "limits": [
                         "one Linux VM with two Node processes over mTLS TCP",
-                        "64KiB functional data only",
+                        "bind and remote functional checks",
                         "local-file Meta normal full-stop recovery only",
                         "no distributed-lock guarantee",
                         "no performance claim",
@@ -784,7 +815,7 @@ workspace = "{WORKSPACE}"
                     try:
                         self.stop(name)
                     except Exception as exc:  # keep cleanup best-effort evidence without masking the first failure
-                        print(f"cleanup retained {name}: {exc!r}", file=sys.stderr, flush=True)
+                        logging.error("cleanup retained %s: %r", name, exc)
             for log in self.logs:
                 log.close()
             self.network.cleanup()
@@ -804,17 +835,24 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="reserved for future multi-case drivers; current scenario remains fail-fast",
     )
+    parser.add_argument("--verify-quota", action="store_true", help="Use a fresh ext4 prjquota volume for this test")
+    parser.add_argument("--nfs", nargs=3, metavar=("WORKSPACE", "SOURCE", "VERSION"),
+                        help="Also check this same workspace via a pre-provisioned kernel NFS mount")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     scenario = Scenario(args.repo.resolve(), args.binary_dir.resolve(), args.work_root.resolve(), args.keep_going)
+    scenario.verify_quota = args.verify_quota
+    scenario.nfs = args.nfs
     try:
         scenario.run()
     finally:
         scenario.network.cleanup()
-    print(scenario.root / "result.json")
+    output = logging.Logger(__name__, level=logging.INFO)
+    output.addHandler(logging.StreamHandler(sys.stdout))
+    output.info("%s", scenario.root / "result.json")
     return 0
 
 

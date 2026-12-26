@@ -165,11 +165,17 @@ backend_toml='meta_store = "local-file"'
 case "${META_BACKEND:-}" in
   redis)
     mkdir -p "$ROOT/backend"; : "${REDIS_SERVER:?}" "${REDIS_CLI:?}"
-    echo "exec $REDIS_SERVER --port 6380 --bind $BRIDGE_IP --dir $ROOT/backend --appendonly yes --appendfsync always --no-appendfsync-on-rewrite no --maxmemory-policy noeviction --save '' --daemonize no >>$OUT/redis.log 2>&1" > backend.cmd
+    # Redis and its only client run in Meta's private network namespace.
+    echo "exec nsenter --net=/var/run/netns/$META_NS -- $REDIS_SERVER --port 6380 --bind 127.0.0.1 --dir $ROOT/backend --appendonly yes --appendfsync always --no-appendfsync-on-rewrite no --maxmemory-policy noeviction --save '' --daemonize no >>$OUT/redis.log 2>&1" > backend.cmd
     bash backend.cmd &
     echo $! > backend.pid
-    for _ in $(seq 1 40); do $REDIS_CLI -p 6380 ping >/dev/null 2>&1 && break; sleep 0.25; done
-    backend_toml=$(printf 'meta_store = "redis"\nmeta_redis_url = "redis://%s:6380/"\nmeta_store_prefix = "afs/fault"' "$BRIDGE_IP");;
+    deadline=$((SECONDS + 15))
+    until ip netns exec "$META_NS" "$REDIS_CLI" -p 6380 ping 2>/dev/null | grep -q PONG; do
+      kill -0 "$(cat backend.pid)"
+      if (( SECONDS >= deadline )); then echo "Redis failed to start" >&2; exit 1; fi
+      sleep 0.25
+    done
+    backend_toml=$(printf 'meta_store = "redis"\nmeta_redis_url = "redis://127.0.0.1:6380/"\nmeta_store_prefix = "afs/fault"');;
   etcd)
     mkdir -p "$ROOT/backend"; : "${ETCD:?}"
     echo "exec $ETCD --data-dir $ROOT/backend/etcd --listen-client-urls https://$BRIDGE_IP:2389 --advertise-client-urls https://$BRIDGE_IP:2389 --listen-peer-urls http://127.0.0.1:2390 --initial-advertise-peer-urls http://127.0.0.1:2390 --initial-cluster default=http://127.0.0.1:2390 --cert-file $ROOT/tls/meta.pem --key-file $ROOT/tls/meta.key --trusted-ca-file $ROOT/tls/ca.pem --client-cert-auth=true --auto-compaction-mode periodic --auto-compaction-retention 5m --quota-backend-bytes 8589934592 ${ETCD_EXTRA:-} >>$OUT/etcd.log 2>&1" > backend.cmd
@@ -283,7 +289,14 @@ if [ -n "${FREEZE_PROXY:-}" ]; then
 fi
 "$BIN/afs-meta" --config meta.toml >"$OUT/meta.log" 2>&1 &
 echo $! > meta.pid
-for _ in $(seq 1 120); do curl -fsS "$META_HTTP_URL/health" >/dev/null 2>&1 && break; sleep 0.25; done
+deadline=$((SECONDS + 30))
+until curl -fsS "$META_HTTP_URL/health" >/dev/null 2>&1; do
+  if ! kill -0 "$(cat meta.pid)" 2>/dev/null || (( SECONDS >= deadline )); then
+    echo "Meta failed to become ready; see meta.log" >&2
+    exit 1
+  fi
+  sleep 0.25
+done
 if [ "$MODE" = r2 ] || [ -n "${S3_TWO:-}" ]; then
   "$BIN/afs-node" --config node-b.toml >"$OUT/node-b.log" 2>&1 &
   echo $! > node-b.pid

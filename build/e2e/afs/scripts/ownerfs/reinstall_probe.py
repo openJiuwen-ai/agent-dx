@@ -210,6 +210,27 @@ def directory_identity(path):
     return {"path": str(path.resolve(strict=True)), "device": info.st_dev, "inode": info.st_ino}
 
 
+def verify_nfs_version(options, expected):
+    """Compare the effective kernel mount version, including a split minorversion."""
+    versions = []
+    minors = []
+    for option in options.split(","):
+        key, _, value = option.partition("=")
+        if key in ("vers", "nfsvers"):
+            versions.append(value)
+        if key == "minorversion":
+            minors.append(value)
+    if len(versions) != 1 or len(minors) > 1:
+        raise ValueError(f"missing or ambiguous effective NFS version: {options}")
+    version = versions[0]
+    if minors:
+        if version not in ("4", "4." + minors[0]):
+            raise ValueError(f"contradictory effective NFS version: {options}")
+        version = "4." + minors[0]
+    if version != expected:
+        raise ValueError(f"expected NFS {expected}, found {version}")
+
+
 def outlet_identity(root, args):
     target = root.resolve(strict=True)
     storage = args["storage"]
@@ -227,6 +248,8 @@ def outlet_identity(root, args):
     mount, = json.loads(output)["filesystems"]
     if mount["fstype"] not in ("nfs", "nfs4") or mount["source"] != storage["home_nfs_source"]:
         raise ValueError(f"B outlet does not use the expected Home NFS export: {mount}")
+    if args.get("nfs_version") is not None:
+        verify_nfs_version(mount["options"], args["nfs_version"])
     if target != Path(mount["target"]).resolve(strict=True) / args["owner"]:
         raise ValueError(f"B outlet resolves to the wrong directory on the Home export: {target}")
     return mount

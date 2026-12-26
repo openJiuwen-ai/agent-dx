@@ -72,7 +72,7 @@ def asset_name(name):
         raise ValueError("unsafe asset path")
     if name in ("run.py", "README.md", "inputs/artifact-identity.json"):
         return name
-    if path.parts[0] not in ("fixtures", "suites", "tools", "runner_tests") or "__pycache__" in path.parts:
+    if path.parts[0] not in ("fixtures", "suites", "tools", "runner_tests", "faults") or "__pycache__" in path.parts:
         raise ValueError("unexpected runtime asset")
     if path.suffix != ".py" and not name.endswith(".example.json"):
         raise ValueError("only runtime Python and example configuration assets are supported")

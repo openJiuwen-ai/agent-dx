@@ -10,52 +10,60 @@ On a single VM the roles are separate processes and mounts on one kernel, so
 this proves cross-client semantics, not cross-VM isolation.
 """
 
+import hashlib
 import json
+from pathlib import Path
 import posixpath
 import time
 
 from fixtures.common import Case, DfsProfile
+from suites.dfs.test_read_special import metric
 from suites.operations import uncached_path_visibility
 
-HOLDER = """import os,sys,time,json
-d=sys.argv[1];os.setgroups([]);os.setgid(int(sys.argv[4]));os.setuid(int(sys.argv[3]))
-f=open(sys.argv[2],"rb");first=f.read()
-open(d+"/opened.json","w").write(json.dumps({"bytes":len(first)}))
-deadline=time.monotonic()+60
-while not os.path.exists(d+"/go.json"):
- if time.monotonic()>deadline:raise TimeoutError("controller did not release")
- time.sleep(.02)
-f.seek(0);second=f.read();f.close()
-open(d+"/done.json","w").write(json.dumps({"first":len(first),"second":len(second),
- "second_head":second[:8].hex()}))
+HELD_WRITER = Path(__file__).with_name("held_writer.py").read_text()
+
+HOLDER = """
+from pathlib import Path
+import time
+
+directory = Path(sys.argv[1])
+with open(sys.argv[2], "rb", buffering=0) as stream:
+    first = stream.read()
+    pending = directory / "opened.pending"
+    pending.write_text("true")
+    pending.replace(directory / "opened.json")
+    deadline = time.monotonic() + 60
+    while not (directory / "go.json").exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("controller did not release reader")
+        time.sleep(0.02)
+    stream.seek(0)
+    second = stream.read()
+result = {"first": len(first), "second": len(second), "second_head": second[:8].hex(),
+          "first_sha256": hashlib.sha256(first).hexdigest(), "second_sha256": hashlib.sha256(second).hexdigest()}
+pending = directory / "done.pending"
+pending.write_text(json.dumps(result))
+pending.replace(directory / "done.json")
 """
 
 
-def _hold_open(c, role, name, path):
-    holder = c.role_dir(role) + "/run/sem-" + name
-    c.python(role, "os.mkdir(sys.argv[1]);os.chown(sys.argv[1],int(sys.argv[2]),int(sys.argv[3]))",
-             holder, c.uid, c.gid, owner=False)
-    c.channel(role).call("start", role=name,
-                         argv=["python3", "-c", HOLDER, holder, path, str(c.uid), str(c.gid)],
-                         log=c.root(role) + "/" + name + ".log")
-    _wait_file(c, role, holder + "/opened.json")
-    return holder
+def check_held_reader(result, expected):
+    digest = hashlib.sha256(expected).hexdigest()
+    for phase in ("first", "second"):
+        assert result[phase] == len(expected) and result[phase + "_sha256"] == digest, (phase, digest, result)
 
 
-def _release(c, role, name, holder):
-    c.python(role, 'open(sys.argv[1],"w").write("{}")', holder + "/go.json")
-    _wait_file(c, role, holder + "/done.json")
-    c.channel(role).call("wait", role=name)
-    return json.loads(c.python(role, 'print(open(sys.argv[1]).read())', holder + "/done.json")["stdout"])
+def _hold_open(c, name, path):
+    c.spawn_python("B", name, HOLDER, path)
+    c.await_helper_signal(name, "opened")
 
 
-def _wait_file(c, role, path, timeout=30):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        if c.python(role, "print(os.path.exists(sys.argv[1]))", path)["stdout"].strip() == "True":
-            return
-        time.sleep(0.05)
-    raise TimeoutError("missing " + path)
+def _release(c, name, expected):
+    c.helper_signal(name, "go", {})
+    result = c.await_helper_signal(name, "done")
+    c.wait_helper(name)
+    check_held_reader(result, expected)
+    return result
 
 
 def committed_write_visible_to_new_open(c):
@@ -73,33 +81,38 @@ def open_reader_keeps_open_time_version(c):
     A version committed on another node after the reader opened becomes visible only to a
     new open; the open reader keeps reading the old bytes until close.
     """
-    c.write("A", "sem-pinned", b"old" * 10)
-    path = c.workspace("B") + "/sem-pinned"
-    holder = _hold_open(c, "B", "sem-pinned-holder", path)
-    c.write("A", "sem-pinned", b"NEW" * 20)
-    time.sleep(6)  # beyond the removed 5 s refresh, so a regression would show
-    result = _release(c, "B", "sem-pinned-holder", holder)
-    saw_new = result["second"] == 60 and result["second_head"] == b"NEWNEWNE".hex()
+    original = b"old" * 10
+    replacement = b"NEW" * 20
+    c.write("A", "sem-pinned", original)
+    _hold_open(c, "sem-pinned-holder", posixpath.join(c.workspace("B"), "sem-pinned"))
+    c.write("A", "sem-pinned", replacement)
+    c.read("B", "sem-pinned", replacement)
+    time.sleep(6)  # Keep the old FD beyond the former 5 s refresh interval.
+    result = _release(c, "sem-pinned-holder", original)
     c.record("semantics.open_reader_after_commit", {
-        "first_bytes": result["first"], "second_bytes": result["second"], "saw_new_version": saw_new,
+        "first_bytes": result["first"], "second_bytes": result["second"],
+        "first_sha256": result["first_sha256"], "second_sha256": result["second_sha256"],
+        "saw_new_version": result["second_sha256"] == hashlib.sha256(replacement).hexdigest(),
         "changed_by": "decision 4a (open_to_close pin), S1a-6", "row": "v2 5.2 visibility (open readers)",
     })
-    assert result["first"] == 30, result
-    assert result["second"] == 30 and not saw_new, result
-    c.read("B", "sem-pinned", b"NEW" * 20)
+    c.read("B", "sem-pinned", replacement)
 
 
 def unlink_open_file_keeps_data(c):
-    """v2 §5.2 last row: unlink of a file that a reader holds open keeps the open data readable."""
-    c.write("A", "sem-unlinked", b"keep-me" * 100)
+    """The old FD keeps its data even when the same pathname is reused."""
+    original = b"keep-me" * 100
+    replacement = b"replace" * 100
+    c.write("A", "sem-unlinked", original)
     path = c.workspace("B") + "/sem-unlinked"
-    holder = _hold_open(c, "B", "sem-unlink-holder", path)
+    _hold_open(c, "sem-unlink-holder", path)
     c.python("A", "os.unlink(sys.argv[1])", c.workspace("A") + "/sem-unlinked")
-    result = _release(c, "B", "sem-unlink-holder", holder)
-    c.record("semantics.unlink_open", result)
-    assert result["first"] == 700 and result["second"] == 700, result
-    # Path-only query: may lag A by one kernel entry TTL.
     c.poll_python("B", "not os.path.exists(a[0])", path, label="unlink.B")
+    c.python("B", 'try: os.stat(sys.argv[1])\nexcept FileNotFoundError: pass\n'
+             'else: raise AssertionError("expected ENOENT")', path)
+    c.write("A", "sem-unlinked", replacement)
+    c.read("B", "sem-unlinked", replacement)
+    result = _release(c, "sem-unlink-holder", original)
+    c.record("semantics.unlink_open", result)
 
 
 def close_mtime_visibility_today(c):
@@ -138,11 +151,27 @@ def close_mtime_visibility_today(c):
     assert after_close > before, evidence
 
 
+def sync_callbacks(c):
+    return metric(c.health("A", "/metrics"), "afs_fuse_callbacks_total",
+                  {"filesystem": "dfs", "operation": "fsync"}, 0)
+
+
 def fsync_error_free_path(c):
-    """v2 §5.2 fsync row: fsync on a healthy mount succeeds and makes data visible to new opens."""
-    c.python("A", 'f=open(sys.argv[1],"wb");f.write(b"z"*4096);os.fsync(f.fileno());'
-             'os.fdatasync(f.fileno());f.close()', c.workspace("A") + "/sem-fsync")
-    c.read("B", "sem-fsync", b"z" * 4096)
+    """Each barrier must reach FUSE and publish its own write before close."""
+    for action, data in (("fsync", b"z" * 4096), ("fdatasync", b"d" * 4096)):
+        name = "sem-" + action
+        before = sync_callbacks(c)
+        c.spawn_python("A", name, HELD_WRITER, c.workspace("A") + "/" + name, action, data.hex())
+        synced = c.await_helper_signal(name, "synced")
+        try:
+            assert synced["operation"] == action and synced["bytes"] == len(data), synced
+            after = sync_callbacks(c)
+            assert after > before, (action, "missing FUSE fsync callback", before, after)
+            c.read("B", name, data)
+            c.record("semantics.before_close." + action, {"sync_callbacks": after - before, "bytes": len(data)})
+        finally:
+            c.helper_signal(name, "release", {})
+            c.wait_helper(name)
     c.record("semantics.fsync", {"fsync": "ok", "fdatasync": "ok"})
 
 

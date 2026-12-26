@@ -30,6 +30,8 @@ def read_config(path):
             raise ValueError(f"{phase} requires a full commit and an absolute guest package path")
         if not re.fullmatch("[0-9a-f]{64}", spec["manifest_sha256"]) or "-linux-" not in spec["target"]:
             raise ValueError(f"{phase} requires a frozen manifest SHA-256 and a Linux target")
+        if "nfs_version" in spec and spec["nfs_version"] not in ("3", "4.0", "4.1", "4.2"):
+            raise ValueError(f"{phase}.nfs_version must pin the effective NFS version")
         spec.setdefault("api", config.get("api", "http://127.0.0.1:18889"))
         endpoint = urlsplit(spec["api"])
         tls = spec.get("api_tls")
@@ -101,6 +103,7 @@ class Reinstall:
     def probe(self, phase, role, action, **values):
         params = dict(values, owner=self.owner, role=role, storage=self.config["storage"],
                       api=self.version["api"], api_tls=self.version.get("api_tls"))
+        params["nfs_version"] = self.version.get("nfs_version")
         encoded = base64.urlsafe_b64encode(json.dumps(params).encode()).decode()
         command = list(self.config["roles"][role])
         if action == "negative":

@@ -2,6 +2,8 @@
 
 import json
 from pathlib import Path
+import posixpath
+from urllib.parse import urljoin
 
 from fixtures.common import is_single_host
 
@@ -24,9 +26,9 @@ def run_probe(c, action):
     c.record("cache.mount_readahead", {"before_kib": int(before), "probe_kib": 0, "scope": "owned B mount only"})
     try:
         result = c.python(
-            "A", PROBE, action, c.mount("A"), c.mount("B"),
-            "http://" + c.address("B") + ":" + str(c.ports("B")[1]) + "/metrics",
-            c.root("B") + "/B.log", check=False, timeout=180,
+            "B", PROBE, action, c.mount("A"), c.mount("B"),
+            urljoin(f"http://127.0.0.1:{c.ports('B')[1]}", "/metrics"),
+            posixpath.join(c.root("B"), "B.log"), check=False, timeout=180,
         )
         # Retain evidence emitted before an assertion fails, not only the traceback.
         c.record("cache.probe_result", result)

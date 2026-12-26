@@ -35,21 +35,21 @@
 | --- | --- |
 | `mount-identity` | 分别在 A、B 创建 Environment 并挂载对应 workspace，核对宿主与容器的设备号、inode 和文件系统类型。挂错目录即失败。 |
 | `bidirectional-publish` | 在两端分别写不同正文、`fsync`、对端重新打开读全量。覆盖三个版本和 SDK Files API 二进制数据，错一个字节即失败。 |
-| `permissions` | 用独立 UID 打开私有文件，要求 EACCES。工作进程有效 UID 和能力集须与测试预期一致。 |
-| `readonly` | 把同一目录以只读挂载放进新 Environment，尝试创建文件，要求 EROFS。 |
+| `permissions` | 用独立 UID 打开私有文件，要求 EACCES。Full 另验写、截断、改名和删除被拒后文件与目录不变。工作进程有效 UID 和能力集须与测试预期一致。 |
+| `readonly` | 把同一目录以只读挂载放进新 Environment，尝试创建文件，要求 EROFS。Full 再对已有文件尝试写、截断、改名与删除，校验拒绝且无副作用。 |
 | `remove` | 用 SDK 删除文件，对端重新打开应返回 ENOENT，并删除本轮其他测试文件。 |
-| `environment-cleanup` | 记录本轮创建的 ID，逐一关闭和回收，等待目录状态消失，确认两端 backend 无遗留。 |
-| `namespace-identity` | 保持旧 FD，依次 rename、复用原文件名和 unlink。已打开 FD 要保留旧 inode 与旧正文。 |
+| `environment-cleanup` | Full 在 A 保持可用时销毁并重建挂载的 B，核对新实例落位、挂载和双向新写。记录本轮创建的 ID，逐一关闭和回收，等待目录状态消失，确认两端 backend 无遗留。 |
+| `namespace-identity` | 保持旧 FD，分别在单环境及 A/B 两个挂载环境间依次 rename、复用原文件名和 unlink。已打开 FD 要保留旧 inode 与旧正文。 |
 | `truncate-visibility` | 在 A 连续写不同长度含零的版本并 `fsync`，B 新打开核对长度和内容。截短后残留尾部即失败。 |
 
-## 组件用例 Prompt（122 项）
-核对基线是 GitCode `master` 的 `3904266542ab39bf5ca47658296a81932f6f52bd`。从该 Git 树解包 `afs/tests`，运行 `python3 -B afs/tests/run.py list`，枚举 122 个组件 ID（116 功能含故障和 POSIX，6 测量）。下面按业务主题归档，每个 ID 恰好一行。`本地定向` 表示组件 CLI 已登记可选择，运行仍须满足对应拓扑、权限、制品和工具要求。
+## 组件用例 Prompt（137 项）
+在当前源码树运行 `python3 -B afs/tests/run.py list`，可枚举 137 个组件 ID（129 个功能用例含故障和 POSIX，8 个测量用例）。按业务主题归档，每个 ID 恰好一行。`本地定向` 表示组件 CLI 已登记可选择，运行须满足相应拓扑、权限、制品和工具要求。
 
 共用 Prompt 前置条件是复用 `Cluster`、冻结产品和测试资产、真实执行并保留可观测结果。以下每行附具体动作和预期。版本、挂载、行为、错误码或清理偏离预期即失败。Linux 本机执行可用 `python3 afs/tests/run.py run --case ID --env /path/environment.json --binary-dir /path/frozen-binaries --work-root /path/new-evidence`，故障、性能另看套件前置条件。
 
 表中 `Base／Full／可靠性` 来自实际选集。它们是执行集合，可以同含一个 ID。现有运行证据为 `be16d724` 的 [Base #294](https://buildkite.com/agent-dx/agent-dx/builds/294)、[可靠性 #104](https://buildkite.com/agent-dx/agent-dx-full-test/builds/104)、[默认 Full #105](https://buildkite.com/agent-dx/agent-dx-full-test/builds/105)。其他 ID 以静态登记为起点，有明确实跑再随版本和环境记录。
 
-### 组件功能、恢复与资源（35）
+### 组件功能、恢复与资源（42）
 
 正文代际或 inode 错误、异常成功、远端计数为零、FD 未回收或挂载残留均应红。
 
@@ -60,16 +60,16 @@
 | [`dfs.basic.namespace`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L92) | Full | 对真实 DFS 挂载执行创建、列举、截断、重命名及删除，核对两端元数据、正文和 ENOENT。 |
 | [`dfs.cluster.read_write`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L39) | Base／Full | A 发布并 fsync 三代数据，B 逐代核对大小和 SHA，确认 peer RPC 实际增加，删除后的路径最终不可见。 |
 | [`dfs.cluster.visibility`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L171) | Base／Full | 从 A 写入不同长度的三代正文，在 B 新打开两次，核对大小、内容和权限变化后的拒绝与恢复。 |
-| [`dfs.cluster.restart`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L200) | Full／可靠性 | 保留持久目录正常重启角色，核对跨节点读回和 inode/属主/权限不变。独立角色再检查单 Meta 重启及 R1 唯一 Home 停机时的冷读拒绝。 |
+| [`dfs.cluster.restart`](../../afs/tests/suites/operations.py) | Full／可靠性 | 重启集群和 Meta 后核对原文件、inode、属主和权限。停 A，B 冷开须由实际文件操作返回符合本模式的不可用错误。恢复后核对旧文件和新写。 |
 | [`dfs.cluster.many_readers`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L39) | Full | 在 M/A/B/C 拓扑中让 B/C 并发读 A 的多个已确认版本，各自核对内容和远端访问计数。 |
 | [`dfs.recovery.normal_restart`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L200) | Full | 保留 DFS 持久状态正常停启，重挂载后读回旧数据，核对 inode、属主、权限和尺寸保持。 |
 | [`dfs.resources.reader_fd_budget`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/fd_budget.py#L100) | Full | 逐个发布和读完超过缓存容量的 chunk，确认旧 FD 淘汰、最多 256 个缓存 FD，重复读同一对象不新增 FD。 |
 | [`dfs.semantics.visible_after_commit`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_semantics.py#L61) | 本地定向 | A 两次 fsync 并关闭后，B、C 新打开并逐次读到完整最新内容。 |
-| [`dfs.semantics.open_reader_after_commit`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_semantics.py#L70) | 本地定向 | 在 B 预先打开文件，A 提交新版本后让 B 的旧 FD 和新 FD 分别读回各自版本。 |
-| [`dfs.semantics.unlink_open_file`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_semantics.py#L92) | Full | B 先持有读 FD，A unlink。新按路径查询在 TTL 预算内 ENOENT，B 旧 FD 仍读回原正文。 |
+| [`dfs.semantics.open_reader_after_commit`](../../afs/tests/suites/dfs/test_semantics.py) | 本地定向 | B 保持打开旧文件，A 覆盖并提交。B 在旧 FD 仍打开时和关闭后各新开读回新版。旧 FD 在覆盖前、后均须读到原长度和完整 SHA-256，等长但中间字节变化也要失败。 |
+| [`dfs.semantics.unlink_open_file`](../../afs/tests/suites/dfs/test_semantics.py) | Full | B 持有读 FD，A 删除原文件。确认 B 的路径在 TTL 预算内返回 ENOENT，再用原名创建等长、不同正文的新文件。B 新打开读到新文件，旧 FD 两次读到原文，逐次核对长度和全文 SHA-256。 |
 | [`dfs.semantics.close_mtime`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_semantics.py#L105) | 本地定向 | A append 后直接 close，B 新 OPEN 的 fstat 立即看到新大小/mtime，路径 stat 在属性缓存预算内收敛。 |
 | [`dfs.semantics.uncached_path_visibility`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L180) | 本地定向 | 关闭内核路径缓存。A 创建、改名、chmod、unlink 后，B 立即按路径观察到对应状态。 |
-| [`dfs.semantics.fsync`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_semantics.py#L141) | 本地定向 | 在无故障环境执行 fsync 并从另一节点读回已确认内容，写成功和持久同步结果分别核对。 |
+| [`dfs.semantics.fsync`](../../afs/tests/suites/dfs/test_semantics.py) | 本地定向 | A 为 fsync 和 fdatasync 分别打开独立文件，直接写入不同正文，每次只调用一种同步。核对写入长度和 FUSE 同步回调。保持 A 的 FD 打开直到 B 新打开并读回完整数据，防止 close 代替同步。 |
 | [`dfs.semantics.locks_local_only`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_semantics.py#L149) | 本地定向 | 同一文件在 A、B 各自取得排他锁，验证跨节点不承诺互斥。 |
 | [`dfs.semantics.atomic_save_cross_node`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_semantics.py#L178) | Full | A 关闭临时文件后用 rename 原子替换目标，B 每次新打开都读到完整对应版本。 |
 | [`dfs.semantics.write_then_rename_before_close`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_semantics.py#L194) | Full | A 保持写 FD 时改名、继续写再关闭，B 读到两段完整内容并检查旧路径状态。 |
@@ -87,9 +87,16 @@
 | [`ownerfs.cluster.read_write`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L39) | Base／Full | 在隔离的 Home bind 和远端 FUSE 上交替发布与读回，核对正文、fsync 和删除。 |
 | [`ownerfs.cluster.namespace`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L387) | Full | 在相互隔离的节点同时创建同名根，核对恰有一个成功及唯一 Meta Home 和原生目录。 |
 | [`ownerfs.cluster.permissions`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L119) | Base／Full | 跨节点用 owner 与另一数字 UID/GID 访问同一目录和文件，核对授权路径与拒绝错误。 |
-| [`ownerfs.cluster.restart`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L200) | Full／可靠性 | 保留持久目录并正常重启所有角色，核对正文和 inode/属主/权限保持。再单独重启 Meta，并核对 Home 停机和恢复时的冷读。 |
+| [`ownerfs.cluster.restart`](../../afs/tests/suites/operations.py) | Full／可靠性 | 重启集群和 Meta 后核对原文件、inode、属主和权限。停 A，B 冷开须由实际文件操作返回符合本模式的不可用错误。恢复后核对旧文件和新写。 |
 | [`ownerfs.permissions.deny_other_uid`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L119) | Full | 用两个数字身份访问同一路径，分别验证 owner 成功和其他用户被拒绝。 |
 | [`ownerfs.recovery.normal_restart`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/operations.py#L200) | Full | 保留 OwnerFs 持久状态正常重启后重挂载，核对确认写入，以及 inode、属主、权限、尺寸保持。 |
+| [`ownerfs.cluster.generation_isolation`](../../afs/tests/suites/ownerfs/test_generation.py) | 本地定向 | A 创建有数据的工作区，用真实 API 核对归属和目录。删除后同名重建，重启 Home 并迟发旧代删除，要求 409；核对新代、双端正文和相邻工作区。 |
+| [`ownerfs.cluster.remote_copy`](../../afs/tests/suites/ownerfs/test_lifecycle.py) | 本地定向 | B 在同一远端 Home 的两个工作区之间从非零偏移复制超过 16 MiB。短复制继续到结束，核对加速调用、两端全文与目标区间外原字节。 |
+| [`ownerfs.cluster.scan_replace`](../../afs/tests/suites/ownerfs/test_lifecycle.py) | 本地定向 | B 持有目录迭代器时 A 原子替换文件。证明列举跨页，写入稳定后核对 321 个长文件名和对应正文。 |
+| [`ownerfs.cluster.shared_close`](../../afs/tests/suites/ownerfs/test_lifecycle.py) | 本地定向 | 从独占访问转到跨节点共享，验证 close 后对端新开、收紧和恢复权限，并证明两种同步到达 Home。 |
+| [`ownerfs.cluster.watch_catchup`](../../afs/tests/suites/ownerfs/test_watch.py) | 本地定向 | 在私有 Meta 上缩小 Watch 历史。暂停 A，让 B 产生事件直到水位超过原游标，再确认 A 以原会话恢复轮询、Home 代次稳定且双向读写。 |
+| [`dfs.cluster.peer_cache_restart`](../../afs/tests/suites/dfs/test_peer_cache_recovery.py) | 本地定向 | 开启 B 的原生读缓存，用直接读证明从 A 取数、安装和发布，再核对本地命中。重启 B 后验原文，A 等长改写并收紧权限，B 须读到新版、被拒绝、权限恢复后读回。 |
+| [`dfs.sdk.path_write_fuse_read`](../../afs/tests/suites/dfs/test_sdk_path.py) | 本地定向 | A 用同一制品中的 afs-bench，经路径式 SDK 向两个文件写入共 16 个 64 KiB 块并同步关闭。B 经真实 FUSE 首读，逐个核对独立预期内容和远端读 RPC 增量。 |
 
 ### DFS POSIX 行为边界（28）
 
@@ -123,8 +130,8 @@
 | [`dfs.posix.directory_fsync_and_tmpfile_and_poll_and_access`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_posix_boundary.py#L480) | 本地定向 | 目录 fsync 成功，O_TMPFILE 返回 EOPNOTSUPP，普通文件 poll 就绪，access 依身份返回，O_PATH 可 fstat 但读返回 EBADF。 |
 | [`dfs.posix.xattrs_on_special_files`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_posix_boundary.py#L504) | 本地定向 | 覆盖特殊类型节点的 xattr 行为，使用实际挂载验证支持或拒绝结果。 |
 | [`dfs.posix.open_file_survives_replacement`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_posix_boundary.py#L521) | 本地定向 | 打开旧对象后替换同名文件，证实旧 FD 与新路径分别读取原内容与新内容。 |
-| [`dfs.posix.exclusive_create_of_a_taken_name_is_eexist`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_posix_boundary.py#L550) | 本地定向 | A/B 并发排他创建同一批 300 个名字，要求恰好 300 次成功和 300 次 EEXIST。 |
-| [`dfs.posix.plain_create_of_a_name_that_just_appeared_opens_it`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_posix_boundary.py#L590) | 本地定向 | A/B 同时使用普通 O_CREAT 打开同一批 300 个名字，两边所有调用成功，最后只有 300 个唯一名字。 |
+| [`dfs.posix.exclusive_create_of_a_taken_name_is_eexist`](../../afs/tests/suites/dfs/test_posix_boundary.py) | 本地定向 | A/B 同时用 O_CREAT 和 O_EXCL 争抢 300 个名字。每名恰好一方创建成功，另一方收到 EEXIST。两端按名读回唯一胜者的标记。即使总数相符，任一名字双胜或双败也要失败。 |
+| [`dfs.posix.plain_create_of_a_name_that_just_appeared_opens_it`](../../afs/tests/suites/dfs/test_posix_boundary.py) | 本地定向 | A/B 并发用 O_CREAT 和 O_APPEND 打开同一批 300 个名字并各追加一个标记。逐名核对两端调用成功、文件集合完整，双方读到的每个文件都恰含 a 和 b 各一次，允许两种顺序。 |
 
 ### DFS 读写专项（20）
 
@@ -153,7 +160,7 @@
 | [`dfs.write.cluster.failed_close_retirement`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_write_special.py#L126) | 可靠性 | strict 两副本下停 B 并在同步失败后关闭句柄。B 恢复后核对新写及先前保留数据最终可读。 |
 | [`dfs.write.cluster.degraded_replica_write`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_write_special.py#L108) | 本地定向 | 按降级策略停 B，A 仍能持久写并读回。B 恢复后验证物理副本一致和远端读回。 |
 
-### DFS 故障定向（33）
+### DFS 故障定向（39）
 
 故障未发生、坏数据被交付、引用存活时被 GC 删除、应恢复的物理副本缺失，均应触发该用例判据。
 
@@ -163,8 +170,8 @@
 | [`dfs.fault.s3_reclaim`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 在隔离 MinIO 写入再删除／覆盖，核对可回收对象真的删除，有引用的正文仍能读。 |
 | [`dfs.fault.bad_replica_reported`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 破坏测试副本，让接收端 CRC 读触发坏副本上报，核对 Meta 的状态记录。 |
 | [`dfs.fault.repair_wiped_node`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 只擦独占测试节点副本状态，触发修复，按内容检查恢复后的原副本目标。 |
-| [`dfs.fault.repair_third_node`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 让旧副本不可用，核对新增第三节点获得完整目标副本。 |
-| [`dfs.fault.bad_replica_never_delivered`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 破坏一个测试副本，从客户端读并验不能收到坏正文，保留错误或正确替代结果。 |
+| [`dfs.fault.repair_third_node`](../../afs/tests/faults/repair_replicas.py) | 本地定向 | 确认原始 A/B 两份数据。终止 B，逐块核对 A/C 的持久放置及物理摘要。停掉 A 后，C 必须独自读回每份确认文件。 |
+| [`dfs.fault.bad_replica_never_delivered`](../../afs/tests/faults/phase-bad-replica-read.sh) | 本地定向 | 先验证本次写入由 A/B 两份可用持久副本完整覆盖，逐块确认 B 盘字节翻转。C 五次直接读回原文。另取未预热文件，破坏 A/B 两份，C 读必须报 EIO。停 A 后先读通健康对照文件，再读原文件三次，允许正确数据、EIO 或 EHOSTUNREACH。零注入、错字节、短 EOF 或其他错误都失败。 |
 | [`dfs.fault.posix_rename_append`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 在真实挂载执行 rename 和 append 的 R20 组合，核对最终正文和 POSIX 错误。 |
 | [`dfs.fault.front_write_admission`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 用原生写队列触发准入边界，核对接受量和拒绝或进度回执。 |
 | [`dfs.fault.long_direct_reads`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 对真实挂载做持续 direct read，核对已知正文及异常回执。 |
@@ -173,13 +180,13 @@
 | [`dfs.fault.rename_after_close`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 关闭写 FD 后立即 rename 并跨节点读，核对路径和最终正文。 |
 | [`dfs.fault.fresh_owner_read`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 在 R1 冷态从真实 Owner 数据路径读确定内容，核对新鲜度和校验。 |
 | [`dfs.fault.restart_during_patrol`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 在副本巡检时重启或失去测试节点，核对巡检及后续副本收敛。 |
-| [`dfs.fault.degraded_write_killed_replica`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 终止 B 后按降级策略写入并 fsync，恢复 B 后核对修复副本。 |
-| [`dfs.fault.degraded_write_hung_replica`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 冻结 B 后按降级策略写入并 fsync，恢复 B 后核对修复副本。 |
+| [`dfs.fault.degraded_write_killed_replica`](../../afs/tests/faults/repair_replicas.py) | 本地定向 | 终止 B 期间写入并验证单副本提交；恢复后逐块核对 A/B 放置和物理摘要，停 A，B 按同步记录逐文件读回。 |
+| [`dfs.fault.degraded_write_hung_replica`](../../afs/tests/faults/repair_replicas.py) | 本地定向 | 挂起 B，确认单副本提交与写入进展。恢复后核对每块双端放置及摘要，停 A 由 B 单独读回全部已确认文件。 |
 | [`dfs.fault.sdk_client_crash`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 杀死只属于本测试的原生 SDK 客户端，检查服务存活及后续可写读回。 |
 | [`dfs.fault.s3_deleter_lost`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L135) | 本地定向 | 让 S3 删除方离线，确认仍被引用对象保持可读并记录回收状态。 |
 | [`dfs.fault.s3_deleter_stuck`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L128) | 本地定向 | 阻塞 S3 删除方，确认仍被引用对象保持可读并记录超时和处置。 |
 | [`dfs.fault.latent_bad_replica`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 制造潜伏坏副本并触发实际读取或巡检，记录探测与修复结果，禁止坏数据被读为成功。 |
-| [`dfs.fault.pinned_reader_under_gc`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 跨 GC 保持打开的读句柄，确认被固定的旧版本在读取结束前仍正确可读。 |
+| [`dfs.fault.pinned_reader_under_gc`](../../afs/tests/faults/pinned_reader_gc.py) | 本地定向 | B 保持旧 FD，A 连续覆盖并同步；跨 GC 验旧正文和新 head，确保无人引用的中间块回收。关旧 FD 后仅保留当前版本所需块。 |
 | [`dfs.fault.scrub_restores_bad_replica`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L123) | 本地定向 | 启用后台 scrub，损坏独占副本并验证巡检标记和修复后的完整数据。 |
 | [`dfs.fault.meta_backend_redis`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L144) | 本地定向 | 用隔离 Redis Meta 执行停止、重启、隔离和后端丢失阶段，核对拒绝或恢复与持久状态。 |
 | [`dfs.fault.meta_backend_etcd`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L144) | 本地定向 | 用隔离 etcd Meta 执行停止、重启、隔离和后端丢失阶段，核对拒绝或恢复与持久状态。 |
@@ -192,8 +199,14 @@
 | [`dfs.fault.meta_restart_reader`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 保持打开读 FD 后重启 Meta，核对读者可恢复且正文保持一致。 |
 | [`dfs.fault.reader_partition`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 隔离读角色和 Meta 等待租约过期，再恢复网络，核对读者行为和 GC 安全。 |
 | [`dfs.fault.unlinked_reopen_reader`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 删除文件名后经 `/proc/self/fd` 重开，验证仍持有的正文不会被错误回收。 |
+| [`dfs.fault.proxy_writer_owner_crash`](../../afs/tests/faults/proxy_writer_owner_crash.py) | 本地定向 | A 持写租约，B 代写并同步，另写未确认尾部后终止 A。保持 B 旧 FD，C 接手并写入；旧会话不得继续成功，已确认前缀和新写必须完整。 |
+| [`dfs.fault.proxy_writer_same_node_reopen`](../../afs/tests/faults/proxy_writer_owner_crash.py) | 本地定向 | B 保持指向已退出 A 的旧 FD，从 B 新打开同一路径接手写入。持续无法重开要失败，另记关闭旧 FD 后的对照。 |
+| [`dfs.fault.recover_redis_r2`](../../afs/tests/faults/durable_backend.py) | 本地定向 | 确认 Meta 实际用 Redis 日志。先确认双副本，再停 B 做一次降级写。终止并重启 Meta，恢复 B 后核对放置与物理摘要，停 A、从 B 读回并新写。 |
+| [`dfs.fault.recover_redis_s3`](../../afs/tests/faults/durable_backend.py) | 本地定向 | 确认 Meta 实际用 Redis 日志。冻结 MinIO 中本轮提交的对象，分别保留正常数据、删除辅助对象、损坏正文。重启 Meta，停 A，从未预热的 B 验证前两份可读、坏正文返回 EIO 和恢复后的新写。 |
+| [`dfs.fault.recover_etcd_r2`](../../afs/tests/faults/durable_backend.py) | 本地定向 | 确认 Meta 实际用 etcd 日志。先确认双副本，再停 B 做一次降级写。终止并重启 Meta，恢复 B 后核对放置与物理摘要，停 A、从 B 读回并新写。 |
+| [`dfs.fault.recover_etcd_s3`](../../afs/tests/faults/durable_backend.py) | 本地定向 | 确认 Meta 实际用 etcd 日志。冻结 MinIO 中本轮提交的对象，分别保留正常数据、删除辅助对象、损坏正文。重启 Meta，停 A，从未预热的 B 验证前两份可读、坏正文返回 EIO 和恢复后的新写。 |
 
-### 性能测量入口（6）
+### 性能测量入口（8）
 
 缺真实样本、冷热未佐证、角色未参与、完成字节不足或 OOM 的相位标记失败或不可用。测量入口以合格样本为验收，不包含默认数值 SLA。
 
@@ -205,6 +218,8 @@
 | [`bench.dfs.fanout.many_readers`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/bench/test_bench.py#L298) | 本地定向 | 让独立角色的 elbencho 服务并发整文件读。核对参与主机数、总字节等于文件大小乘读者数，并保留读路径和服务退出证据。 |
 | [`dfs.performance.sequential_write`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_performance_assets.py#L31) | 本地定向 | 固定字节数和请求粒度，测量真实挂载顺序写、同步和正文校验，记录耗时及资源环境。 |
 | [`dfs.performance.sequential_read`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_performance_assets.py#L35) | 本地定向 | 固定字节数和请求粒度，在真实挂载顺序读并校验摘要，记录耗时和缓存条件。 |
+| [`ownerfs.performance.workspace`](../../afs/tests/suites/cluster/test_workspace_perf.py) | 本地定向 | A/B 双向发布 128 个 4 KiB 文件，核对首读和复读的文件集合与全文，记录 stat、open、fsync 和 rename 分位耗时。再测大文件发布与跨节点读回，保留实际 RPC 计数。 |
+| [`dfs.performance.workspace`](../../afs/tests/suites/cluster/test_workspace_perf.py) | 本地定向 | A/B 双向发布 128 个 4 KiB 文件，核对首读和复读的文件集合与全文，记录 stat、open、fsync 和 rename 分位耗时。再测大文件发布与跨节点读回，保留实际 RPC 计数。 |
 
 ## 固定制品兼容专项
 
@@ -216,6 +231,7 @@
 | `{ownerfs,dfs}.version.upgrade_rollback` | 旧版生成并 `fsync` 独特正文，记录 SHA256、长度、属主和 mode，停写并正常停止 M/A/B 后冻结恢复点。启动新版读旧数据、写新区，再回退到旧快照。验证旧正文原样可读、快照后的写入消失、旧版还能再写。错用当前数据目录必须在恢复判定报红。 | [版本切换](../../afs/tests/tools/version_switch.py)，`afs-component-upgrade-rollback` 定向。[DFS 对照 #142](https://buildkite.com/agent-dx/agent-dx-full-test/builds/142) · [OwnerFs 对照 #143](https://buildkite.com/agent-dx/agent-dx-full-test/builds/143) · [错用当前目录 #121](https://buildkite.com/agent-dx/agent-dx-full-test/builds/121)／[#122](https://buildkite.com/agent-dx/agent-dx-full-test/builds/122) |
 | `ownerfs.version.catalog_compatibility` | 选两份可核验制品，旧版创建工作区并跨节点写入和同步。保留原目录升级，验证 Home、epoch、权限和正文。只退二进制时保留配置、状态目录和升级后写入，快照回退时验证恢复点。注入历史目录的删除残留和身份冲突，验残留收尾、有冲突的工作区被隔离且数据原样保留、可用工作区继续服务。 | [catalog 专项](../../afs/tests/tools/README.md#ownerfs-catalog-版本切换) |
 | `ownerfs.version.old_root_command` | 用能产生历史残留的基线删除 workspace，留下一条未确认命令。换新版，用同名 workspace 连续建删三轮并核对 epoch 单调增加。重启新版 Meta 后检查旧命令残留。 | [版本切换](../../afs/tests/tools/version_switch.py) 定向设置 `AFS_E2E_UPGRADE_CASE=ownerfs.version.old_root_command`，[实跑 #110](https://buildkite.com/agent-dx/agent-dx-full-test/builds/110) 仍读到一条旧命令 |
+| `dfs.version.meta_history_recovery` | 在同一文件上追加、覆盖、再追加，证明真实命中增量及完整日志，经历 WAL 回放、两类历史持续淘汰及 checkpoint 重启。旧正文、新写和删除结果必须保持，缺任一阶段不能通过。 | [固定版本专项](../../afs/tests/tools/meta_history.py)，`AFS_E2E_UPGRADE_CASE=dfs.version.meta_history_recovery`。默认缩小测试窗口，长稳显式设置 `AFS_META_HISTORY_SECONDS`。 |
 | `dfs.version.rolling_e2e_preserve` | A 持续作为同一会话写入。M 已切新版、B 离线时，覆盖原 inode 并 `fsync`。新版 B 恢复副本后停 A，B 从新挂载冷读校验。完成滚动，再原地回退且保留已确认写入。 | 隔离测试分支 `test/afs-live-upgrade-e2e-20261122`，[#157](https://buildkite.com/agent-dx/agent-dx-full-test/builds/157) 通过 |
 | `ownerfs.version.rolling_e2e_full_snapshot` | 新 B 纳管目录，旧 A 走 gRPC 写入并 `fsync`，核对 Home、epoch 和本地文件。换已有 workspace 的旧 Home A，验证 catalog 启动及持续业务。恢复旧快照后核对既有数据和快照后文件去向。 | 同上，[#158](https://buildkite.com/agent-dx/agent-dx-full-test/builds/158) 带业务混跑及快照恢复通过，完整滚动在旧 catalog 解码处失败 |
 | `dfs.version.midway_preserve` | M、B 已换新版且离线期间已有确认覆盖写时中止。保留当前落盘状态，只回退 M、B 二进制。逐文件核对已确认正文，再写入和跨节点读回一笔新数据。 | 隔离测试分支 `test/afs-midway-rollback-e2e-20261122`，[#160](https://buildkite.com/agent-dx/agent-dx-full-test/builds/160) 通过 |
@@ -224,14 +240,16 @@
 <a id="version-protocol"></a>
 ### Node–Meta 与 Node–Node
 
-复用 [协议矩阵](../../afs/tests/tools/mixed_protocols.py)及[定向入口](../../build/e2e/kubernetes/afs_upgrade.py)。两侧独立固定 `AFS_E2E_BASELINE_BUILD`／`AFS_E2E_BASELINE_COMMIT` 和产品制品。每条使用独立 Meta 状态、M/A/B 和真实挂载。对已启动角色核对运行二进制 SHA256。
+复用 [协议矩阵](../../afs/tests/tools/mixed_protocols.py)及[定向入口](../../build/e2e/kubernetes/afs_upgrade.py)。两侧独立固定 `AFS_E2E_BASELINE_BUILD`／`AFS_E2E_BASELINE_COMMIT` 和产品制品。每条使用独立 Meta 状态、M/A/B 和真实挂载。对已启动角色核对运行二进制 SHA256。 Runner 和 Buildkite 都要核对所选用例的必需阶段。包装层逐项核对选集 ID，漏跑、替换、重复、阶段失败或清理失败都不能通过。
 
 | 用例 ID | 编写测试的短 Prompt | 已有证据 |
 | --- | --- | --- |
-| `ownerfs.protocol.files.<layout>` | 确认 B 注册且 A 是 workspace Home。B 读 A 的文件后写入，由 A 回读。双方读取、写入 gRPC 字节计数应增足正文长度，任意一个字节错误应报红。 | [混跑 #123](https://buildkite.com/agent-dx/agent-dx-full-test/builds/123) · [改坏正文 #146](https://buildkite.com/agent-dx/agent-dx-full-test/builds/146) |
+| `ownerfs.protocol.files.<layout>` | 核对启动、A/B 注册及 A 的 Home 身份。B 读 A 的文件后写入，由 A 回读。双方读取、写入 gRPC 字节计数应增足正文长度，并验证重连和权限，任意一个字节错误应报红。 | [混跑 #123](https://buildkite.com/agent-dx/agent-dx-full-test/builds/123) · [改坏正文 #146](https://buildkite.com/agent-dx/agent-dx-full-test/builds/146) |
 | `dfs.protocol.peer-read.<layout>` | 用单副本让 A、B 各写一份独立文件，由另一端第一次打开。同时验 SHA256 和 reader 的远端读计数。核对注册、会话与可适用的心跳，普通读写后重启 B 得到新会话。 | [混跑 #123](https://buildkite.com/agent-dx/agent-dx-full-test/builds/123) · [注入注册失败 #145](https://buildkite.com/agent-dx/agent-dx-full-test/builds/145) |
-| `dfs.protocol.replica.<layout>` | 严格双副本，A 写入并 `fsync` 后停止 A，再从 B 第一次打开文件并验证正文。B 没有实际可用副本应报红。 | [混跑 #123](https://buildkite.com/agent-dx/agent-dx-full-test/builds/123) |
-| `{ownerfs,dfs}.protocol.admission.{old-meta,new-meta}` | 只启动 M 和 A。换入异协议 B，核对 `50659329`（`FailedPrecondition`）和指定的两个协议号，同时验证未挂载、无会话和无 DFS 副本落点。DFS 使用两副本且允许一份确认的降级策略。A 保持 PID，读回旧文件和 `fsync` 后的新文件。换回同协议 B 并确认就绪，再验证 OwnerFs gRPC 双向和停止 A 后的 DFS 三笔 B 副本冷读。 | `AFS_E2E_PROTOCOL_ADMISSION=old-meta\|new-meta`，配合 `AFS_E2E_PROTOCOL_VERSIONS`。[#163](https://buildkite.com/agent-dx/agent-dx-full-test/builds/163) · [#164](https://buildkite.com/agent-dx/agent-dx-full-test/builds/164) |
+| `dfs.protocol.replica.<layout>` | 确认启动和注册。严格双副本，A 写入并 `fsync` 后停止 A，再从 B 第一次打开文件并验证正文。B 没有实际可用副本应报红。 | [混跑 #123](https://buildkite.com/agent-dx/agent-dx-full-test/builds/123) |
+| `{ownerfs,dfs}.protocol.admission.{old-meta,new-meta}` | 四步都必须通过。先用同协议启动 M 和 A 并确认基线读写。换入异协议 B，核对 `50659329`（`FailedPrecondition`）和指定的两个协议号，同时验证未挂载、无会话和无 DFS 副本落点。DFS 使用两副本且允许一份确认的降级策略。A 保持 PID，读回旧文件和 `fsync` 后的新文件。换回同协议 B 并确认就绪，再验证 OwnerFs gRPC 双向和停止 A 后的 DFS 三笔 B 副本冷读。保留顶层 passed、只删拒绝或恢复阶段，必须判失败。 | `AFS_E2E_PROTOCOL_ADMISSION=old-meta\|new-meta`，配合 `AFS_E2E_PROTOCOL_VERSIONS`。[#163](https://buildkite.com/agent-dx/agent-dx-full-test/builds/163) · [#164](https://buildkite.com/agent-dx/agent-dx-full-test/builds/164) |
+
+普通矩阵要求启动、注册、对应业务操作。A/B 使用同一版本时还需心跳，文件访问和对端读需要重连，OwnerFs 还要权限检查。
 
 `<layout>` 的六个后缀为 `all-old`、`all-new`、`new-meta`、`old-meta`、`old-source`、`new-source`。18 项实跑配对是 #288 和 #294，同为协议号 10，覆盖 gRPC。#280／#294 的协议号是 7／10，实跑覆盖准入拒绝和恢复。带新能力的混合请求、RDMA 的版本扩展字段须另作验收。
 
@@ -274,8 +292,11 @@ python3 -B build/e2e/run.py --profile standalone --case afs-sdk \
 
 | 用例或能力 | 编写测试的短 Prompt | 运行范围 |
 | --- | --- | --- |
+| OwnerFs 卸载重装 | 按旧、新包分别声明有效 NFS 版本时，从 B 的实际挂载核对版本、Home 和导出。未知、矛盾或仍使用旧协议必须失败，再核对旧文件、重装后新写及清理。 | [两节点重装](../../build/e2e/afs/scripts/ownerfs/reinstall.py) |
+| Firecracker 共享 AFS 快照 | 完整生命周期核对跨节点恢复、旧运行时制品保护和回收、匿名与未完成捕获回收、两个只读使用者的私有和共享数据。删掉关键阶段的证据，顶层成功也应失败。 | [存储判定](../../build/e2e/firecracker/storage_contract.py) |
+| OwnerFs bind／FUSE／NFS 与配额 | 固定真实 Home 目录和运行 UID，检查旧 FD、覆盖改名、截短再扩展、同步和删除。启用 NFS 时验有效版本和来源；启用配额时核对共享硬限与 EDQUOT。 | [两节点验证](../../build/e2e/afs/scripts/ownerfs/bind-two-node-localfile.py) |
 | `afs-sdk-restart` | 两种 AFS 模式分别确认后台命令已启动，暂停 Adxlet 期间做同步写读。重启后确认新 PID／会话、相同 backend、下一笔新进展及原数据。 | [Docker 定向](../../build/e2e/afs_specials.py)，固定 Base236 有实跑 |
-| `afs-sdk-pressure` | 固定 4 并发 × 8 写 × 64 KiB，验证对端全量内容、EEXIST 和准确计数。DFS 核对远端读证据，回收所有 Environment。 | 同上，固定 Base236 有实跑 |
+| `afs-sdk-pressure` | 固定 4 并发 × 8 写 × 64 KiB，验证对端全量内容、EEXIST 和准确计数。让两个环境争用同名文件，必须恰好一方创建成功，对端返回 EEXIST，两端读回胜者的内容。DFS 核对远端读证据，回收所有 Environment。 | 同上，固定 Base236 有实跑 |
 | `afs-component-specials` | 按登记复跑重启、同步进度、副本恢复、失败 close 退役，核对被选中阶段实际执行且正常清理。 | [专项编排](../../build/e2e/afs_specials.py)。组成用例沿用组件 ID |
 | 连续运行／长稳 | 固定拓扑及候选，持续写读、命令与 Environment churn，到时才能判通过。记录实际时长、内容、进展、FD／RSS／盘、错误和取消时回收。 | [固定包 soak](../../build/e2e/soak.py)。时长和后端以每次回执为准 |
 | 性能 bench 与对照 | 固定硬件、拓扑、负载、预热与持久屏障。记录尾延迟、吞吐和资源。校验正文和实际路径，zero sample 必须失败。 | [DFS 和 Meta bench](../../build/e2e/afs/perf/README.md)。环境不同或只跑 smoke 时仅记录该范围 |

@@ -51,10 +51,7 @@ class Component(component_core.Component):
         self.run.sync_harness(harness_commit, self.package)
         config = topology(self.run, self.roles)
         if self.full:
-            local = dict(config, topology='local', hosts={'local': config['hosts']['m']},
-                         roles={r: {'host': 'local', 'address': '127.0.0.' + str(i)}
-                                for i, r in enumerate('MABC', 2)})
-            config = {'kind': 'matrix', 'environments': {'local': local, 'cluster': config}}
+            config = component_core.full_matrix(config)
         self.config = config
         (self.run.output / 'afs-environment.json').write_text(json.dumps(config, indent=2))
         self.run.execute('afs-m', 'python3', '-B', '-m', 'unittest', 'discover',
