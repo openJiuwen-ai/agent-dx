@@ -64,10 +64,11 @@ checks. With affinity off, the image stays in the key. Selection compares
 the highest eligible base score with the best eligible peer plus the fixed bonus.
 When a Shard has more than 16 matching nodes, a free cache slot can hold a
 tenant/image-specific ranking updated through the existing node mutation journal.
-If no slot is available, the Shard searches the shared ranking for the first
-eligible peer. All peers receive the same bonus, so this peer has the best
-adjusted rank among them. The search checks at most as many entries as there
-are local peer nodes, then checks peers directly if needed.
+If no slot is available, the Shard checks the next 16 ranked nodes for an
+eligible peer. The first match wins among peers because the bonus is fixed.
+If none qualifies there, the Shard checks peers directly in node ID order.
+A peer matching the best eligible base score ends this search because no
+later peer can beat it on score or node ID.
 Full evaluation uses the same bonus through the existing placement-group score.
 
 ## Topology spread

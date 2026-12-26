@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import sys
@@ -208,8 +209,8 @@ def main():
     report = run_placement_policy(
         json.loads(args.inventory.read_text()), connection, args.image, args.socket, args.output, args.placement
     )
-    sys.stdout.write(json.dumps({'status': report['status'], 'checks': report['checks']}) + '\n')
-    sys.stdout.flush()
+    logging.basicConfig(level=logging.INFO, format='%(message)s', stream=sys.stdout, force=True)
+    logging.info(json.dumps({'status': report['status'], 'checks': report['checks']}))
 
 
 if __name__ == '__main__':

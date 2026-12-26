@@ -138,7 +138,7 @@ fn labels_and_access_share_ranking_but_recheck_runtime_capability() {
 }
 
 #[test]
-fn full_cache_keeps_scalar_rankings_on_policy_misses() {
+fn full_cache_admits_repeated_policy_misses_but_preserves_rankings_on_one_offs() {
     for enabled in [false, true] {
         let mut m = scheduler(1, 1, enabled, &["a", "b"]);
         place(&mut m, spec("seed"), "a");
@@ -149,7 +149,7 @@ fn full_cache_keeps_scalar_rankings_on_policy_misses() {
         let mut labeled = spec("labeled");
         labeled.resources.cpu_millis = 2;
         labeled.scheduling.labels.insert("job".into(), "x".into());
-        let assignment = place(&mut m, labeled, "a");
+        let assignment = place(&mut m, labeled.clone(), "a");
         m.release(&assignment).unwrap();
 
         let mut b = node("b");
@@ -159,12 +159,26 @@ fn full_cache_keeps_scalar_rankings_on_policy_misses() {
         let mut managed = spec("managed");
         managed.runtime_class = "runsc".into();
         managed.access = Some(Default::default());
-        let assignment = place(&mut m, managed, "b");
+        let assignment = place(&mut m, managed.clone(), "b");
         m.release(&assignment).unwrap();
 
-        place(&mut m, spec("again"), "a");
+        let again = place(&mut m, spec("again"), "a");
+        m.release(&again).unwrap();
         let stats = m.stats(0).unwrap();
         assert_eq!((stats.cache_builds, stats.cache_hits), (1, 1));
+
+        // The intervening hit breaks the managed miss streak.
+        for (mut request, expected) in [(managed, "b"), (labeled, "a")] {
+            let before = m.stats(0).unwrap();
+            for (i, (builds, hits)) in [(0, 0), (1, 0), (1, 1)].into_iter().enumerate() {
+                request.id = format!("{expected}-{i}");
+                let a = place(&mut m, request.clone(), expected);
+                m.release(&a).unwrap();
+                let stats = m.stats(0).unwrap();
+                assert_eq!(stats.cache_builds - before.cache_builds, builds);
+                assert_eq!(stats.cache_hits - before.cache_hits, hits);
+            }
+        }
     }
 }
 
