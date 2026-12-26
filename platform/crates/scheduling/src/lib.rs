@@ -40,6 +40,8 @@ pub trait Score: Send + Sync {
 }
 /// Three scalar resource dimensions, each normalized to one million.
 pub const MAX_SCORE: u32 = 3_000_000;
+/// One binary same-node preference, worth 10% of the resource score range.
+pub const IMAGE_AFFINITY_SCORE: u32 = MAX_SCORE / 10;
 
 pub struct WeightedScore {
     plugin: Arc<dyn Score>,
@@ -123,13 +125,22 @@ impl Framework {
             .collect()
     }
 
-    /// Unknown/custom profiles are deliberately ineligible, even if they use
-    /// builtin-looking names. Reverse hard anti-affinity also disables reuse.
+    /// Node-local filters and scores can be refreshed from the node journal.
+    /// Peer and topology rules need a request-specific snapshot query. Unknown
+    /// profiles may read arbitrary state even with builtin-looking names.
     pub fn supports_aggregation(&self, request: &EnvironmentSpec, snapshot: &Snapshot) -> bool {
+        let policy = &request.scheduling;
         self.builtin_profile
-            && request.access.is_none()
-            && request.resources.disk_bytes == 0
-            && request.scheduling == Default::default()
+            && !policy.recovering
+            && policy.required_affinity.is_empty()
+            && policy.required_anti_affinity.is_empty()
+            && policy.preferred_affinity.is_empty()
+            && policy.preferred_anti_affinity.is_empty()
+            && policy.topology_spread.is_empty()
+            && policy
+                .placement_groups
+                .iter()
+                .all(|g| g.target == adx_core::scheduling::PlacementTarget::Node)
             && !snapshot.has_reverse_anti_affinity()
     }
     /// Hard rules only; local-first admission intentionally skips all scoring.

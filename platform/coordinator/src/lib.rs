@@ -43,6 +43,8 @@ pub struct SchedulerConfig {
     pub max_duration: Duration,
     pub candidate_cache_entries: usize,
     pub mutation_history: usize,
+    /// Prefer same-tenant peers using the same custom rootfs image.
+    pub image_affinity: bool,
 }
 impl Default for SchedulerConfig {
     fn default() -> Self {
@@ -51,6 +53,7 @@ impl Default for SchedulerConfig {
             max_duration: Duration::from_millis(10),
             candidate_cache_entries: 32,
             mutation_history: 65536,
+            image_affinity: true,
         }
     }
 }
@@ -259,6 +262,7 @@ impl Coordinator {
                 Arc::make_mut(&mut coordinator.snapshot).place(PlacedEnvironment {
                     spec: environment.spec.clone(),
                     node_id: environment.assignment.node_id.clone(),
+                    shard_id: shard,
                 });
             } else {
                 coordinator.retired.insert(id.clone());
@@ -307,8 +311,8 @@ impl Coordinator {
             generation: 0,
             generation_source: None,
             journal: MutationJournal::new(config.mutation_history),
+            snapshot: Arc::new(Snapshot::with_image_affinity(config.image_affinity)),
             config,
-            snapshot: Arc::new(Snapshot::default()),
             ready: VecDeque::new(),
             retired: BTreeSet::new(),
             volume_placement: BTreeMap::new(),
@@ -491,6 +495,7 @@ impl Coordinator {
                 &self.snapshot,
                 excluded,
                 self.volume_placement.get(&spec.id),
+                None, // No implicit image preference for global probes or recovery.
             )? {
                 if best.as_ref().is_none_or(|(old, old_node, _)| {
                     score > *old || (score == *old && node < *old_node)
@@ -767,11 +772,11 @@ impl Coordinator {
         self.ready.retain(|id| *id != shard);
         d.begin_round();
         let started = Instant::now();
-        // Roots pin the base for this bounded round; subsequent writes are a
-        // structurally shared reservation overlay visible to the next request.
-        let base = self.snapshot.clone();
+        // Only the starting revision is reported. Holding an extra Arc here
+        // forces the first placement to copy every changed index path even
+        // when no reader retained a snapshot.
         let mut outcome = RoundOutcome {
-            snapshot_revision: base.revision,
+            snapshot_revision: self.snapshot.revision,
             ..Default::default()
         };
         let (max_attempts, max_duration) = if admissible.is_some() {
@@ -823,6 +828,7 @@ impl Coordinator {
                 Ok(Attempt::Assigned(assignment, spec)) => {
                     self.generation = generation;
                     Arc::make_mut(&mut self.snapshot).place(PlacedEnvironment {
+                        shard_id: assignment.shard_id,
                         spec,
                         node_id: assignment.node_id.clone(),
                     });
@@ -901,6 +907,7 @@ impl Coordinator {
         self.requests
             .insert(spec.id.clone(), (assignment.shard_id, spec.clone()));
         Arc::make_mut(&mut self.snapshot).place(PlacedEnvironment {
+            shard_id: assignment.shard_id,
             spec: spec.clone(),
             node_id: assignment.node_id.clone(),
         });
@@ -935,6 +942,10 @@ impl Coordinator {
             .ok_or(Error::NotFound)?
             .detach_worker_release(assignment)?;
         self.remove_placement(assignment);
+        // Peer membership ends at detach, before the worker credits capacity.
+        if self.config.image_affinity {
+            self.journal.record(&assignment.node_id);
+        }
         Ok(release)
     }
 

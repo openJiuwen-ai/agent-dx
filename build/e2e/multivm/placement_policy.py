@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
+import sys
 import uuid
 from pathlib import Path
 
@@ -20,7 +22,7 @@ else:
     from worker_failure import wait_until
 
 
-def configured_policy(control, remote=ssh):
+def configured_policy(control, remote=ssh, *, require_affinity_off=False):
     config = control.get('deployment_config', '/opt/adx/config/deployment.yaml')
     rendered = remote(control, '/opt/adx/current/bin/adxctl', '--config', config, 'config', 'dump')
     policies = re.findall(r'(?m)^\s+placement:\s*[\'"]?(pack|spread)[\'"]?\s*$', rendered)
@@ -29,6 +31,8 @@ def configured_policy(control, remote=ssh):
     modes = re.findall(r'(?m)^\s+create_mode:\s*[\'"]?([^\s\'"]+)[\'"]?\s*$', rendered)
     if modes and modes != ['central']:
         raise AssertionError('Pack/Spread acceptance requires central create mode')
+    if require_affinity_off and re.findall(r'(?m)^\s+image_affinity:\s*(\S+)\s*$', rendered) != ['false']:
+        raise AssertionError('pure Pack/Spread acceptance requires Coordinator image_affinity: false')
     return policies[0]
 
 
@@ -86,7 +90,7 @@ def run_placement_policy(
     output.mkdir(parents=True, exist_ok=True)
     try:
         report['machines'] = verify_machines(inventory, remote)
-        actual = configured_policy(control, remote)
+        actual = configured_policy(control, remote, require_affinity_off=True)
         if actual != policy:
             raise AssertionError(f'configured placement {actual} differs from selected {policy} case')
         report['checks'].append('central-placement-config')
@@ -163,7 +167,9 @@ def run_placement_policy(
                         if record.get('state') != 'Deleted' or record.get('resources_held'):
                             return None
                     if any(
-                        backend_ids(worker, socket, environment.id, remote) for environment in handles for worker in workers
+                        backend_ids(worker, socket, environment.id, remote)
+                        for environment in handles
+                        for worker in workers
                     ):
                         return None
                     return True
@@ -203,7 +209,8 @@ def main():
     report = run_placement_policy(
         json.loads(args.inventory.read_text()), connection, args.image, args.socket, args.output, args.placement
     )
-    print(json.dumps({'status': report['status'], 'checks': report['checks']}), flush=True)
+    logging.basicConfig(level=logging.INFO, format='%(message)s', stream=sys.stdout, force=True)
+    logging.info(json.dumps({'status': report['status'], 'checks': report['checks']}))
 
 
 if __name__ == '__main__':

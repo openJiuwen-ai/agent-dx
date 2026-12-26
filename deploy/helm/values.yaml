@@ -60,6 +60,7 @@ oversubscription: null
 
 scheduling:
   placement: pack
+  image_affinity: true
 
 ingress:
   mode: standalone
