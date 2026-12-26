@@ -107,6 +107,7 @@ async fn publication_uses_remaining_snapshot_budget_instead_of_general_rpc_timeo
     let running = handle.create().await.unwrap();
     let result = handle
         .snapshot(SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind: adx_core::snapshots::SnapshotKind::Regular,
             operation_id: "publication-budget".into(),
             expected_revision: running.record.revision,
@@ -136,6 +137,7 @@ async fn publication_still_stops_at_snapshot_deadline_and_retains_same_capture()
     let handle = node.environment(spec, assignment).unwrap();
     let running = handle.create().await.unwrap();
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "publication-deadline".into(),
         expected_revision: running.record.revision,

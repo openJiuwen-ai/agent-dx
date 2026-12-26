@@ -106,6 +106,7 @@ impl pb::node_service_server::NodeService for SourceNode {
                 };
                 record.execution_artifacts.push(artifact.clone());
                 record.checkpoint = Some(adx_core::RestorePoint {
+                    mode: adx_core::checkpoint::CaptureMode::Full,
                     id: operation.operation_id.clone(),
                     artifact,
                     origin: None,

@@ -133,6 +133,7 @@ impl Controller {
                                             .unwrap_or_default();
                                         self.auto_pause(
                                             crate::checkpoint::PauseRequest {
+                                                mode: adx_core::checkpoint::CaptureMode::Full,
                                                 disconnect_streams_after_seconds: None,
                                                 // An aborted preparation does not advance the
                                                 // Environment revision. A later idle attempt

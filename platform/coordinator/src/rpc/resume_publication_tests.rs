@@ -118,6 +118,7 @@ async fn resume_admission_releases_state_fences_replacement_and_survives_cancell
                         expected_runtime_id: String::new(),
                         run_timeout_seconds: Some(30),
                         only_pending: false,
+                        explicit_resume: false,
                     },
                     true,
                     Some(&pb::CallerContext {

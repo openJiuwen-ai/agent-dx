@@ -468,6 +468,7 @@ async fn maintenance_resume_joins_slow_metadata_before_advancing_its_round() {
     record.runtime.ip = None;
     record.resources_held = false;
     record.checkpoint = Some(adx_core::RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         origin: None,
         recovery_profile: Default::default(),
         id: "pause".into(),

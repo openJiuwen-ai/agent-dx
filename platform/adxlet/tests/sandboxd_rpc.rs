@@ -291,6 +291,7 @@ impl sandbox_service_server::SandboxService for Server {
         let mut runtimes = vec![RuntimeInfo {
             runtime_class: "runsc".into(),
             supports_checkpoint_restore: true,
+            supports_filesystem_checkpoint: false,
             selective_egress_v1: false,
             supports_host_path_creation: self.host_path_creation,
             checkpoint_handoff_path: "/run/backend/checkpoint".into(),
@@ -2093,6 +2094,112 @@ async fn node_startup_waits_for_backend_capabilities_readiness() {
     server.unready.store(2, std::sync::atomic::Ordering::SeqCst);
     let (adapter, _harness) = connect(server).await;
     adapter.wait_ready().await.unwrap();
+}
+
+#[tokio::test]
+async fn filesystem_checkpoint_inventory_failure_does_not_submit_a_capture() {
+    let server = Server::default();
+    let (backend, _harness) = connect(server.clone()).await;
+    backend
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
+    let checkpoint = tempfile::tempdir().unwrap();
+    server
+        .list_unavailable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failure = backend
+        .checkpoint_filesystem("i-1", checkpoint.path(), Duration::from_secs(60), false)
+        .await
+        .unwrap_err();
+    assert!(failure.source_running);
+    assert!(failure.error.to_string().contains("inventory unavailable"));
+    assert!(*server.running.lock().unwrap());
+    assert!(!server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|request| request.starts_with("checkpoint:")));
+}
+
+#[tokio::test]
+async fn old_sandboxd_cannot_restore_filesystem_as_a_full_checkpoint() {
+    use adx_core::{checkpoint::CaptureMode, Error, UnsupportedCapability};
+    let server = Server::default();
+    let (backend, _harness) = connect(server.clone()).await;
+    assert!(backend
+        .checkpoint_mode_supported("runsc", CaptureMode::Full)
+        .await
+        .is_ok());
+    let unsupported = Error::UnsupportedCapability(UnsupportedCapability::CheckpointRestore);
+    assert_eq!(
+        backend
+            .checkpoint_mode_supported("runsc", CaptureMode::Filesystem)
+            .await
+            .unwrap_err(),
+        unsupported
+    );
+    let checkpoint = tempfile::tempdir().unwrap();
+    assert_eq!(
+        backend
+            .restore_from_source(
+                (&spec()).into(),
+                "clone",
+                2,
+                &[],
+                adxlet::RestoreSource {
+                    mode: CaptureMode::Filesystem,
+                    path: checkpoint.path(),
+                    origin: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        unsupported
+    );
+    assert!(server.starts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn firecracker_filesystem_rechecks_the_independent_bootstrap_in_the_same_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("root.erofs");
+    let boot = directory.path().join("boot.erofs");
+    let mut erofs = vec![0; 4096];
+    erofs[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
+    std::fs::write(&root, &erofs).unwrap();
+    std::fs::write(&boot, &erofs).unwrap();
+    let profile: adx_core::runtime_profile::RuntimeProfile =
+        serde_json::from_value(serde_json::json!({
+            "rootfs": {"runtime_class": "firecracker", "type": "local", "path": root},
+            "bootstrap": {"type": "erofs", "root": boot, "target": "/__adx",
+                          "entrypoint": ["/__adx/usr/local/bin/adx-execd"]},
+        }))
+        .unwrap();
+    let (backend, _harness) = connect_config(
+        Server::default(),
+        Config {
+            runtime_profile: Some(profile.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut execution = spec();
+    execution.image.clear();
+    execution.runtime_class = "firecracker".into();
+    execution.runtime_profile = Some(profile);
+    let captured = backend.filesystem_profile(&execution).unwrap();
+    assert!(captured.contains_key("ADX_RECOVERY_VM_BOOTSTRAP_SHA256"));
+    erofs[2048] = 1;
+    std::fs::write(&boot, &erofs).unwrap();
+    assert!(matches!(
+        backend.filesystem_profile(&execution),
+        Err(adx_core::Error::Invalid(message)) if message.contains("bootstrap")
+    ));
+    erofs[2048] = 0;
+    std::fs::write(&boot, &erofs).unwrap();
+    assert_eq!(backend.filesystem_profile(&execution).unwrap(), captured);
 }
 
 #[tokio::test]

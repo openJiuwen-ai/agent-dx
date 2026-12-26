@@ -1741,6 +1741,9 @@ components:
         id: {type: string}
         tenant_id: {type: string, description: Owning tenant from the Environment record}
         status: {type: string}
+        checkpointMode:
+          $ref: "#/components/schemas/CaptureMode"
+          description: Present for paused environments. Filesystem pauses require explicit Resume.
         required_cpu: {type: integer, format: int64, description: CPU millicores}
         required_mem: {type: integer, format: int64, description: Memory MiB}
         image: {type: string}
@@ -1953,10 +1956,16 @@ components:
           pattern: "^/[^?]*$"
           maxLength: 1024
           description: Optional exact request path without query string; omitted means unrestricted.
+    CaptureMode:
+      type: string
+      enum: [full, filesystem]
+      default: full
+      description: Filesystem captures the durable root filesystem writable layer. Restoring it cold-starts the declared processes and requires clients to reconnect.
     PauseRequest:
       type: object
       additionalProperties: false
       properties:
+        mode: {$ref: "#/components/schemas/CaptureMode"}
         retention:
           allOf: [{$ref: "#/components/schemas/RetentionPolicy"}]
           description: Omission inherits pauseOptions.retention, otherwise defaults to a 90000-second TTL.
@@ -2009,8 +2018,9 @@ components:
         tenantId: {type: string}
     PauseResult:
       type: object
-      required: [environmentId, snapshotId, size, state, expiresAt]
+      required: [mode, environmentId, snapshotId, size, state, expiresAt]
       properties:
+        mode: {$ref: "#/components/schemas/CaptureMode"}
         environmentId: {type: string}
         snapshotId: {type: string}
         size: {type: integer, format: int64, minimum: 1}
@@ -2038,12 +2048,14 @@ components:
       type: object
       additionalProperties: false
       properties:
+        mode: {$ref: "#/components/schemas/CaptureMode"}
         name: {type: string}
         timeoutSeconds: {type: integer, format: int64, minimum: 1, maximum: 3600, default: 300}
     CreateSnapshotResult:
       type: object
-      required: [snapshotId, names]
+      required: [mode, snapshotId, names]
       properties:
+        mode: {$ref: "#/components/schemas/CaptureMode"}
         snapshotId: {type: string}
         names:
           type: array
@@ -2051,8 +2063,9 @@ components:
     Snapshot:
       type: object
       additionalProperties: false
-      required: [snapshotId, names]
+      required: [mode, snapshotId, names]
       properties:
+        mode: {$ref: "#/components/schemas/CaptureMode"}
         snapshotId: {type: string}
         revision: {type: integer, format: int64, minimum: 1}
         kind: {type: string, enum: [regular, golden]}

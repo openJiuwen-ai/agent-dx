@@ -3267,6 +3267,7 @@ impl CoordinatorRpc {
                     let grace = task.disconnect_streams_after_seconds.unwrap_or(0);
                     let mut client = self.checked_node(&source_node, "", 600 + grace).await?.0;
                     let request = pb::PauseEnvironmentRequest {
+                        mode: 0,
                         disconnect_streams_after_seconds: task.disconnect_streams_after_seconds,
                         assignment: Some(stored.assignment.clone().try_into()?),
                         caller: Some(pb::CallerContext {

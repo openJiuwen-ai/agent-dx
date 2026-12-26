@@ -46,6 +46,7 @@ async fn anonymous_artifact_follows_environment_but_live_inputs_delay_reclamatio
     let a = artifact();
     let mut r = running(specification, assignment);
     r.checkpoint = Some(RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         origin: None,
         id: "pause".into(),
@@ -247,6 +248,7 @@ async fn cleanup_candidate(s: &adx_coordinator::storage::Session) -> CheckpointA
     let a = artifact();
     let mut record = running(spec("cleanup-owner"), assignment);
     record.checkpoint = Some(RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         origin: None,
         id: "checkpoint".into(),
@@ -297,6 +299,7 @@ async fn shared_checkpoint_collection_bounds_each_cycle_without_hgetall() {
         record.runtime.ip = None;
         record.resources_held = false;
         record.checkpoint = Some(RestorePoint {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             recovery_profile: Default::default(),
             origin: None,
             id: "pause".into(),

@@ -132,7 +132,7 @@
 <p>Coordinator/adxlet 的 Environment 数、资源预留与使用量，Ingress/Relay 的连接、流量与请求指标由各自 <code>/metrics</code> 导出。Trace 由组件 OpenTelemetry SDK 经 OTLP/HTTP 发往外部 Collector；结构化 stdout 由 supervisor 滚动压缩，Collector filelog 采集。Pod 可部署 Collector sidecar，进程环境独立托管。统一实时 Trace 队列丢弃指标已后置，不能与已有导出失败计数混同。</p>
 <p>Jiuwenbox 接入路径和验收边界见 <a href="../testing/jiuwenbox-runtime.md">Jiuwenbox P0</a>。正常创建经 Jiuwenbox，Conch 原生 UDS 仅用于失联后的发现和清理。此驱动不提供 checkpoint。Supervisor 和 Conch 通过 bind 或 virtiofs 只读挂载节点的 Execd 目录并直接启动。</p>
 <h2 id="section-11">Checkpoint 存储边界</h2>
-<p><code>platform/crates/checkpoint-storage/</code> 共享 local、S3+缓存和 AFS 文件适配。</p>
+<p><code>platform/crates/checkpoint-storage/</code> 共享 local、S3+缓存和 AFS 文件适配。公开 Snapshot 和显式 Pause 按次选择 <code>full</code> 或 <code>filesystem</code>。filesystem 制品只保存根写层，复用 Snapshot 目录、恢复点、引用和回收。ADX 在发布公开快照前确认原执行已续跑，暂停仍在确认停源和持久化后提交。Coordinator 仅为显式 Resume 创建 filesystem 暂停的唤醒意图，adxlet 基于暂停版本检查异步调用。冷启保留声明配置并重新启动 Execd 和业务进程。Firecracker 在原节点消费制品，runsc 共享制品按现有证据准入跨节点恢复。</p>
 <p>adxlet 使用 <code>CheckpointAccess</code> 捕获和取得恢复目录；Coordinator 使用</p>
 <p><code>ArtifactReclaimer</code> 回收 S3/AFS。匿名恢复点属于 Environment，运行时文件使用独立保护；</p>
 <p>可复用 Snapshot 通过引用被恢复使用，使用中删除直接返回 Sandbox 列表。</p>

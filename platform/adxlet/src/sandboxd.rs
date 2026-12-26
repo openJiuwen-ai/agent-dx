@@ -88,6 +88,11 @@ impl Default for Config {
     }
 }
 
+// These labels bind captured data to the immutable artifacts of this execution.
+const ROOTFS_DIGEST_LABEL: &str = "adx.rootfs_sha256";
+const BOOTSTRAP_DIGEST_LABEL: &str = "adx.vm_bootstrap_sha256";
+const RUNSC_DIGEST_LABEL: &str = "adx.runsc_sha256";
+
 enum StartState {
     Idle,
     Started(IpAddr),
@@ -105,6 +110,7 @@ pub struct Sandboxd {
     client: SandboxServiceClient<Channel>,
     config: Config,
     rootfs_identity: Option<crate::RuntimeRootfsIdentity>,
+    vm_bootstrap_identity: Option<crate::RuntimeRootfsIdentity>,
     recovery_profiles: BTreeMap<String, BTreeMap<String, String>>,
     starts: Arc<Mutex<BTreeMap<String, Cell>>>,
     backend_ids: Arc<Mutex<BTreeMap<String, String>>>,
@@ -183,12 +189,16 @@ fn prepared_overlaybd_rootfs_uses_existing_local_rpc_contract() {
 fn rootfs_identity(
     profile: Option<&adx_core::runtime_profile::RuntimeProfile>,
 ) -> Result<Option<crate::RuntimeRootfsIdentity>> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
     let Some(profile) = profile.filter(|profile| profile.rootfs.r#type == "local") else {
         return Ok(None);
     };
-    let mut file = std::fs::File::open(&profile.rootfs.path).map_err(unavailable)?;
+    artifact_identity(&profile.rootfs.path).map(Some)
+}
+
+fn artifact_identity(path: &str) -> Result<crate::RuntimeRootfsIdentity> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(unavailable)?;
     if !file.metadata().map_err(unavailable)?.is_file() {
         return Err(Error::Invalid(
             "runtime rootfs must be a regular file".into(),
@@ -203,10 +213,10 @@ fn rootfs_identity(
         }
         digest.update(&buffer[..count]);
     }
-    Ok(Some(crate::RuntimeRootfsIdentity {
-        path: profile.rootfs.path.clone(),
+    Ok(crate::RuntimeRootfsIdentity {
+        path: path.into(),
         sha256: format!("{:x}", digest.finalize()),
-    }))
+    })
 }
 
 fn unavailable(error: impl std::fmt::Display) -> Error {
@@ -336,10 +346,15 @@ impl Sandboxd {
         }
         // Deployment rootfs files must remain immutable for the process lifetime.
         // Hash bytes once off the async executor; a changed image requires a new session.
-        let (config, rootfs_identity, recovery_profiles, history) =
+        let (config, rootfs_identity, vm_bootstrap_identity, recovery_profiles, history) =
             tokio::task::spawn_blocking(move || {
                 let profile = config.runtime_profile.as_ref();
                 let identity = rootfs_identity(profile)?;
+                let boot = config
+                    .vm_artifacts()
+                    .filter(|(root, boot)| identity.is_some() && root != boot)
+                    .map(|(_, boot)| artifact_identity(boot))
+                    .transpose()?;
                 let history = if let Some(p) = profile.filter(|p| p.bootstrap.r#type == "bind") {
                     recovery::verify_execd(&p.bootstrap)?;
                     recovery::bind_digest(&p.bootstrap, "init", "adx-init")?;
@@ -348,7 +363,7 @@ impl Sandboxd {
                     None
                 };
                 let profiles = recovery::profiles(identity.as_ref(), &config)?;
-                Ok::<_, Error>((config, identity, profiles, history))
+                Ok::<_, Error>((config, identity, boot, profiles, history))
             })
             .await
             .map_err(unavailable)??;
@@ -368,6 +383,7 @@ impl Sandboxd {
             history,
             config,
             rootfs_identity,
+            vm_bootstrap_identity,
             recovery_profiles,
             starts: Arc::default(),
             backend_ids: Arc::default(),
@@ -526,6 +542,33 @@ impl Sandboxd {
             }
         }
         let mut request = start_request(launch, runtime_id, generation, devices, &config)?;
+        if let Some(root) = self.rootfs_identity.as_ref().filter(|root| {
+            !spec.custom_rootfs()
+                && matches!(request.rootfs.as_ref().and_then(|rootfs| rootfs.source.as_ref()),
+                            Some(proto::rootfs_config::Source::Path(path)) if path == &root.path)
+        }) {
+            request
+                .labels
+                .insert(ROOTFS_DIGEST_LABEL.into(), root.sha256.clone());
+            if let Some(boot) = self
+                .vm_bootstrap_identity
+                .as_ref()
+                .filter(|boot| spec.vm_bootstrap() == Some(boot.path.as_str()))
+            {
+                request
+                    .labels
+                    .insert(BOOTSTRAP_DIGEST_LABEL.into(), boot.sha256.clone());
+            }
+            if let Some(runsc) = self
+                .recovery_profiles
+                .get(&spec.runtime_class)
+                .and_then(|profile| profile.get("ADX_RECOVERY_RUNTIME_runsc"))
+            {
+                request
+                    .labels
+                    .insert(RUNSC_DIGEST_LABEL.into(), runsc.clone());
+            }
+        }
         let delegated = if delegate_creation {
             align_delegated_host_paths(&mut request.mounts)
         } else {
@@ -553,14 +596,19 @@ impl Sandboxd {
         let spec = launch.spec;
         let path = source.path;
         let origin = source.origin;
-        self.checkpoint_supported(&spec.runtime_class).await?;
+        self.checkpoint_mode_supported(&spec.runtime_class, source.mode)
+            .await?;
         if !path.is_absolute() {
             return Err(Error::Invalid("absolute checkpoint path required".into()));
         }
         let mut request = self
             .execution_request(launch, runtime_id, generation, devices, true)
             .await?;
-        if let Some(origin) = origin {
+        let filesystem = source.mode == adx_core::checkpoint::CaptureMode::Filesystem;
+        if filesystem {
+            request.get_mut().envs.remove("ADX_RESTORE_ORIGIN");
+        }
+        if let Some(origin) = origin.filter(|_| !filesystem) {
             let context = adx_core::runtime::RuntimeRestore {
                 target: adx_core::runtime::RuntimeIdentity {
                     environment_id: spec.id.clone(),
@@ -575,11 +623,19 @@ impl Sandboxd {
                 serde_json::to_string(origin).map_err(unavailable)?,
             );
         }
-        request.get_mut().checkpoint_info = Some(proto::CheckpointInfo {
-            checkpoint_dir: path
-                .to_str()
-                .ok_or_else(|| Error::Invalid("checkpoint path is not UTF-8".into()))?
-                .into(),
+        let path = path
+            .to_str()
+            .ok_or_else(|| Error::Invalid("checkpoint path is not UTF-8".into()))?;
+        request.get_mut().checkpoint_info = Some(if filesystem {
+            proto::CheckpointInfo {
+                filesystem_dir: path.into(),
+                ..Default::default()
+            }
+        } else {
+            proto::CheckpointInfo {
+                checkpoint_dir: path.into(),
+                ..Default::default()
+            }
         });
         Ok(request)
     }
@@ -1787,6 +1843,46 @@ impl RuntimeDriver for Sandboxd {
     fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
         self.history.as_ref()
     }
+    fn filesystem_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+        let incompatible = || {
+            Error::Invalid("filesystem checkpoint requires a matching immutable default EROFS root and bootstrap".into())
+        };
+        let root = self.rootfs_identity.as_ref().ok_or_else(incompatible)?;
+        let profile = spec.runtime_profile.as_ref().ok_or_else(incompatible)?;
+        if spec.custom_rootfs() || profile.rootfs.path != root.path || profile.rootfs.readonly {
+            return Err(incompatible());
+        }
+        let evidence = match spec.runtime_class.as_str() {
+            "firecracker" => {
+                let boot = self
+                    .vm_bootstrap_identity
+                    .as_ref()
+                    .ok_or_else(incompatible)?;
+                if spec.vm_bootstrap() != Some(boot.path.as_str())
+                    || artifact_identity(&root.path)? != *root
+                    || artifact_identity(&boot.path)? != *boot
+                {
+                    return Err(incompatible());
+                }
+                BTreeMap::from([
+                    ("ADX_RECOVERY_ROOTFS_PATH".into(), root.path.clone()),
+                    ("ADX_RECOVERY_ROOTFS_SHA256".into(), root.sha256.clone()),
+                    (adx_core::checkpoint::VM_BOOTSTRAP.into(), boot.path.clone()),
+                    (
+                        "ADX_RECOVERY_VM_BOOTSTRAP_SHA256".into(),
+                        boot.sha256.clone(),
+                    ),
+                ])
+            }
+            "runsc"
+                if spec.execd_bind().is_some() && self.recovery_profiles.contains_key("runsc") =>
+            {
+                BTreeMap::new()
+            }
+            _ => return Err(incompatible()),
+        };
+        Ok(evidence)
+    }
     fn recovery_profile(
         &self,
         spec: &EnvironmentSpec,
@@ -1886,6 +1982,35 @@ impl RuntimeDriver for Sandboxd {
             memory_limit_bytes: value.memory_limit_bytes,
         })
     }
+    async fn checkpoint_mode_supported(
+        &self,
+        runtime: &str,
+        mode: adx_core::checkpoint::CaptureMode,
+    ) -> Result<()> {
+        if mode == adx_core::checkpoint::CaptureMode::Full {
+            return self.checkpoint_supported(runtime).await;
+        }
+        if self
+            .capabilities(runtime)
+            .await?
+            .is_some_and(|info| info.supports_filesystem_checkpoint)
+        {
+            return Ok(());
+        }
+        Err(Error::UnsupportedCapability(
+            UnsupportedCapability::CheckpointRestore,
+        ))
+    }
+    async fn checkpoint_filesystem(
+        &self,
+        runtime_id: &str,
+        path: &Path,
+        duration: Duration,
+        leave_running: bool,
+    ) -> std::result::Result<(), crate::CheckpointFailure> {
+        self.capture_checkpoint(runtime_id, path, duration, leave_running, true)
+            .await
+    }
     async fn checkpoint_supported(&self, runtime: &str) -> Result<()> {
         match self.capabilities(runtime).await? {
             Some(info)
@@ -1901,8 +2026,9 @@ impl RuntimeDriver for Sandboxd {
         }
     }
     async fn checkpoint(&self, runtime_id: &str, path: &Path, duration: Duration) -> Result<()> {
-        self.capture_checkpoint(runtime_id, path, duration, false)
+        self.capture_checkpoint(runtime_id, path, duration, false, false)
             .await
+            .map_err(|failure| failure.error)
     }
     async fn checkpoint_running(
         &self,
@@ -1910,8 +2036,9 @@ impl RuntimeDriver for Sandboxd {
         path: &Path,
         duration: Duration,
     ) -> Result<()> {
-        self.capture_checkpoint(runtime_id, path, duration, true)
+        self.capture_checkpoint(runtime_id, path, duration, true, false)
             .await
+            .map_err(|failure| failure.error)
     }
     async fn restore(
         &self,
@@ -1933,15 +2060,30 @@ impl RuntimeDriver for Sandboxd {
         path: &Path,
         origin: Option<&adx_core::runtime::RuntimeIdentity>,
     ) -> Result<IpAddr> {
+        self.restore_from_source(
+            launch,
+            runtime_id,
+            generation,
+            devices,
+            crate::RestoreSource {
+                mode: adx_core::checkpoint::CaptureMode::Full,
+                path,
+                origin,
+            },
+        )
+        .await
+    }
+    async fn restore_from_source(
+        &self,
+        launch: crate::RuntimeLaunch<'_>,
+        runtime_id: &str,
+        generation: u64,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        source: crate::RestoreSource<'_>,
+    ) -> Result<IpAddr> {
         let started = tokio::time::Instant::now();
         let request = self
-            .restore_request(
-                launch,
-                runtime_id,
-                generation,
-                devices,
-                crate::RestoreSource { path, origin },
-            )
+            .restore_request(launch, runtime_id, generation, devices, source)
             .await?;
         let request_ms = started.elapsed().as_secs_f64() * 1_000.0;
         let start = tokio::time::Instant::now();
@@ -2160,33 +2302,84 @@ impl Sandboxd {
         path: &Path,
         duration: Duration,
         leave_running: bool,
-    ) -> Result<()> {
+        filesystem: bool,
+    ) -> std::result::Result<(), crate::CheckpointFailure> {
         if !path.is_absolute() || duration.is_zero() {
             return Err(Error::Invalid(
                 "absolute checkpoint directory and positive timeout required".into(),
-            ));
+            )
+            .into());
         }
         let mut state = self.cell(runtime_id).lock_owned().await;
         if matches!(*state, StartState::Uncertain | StartState::UncertainStart) {
-            return Err(unavailable("execution outcome requires reconciliation"));
+            return Err(unavailable("execution outcome requires reconciliation").into());
         }
         if matches!(*state, StartState::Failed) {
-            return Err(Error::Conflict);
+            return Err(Error::Conflict.into());
         }
-        let id = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
+        // The execution guard is held and no Checkpoint RPC has been sent.
+        // The controller still confirms the original source before rollback.
+        let preflight_failure = |error| crate::CheckpointFailure {
+            error,
+            source_running: filesystem,
+        };
+        let id = self
+            .physical_id(runtime_id)
+            .await
+            .and_then(|id| id.ok_or(Error::NotFound))
+            .map_err(preflight_failure)?;
+        if filesystem {
+            let inventory = self.list_id(runtime_id).await.map_err(preflight_failure)?;
+            let valid = inventory.iter().any(|source| {
+                source.id == runtime_id
+                    && self.rootfs_identity.as_ref().is_some_and(|root| {
+                        source.labels.get(ROOTFS_DIGEST_LABEL) == Some(&root.sha256)
+                    })
+                    && match source.runtime.as_str() {
+                        "firecracker" => self.vm_bootstrap_identity.as_ref().is_some_and(|boot| {
+                            source.labels.get(BOOTSTRAP_DIGEST_LABEL) == Some(&boot.sha256)
+                        }),
+                        "runsc" => self
+                            .recovery_profiles
+                            .get("runsc")
+                            .and_then(|profile| profile.get("ADX_RECOVERY_RUNTIME_runsc"))
+                            .is_some_and(|runsc| {
+                                source.labels.get(RUNSC_DIGEST_LABEL) == Some(runsc)
+                            }),
+                        _ => false,
+                    }
+            });
+            if !valid {
+                return Err(preflight_failure(Error::Invalid(
+                    "running execution lacks matching filesystem capture identity".into(),
+                )));
+            }
+        }
+        let path = path.to_str().ok_or_else(|| {
+            preflight_failure(Error::Invalid("checkpoint path is not UTF-8".into()))
+        })?;
         let mut request = Request::new(proto::CheckpointRequest {
             id,
-            checkpoint_dir: path
-                .to_str()
-                .ok_or_else(|| Error::Invalid("checkpoint path is not UTF-8".into()))?
-                .into(),
-            timeout_seconds: duration
-                .as_secs()
-                .try_into()
-                .map_err(|_| Error::Invalid("checkpoint timeout overflow".into()))?,
+            checkpoint_dir: if filesystem {
+                String::new()
+            } else {
+                path.into()
+            },
+            filesystem_dir: if filesystem {
+                path.into()
+            } else {
+                String::new()
+            },
+            timeout_seconds: duration.as_secs().try_into().map_err(|_| {
+                preflight_failure(Error::Invalid("checkpoint timeout overflow".into()))
+            })?,
             compress: false,
             leave_running,
-            snapshot_type: "Full".into(),
+            snapshot_type: if filesystem {
+                String::new()
+            } else {
+                "Full".into()
+            },
         });
         // The caller passes the remaining operation budget. Do not add a new
         // transport allowance that would extend the user-visible deadline.
@@ -2201,16 +2394,27 @@ impl Sandboxd {
                     Ok(())
                 }
                 Err(error) => {
-                    if matches!(
-                        error.code(),
-                        Code::InvalidArgument
-                            | Code::Unimplemented
-                            | Code::PermissionDenied
-                            | Code::Unauthenticated
-                    ) {
+                    let source_running = filesystem
+                        && error
+                            .metadata()
+                            .get("sandboxd-source-running")
+                            .is_some_and(|value| value == "true");
+                    if source_running
+                        || (!filesystem
+                            && matches!(
+                                error.code(),
+                                Code::InvalidArgument
+                                    | Code::Unimplemented
+                                    | Code::PermissionDenied
+                                    | Code::Unauthenticated
+                            ))
+                    {
                         *state = StartState::Settled;
                     }
-                    Err(unavailable(error))
+                    Err(crate::CheckpointFailure {
+                        error: unavailable(error),
+                        source_running,
+                    })
                 }
             }
         })

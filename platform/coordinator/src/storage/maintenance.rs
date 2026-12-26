@@ -746,6 +746,7 @@ mod tests {
         record.runtime.ip = None;
         record.resources_held = false;
         record.checkpoint = Some(adx_core::RestorePoint {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             origin: None,
             recovery_profile: Default::default(),
             id: "pause".into(),
@@ -777,7 +778,7 @@ mod tests {
         let caller = session.clone();
         let demand = tokio::spawn(async move {
             caller
-                .admit_resume("paused", collection::now().unwrap(), "", None)
+                .admit_resume("paused", collection::now().unwrap(), "", None, false)
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

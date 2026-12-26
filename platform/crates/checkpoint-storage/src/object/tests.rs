@@ -56,3 +56,53 @@ async fn bounded_read_checks_the_stream_even_when_metadata_understates_size() {
     object.meta.size = 4;
     assert!(matches!(read(object).await, Err(Error::Invalid(_))));
 }
+
+#[tokio::test]
+async fn incomplete_upload_on_one_worker_is_not_restorable_on_another() {
+    let source_root = tempfile::tempdir().unwrap();
+    let target_root = tempfile::tempdir().unwrap();
+    let remote = Arc::new(object_store::memory::InMemory::new());
+    let open = |root: &Path| {
+        ObjectCheckpointStore::new_scoped(
+            "shared".into(),
+            "test-scope".into(),
+            remote.clone(),
+            "checkpoints".into(),
+            root.into(),
+            1_048_576,
+        )
+        .unwrap()
+    };
+    let source = open(source_root.path());
+    let target = open(target_root.path());
+    let staged = source.begin_capture().await.unwrap();
+    let id = staged.file_name().unwrap().to_str().unwrap();
+    let descriptor = b"filesystem descriptor";
+    let pages = b"filesystem pages";
+    std::fs::write(staged.join("fscheckpoint.pb"), descriptor).unwrap();
+    std::fs::write(staged.join("pages.img"), pages).unwrap();
+    let expected = CheckpointArtifact {
+        storage: "shared".into(),
+        scope: "test-scope".into(),
+        location: id.into(),
+        size_bytes: (descriptor.len() + pages.len()) as u64,
+    };
+    remote
+        .put(
+            &source.key(id, "files/fscheckpoint.pb"),
+            descriptor.to_vec().into(),
+        )
+        .await
+        .unwrap();
+    assert!(target.prepare_restore(&expected).await.is_err());
+    assert_eq!(std::fs::read_dir(&target.cache_root).unwrap().count(), 0);
+
+    let complete = source.seal(&staged).await.unwrap();
+    assert_eq!(complete, expected);
+    let restored = target.prepare_restore(&complete).await.unwrap();
+    assert_eq!(
+        std::fs::read(restored.join("fscheckpoint.pb")).unwrap(),
+        descriptor
+    );
+    assert_eq!(std::fs::read(restored.join("pages.img")).unwrap(), pages);
+}

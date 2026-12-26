@@ -61,7 +61,7 @@ class TypesTests(unittest.TestCase):
     def test_akernel_value_type_fields_match(self):
         self.assertEqual(
             [item.name for item in fields(EnvironmentInfo)],
-            ["id", "state", "cpu", "memory", "image", "failure"],
+            ["id", "state", "cpu", "memory", "image", "failure", "checkpoint_mode"],
         )
         self.assertEqual(
             [item.name for item in fields(CommandInfo)],

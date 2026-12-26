@@ -85,6 +85,7 @@ fn deletion_ack_distinguishes_regular_from_expired_metadata() {
     use adx_core::snapshots::SnapshotKind;
     use adx_protocol::{control as pb, SnapshotDeletionAck};
     let mut ack = pb::ReusableSnapshot {
+        mode: 0,
         id: "gone".into(),
         template: Some(pb::EnvironmentSpec {
             tenant_id: "tenant".into(),
@@ -103,4 +104,26 @@ fn deletion_ack_distinguishes_regular_from_expired_metadata() {
     assert!(Snapshot::try_from(ack.clone()).is_err());
     ack.state = pb::SnapshotState::Ready as i32;
     assert!(SnapshotDeletionAck::try_from(&ack).is_err());
+}
+
+#[test]
+fn capture_mode_survives_snapshot_wire_and_legacy_metadata_defaults_to_full() {
+    use adx_core::checkpoint::CaptureMode;
+
+    let mut saved = snapshot();
+    let mut legacy = serde_json::to_value(&saved).unwrap();
+    legacy.as_object_mut().unwrap().remove("mode");
+    assert_eq!(
+        serde_json::from_value::<Snapshot>(legacy).unwrap().mode,
+        CaptureMode::Full
+    );
+
+    saved.mode = CaptureMode::Filesystem;
+    let mut wire = adx_protocol::control::ReusableSnapshot::try_from(saved.clone()).unwrap();
+    assert_eq!(
+        Snapshot::try_from(wire.clone()).unwrap().mode,
+        CaptureMode::Filesystem
+    );
+    wire.mode = 41;
+    assert!(Snapshot::try_from(wire).is_err());
 }

@@ -14,18 +14,20 @@ fn deletion_ack(
     receipt: Option<crate::storage::SnapshotTombstone>,
 ) -> std::result::Result<Response<pb::ReusableSnapshot>, Status> {
     let caller = caller.ok_or_else(|| Status::unauthenticated("caller required"))?;
-    let (owner, revision, kind) = receipt.map_or_else(
-        || (caller.tenant_id.clone(), 0, 0),
+    let (owner, revision, kind, mode) = receipt.map_or_else(
+        || (caller.tenant_id.clone(), 0, 0, 0),
         |t| {
             (
                 t.tenant_id,
                 t.revision,
                 pb::SnapshotKind::from(t.kind) as i32,
+                pb::CaptureMode::from(t.mode) as i32,
             )
         },
     );
     tenant(Some(caller), &owner)?;
     Ok(Response::new(pb::ReusableSnapshot {
+        mode,
         id,
         revision,
         kind,

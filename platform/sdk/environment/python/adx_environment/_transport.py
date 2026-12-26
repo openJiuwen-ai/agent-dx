@@ -687,6 +687,7 @@ class EnvironmentClient:
         *,
         name: Optional[str] = None,
         timeout_seconds: int = ADX_GET_DEFAULT_TIMEOUT,
+        mode: str = "full",
     ) -> Dict[str, Any]:
         """Create a reusable Snapshot with one explicit request attempt.
 
@@ -697,6 +698,8 @@ class EnvironmentClient:
         """
         request_id = self._new_request_id("snapshot")
         body: Dict[str, Any] = {"timeoutSeconds": timeout_seconds}
+        if mode != "full":
+            body["mode"] = mode
         if name is not None:
             body["name"] = name
         try:
@@ -804,12 +807,19 @@ class EnvironmentClient:
         environment_id: str,
         retention: Optional[Dict[str, Any]] = None,
         timeout_seconds: int = ADX_GET_DEFAULT_TIMEOUT,
+        *,
+        mode: str = "full",
     ) -> Dict[str, Any]:
         """Synchronously pause one environment using one internal request identity."""
+        body: Dict[str, Any] = {"timeoutSeconds": timeout_seconds}
+        if retention is not None:
+            body["retention"] = retention
+        if mode != "full":
+            body["mode"] = mode
         return self._lifecycle_request(
             environment_id,
             operation="pause",
-            body={"timeoutSeconds": timeout_seconds, **({"retention": retention} if retention is not None else {})},
+            body=body,
             timeout_seconds=timeout_seconds,
         )
 

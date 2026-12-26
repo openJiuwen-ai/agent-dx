@@ -251,3 +251,8 @@ control fallback inventory/audit cadence and per-round object work. Runtime exit
 and control observations continue to drive each controller directly. See the
 [node lifecycle contract](../../../docs/testing/node-lifecycle.md) for queue
 bounds and detection latency.
+
+
+### Filesystem capture prerequisites
+
+Deploy a sandboxd build that advertises filesystem checkpoint for the selected runtime. Use an immutable local EROFS rootfs. Firecracker additionally requires matching KVM guest artifacts and a separate bootstrap image. Its filesystem points are consumed on the original node. Runsc requires a disk-backed root overlay, the configured runsc binary and measured Execd bind. The host must support EROFS loop mounts for default private `/etc/hosts`. Existing shared-store scope and recovery checks govern runsc cross-node restore.

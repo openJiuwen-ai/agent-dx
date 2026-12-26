@@ -153,7 +153,15 @@ fn inherit_template(
     }
     execution.tunnel_max_inflight = captured.tunnel_max_inflight;
     execution.prefer_image_path = execution.prefer_image_path.or(captured.prefer_image_path);
-    if execution.process_user.is_none() {
+    if snapshot.mode == adx_core::checkpoint::CaptureMode::Filesystem {
+        let user = template.execution.numeric_process_user()?.map(Into::into);
+        if execution.process_user.is_some() && execution.process_user != user {
+            return Err(Error::Invalid(
+                "filesystem snapshot process user must match the source".into(),
+            ));
+        }
+        execution.process_user = user;
+    } else if execution.process_user.is_none() {
         execution.process_user =
             if matches!(template.runtime_class.as_str(), "conch" | "supervisor") {
                 captured.process_user
@@ -171,6 +179,33 @@ fn inherit_template(
         ));
     }
     execution.rootfs = captured.rootfs;
+    if snapshot.mode == adx_core::checkpoint::CaptureMode::Filesystem {
+        if execution
+            .process
+            .as_ref()
+            .is_some_and(|process| Some(process) != captured.process.as_ref())
+        {
+            return Err(Error::Invalid(
+                "filesystem snapshot process must match the source".into(),
+            ));
+        }
+        validate_filesystem_clone_mounts(&execution.mounts, &template.execution.mounts)?;
+        execution.process = captured.process;
+        execution.mounts = captured.mounts;
+        let resources = request.resources.as_ref().ok_or(Error::Conflict)?;
+        let limits = execution.limits.as_ref().ok_or(Error::Conflict)?;
+        if limits.disk_bytes.max(resources.disk_bytes)
+            != template
+                .execution
+                .limits
+                .disk_bytes
+                .max(template.resources.disk_bytes)
+        {
+            return Err(Error::Invalid(
+                "filesystem snapshot writable layer size must match the source".into(),
+            ));
+        }
+    }
     // Execd restores its probe supervisor with the original process. Retain
     // the same policy in Adxlet so terminal probe failures remain observable.
     if execution
@@ -221,11 +256,13 @@ fn inherit_template(
     }
     // A shared store alone does not make a mutable root or an unmeasured
     // backend portable. A local clone still rechecks its captured tree.
-    let local_only = bind.is_some()
-        && ((template.custom_rootfs()
-            && adx_core::checkpoint::immutable_oci_rootfs(template).is_none())
-            || !evidence.contains_key("ADX_RECOVERY_RUNTIME_runsc")
-            || snapshot.artifact.scope.is_empty());
+    let local_only = (snapshot.mode == adx_core::checkpoint::CaptureMode::Filesystem
+        && crate::storage::filesystem_requires_source_node(template))
+        || bind.is_some()
+            && ((template.custom_rootfs()
+                && adx_core::checkpoint::immutable_oci_rootfs(template).is_none())
+                || !evidence.contains_key("ADX_RECOVERY_RUNTIME_runsc")
+                || snapshot.artifact.scope.is_empty());
     let local = snapshot.artifact.storage == "local";
     if local || local_only {
         require_label(policy, "NODE_ID", &snapshot.source_node_id);
@@ -282,6 +319,42 @@ fn inherit_template(
         spec.scheduling.validate()?;
     }
     Ok(spec)
+}
+
+fn validate_filesystem_clone_mounts(
+    requested: &[pb::MountSpec],
+    captured: &[adx_core::execution::Mount],
+) -> Result<()> {
+    use adx_core::execution::{Mount, MountSource};
+    let mut matched = std::collections::BTreeSet::new();
+    let mismatch = || Error::Invalid("filesystem snapshot mounts must match the source".into());
+    for mount in requested {
+        let mut requested = Mount::try_from(mount.clone())?;
+        let Some(source) = captured
+            .iter()
+            .find(|source| source.target == requested.target)
+        else {
+            return Err(mismatch());
+        };
+        if let (MountSource::Volume(requested), MountSource::Volume(source)) =
+            (&mut requested.source, &source.source)
+        {
+            if requested.uid.is_none() {
+                requested.uid.clone_from(&source.uid);
+            }
+        }
+        if &requested != source || !matched.insert(&source.target) {
+            return Err(mismatch());
+        }
+    }
+    if captured.iter().any(|mount| {
+        crate::storage::is_inline_host_mount(mount) && !matched.contains(&mount.target)
+    }) {
+        return Err(Error::Invalid(
+            "filesystem clones must explicitly authorize the source host mounts".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn inherit_service_protection(
@@ -400,6 +473,90 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn filesystem_firecracker_clone_stays_on_source_node_even_with_shared_scope() {
+        let mut snapshot = source("shared");
+        snapshot.mode = adx_core::checkpoint::CaptureMode::Filesystem;
+        snapshot.template.runtime_class = "firecracker".into();
+        snapshot.artifact.scope = "shared-scope".into();
+        snapshot
+            .recovery_profile
+            .insert("ADX_RECOVERY_ROOTFS_SHA256".into(), "e".repeat(64));
+        let spec = inherit_template(clone_request(&snapshot), &snapshot, None).unwrap();
+        let mut labels = std::collections::BTreeMap::from([
+            ("NODE_ID".into(), "other-node".into()),
+            ("ADX_CHECKPOINT_STORAGE".into(), "shared".into()),
+            ("ADX_CHECKPOINT_SCOPE".into(), "shared-scope".into()),
+        ]);
+        assert!(!spec.scheduling.matches_node(&labels));
+        labels.insert("NODE_ID".into(), snapshot.source_node_id.clone());
+        assert!(spec.scheduling.matches_node(&labels));
+    }
+
+    #[test]
+    fn filesystem_clone_reauthorizes_host_mount_and_inherits_pinned_volume() {
+        use adx_core::execution::{Mount, MountSource, StorageSource};
+        use adx_core::volumes::VolumeRef;
+
+        let mut snapshot = source("local");
+        snapshot.mode = adx_core::checkpoint::CaptureMode::Filesystem;
+        let bind = Mount {
+            kind: "bind".into(),
+            target: "/host".into(),
+            source: StorageSource::Local("/data/shared".into()).into(),
+            options: vec![],
+            create_if_missing: false,
+            create_options: None,
+        };
+        let volume = Mount {
+            target: "/named".into(),
+            source: MountSource::Volume(VolumeRef {
+                id: "named".into(),
+                uid: Some("11111111-1111-4111-8111-111111111111".into()),
+            }),
+            ..bind.clone()
+        };
+        snapshot.template.execution.mounts = vec![bind.clone(), volume.clone()];
+        let mut request = clone_request(&snapshot);
+        let result = |request| inherit_template(request, &snapshot, None);
+        assert!(result(request.clone()).is_err());
+        request.execution = Some(pb::ExecutionOptions {
+            mounts: vec![bind.into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            result(request.clone()).unwrap().execution.mounts,
+            snapshot.template.execution.mounts
+        );
+
+        let mut requested_volume: pb::MountSpec = volume.into();
+        let Some(pb::mount_spec::MountSource::Volume(reference)) =
+            &mut requested_volume.mount_source
+        else {
+            panic!("expected a volume reference");
+        };
+        reference.uid = None;
+        request
+            .execution
+            .as_mut()
+            .unwrap()
+            .mounts
+            .push(requested_volume.clone());
+        assert_eq!(
+            result(request.clone()).unwrap().execution.mounts,
+            snapshot.template.execution.mounts
+        );
+
+        let Some(pb::mount_spec::MountSource::Volume(reference)) =
+            &mut requested_volume.mount_source
+        else {
+            panic!("expected a volume reference");
+        };
+        reference.uid = Some("22222222-2222-4222-8222-222222222222".into());
+        request.execution.as_mut().unwrap().mounts[1] = requested_volume;
+        assert!(result(request).is_err());
     }
 
     fn envd_service() -> adx_core::envd::EnvdServiceConfig {
@@ -1191,15 +1348,25 @@ mod tests {
 
     #[test]
     fn local_snapshot_keeps_required_source_and_old_requests_keep_their_policy() {
-        let snapshot = source("local");
-        let normalized = inherit_template(clone_request(&snapshot), &snapshot, None).unwrap();
-        assert!(normalized.scheduling.preferred_node.is_empty());
-        assert!(normalized
-            .scheduling
-            .matches_node(&[("NODE_ID".into(), "source-node".into())].into()));
-        assert!(!normalized
-            .scheduling
-            .matches_node(&[("NODE_ID".into(), "other-node".into())].into()));
+        use adx_core::checkpoint::CaptureMode;
+        for mode in [CaptureMode::Full, CaptureMode::Filesystem] {
+            let mut snapshot = source("local");
+            snapshot.mode = mode;
+            let request = clone_request(&snapshot);
+            let normalized = inherit_template(request.clone(), &snapshot, None).unwrap();
+            assert!(normalized.scheduling.preferred_node.is_empty());
+            assert!(normalized
+                .scheduling
+                .matches_node(&[("NODE_ID".into(), "source-node".into())].into()));
+            assert!(!normalized
+                .scheduling
+                .matches_node(&[("NODE_ID".into(), "other-node".into())].into()));
+            let incompatible = pb::EnvironmentSpec {
+                runtime_class: "firecracker".into(),
+                ..request
+            };
+            assert!(inherit_template(incompatible, &snapshot, None).is_err());
+        }
         let snapshot = source("juicefs");
         let mut old = inherit_template(clone_request(&snapshot), &snapshot, None).unwrap();
         old.scheduling.preferred_node.clear();

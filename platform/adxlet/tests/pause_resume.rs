@@ -1,6 +1,6 @@
 use adx_core::{
-    Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Resources, Result,
-    UnsupportedCapability,
+    checkpoint::CaptureMode, Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState,
+    Error, Resources, Result, UnsupportedCapability,
 };
 use adxlet::{
     checkpoint::{CheckpointCooperation, LocalCheckpointStore, PauseRequest, ResumeRequest},
@@ -65,6 +65,7 @@ struct Backend {
     readiness_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     readiness_entered: tokio::sync::Notify,
     unsupported_checkpoint: Mutex<bool>,
+    filesystem_status_after_capture: Mutex<Option<Error>>,
     fail_start: Mutex<bool>,
     activity: Mutex<Option<(u64, u64)>>,
     proxy_activity: Mutex<(u64, u64, bool)>,
@@ -205,6 +206,31 @@ impl RuntimeDriver for Backend {
         }
         Ok(())
     }
+    async fn checkpoint_mode_supported(&self, runtime: &str, mode: CaptureMode) -> Result<()> {
+        if mode == CaptureMode::Filesystem && runtime != "firecracker" {
+            return Err(Error::UnsupportedCapability(
+                UnsupportedCapability::CheckpointRestore,
+            ));
+        }
+        self.checkpoint_supported(runtime).await
+    }
+    fn filesystem_profile(&self, _: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+        Ok(BTreeMap::from([("rootfs".into(), "test-rootfs".into())]))
+    }
+    async fn checkpoint_filesystem(
+        &self,
+        id: &str,
+        path: &Path,
+        _: Duration,
+        leave_running: bool,
+    ) -> std::result::Result<(), adxlet::CheckpointFailure> {
+        assert!(self.running.lock().unwrap().contains(id));
+        if !leave_running {
+            self.running.lock().unwrap().remove(id);
+        }
+        std::fs::write(path.join("overlay.ext4"), b"saved writable filesystem").unwrap();
+        Ok(())
+    }
     async fn checkpoint(&self, id: &str, path: &Path, _: Duration) -> Result<()> {
         use std::sync::atomic::Ordering;
         let active = self.checkpoints_active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -246,6 +272,25 @@ impl RuntimeDriver for Backend {
             *self.unavailable_commit.lock().unwrap() = true;
         }
         Ok(())
+    }
+    async fn restore_from_source(
+        &self,
+        launch: adxlet::RuntimeLaunch<'_>,
+        id: &str,
+        generation: u64,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        source: adxlet::RestoreSource<'_>,
+    ) -> Result<std::net::IpAddr> {
+        if source.mode == CaptureMode::Filesystem {
+            assert_eq!(
+                std::fs::read(source.path.join("overlay.ext4")).unwrap(),
+                b"saved writable filesystem"
+            );
+            assert!(!source.path.join("memory").exists());
+            return self.start(launch, id, generation, devices).await;
+        }
+        self.restore_from(launch, id, generation, devices, source.path, source.origin)
+            .await
     }
     async fn restore_from(
         &self,
@@ -298,6 +343,15 @@ impl RuntimeDriver for Backend {
 }
 #[async_trait]
 impl CheckpointCooperation for Backend {
+    async fn filesystem_status(&self, record: &EnvironmentRecord, preparing: bool) -> Result<()> {
+        assert!(self.running.lock().unwrap().contains(&record.runtime.id));
+        if !preparing {
+            if let Some(error) = self.filesystem_status_after_capture.lock().unwrap().clone() {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
     async fn prepare_idle(
         &self,
         record: &EnvironmentRecord,
@@ -624,6 +678,7 @@ fn fixture() -> (
 }
 fn pause(revision: u64) -> PauseRequest {
     PauseRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         disconnect_streams_after_seconds: None,
         operation_id: "pause-a".into(),
         expected_revision: revision,
@@ -789,6 +844,15 @@ async fn pause_resume_preserves_environment_changes_execution_and_fences_delayed
     assert_eq!(
         h.pause(pause(created.record.revision)).await.unwrap(),
         paused
+    );
+    assert_eq!(
+        h.pause(PauseRequest {
+            mode: CaptureMode::Filesystem,
+            ..pause(created.record.revision)
+        })
+        .await
+        .unwrap_err(),
+        Error::Conflict
     );
     let running = h.resume(resume(paused.record.revision)).await.unwrap();
     assert_eq!(running.record.state, EnvironmentState::Running);
@@ -1151,6 +1215,11 @@ impl adxlet::checkpoint::CheckpointAccess for SharedPublication {
 }
 #[tokio::test]
 async fn failed_publication_restores_local_staging_and_reports_pause_failure() {
+    failed_publication_rolls_back(CaptureMode::Full).await;
+    failed_publication_rolls_back(CaptureMode::Filesystem).await;
+}
+
+async fn failed_publication_rolls_back(mode: CaptureMode) {
     let (temp, backend, _node, mut spec, assignment) = fixture();
     spec.lifecycle.pause = Some(adx_core::lifecycle::PausePolicy {
         storage: adx_core::lifecycle::CheckpointStorage::Shared,
@@ -1174,16 +1243,29 @@ async fn failed_publication_restores_local_staging_and_reports_pause_failure() {
         .unwrap();
     let h = node.environment(spec.clone(), assignment).unwrap();
     let created = h.create().await.unwrap();
-    assert!(h.pause(pause(created.record.revision)).await.is_err());
+    assert_eq!(
+        h.pause(PauseRequest {
+            mode,
+            ..pause(created.record.revision)
+        })
+        .await
+        .unwrap_err(),
+        Error::Unavailable("storage unavailable".into())
+    );
     let after = h.sync().await.unwrap();
     assert_eq!(after.record.state, EnvironmentState::Running);
     assert_ne!(after.record.runtime.id, created.record.runtime.id);
+    assert_eq!(
+        *backend.running.lock().unwrap(),
+        BTreeSet::from([after.record.runtime.id.clone()])
+    );
     assert_eq!(node.used(), spec.resources);
     let local = after
         .record
         .checkpoint
         .as_ref()
         .expect("rollback must persist its local recovery files");
+    assert_eq!(local.mode, mode);
     assert_eq!(local.artifact.storage, "local");
     assert!(Path::new(&local.artifact.location).exists());
     let artifact = local.artifact.clone();
@@ -1647,6 +1729,7 @@ async fn reusable_snapshot_survives_source_deletion_and_retries_without_checkpoi
     let h = node.environment(spec, assignment).unwrap();
     let created = h.create().await.unwrap();
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "snapshot-a".into(),
         expected_revision: created.record.revision,
@@ -1670,6 +1753,15 @@ async fn reusable_snapshot_survives_source_deletion_and_retries_without_checkpoi
         .contains(&saved.snapshot.artifact));
     let replay = h.snapshot(request.clone()).await.unwrap();
     assert_eq!(saved.snapshot, replay.snapshot);
+    assert_eq!(
+        h.snapshot(SnapshotRequest {
+            mode: CaptureMode::Filesystem,
+            ..request.clone()
+        })
+        .await
+        .unwrap_err(),
+        Error::Conflict
+    );
     assert_eq!(
         backend
             .events
@@ -1729,6 +1821,7 @@ async fn reusable_snapshot_waits_for_journal_publication_without_recapturing() {
     let running = handle.create().await.unwrap();
     *backend.snapshot_journal_failures.lock().unwrap() = 3;
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "snapshot-journal-contention".into(),
         expected_revision: running.record.revision,
@@ -1774,6 +1867,7 @@ async fn reusable_snapshot_rounds_remaining_capture_budget_to_seconds() {
     let running = handle.create().await.unwrap();
     handle
         .snapshot(SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind: adx_core::snapshots::SnapshotKind::Regular,
             operation_id: "snapshot-subsecond-budget".into(),
             expected_revision: running.record.revision,
@@ -1826,6 +1920,7 @@ async fn snapshot_publication_timeout_retry(runtime_class: &str, workload_pendin
         *backend.snapshot_journal_failures.lock().unwrap() = usize::MAX;
     }
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "snapshot-journal-deadline".into(),
         expected_revision: running.record.revision,
@@ -1888,6 +1983,7 @@ async fn snapshot_publication_timeout_retry(runtime_class: &str, workload_pendin
     assert_eq!(
         handle
             .pause(PauseRequest {
+                mode: adx_core::checkpoint::CaptureMode::Full,
                 disconnect_streams_after_seconds: None,
                 operation_id: "cannot-overtake-pending-snapshot".into(),
                 expected_revision: flushed.record.revision,
@@ -1957,6 +2053,7 @@ async fn reusable_snapshot_budget_expired_in_prepare_preserves_running_source() 
         tokio::spawn(async move {
             handle
                 .snapshot(SnapshotRequest {
+                    mode: adx_core::checkpoint::CaptureMode::Full,
                     kind: adx_core::snapshots::SnapshotKind::Regular,
                     operation_id: "snapshot-preparation-deadline".into(),
                     expected_revision: running.record.revision,
@@ -1994,6 +2091,7 @@ async fn reusable_snapshot_does_not_retry_a_publication_conflict() {
     *backend.snapshot_hold_error.lock().unwrap() = Some(Error::Conflict);
     let error = handle
         .snapshot(SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind: adx_core::snapshots::SnapshotKind::Regular,
             operation_id: "snapshot-journal-conflict".into(),
             expected_revision: running.record.revision,
@@ -2020,6 +2118,7 @@ async fn reusable_snapshot_returns_unconfirmed_publication_failure_without_retry
     *backend.snapshot_hold_error.lock().unwrap() = Some(failure.clone());
     let error = handle
         .snapshot(SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind: adx_core::snapshots::SnapshotKind::Regular,
             operation_id: "snapshot-no-durability".into(),
             expected_revision: running.record.revision,
@@ -2036,6 +2135,32 @@ async fn reusable_snapshot_returns_unconfirmed_publication_failure_without_retry
 }
 
 #[tokio::test]
+async fn successful_filesystem_capture_requires_fresh_source_status_before_publication() {
+    let (temp, backend, node, spec, assignment) = fixture();
+    let handle = node.environment(spec, assignment).unwrap();
+    let running = handle.create().await.unwrap();
+    let failure = Error::Unavailable("fresh source status unavailable".into());
+    *backend.filesystem_status_after_capture.lock().unwrap() = Some(failure.clone());
+    let result = handle
+        .snapshot(adxlet::checkpoint::SnapshotRequest {
+            mode: CaptureMode::Filesystem,
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "lost-source-status".into(),
+            expected_revision: running.record.revision,
+            names: vec![],
+            timeout_seconds: 30,
+        })
+        .await;
+    assert_eq!(result.unwrap_err(), failure);
+    let failed = handle.sync().await.unwrap().record;
+    assert_eq!(failed.state, EnvironmentState::Failed);
+    assert!(!failed.resources_held);
+    assert!(backend.running.lock().unwrap().is_empty());
+    assert!(backend.snapshots.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
 async fn golden_snapshot_capture_replays_metadata_and_rejects_kind_changes() {
     use adx_core::snapshots::SnapshotKind;
     use adxlet::checkpoint::SnapshotRequest;
@@ -2043,6 +2168,7 @@ async fn golden_snapshot_capture_replays_metadata_and_rejects_kind_changes() {
     let h = node.environment(spec, assignment).unwrap();
     let created = h.create().await.unwrap();
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         operation_id: "golden".into(),
         expected_revision: created.record.revision,
         names: vec!["prepared".into()],
@@ -2083,6 +2209,7 @@ async fn reusable_snapshot_capture_respects_the_fractional_remaining_budget() {
 
     tokio::time::pause();
     let snapshot = env.snapshot(adxlet::checkpoint::SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "fractional-budget".into(),
         expected_revision: running.record.revision,
@@ -2126,6 +2253,7 @@ async fn missing_snapshot_resume_notification_allows_environment_cleanup() {
     let handoff = Arc::new(tokio::sync::Notify::new());
     *backend.missing_resume_notification.lock().unwrap() = Some(handoff.clone());
     let request = adxlet::checkpoint::SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "missing-resume".into(),
         expected_revision: created.record.revision,
@@ -2169,6 +2297,7 @@ async fn snapshot_publication_failure_attempts_to_resume_source() {
     let created = h.create().await.unwrap();
     *backend.fail_snapshot_publish.lock().unwrap() = true;
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "snapshot-fail".into(),
         expected_revision: created.record.revision,
@@ -2206,6 +2335,7 @@ async fn snapshot_checkpoint_commit_failure_still_attempts_source_resume() {
     *backend.unavailable_commit.lock().unwrap() = true;
     assert!(h
         .snapshot(SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind: adx_core::snapshots::SnapshotKind::Regular,
             operation_id: "snapshot-outage".into(),
             expected_revision: created.record.revision,
@@ -2224,6 +2354,7 @@ async fn assert_snapshot_clone_lifecycle(kind: adx_core::snapshots::SnapshotKind
     let running = source.create().await.unwrap();
     let saved = source
         .snapshot(adxlet::checkpoint::SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind,
             operation_id: "clone-source".into(),
             expected_revision: running.record.revision,
@@ -2324,6 +2455,7 @@ async fn clone_rechecks_capture_before_loading_artifact_or_starting_runtime() {
     let running = source.create().await.unwrap();
     let mut snapshot = source
         .snapshot(adxlet::checkpoint::SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind: SnapshotKind::Regular,
             operation_id: "profile-change".into(),
             expected_revision: running.record.revision,
@@ -2370,6 +2502,7 @@ async fn failed_snapshot_clone_publishes_input_release_once_on_cleanup_retry() {
     let running = source.create().await.unwrap();
     let mut snapshot = source
         .snapshot(adxlet::checkpoint::SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind: SnapshotKind::Regular,
             operation_id: "cleanup-retry".into(),
             expected_revision: running.record.revision,
@@ -2528,6 +2661,7 @@ async fn recovery_with_unusable_checkpoint_settles_failed_without_image_start() 
         revision: 1,
         resources_held: false,
         checkpoint: Some(adx_core::RestorePoint {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             recovery_profile,
             id: "recovery".into(),
             source_runtime_id: "environment-1".into(),
@@ -2631,6 +2765,7 @@ async fn shared_recovery_fixture() -> (
         revision: 1,
         resources_held: false,
         checkpoint: Some(adx_core::RestorePoint {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             id: "recovery".into(),
             source_runtime_id: "environment-1".into(),
             expires_at_unix_seconds: None,
@@ -2884,6 +3019,7 @@ async fn recovery_retries_publication_without_repeating_backend_restore() {
             revision: 1,
             resources_held: false,
             checkpoint: Some(adx_core::RestorePoint {
+                mode: adx_core::checkpoint::CaptureMode::Full,
                 recovery_profile,
                 id: "recovery".into(),
                 source_runtime_id: "environment-1".into(),
@@ -3603,22 +3739,26 @@ async fn pause_retries_input_publication_without_capturing_twice() {
 
 #[tokio::test]
 async fn unsupported_snapshot_does_not_stop_source_or_allocate_capture() {
-    let (temp, backend, node, spec, assignment) = fixture();
+    let (temp, backend, node, mut spec, assignment) = fixture();
+    spec.runtime_class = "runc".into();
     let h = node.environment(spec, assignment).unwrap();
     let created = h.create().await.unwrap();
-    *backend.unsupported_checkpoint.lock().unwrap() = true;
-    assert_eq!(
-        h.snapshot(adxlet::checkpoint::SnapshotRequest {
-            kind: adx_core::snapshots::SnapshotKind::Regular,
-            operation_id: "snapshot-unsupported".into(),
-            expected_revision: created.record.revision,
-            names: vec![],
-            timeout_seconds: 30,
-        })
-        .await
-        .unwrap_err(),
-        Error::UnsupportedCapability(UnsupportedCapability::CheckpointRestore),
-    );
+    for mode in [CaptureMode::Full, CaptureMode::Filesystem] {
+        *backend.unsupported_checkpoint.lock().unwrap() = mode == CaptureMode::Full;
+        assert_eq!(
+            h.snapshot(adxlet::checkpoint::SnapshotRequest {
+                mode,
+                kind: adx_core::snapshots::SnapshotKind::Regular,
+                operation_id: "snapshot-unsupported".into(),
+                expected_revision: created.record.revision,
+                names: vec![],
+                timeout_seconds: 30,
+            })
+            .await
+            .unwrap_err(),
+            Error::UnsupportedCapability(UnsupportedCapability::CheckpointRestore),
+        );
+    }
     assert!(backend
         .running
         .lock()
@@ -3662,16 +3802,24 @@ async fn e2b_runtime_event_processes_guest_checkpoint_before_service_health() {
 
 #[tokio::test]
 async fn unsupported_pause_does_not_stop_source_or_allocate_capture() {
-    let (temp, backend, node, spec, assignment) = fixture();
+    let (temp, backend, node, mut spec, assignment) = fixture();
+    spec.runtime_class = "runc".into();
     let h = node.environment(spec, assignment).unwrap();
     let created = h.create().await.unwrap();
-    *backend.unsupported_checkpoint.lock().unwrap() = true;
     // Unsupported runtimes must fail before preparing checkpoint dependencies.
     *backend.measurement_error.lock().unwrap() = Some(Error::Conflict);
-    assert_eq!(
-        h.pause(pause(created.record.revision)).await.unwrap_err(),
-        Error::UnsupportedCapability(UnsupportedCapability::CheckpointRestore),
-    );
+    for mode in [CaptureMode::Full, CaptureMode::Filesystem] {
+        *backend.unsupported_checkpoint.lock().unwrap() = mode == CaptureMode::Full;
+        assert_eq!(
+            h.pause(PauseRequest {
+                mode,
+                ..pause(created.record.revision)
+            })
+            .await
+            .unwrap_err(),
+            Error::UnsupportedCapability(UnsupportedCapability::CheckpointRestore),
+        );
+    }
     assert!(backend
         .running
         .lock()
@@ -3719,6 +3867,7 @@ async fn runsc_capture_preserves_background_restore_input_without_pinning_new_ca
     assert!(running.record.execution_artifacts.contains(&input));
     let snapshot = h
         .snapshot(adxlet::checkpoint::SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind: adx_core::snapshots::SnapshotKind::Regular,
             operation_id: "capture-after-background-restore".into(),
             expected_revision: running.record.revision,
@@ -4004,6 +4153,7 @@ async fn busy_controllers_do_not_starve_other_runtime_samples() {
             operations.push(tokio::spawn(async move {
                 handle
                     .snapshot(adxlet::checkpoint::SnapshotRequest {
+                        mode: adx_core::checkpoint::CaptureMode::Full,
                         kind: adx_core::snapshots::SnapshotKind::Regular,
                         operation_id: format!("review-{index}"),
                         expected_revision: created.record.revision,
@@ -4242,6 +4392,7 @@ async fn snapshot_elapsed_time_counts_against_original_source_deadline() {
     *backend.running_checkpoint_delay.lock().unwrap() = Duration::from_millis(100);
     let capture_started = tokio::time::Instant::now();
     h.snapshot(SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "snapshot-run-timer".into(),
         expected_revision: created.record.revision,
@@ -4307,6 +4458,7 @@ async fn timer_that_expires_during_snapshot_runs_before_next_owner_command() {
     h.update_run_timeout(1, false).await.unwrap();
     *backend.running_checkpoint_delay.lock().unwrap() = Duration::from_millis(1100);
     h.snapshot(SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "snapshot-over-deadline".into(),
         expected_revision: created.record.revision,
@@ -4765,6 +4917,7 @@ async fn snapshot_clone_keeps_probe_failure_handling_without_restarting_entrypoi
     let running = source.create().await.unwrap();
     let mut snapshot = source
         .snapshot(adxlet::checkpoint::SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind: SnapshotKind::Regular,
             operation_id: "probed-source".into(),
             expected_revision: running.record.revision,
@@ -4844,6 +4997,7 @@ async fn upgrade_quiescing_waits_for_snapshot_publication_and_rejects_new_captur
     let handle = node.environment(spec, assignment).unwrap();
     let created = handle.create().await.unwrap();
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "accepted-capture".into(),
         expected_revision: created.record.revision,
