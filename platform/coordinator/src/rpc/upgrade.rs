@@ -62,6 +62,7 @@ struct Begin {
     target_image: String,
     #[serde(default)]
     scoped_registration: bool,
+    #[serde(deserialize_with = "adx_core::reject_ignored_fields")]
     nodes: Vec<UpgradeNode>,
 }
 #[derive(Clone, Default, Deserialize)]

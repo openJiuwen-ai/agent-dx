@@ -429,7 +429,6 @@ pub const WORKLOAD_PROCESS_ENV: &str = "ADX_WORKLOAD_PROCESS";
 
 /// Workload commands and identity; image inheritance may supply unspecified fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkloadProcess {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<Vec<String>>>,

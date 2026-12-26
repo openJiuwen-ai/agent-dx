@@ -9,7 +9,6 @@ pub const DEADLINE_HEADER: &str = "x-adx-deadline-ms";
 
 /// Read-only catalog filters: exact versions, prefix template and alias names.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ListPage {
     #[serde(default = "default_page_size")]
     pub page_size: usize,
@@ -41,7 +40,6 @@ impl ListPage {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogRequest {
     pub tenant: String,
     #[serde(default)]
@@ -91,7 +89,6 @@ pub struct AliasPage {
     pub next_page_token: Option<String>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BindingCatalog {
     pub tenant: String,
     #[serde(default)]
@@ -117,19 +114,16 @@ pub struct BindingCatalogPage {
     pub next_page_token: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ScopeRequest {
     pub scope: Scope,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DeleteBindingRequest {
     pub scope: Scope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_generation: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ActivationRequest {
     pub scope: Scope,
     /// Internal retry stays within the AgentBinding selected by this incoming request.
@@ -152,7 +146,6 @@ pub struct ActivationRequest {
 }
 /// Explicit pause of the current Environment of one Binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PauseRequest {
     pub scope: Scope,
     /// Checkpoint capture budget in seconds. `None` uses the template policy, then 300 seconds.
@@ -163,7 +156,6 @@ pub struct PauseRequest {
 /// One authoritative Binding snapshot with the Platform-owned state of its current Environment.
 /// Runtime state is read from Platform for every response and never stored by the Agent layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BindingStatus {
     pub binding: AgentBinding,
     /// `None` when Platform currently has no record for the current Environment.
@@ -186,7 +178,6 @@ impl BindingStatus {
     }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ServiceSelector {
     pub protocol: crate::Protocol,
     pub port: Option<u16>,
@@ -208,7 +199,6 @@ impl ServiceSelector {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ResolveRequest {
     pub activation: ActivationRequest,
     pub service: ServiceSelector,
@@ -228,7 +218,6 @@ pub enum ActivationKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ResolvedTarget {
     pub target: Target,
     pub port: u16,
@@ -239,20 +228,17 @@ pub struct ResolvedTarget {
 /// One read-only Binding snapshot and the immutable template for its actual version.
 /// Before first activation, binding is None and template is selected from the desired state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BindingView {
     pub binding: Option<AgentBinding>,
     pub template: crate::TemplateVersion,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TemplateRequest {
     pub tenant: String,
     pub name: String,
     pub version: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PublishRequest {
     pub tenant: String,
     pub template: crate::TemplateDraft,
@@ -260,14 +246,12 @@ pub struct PublishRequest {
     pub publication_id: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AliasRequest {
     pub tenant: String,
     pub template: String,
     pub alias: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AliasUpdate {
     pub rules_omitted: bool,
     pub config: crate::alias::AliasConfig,
@@ -290,7 +274,6 @@ impl AliasUpdate {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AliasSnapshot {
     pub config: crate::alias::AliasConfig,
     pub revision: String,
@@ -305,7 +288,6 @@ pub struct Target {
 
 /// A bounded page of AgentBinding metadata within one tenant/template version.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BindingList {
     pub tenant: String,
     pub template: String,

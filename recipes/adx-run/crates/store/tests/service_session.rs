@@ -922,6 +922,10 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
     let new = reserve(&a, &r, deadline).await;
     assert_eq!(new.attempt, 2);
     assert_eq!(new.mapping.runtime_id, "new-runtime");
+    // Old Activators decode both the receipt and the unsettled request.
+    assert!(serde_json::to_value(&new).unwrap()["request"]
+        .get("retry_of")
+        .is_none());
     assert!(a
         .complete_service_request(&external, &first.admission_id)
         .await

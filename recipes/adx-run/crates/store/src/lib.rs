@@ -176,7 +176,6 @@ impl Revision {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Record {
     pub revision: Revision,
     #[serde(default, skip_serializing_if = "Option::is_none")]

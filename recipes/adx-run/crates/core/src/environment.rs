@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecutionSpec {
     pub image: String,
     pub isolation_runtime: String,
@@ -136,6 +135,8 @@ impl ExecutionSpec {
 pub struct CreateEnvironment {
     pub id: String,
     pub tenant: String,
+    // Preparation jobs also read ExecutionSpec. Reject unknown fields only on create.
+    #[serde(deserialize_with = "crate::reject_ignored_fields")]
     pub execution: ExecutionSpec,
     /// Request metadata, not part of environment identity or execution specification.
     #[serde(default, skip_serializing_if = "Option::is_none")]

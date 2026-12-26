@@ -86,7 +86,6 @@ pub fn redis_client(url: &str) -> redis::RedisResult<redis::Client> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CoordinatorEndpoint {
     pub schema: u32,
     pub epoch: u64,
@@ -354,6 +353,22 @@ mod test_support;
 mod tests {
     use super::*;
     use test_support as support;
+
+    #[test]
+    fn rolling_upgrade_endpoint_still_fences_schema_and_epoch() {
+        let lookup = |schema, epoch| {
+            let endpoint = serde_json::json!({
+                "schema": schema, "epoch": epoch, "address": "http://localhost:9000", "future": true
+            });
+            decode(vec![
+                Some(endpoint.to_string()),
+                Some(r#"{"epoch":2}"#.into()),
+            ])
+        };
+        assert_eq!(lookup(1, 2).unwrap().epoch, 2);
+        assert!(lookup(2, 2).is_err());
+        assert!(matches!(lookup(1, 1), Err(Error::NotFound)));
+    }
 
     #[tokio::test]
     async fn late_old_read_cancellation_cannot_invalidate_a_replacement() {

@@ -54,7 +54,7 @@ pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
 #[cfg(test)]
 mod checkpoint_contention_tests;
 mod resume;
-pub(crate) use resume::ResumeAdmission;
+pub(crate) use resume::{ResumeAdmission, ResumeRejection};
 mod process_maintenance;
 mod snapshot_preparation;
 mod snapshots;

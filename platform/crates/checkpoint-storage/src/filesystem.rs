@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Manifest {
     version: u32,
     size_bytes: u64,
@@ -465,6 +464,14 @@ mod tests {
             false,
         )
         .unwrap();
+        let path = store
+            .root
+            .join("manifests")
+            .join(format!("{}.json", artifact.location));
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["future"] = true.into();
+        std::fs::write(path, manifest.to_string()).unwrap();
         let access = second.prepare_restore(&artifact).await.unwrap();
         assert_eq!(&*access, captured);
         store.release(&artifact).await.unwrap();

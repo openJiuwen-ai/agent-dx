@@ -143,7 +143,6 @@ pub struct RequiredServiceStatus {
     pub error: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PrepareCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_revision: Option<u64>,
@@ -152,7 +151,6 @@ pub struct PrepareCheckpoint {
     pub expected_revision: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AbortCheckpoint {
     pub identity: RuntimeIdentity,
     pub operation_id: String,
@@ -162,7 +160,6 @@ pub struct AbortCheckpoint {
 /// Backend-supplied restore context, never accepted from a public HTTP request.
 /// Cloning is allowed only when the embedded identity matches the exact source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RuntimeRestore {
     pub target: RuntimeIdentity,
     pub origin: Option<RuntimeIdentity>,
@@ -197,7 +194,6 @@ impl RuntimeRestore {
 
 /// Node acknowledgement after the local recovery point is committed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FinishWorkloadCheckpoint {
     pub identity: RuntimeIdentity,
     pub operation_id: String,

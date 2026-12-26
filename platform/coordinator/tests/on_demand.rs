@@ -93,12 +93,14 @@ struct Backend {
     fail_inventory: AtomicBool,
     unsupported_checkpoint: AtomicBool,
     missing_recovery_profile: AtomicBool,
+    incompatible_restore: AtomicBool,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     checkpoint_entered: tokio::sync::Notify,
     restore_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     restore_entered: tokio::sync::Notify,
     fail_after_gate: AtomicBool,
     restore_input_publication: Mutex<Option<bool>>,
+    restore_input_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     lose_restore_result_ack: AtomicBool,
     lose_restore_result_publication: AtomicBool,
     forbid_overlapping_restore: AtomicBool,
@@ -208,6 +210,11 @@ impl RuntimeDriver for Backend {
         path: &Path,
         _: Option<&adx_core::runtime::RuntimeIdentity>,
     ) -> Result<std::net::IpAddr> {
+        if self.incompatible_restore.swap(false, Ordering::SeqCst) {
+            return Err(adx_core::Error::Invalid(
+                "checkpoint EROFS superblock is incompatible".into(),
+            ));
+        }
         let spec = launch.spec;
         assert_eq!(
             std::fs::read(path.join("memory")).unwrap(),
@@ -339,6 +346,10 @@ impl StateSink for RestorePublicationFault {
         if record.state == adx_core::EnvironmentState::Paused
             && !record.execution_artifacts.is_empty()
         {
+            let gate = self.backend.restore_input_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             let lost_ack = self
                 .backend
                 .restore_input_publication
@@ -1437,6 +1448,112 @@ async fn multiple_ingress_and_manual_resume_restore_once_on_original_node() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn incompatible_resume_stays_paused_until_new_demand() {
+    for backend_rejects in [false, true] {
+        let rig = Rig::new(Duration::from_secs(2)).await;
+        let paused = rig.session.get("sleep").await.unwrap().result.unwrap();
+        let backend = &rig.source.backend;
+        backend
+            .missing_recovery_profile
+            .store(!backend_rejects, Ordering::SeqCst);
+        backend
+            .incompatible_restore
+            .store(backend_rejects, Ordering::SeqCst);
+        let error = rig.resume(false).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        let reason = if backend_rejects {
+            "checkpoint EROFS superblock"
+        } else {
+            "checkpoint recovery profile"
+        };
+        assert!(error.message().contains(reason));
+
+        backend
+            .missing_recovery_profile
+            .store(false, Ordering::SeqCst);
+        let rejected = rig.session.get("sleep").await.unwrap();
+        assert!(rejected.resume.is_none());
+        let result = rejected.result.unwrap();
+        assert_eq!(result.state, adx_core::EnvironmentState::Paused);
+        assert_eq!(result.checkpoint, paused.checkpoint);
+        if !backend_rejects {
+            assert_eq!(result, paused);
+        }
+        assert_eq!(rig.rpc.resume_pending().await.unwrap(), 0);
+        assert_eq!(backend.restored.load(Ordering::SeqCst), 0);
+        rig.resume(false).await.unwrap();
+        assert_eq!(backend.restored.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn reject_cleanup_outlives_foreground_deadline() {
+    let redis = common::Redis::new().await;
+    let proxy = redis_proxy::Proxy::all_connections(&redis.url).await;
+    let store =
+        adx_coordinator::storage::RedisStore::connect(&proxy.url, "test", Duration::from_secs(10))
+            .await
+            .unwrap();
+    let session = store.begin(1).await.unwrap();
+    let rig = Rig::with_session(Duration::from_secs(2), 3600, spec(), redis, session).await;
+    let backend = &rig.source.backend;
+    backend
+        .missing_recovery_profile
+        .store(true, Ordering::SeqCst);
+    let pending = rig.session.request_resume("sleep", 1).await.unwrap();
+
+    // Joining an existing wake is read-only. Hold the rejection CAS before Redis.
+    proxy.hold_matching_command(b"wake-");
+    let request = rig.resume(false);
+    tokio::pin!(request);
+    tokio::select! {
+        _ = proxy.gate.reached.notified() => {}
+        result = &mut request => panic!("Resume finished before rejection CAS: {result:?}"),
+    }
+    let error = request.await.unwrap_err();
+    proxy.release();
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+    assert_eq!(
+        error.message(),
+        "resume outcome unknown; retry the same Environment"
+    );
+
+    // This read follows the held CAS on the same Redis connection.
+    let saved = rig.session.get("sleep").await.unwrap();
+    assert_eq!(saved.result, pending.result);
+    assert!(saved.resume.is_none());
+    backend
+        .missing_recovery_profile
+        .store(false, Ordering::SeqCst);
+    assert_eq!(rig.rpc.resume_pending().await.unwrap(), 0);
+    assert_eq!(backend.restored.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn background_resume_keeps_demand_while_profile_is_incompatible() {
+    let mut rig = Rig::new(Duration::from_secs(2)).await;
+    let pending = rig.session.request_resume("sleep", 1).await.unwrap();
+    rig.restart_coordinator(true).await;
+    let backend = &rig.source.backend;
+    backend
+        .missing_recovery_profile
+        .store(true, Ordering::SeqCst);
+    assert_eq!(rig.rpc.resume_pending().await.unwrap(), 0);
+    assert_eq!(
+        rig.session.get("sleep").await.unwrap().resume,
+        pending.resume
+    );
+    backend
+        .missing_recovery_profile
+        .store(false, Ordering::SeqCst);
+    assert_eq!(rig.rpc.resume_pending().await.unwrap(), 1);
+    assert_eq!(backend.restored.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn definite_local_capacity_rejection_restores_same_state_on_another_node() {
     use adx_checkpoint_storage::CheckpointAccess;
     let mut rig = Rig::new(Duration::from_secs(2)).await;
@@ -1613,22 +1730,29 @@ async fn transient_owner_rpc_deadline_waits_within_the_resume_budget() {
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn ambiguous_resume_deadline_retains_owner_and_never_starts_another_node() {
-    let rig = Rig::new(Duration::from_millis(150)).await;
+    for (ttl, before_input) in [(3600, false), (2, false), (2, true)] {
+        ambiguous_resume_deadline(ttl, before_input).await;
+    }
+}
+
+async fn ambiguous_resume_deadline(ttl: u64, before_input: bool) {
+    let rig = Rig::with_ttl(Duration::from_millis(150), ttl).await;
     let gate = Arc::new(tokio::sync::Notify::new());
-    *rig.source.backend.restore_gate.lock().unwrap() = Some(gate.clone());
-    assert!(rig.resume(true).await.is_err());
+    // A timed-out restore may be preparing its input or already executing.
+    let blocked = if before_input {
+        &rig.source.backend.restore_input_gate
+    } else {
+        &rig.source.backend.restore_gate
+    };
+    *blocked.lock().unwrap() = Some(gate.clone());
+    let error = rig.resume(true).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error}");
+    let pending = rig.session.get("sleep").await.unwrap();
+    assert_eq!(pending.assignment.node_id, "a");
+    assert!(!pending.resume.unwrap().local_rejected);
     assert_eq!(
-        rig.session.get("sleep").await.unwrap().assignment.node_id,
-        "a"
-    );
-    assert!(
-        !rig.session
-            .get("sleep")
-            .await
-            .unwrap()
-            .resume
-            .unwrap()
-            .local_rejected
+        pending.result.unwrap().execution_artifacts.is_empty(),
+        before_input
     );
     assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
     gate.notify_one();
@@ -2906,6 +3030,16 @@ async fn original_checkpoint_cache_pressure_does_not_reject_resume() {
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
+    resume_with_volume(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn missing_volume_domain_during_failover_preserves_pending_resume() {
+    resume_with_volume(true).await;
+}
+
+async fn resume_with_volume(lost_owner: bool) {
     use adx_core::{
         execution::{Mount, MountSource},
         volumes::{AccessMode, StorageDomain, VolumeRef, VolumeSource, VolumeSpec},
@@ -2963,8 +3097,9 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
     )
     .await
     .unwrap()
-    .with_volume_domains(domains)
+    .with_volume_domains(domains.clone())
     .unwrap();
+    let config = rpc.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let server = tokio::spawn(async move {
@@ -2993,8 +3128,10 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         expected_assignment: None,
     };
     let mut desired = spec();
-    desired.lifecycle.pause.as_mut().unwrap().storage =
-        adx_core::lifecycle::CheckpointStorage::Local;
+    if !lost_owner {
+        desired.lifecycle.pause.as_mut().unwrap().storage =
+            adx_core::lifecycle::CheckpointStorage::Local;
+    }
     desired.execution.mounts.push(Mount {
         kind: "bind".into(),
         target: "/workspace".into(),
@@ -3032,17 +3169,47 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         .into_inner()
         .record
         .unwrap();
-    assert_eq!(
-        paused
-            .checkpoint
-            .as_ref()
-            .unwrap()
-            .artifact
-            .as_ref()
-            .unwrap()
-            .storage,
-        "local"
-    );
+    let storage = &paused
+        .checkpoint
+        .as_ref()
+        .unwrap()
+        .artifact
+        .as_ref()
+        .unwrap()
+        .storage;
+    if lost_owner {
+        assert_ne!(storage, "local");
+        session
+            .invalidate_node("a", &source.report.session_id)
+            .await
+            .unwrap();
+    } else {
+        assert_eq!(storage, "local");
+    }
+    // A missing storage domain is rejected before sending a restore RPC.
+    config.clone().with_volume_domains(BTreeMap::new()).unwrap();
+    let error = client
+        .ensure_running(pb::EnsureRunningRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            timeout_seconds: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(error.message().contains("unknown Volume storage domain"));
+    if lost_owner {
+        assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+        let stored = session.get("sleep").await.unwrap();
+        assert!(stored.invalidated && stored.resume.is_some());
+        server.abort();
+        return;
+    }
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    config.clone().with_volume_domains(domains).unwrap();
+    assert!(session.get("sleep").await.unwrap().resume.is_none());
+    assert_eq!(config.resume_pending().await.unwrap(), 0);
+
     let mut holder = desired;
     holder.id = "holder".into();
     let holder = client

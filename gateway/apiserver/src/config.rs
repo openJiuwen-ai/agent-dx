@@ -74,7 +74,7 @@ pub struct Config {
     pub oversubscription: Option<Oversubscription>,
     #[serde(default)]
     pub e2b: Option<crate::e2b::Config>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "adx_core::reject_ignored_fields")]
     pub runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
     /// Deployment-owned parent directories for explicit Local rootfs sources.
     #[serde(default)]

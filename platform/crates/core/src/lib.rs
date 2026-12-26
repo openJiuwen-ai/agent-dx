@@ -24,6 +24,24 @@ pub mod scheduling;
 pub mod secret_storage;
 pub mod volumes;
 
+/// Reject ignored fields at request and configuration boundaries for structs
+/// that also appear in extensible records. Serde buffers internally tagged
+/// enums, so their variant fields need separate checks.
+pub fn reject_ignored_fields<'de, D, T>(input: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let mut unknown = None;
+    let value = serde_ignored::deserialize(input, |path| {
+        unknown.get_or_insert_with(|| path.to_string());
+    })?;
+    if let Some(path) = unknown {
+        return Err(serde::de::Error::custom(format!("unknown field `{path}`")));
+    }
+    Ok(value)
+}
+
 use scheduling::{DeviceAllocation, DeviceLedger, DeviceRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

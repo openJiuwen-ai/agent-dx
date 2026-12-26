@@ -16,7 +16,6 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 mod tests;
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct CacheRecord {
     pub(super) manifest: Manifest,
     pub(super) staged: bool,
