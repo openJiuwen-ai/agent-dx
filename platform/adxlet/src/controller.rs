@@ -4,7 +4,11 @@ use adx_core::{
     Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Event, LifecycleKind,
     Result,
 };
-use std::{sync::Arc, time::Instant};
+use sha2::{Digest, Sha256};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -49,6 +53,19 @@ pub(super) enum AuthorityComparison {
 pub(super) enum EgressTeardown {
     Terminal,
     RestartPending,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteReason {
+    User,
+    Stop,
+    Idle,
+    Quota,
+    FailureCleanup,
+}
+impl DeleteReason {
+    fn graceful_eligible(self) -> bool {
+        matches!(self, Self::User | Self::Stop | Self::Idle)
+    }
 }
 
 // A live claim can precede its create RPC. Startup recovery deliberately does
@@ -123,13 +140,13 @@ enum Command {
         operation_id: String,
         expected_revision: u64,
     },
-    Recover(ResumeRequest),
+    Recover(ResumeRequest, adx_core::runtime::RestorePurpose),
     Create(Option<tokio::time::Instant>),
     Clone(
         Box<adx_core::snapshots::Snapshot>,
         Option<tokio::time::Instant>,
     ),
-    Delete,
+    Delete(DeleteReason),
     Terminate(adx_core::RuntimeFailure),
     DeleteAt(u64),
     CollectFailed(u64),
@@ -334,12 +351,16 @@ impl EnvironmentHandle {
         })
         .await
     }
-    pub(crate) async fn recover(&self, request: ResumeRequest) -> Result<OperationResult> {
+    pub(crate) async fn recover_with_purpose(
+        &self,
+        request: ResumeRequest,
+        restore_purpose: adx_core::runtime::RestorePurpose,
+    ) -> Result<OperationResult> {
         self.submissions
             .restore(
                 &self.tx,
                 RestoreKey::Recover(request.operation_id.clone()),
-                Command::Recover(request),
+                Command::Recover(request, restore_purpose),
             )
             .await
     }
@@ -392,8 +413,11 @@ impl EnvironmentHandle {
             .map_err(|_| Error::Unavailable("environment controller stopped".into()))?
     }
     pub async fn delete(&self) -> Result<OperationResult> {
+        self.delete_with_reason(DeleteReason::User).await
+    }
+    pub(crate) async fn delete_with_reason(&self, reason: DeleteReason) -> Result<OperationResult> {
         self.submissions
-            .delete(&self.delete_tx, Command::Delete)
+            .delete(&self.delete_tx, Command::Delete(reason))
             .await
     }
     /// A quota termination submits the retained failure record alongside the
@@ -600,6 +624,7 @@ fn spawn_controller(
         metrics_registration: metrics_registration.clone(),
         cleanup_pending: cleanup_pending.clone(),
         failed_stop_pending: false,
+        planned_termination: None,
         demand: demand.clone(),
         observed_demand: 0,
         auto_pause_guard: None,
@@ -855,6 +880,13 @@ fn spawn_controller(
 }
 
 impl Controller {
+    fn retryable_lifecycle_error(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::Unavailable(_) | Error::DeadlineExceeded(_) | Error::ResponseTimeout(_)
+        )
+    }
+
     async fn dispatch(
         &mut self,
         command: Command,
@@ -1160,7 +1192,7 @@ impl Controller {
             }
             command => command,
         };
-        let user_delete = matches!(&command, Command::Delete | Command::Terminate(_));
+        let user_delete = matches!(&command, Command::Delete(_) | Command::Terminate(_));
         if self.retired {
             if user_delete {
                 self.submissions.reject_delete();
@@ -1182,7 +1214,7 @@ impl Controller {
                 &command,
                 Command::Resume(_)
                     | Command::EnsureRunning(..)
-                    | Command::Recover(_)
+                    | Command::Recover(..)
                     | Command::Create(_)
                     | Command::Clone(_, _)
             )
@@ -1196,15 +1228,15 @@ impl Controller {
             Command::EnsureRunning(..) => "ensure_running",
             Command::Network { .. } => "network",
             Command::Reload { .. } => "reload",
-            Command::Recover(_) => "recover",
+            Command::Recover(..) => "recover",
             Command::Create(_) | Command::Clone(_, _) => "create",
-            Command::Delete | Command::Terminate(_) => "delete",
+            Command::Delete(_) | Command::Terminate(_) => "delete",
             Command::DeleteAt(_) => "delete_expired",
             Command::CollectFailed(_) => "collect_failed",
             Command::Sync => "sync",
             _ => unreachable!(),
         };
-        if matches!(&command, Command::Delete | Command::Terminate(_)) {
+        if matches!(&command, Command::Delete(_) | Command::Terminate(_)) {
             self.operation_intent(adx_core::observation::OperationIntent::User);
         }
         let result = match command {
@@ -1258,7 +1290,9 @@ impl Controller {
                 operation_id,
                 expected_revision,
             } => self.reload(operation_id, expected_revision).await,
-            Command::Recover(request) => self.recover(request).await,
+            Command::Recover(request, restore_purpose) => {
+                self.recover(request, restore_purpose).await
+            }
             Command::Create(deadline) => {
                 self.create_deadline = deadline;
                 let result = self.create().await;
@@ -1271,13 +1305,15 @@ impl Controller {
                 self.create_deadline = None;
                 result
             }
-            Command::Delete => self.delete(true, None).await,
-            Command::Terminate(failure) => self.delete(true, Some(failure)).await,
+            Command::Delete(reason) => self.delete(true, reason, None).await,
+            Command::Terminate(failure) => {
+                self.delete(true, DeleteReason::Quota, Some(failure)).await
+            }
             Command::DeleteAt(revision) => {
                 if self.record.revision != revision {
                     Err(Error::Conflict)
                 } else {
-                    self.delete(false, None).await
+                    self.delete(false, DeleteReason::FailureCleanup, None).await
                 }
             }
             Command::CollectFailed(revision) => {
@@ -1289,7 +1325,7 @@ impl Controller {
                 } else {
                     // Rejected GC must not mutate a published record at the same revision.
                     self.operation_intent(adx_core::observation::OperationIntent::Policy);
-                    self.delete(false, None).await
+                    self.delete(false, DeleteReason::FailureCleanup, None).await
                 }
             }
             Command::Sync => self.sync().await,
@@ -1385,6 +1421,26 @@ struct Controller {
     cleanup_pending: Arc<std::sync::atomic::AtomicBool>,
     // A released Failed result still needs confirmation that its Runtime stopped.
     failed_stop_pending: bool,
+    planned_termination: Option<PlannedTermination>,
+}
+
+#[derive(Clone)]
+struct PlannedTermination {
+    operation_id: String,
+    deadline: tokio::time::Instant,
+    admission_closed: bool,
+    signaled: bool,
+}
+
+fn termination_operation_id(record: &EnvironmentRecord) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"adx-environment-terminate\0");
+    digest.update(record.spec.id.as_bytes());
+    digest.update([0]);
+    digest.update(record.runtime.id.as_bytes());
+    digest.update([0]);
+    digest.update(record.assignment.generation.to_be_bytes());
+    format!("terminate-{:x}", digest.finalize())
 }
 
 impl Drop for Controller {
@@ -1700,6 +1756,7 @@ impl Controller {
                 .revision
                 .max(self.record.revision.checked_add(1).ok_or(Error::Conflict)?);
             self.record = record;
+            self.planned_termination = None;
             self.durability = None;
             self.idle = None;
         }
@@ -1897,7 +1954,7 @@ impl Controller {
             }
             if cp.expired(super::checkpoint::now()?) {
                 self.operation_intent(adx_core::observation::OperationIntent::Policy);
-                return self.delete(false, None).await;
+                return self.delete(false, DeleteReason::FailureCleanup, None).await;
             }
             // A paused point is not executing. Restore owns complete artifact
             // validation; idle cache verification cannot delay node admission.
@@ -1945,8 +2002,12 @@ impl Controller {
 
     fn transition(&mut self, event: Event) -> Result<()> {
         let next = self.record.state.apply(event)?;
+        let previous = self.record.state;
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
         self.record.state = next;
+        if previous == EnvironmentState::Deleting && next != EnvironmentState::Deleting {
+            self.planned_termination = None;
+        }
         self.intent_retry = None;
         if matches!(next, EnvironmentState::Running | EnvironmentState::Paused) {
             if let Some(observation) = self.record.observation.as_mut() {
@@ -2152,6 +2213,18 @@ impl Controller {
         } else {
             self.services.operation_timeout
         };
+        let initialization_deadline = self
+            .create_deadline
+            .unwrap_or_else(|| tokio::time::Instant::now() + initialization_timeout);
+        let restore_purpose = if restore_checkpoint {
+            match completion.as_ref().map(|(_, _, kind)| *kind) {
+                Some(LifecycleKind::Reload) => adx_core::runtime::RestorePurpose::Reload,
+                _ => adx_core::runtime::RestorePurpose::Other,
+            }
+        } else {
+            adx_core::runtime::RestorePurpose::Snapshot
+        };
+        let restore_operation = completion.as_ref().map(|(id, _, _)| id.clone());
         let mut awaiting_readiness = false;
         let mut stage = "backend preparation/runtime start";
         self.create_stage(adx_core::observation::CreateStage::RuntimePrepare);
@@ -2239,11 +2312,10 @@ impl Controller {
                                             "recovery file is stored immediately before restore",
                                         ).files,
                                         origin: cp.origin.as_ref(),
+                                        purpose: restore_purpose,
+                                        operation_id: restore_operation.as_deref(),
                                     },
-                                    self.create_deadline.unwrap_or_else(|| {
-                                        tokio::time::Instant::now()
-                                            + self.services.operation_timeout
-                                    }),
+                                    initialization_deadline,
                                 )
                                 .await;
                             if result.is_ok()
@@ -2260,7 +2332,7 @@ impl Controller {
                             let tree = history.prepare_restart(&self.services, bind).await?;
                             self.services.runtime.restart_with_execd(
                                 launch, &self.record, &tree,
-                                tokio::time::Instant::now() + initialization_timeout,
+                                initialization_deadline,
                             ).await
                         } else {
                             self.services
@@ -2270,9 +2342,7 @@ impl Controller {
                                     &self.record.runtime.id,
                                     self.record.assignment.generation,
                                     &self.record.assignment.devices,
-                                    self.create_deadline.unwrap_or_else(|| {
-                                        tokio::time::Instant::now() + initialization_timeout
-                                    }),
+                                    initialization_deadline,
                                 )
                                 .await
                         }
@@ -2330,7 +2400,7 @@ impl Controller {
                 restore_cancelled = true;
                 Ok(Err(Error::Unavailable("restore interrupted by accepted deletion".into())))
             }
-            result = timeout(initialization_timeout, initialization) => result,
+            result = tokio::time::timeout_at(initialization_deadline, initialization) => result,
         }
         .unwrap_or_else(|_| {
             Err(Error::DeadlineExceeded(format!(
@@ -2568,6 +2638,7 @@ impl Controller {
     async fn delete(
         &mut self,
         user_delete: bool,
+        reason: DeleteReason,
         termination: Option<adx_core::RuntimeFailure>,
     ) -> Result<OperationResult> {
         let services = self.services.clone();
@@ -2578,7 +2649,7 @@ impl Controller {
             .and_then(|o| o.intent)
             .unwrap_or(adx_core::observation::OperationIntent::Policy);
         let mut attempt = services.metrics.operation_attempt("delete", intent);
-        let result = self.delete_inner(user_delete, termination).await;
+        let result = self.delete_inner(user_delete, reason, termination).await;
         let cleared = self.clear_operation_intent().await;
         let result = match (result, cleared) {
             (Ok(value), Ok(())) => Ok(value),
@@ -2590,6 +2661,7 @@ impl Controller {
     async fn delete_inner(
         &mut self,
         user_delete: bool,
+        reason: DeleteReason,
         termination: Option<adx_core::RuntimeFailure>,
     ) -> Result<OperationResult> {
         if let Err(error) = self.publish_operation_intent().await {
@@ -2624,9 +2696,17 @@ impl Controller {
         {
             return self.replay_or_sync().await;
         }
+        let original_state = self.record.state;
+        let graceful = termination.is_none()
+            && reason.graceful_eligible()
+            && self.record.spec.lifecycle.termination_grace_period_seconds > 0
+            && (original_state == EnvironmentState::Running || self.planned_termination.is_some());
         self.record.last_operation = None;
         if self.record.state != EnvironmentState::Deleting {
             self.transition(Event::Delete)?;
+        }
+        if graceful {
+            self.graceful_exit(reason).await;
         }
         if let Err(error) = self.cleanup_runtime(EgressTeardown::Terminal, true).await {
             if let Some(failure) = termination {
@@ -2658,6 +2738,278 @@ impl Controller {
         self.sync().await
     }
 
+    async fn graceful_exit(&mut self, reason: DeleteReason) {
+        let record = self.record.clone();
+        if self.planned_termination.is_none() {
+            let grace = record.spec.lifecycle.termination_grace_period_seconds;
+            self.planned_termination = Some(PlannedTermination {
+                operation_id: termination_operation_id(&record),
+                deadline: tokio::time::Instant::now() + Duration::from_secs(grace),
+                admission_closed: false,
+                signaled: false,
+            });
+        }
+        let Some(mut state) = self.planned_termination.clone() else {
+            return;
+        };
+        if reason == DeleteReason::Idle && !state.admission_closed {
+            state.admission_closed = true;
+            self.planned_termination = Some(state.clone());
+        }
+        if !state.admission_closed {
+            let services = self.services.clone();
+            let closed = loop {
+                if tokio::time::Instant::now() >= state.deadline {
+                    break false;
+                }
+                match tokio::time::timeout_at(
+                    state.deadline,
+                    services.routes.close_admission(&record),
+                )
+                .await
+                {
+                    Ok(Ok(())) => break true,
+                    Ok(Err(error)) => {
+                        if !Self::retryable_lifecycle_error(&error) {
+                            break false;
+                        }
+                        adx_observability::warn!(
+                            environment_id = %record.spec.id,
+                            operation_id = %state.operation_id,
+                            %error,
+                            "graceful exit admission close retry"
+                        );
+                    }
+                    Err(_) => break false,
+                }
+                let sleep = Duration::from_millis(100).min(
+                    state
+                        .deadline
+                        .saturating_duration_since(tokio::time::Instant::now()),
+                );
+                if !sleep.is_zero() {
+                    tokio::time::sleep(sleep).await;
+                }
+            };
+            if !closed {
+                adx_observability::warn!(
+                    event = "environment_graceful_exit",
+                    environment_id = %record.spec.id,
+                    runtime_id = %record.runtime.id,
+                    generation = record.assignment.generation,
+                    operation_id = %state.operation_id,
+                    stage = "admission_close",
+                    result = "degraded",
+                    "graceful exit admission close unconfirmed; reclaiming"
+                );
+                self.planned_termination = Some(state);
+                return;
+            }
+            state.admission_closed = true;
+            self.planned_termination = Some(state.clone());
+            adx_observability::info!(
+                event = "environment_graceful_exit",
+                environment_id = %record.spec.id,
+                runtime_id = %record.runtime.id,
+                generation = record.assignment.generation,
+                operation_id = %state.operation_id,
+                stage = "admission_closed",
+                result = "confirmed",
+                "graceful exit admission closed"
+            );
+        }
+        if !state.signaled {
+            let Some(control) = self.services.runtime_control.clone() else {
+                adx_observability::warn!(
+                    event = "environment_graceful_exit",
+                    environment_id = %record.spec.id,
+                    runtime_id = %record.runtime.id,
+                    generation = record.assignment.generation,
+                    operation_id = %state.operation_id,
+                    stage = "signal",
+                    result = "degraded",
+                    "graceful exit unavailable without runtime control; reclaiming"
+                );
+                return;
+            };
+            let signaled = self.signal_termination(&record, &control, &state).await;
+            match signaled {
+                Ok(status) => {
+                    state.signaled = true;
+                    self.planned_termination = Some(state.clone());
+                    let termination = status.termination.as_ref();
+                    adx_observability::info!(
+                        event = "environment_graceful_exit",
+                        environment_id = %record.spec.id,
+                        runtime_id = %record.runtime.id,
+                        generation = record.assignment.generation,
+                        operation_id = %state.operation_id,
+                        stage = "signal",
+                        delivered = termination.is_some_and(|termination| termination.delivered),
+                        result = "accepted",
+                        "graceful exit signal sent"
+                    );
+                    if termination.is_some_and(|termination| {
+                        matches!(
+                            termination.phase,
+                            adx_core::runtime::TerminationPhase::Exited
+                                | adx_core::runtime::TerminationPhase::NoProcesses
+                        )
+                    }) {
+                        adx_observability::info!(
+                            event = "environment_graceful_exit",
+                            environment_id = %record.spec.id,
+                            runtime_id = %record.runtime.id,
+                            generation = record.assignment.generation,
+                            operation_id = %state.operation_id,
+                            stage = "exit",
+                            result = "early",
+                            "graceful exit completed without managed processes"
+                        );
+                        return;
+                    }
+                }
+                Err(error) => {
+                    adx_observability::warn!(
+                        event = "environment_graceful_exit",
+                        environment_id = %record.spec.id,
+                        runtime_id = %record.runtime.id,
+                        generation = record.assignment.generation,
+                        operation_id = %state.operation_id,
+                        stage = "signal",
+                        result = "degraded",
+                        %error,
+                        "graceful exit signal unavailable; reclaiming"
+                    );
+                    return;
+                }
+            }
+        }
+        let Some(control) = self.services.runtime_control.clone() else {
+            return;
+        };
+        match control
+            .wait_termination(&record, &state.operation_id, state.deadline)
+            .await
+        {
+            Ok(()) => {
+                adx_observability::info!(
+                    event = "environment_graceful_exit",
+                    environment_id = %record.spec.id,
+                    runtime_id = %record.runtime.id,
+                    generation = record.assignment.generation,
+                    operation_id = %state.operation_id,
+                    stage = "exit",
+                    result = "early",
+                    "managed workload exited before grace deadline"
+                );
+            }
+            Err(error) => {
+                adx_observability::warn!(
+                    event = "environment_graceful_exit",
+                    environment_id = %record.spec.id,
+                    runtime_id = %record.runtime.id,
+                    generation = record.assignment.generation,
+                    operation_id = %state.operation_id,
+                    stage = "exit",
+                    result = "forced",
+                    %error,
+                    "graceful exit deadline reached; forcing cleanup"
+                );
+            }
+        }
+    }
+
+    async fn signal_termination(
+        &self,
+        record: &EnvironmentRecord,
+        control: &crate::runtime_control::RuntimeControlClient,
+        planned: &PlannedTermination,
+    ) -> Result<adx_core::runtime::RuntimeStatus> {
+        let mut conflicted_revision = None;
+        loop {
+            if tokio::time::Instant::now() >= planned.deadline {
+                return Err(Error::Unavailable(
+                    "termination signal deadline exceeded".into(),
+                ));
+            }
+            let status =
+                match tokio::time::timeout_at(planned.deadline, control.status(record)).await {
+                    Ok(Ok(status)) => status,
+                    Ok(Err(error)) if Self::retryable_lifecycle_error(&error) => {
+                        let sleep = Duration::from_millis(100).min(
+                            planned
+                                .deadline
+                                .saturating_duration_since(tokio::time::Instant::now()),
+                        );
+                        if !sleep.is_zero() {
+                            tokio::time::sleep(sleep).await;
+                        }
+                        continue;
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => {
+                        return Err(Error::Unavailable(
+                            "termination status deadline exceeded".into(),
+                        ))
+                    }
+                };
+            if let Some(termination) = &status.termination {
+                if termination.operation_id == planned.operation_id {
+                    return Ok(status);
+                }
+                if termination.phase == adx_core::runtime::TerminationPhase::Signaled {
+                    return Err(Error::Conflict);
+                }
+            }
+            if status.phase != adx_core::runtime::RuntimePhase::Running {
+                return Err(Error::Conflict);
+            }
+            let remaining = planned
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_secs()
+                .min(3600);
+            match tokio::time::timeout_at(
+                planned.deadline,
+                control.begin_termination(
+                    record,
+                    &planned.operation_id,
+                    status.revision,
+                    remaining,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(status)) => return Ok(status),
+                Ok(Err(error)) if Self::retryable_lifecycle_error(&error) => {
+                    conflicted_revision = None;
+                }
+                Ok(Err(Error::Conflict)) => {
+                    if conflicted_revision == Some(status.revision) {
+                        return Err(Error::Conflict);
+                    }
+                    conflicted_revision = Some(status.revision);
+                    continue;
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    return Err(Error::Unavailable(
+                        "termination signal deadline exceeded".into(),
+                    ))
+                }
+            }
+            let sleep = Duration::from_millis(100).min(
+                planned
+                    .deadline
+                    .saturating_duration_since(tokio::time::Instant::now()),
+            );
+            if !sleep.is_zero() {
+                tokio::time::sleep(sleep).await;
+            }
+        }
+    }
+
     fn record_stopped_runtime(&mut self) {
         if self
             .record
@@ -2672,5 +3024,75 @@ impl Controller {
                 .push(self.record.runtime.id.clone());
             self.durability = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod termination_operation_id_tests {
+    use super::*;
+    use adx_core::{Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Resources};
+
+    fn record(environment: String, runtime_id: String) -> EnvironmentRecord {
+        EnvironmentRecord {
+            observation: None,
+            execution_artifacts: vec![],
+            snapshot_source: None,
+            failure: None,
+            restart_attempts: 0,
+            restart_pending: false,
+            spec: EnvironmentSpec {
+                run_policy: None,
+                envd: None,
+                compatibility: None,
+                runtime_profile: None,
+                access: None,
+                snapshot_id: None,
+                lifecycle: Default::default(),
+                env: Default::default(),
+                scheduling: Default::default(),
+                id: environment.clone(),
+                tenant_id: "t".into(),
+                image: "image".into(),
+                runtime_class: "runsc".into(),
+                resources: Resources::default(),
+                priority: 0,
+                execution: Default::default(),
+            },
+            assignment: Assignment {
+                environment_id: environment,
+                node_id: "n".into(),
+                shard_id: 0,
+                generation: 1,
+                devices: vec![],
+            },
+            state: EnvironmentState::Running,
+            revision: 1,
+            runtime: adx_core::Runtime {
+                id: runtime_id,
+                ip: None,
+                control_token_hash: None,
+            },
+            resources_held: true,
+            checkpoint: None,
+            last_operation: None,
+        }
+    }
+
+    #[test]
+    fn termination_operation_id_is_stable_and_bounded_for_long_identities() {
+        for runtime_len in [116, 117, 129, 240] {
+            let value = record("environment".into(), "r".repeat(runtime_len));
+            let first = termination_operation_id(&value);
+            let second = termination_operation_id(&value);
+            assert_eq!(first, second);
+            assert!(first.len() <= 128, "{}", first.len());
+            assert!(first.starts_with("terminate-"));
+        }
+        let long = record("e".repeat(240), "r".repeat(240));
+        assert!(termination_operation_id(&long).len() <= 128);
+        assert_ne!(
+            termination_operation_id(&record("environment".into(), "r".repeat(116))),
+            termination_operation_id(&record("environment".into(), "r".repeat(117)))
+        );
     }
 }

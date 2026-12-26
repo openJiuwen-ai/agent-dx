@@ -344,6 +344,11 @@ impl Operations {
             .transpose()
             .map_err(adx_protocol::status)?
             .unwrap_or_default();
+        let termination_grace_seconds = record
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.lifecycle.as_ref())
+            .map_or(0, |lifecycle| lifecycle.termination_grace_period_seconds);
         let retention = if kind == Kind::Pause {
             crate::contract::pause_retention(&body, default_retention)?
         } else {
@@ -420,8 +425,11 @@ impl Operations {
             let mut snapshot = None;
             let result = match kind {
                 Kind::Delete | Kind::Stop => {
-                    Box::pin(clients.rpc(
+                    let delete_timeout =
+                        delete_rpc_timeout(clients.config.timeout(), termination_grace_seconds);
+                    Box::pin(clients.rpc_with_timeout(
                         "apiserver.delete",
+                        delete_timeout,
                         node.delete_environment(trace::inject(pb::DeleteEnvironmentRequest {
                             expected_revision: None,
                             failed_revision: None,
@@ -431,6 +439,13 @@ impl Operations {
                             // API Server commands are not Coordinator-primary
                             // commands; the node fences only Coordinator calls.
                             coordinator_epoch: 0,
+                            reason: if termination.is_some() {
+                                pb::DeleteReason::Quota as i32
+                            } else if kind == Kind::Stop {
+                                pb::DeleteReason::Stop as i32
+                            } else {
+                                pb::DeleteReason::User as i32
+                            },
                             termination: termination.clone(),
                         })),
                     ))
@@ -674,6 +689,28 @@ impl Operations {
             }
         }
         unreachable!()
+    }
+}
+
+fn delete_rpc_timeout(base: Duration, termination_grace_seconds: u64) -> Duration {
+    base + Duration::from_secs(termination_grace_seconds)
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::delete_rpc_timeout;
+    use std::time::Duration;
+
+    #[test]
+    fn delete_rpc_timeout_includes_termination_grace() {
+        assert_eq!(
+            delete_rpc_timeout(Duration::from_secs(90), 0),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            delete_rpc_timeout(Duration::from_secs(90), 300),
+            Duration::from_secs(390)
+        );
     }
 }
 pub fn number(value: &Value, key: &str, default: u64, max: u64) -> Result<u64, Status> {

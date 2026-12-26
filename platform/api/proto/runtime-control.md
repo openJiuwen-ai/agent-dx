@@ -16,8 +16,8 @@ Hello 验证成功后的 Running 状态就是 Ready 通知。adxlet 等待通知
 
 ## 双向消息
 
-- Execd → adxlet：完整控制状态变化，包括 Initializing、Ready、probe 最终 failure、checkpoint 请求/绝对截止时间、Prepared、Resumed、Restored、Failed；重连始终发送完整快照。
-- adxlet → Execd：Status、Quiesce、Prepare、Abort、Finish。消息复用现有控制状态机，携带原有 identity、operation_id、expected_revision。
+- Execd → adxlet：完整控制状态变化，包括 Initializing、Ready、probe 最终 failure、checkpoint 请求/绝对截止时间、Prepared、Resumed、Restored、Failed、终止状态；重连始终发送完整快照。
+- adxlet → Execd：Status、Quiesce、Prepare、Abort、Finish、BeginTermination。消息复用现有控制状态机，携带原有 identity、operation_id、expected_revision。
 - Execd → adxlet：按 request_id 返回控制结果或稳定错误类别 INVALID / CONFLICT / UNAVAILABLE。
 
 Execd 将活动变化合并后主动上报，合并窗口为 250 ms；普通 Status 查询仅用于明确操作所需的即时确认。消息上限 64KiB，每连接最多 16 个待应答请求与 16 个待发送消息；调用取消、超时、断线均释放待应答条目。连接断开本身不证明 runtime 退出，不授权冷启动或改变归属；断流后等待重连，超出窗口再按需确认后端并应用健康策略。
@@ -54,6 +54,12 @@ Healthcheck 达到阈值后报告 `failed` 和结构化 `failure`；状态保留
 状态通过每个执行自己的 watch 交给 Controller；该 watch 保留最新状态和未完成的请求，不依赖共享提示队列或周期扫描。checkpoint 在 Controller 串行队列执行，gRPC 收包任务只更新状态。
 
 Unix API 的空 body / `{}` 默认 600 秒，显式 timeoutSeconds 为 1–3600 秒。原绝对 deadline 继续约束 prepare、sandboxd、handoff、制品和元数据提交；Resumed 等待不另加一个更短的 RPC 截止时间。连接和普通控制请求仍有独立超时，单条长连接不设置整个会话的 RPC deadline。
+
+Execd 控制请求及其嵌套结构从本版起容忍未知可选字段，保留已知字段语义、必填字段、身份与代次校验。`PrepareCheckpoint` 的 `purpose` 显式区分 Pause、ReusableSnapshot 和 Workload；仅 Pause 携带可选 lifecycle hooks 与固定绝对准备预算。本版 adxlet 始终发送真实 `purpose`，旧版严格读取 Execd 不兼容新 Prepare；存量旧 Execd 实例和旧暂停点必须升级前排空、重建或用旧版本迁出。暂停的 `pre_pause` 在 Prepared 前执行，撤销或原执行续跑时仅在 pre 已成功 spawn 且确认原执行继续运行后补偿一次 `post_resume`。恢复用途与本次恢复预算由 sandboxd 写入平台控制的恢复环境，Execd 校验后仅对 Pause 恢复在 readiness 前执行 `post_resume`。
+
+`RecoverEnvironmentRequest.restore_purpose` 由 Coordinator 按唤醒意图与暂停检查点来源填写；仅暂停唤醒与恢复该暂停检查点的转移恢复使用 Pause，快照克隆、Reload 和其他恢复保持非 Pause。Prepare 与重传共用原准备截止点。准备超时后的 Abort 使用独立的恢复截止点（`now + min(operation_timeout, 5s)`，最多 5 秒，是总上限而非原预算兜底），由 `AbortCheckpoint.abort_deadline_unix_millis` 传递，状态查询、Abort、撤销补偿和 readiness 确认共用该预算；Execd 第一次确认原执行继续时记录并封顶该截止点，重复 Abort/续跑通知不续期。已启动 `pre_pause` 的回滚或续跑在放流前使用该恢复预算执行一次 `post_resume`，即使原准备截止点已过期也保留可用的有限时间；补偿从恢复截止点固定预留 1 秒用于进程回收等待和 Abort 回包，启用 readiness 时再叠加探针 `initial_delay_seconds` 与一次探针尝试的 `timeout_seconds`，钩子配置超时仍是上限，预算不足记录 skipped；未执行不会标记完成。若探针在恢复截止点内仍未通过，Abort 确认失败并保持关流、进入失败处理。正常 Pause 恢复的 `post_resume` 使用恢复请求剩余预算，不使用失败补偿的 5 秒封顶。
+
+`BeginTermination` 携带身份、操作 ID、预期版本和剩余宽限，快速返回 Signaled、Exited 或 NoProcesses。发送信号前校验身份、Running 和 revision；发出后确认同一身份与终止操作冲突，保留并发健康状态更新。Execd 向当前身份的所有受管业务进程组发送 SIGTERM，全部退出后更新状态；不给 Execd、envd、探针或临时命令发信号，也不由 Execd 强制超时回收。
 
 ## 配置与升级
 

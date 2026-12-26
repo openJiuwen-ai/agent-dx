@@ -10,7 +10,7 @@ adxlet 拥有实例串行状态机。Coordinator 提供归属校验、Redis 持�
 
 ## 运行策略
 
-`EnvironmentSpec.lifecycle` 包含 `idle_timeout_seconds`、`idle_action`（默认 delete）、可选 `pause` 和可选 `restart`。HTTP 对应 `idleTimeoutSeconds`、`idleAction`、`pauseOptions`、`restartPolicy`；Python SDK 对应 `idle_timeout`、`IdleAction`、`PausePolicy`、`RestartPolicy`。自动和手动暂停后的鉴权业务流量均可唤醒，无需额外开关。
+`EnvironmentSpec.lifecycle` 包含 `idle_timeout_seconds`、`idle_action`（默认 delete）、可选 `pause`、可选 `restart`、可选 `hooks` 和退出宽限期 `termination_grace_period_seconds`。HTTP 对应 `idleTimeoutSeconds`、`idleAction`、`pauseOptions`、`restartPolicy`、`lifecycleHooks`、`terminationGracePeriodSeconds`；Python SDK 对应 `idle_timeout`、`IdleAction`、`PausePolicy`、`RestartPolicy`、`lifecycle_hooks`、`termination_grace_period_seconds`。自动和手动暂停后的鉴权业务流量均可唤醒，无需额外开关。
 
 - 空闲超时为 0 时不回收。启用后，运行实例的 Execd 活跃客户端请求数与 Relay 流计数必须同时为 0，且活动版本在整个空闲窗口内未改变。后台命令仍计入 Execd 状态与活动版本，但客户端退出后不会仅因命令仍运行而阻止回收。观测断流或活动版本改变会重置窗口。adxlet 默认执行删除；`idle_action=pause` 在同一窗口结束后进入自动暂停，要求正数空闲超时和可用的 checkpoint 能力。
 - RuntimeDriver 确认执行退出后，节点先退役路由、确认旧执行清理，再标记 Failed。启用重启时，按照指数退避和累计重试上限重新申请本机资源，并分配新的执行 ID，Environment ID 与归属代次保持。
@@ -67,6 +67,12 @@ Controller，直到权威核对通过。同归属、同 Spec 的较新 Paused �
 
 节点必须配置 `runtime_control`，与运行环境内的 Execd 同时升级。Execd 上报 Ready、明确探针失败、checkpoint 请求和活动版本变化。活动变化合并上报，代理通过一条节点级 UDS 订阅发送首次全量和后续增量，只有对应实例被唤醒。断流清除观测，重连发送完整当前状态；没有新鲜的两侧活动信息时不启动空闲计时。
 
+## 生命周期字段升级与回滚
+
+- Execd 控制请求及其嵌套结构和 Redis 生命周期记录从本版起容忍未知可选字段，保留已知字段类型、必填字段、身份/代次和语义校验；旧版本读取器在遇到未知字段时仍会严格拒绝。升级顺序：先全部升级 Coordinator、API Server、adxlet 和 Execd 到容忍读取的版本，再创建或更新带 `hooks`/`termination_grace_period_seconds` 的生命周期策略。
+- 存量旧 Execd 运行实例和旧暂停点可能随身携带旧 Execd。新 adxlet 发送真实 `purpose` 及 Pause/hooks/准备预算，旧版严格读取 Execd 不兼容；升级前盘点并排空、重建，或先用旧版本恢复/迁出，不依赖只升级节点后的混跑。
+- 回滚到严格读取旧版前，禁止保留或新写入带本版字段的 Redis 记录/暂停点；先排空并清理带新字段的执行，或保留支持容忍读取的版本。新版本读取未知字段后重写会丢弃未识别字段但保留已知字段，禁止新旧版本交替写同一条带新字段记录。
+
 
 每个 Controller 等待后端退出通知并维护自己的空闲、重启、重试和 checkpoint 到期截止时间。sandboxd 的 Wait 使用长等待，不套普通 RPC 截止时间。Execd 异常断流后给予重连窗口，再按需确认后端；确认已退出时按退出流程清理。配置 `execd_health_failure_threshold` 时，持续断流且后端仍存活也触发清理，重连窗口为该值乘 5 秒；省略时窗口为 5 秒，后端仍存活则继续等待重连。断流截止时间由 Controller 的当前会话统一维护，其他异常复查复用该时间。配置清理策略且窗口到期时，先在后端 RPC 预算内确认状态；当前会话仍断开、后端确认运行且权威允许清理时，直接走已有故障处理，HTTP 无响应不会延后该判定。成功重连取消断流确认。暂停、删除的最终结果由 adxlet 在后端完成后提交。
 
@@ -98,6 +104,19 @@ SDK 使用 `CheckpointStorage` 枚举。shared 要求节点已配置共享对象
 客户端操作准入并复核需求。已接纳请求不会被当成空闲；捕获前的新需求取消本次暂停，
 捕获开始后只排队等待，不取消不确定的 checkpoint，随后由同一恢复入口恢复。
 后台命令仍沿用原先的空闲检测语义，可由后端冻结保存。
+
+### 生命周期钩子
+
+`lifecycle.hooks.pre_pause` 和 `lifecycle.hooks.post_resume` 均可独立省略。每个钩子由 `exec.command`（直接 argv，不经 shell，沿用 Exec 探针的非空、最多 256 项、无 NUL、总长不超过 16384 字节校验）和必填 `timeout_seconds`（1–3600 秒）组成；两个钩子合并后的紧凑 JSON 不超过 32768 字节。配置在创建时校验，同一校验覆盖从快照创建、持久化恢复和幂等重放。
+
+- 手动暂停配置 `pre_pause` 时先关闭新增 Relay 流准入再执行钩子；自动暂停沿用 Relay quiesce、活动版本和 demand 复查。Execd 在 Prepare 阶段执行命令，命令完成、非零退出或超时后才发布 Prepared。暂停过程不向业务进程发 SIGTERM，钩子失败或超时记录后继续，外层预算仍生效，预算耗尽记录跳过。
+- 正常恢复（手动 Resume 和鉴权流量唤醒）在恢复执行上下文并校验目标身份后、启动 readiness 之前执行 `post_resume`。有就绪探针时必须等探针通过才放流；探针失败或超时不放流。恢复点转移到新节点时，Coordinator 根据唤醒意图和暂停检查点来源向 `RecoverEnvironment` 传递恢复用途；快照克隆、reload、故障恢复等非暂停来源不触发。
+- 暂停在捕获前撤销或平台准备失败时，只有本次 `pre_pause` 已成功 spawn 且原执行确定继续运行，才执行一次 `post_resume` 补偿，然后按 readiness 结果放流。失败补偿使用 `now + min(operation_timeout, 5s)` 的恢复预算，固定预留 1 秒给进程回收（最多 200ms）和 Abort 回包，启用 readiness 时再叠加探针 `initial_delay_seconds` 与一次探针尝试的 `timeout_seconds`；钩子配置超时是上限，预留后无预算时记录 skipped 且不标记完成，重复通知不重跑。若探针在恢复截止点内仍未通过，Abort 确认失败并保持关流、进入失败处理。正常 Pause 恢复的 `post_resume` 使用恢复请求剩余预算，不使用失败补偿的 5 秒封顶。spawn 失败、未启动 `pre_pause` 或回滚失败不补偿。撤销结果未知或失败时先关闭准入并进入失败处理，暂存清理结果独立收集且不绕过失败处理；只有同一执行、同一操作明确 Aborted 且 Running 才放流，等待 readiness 期间控制槽失效立即返回错误并保持关流。
+- 首次冷启动、可复用快照制备、克隆、reload 和工作负载主动 checkpoint 不触发这两个钩子。钩子不证明持久卷已停止写入；跨故障不承诺恰好一次，命令需幂等。结构化事件记录环境、执行、代次、操作 ID、钩子名、补偿标记、耗时、结果和可用退出码，不记录命令参数、环境或输出。
+
+### 优雅退出宽限期
+
+`termination_grace_period_seconds` 为 0–3600 秒，0 或省略保持原立即清理路径。对运行中实例的显式 `DELETE`、同代 `/stop` 和空闲删除，宽限期为正时先关闭 Relay 新流准入并确认；空闲删除无论由事件驱动还是周期检查触发，都先完成 Relay 与 Execd 空闲准入检查，再通过 Execd 控制操作向当前身份的所有受管业务进程组发送 SIGTERM；不扫描全沙箱，不向 Execd、envd、探针或临时 Exec 发信号。Relay 关流应答丢失或清理失败、且删除尚未接受时，登记并重试恢复原执行准入，不发送信号也不删除；恢复沿用执行身份、代次与会话校验，不重新开放已删除或新代实例。已有连接可在预算内继续，但不等长连接自然结束才开始计时。首个进程退出不会连带 SIGKILL 其余业务组；计划退出必须确认所有受管进程组已退出（而非仅直接子进程退出）才报告 Exited 并进入既有路由 retire、网络/控制通道回收、后端 remove 和资源释放，到期则强制清理。入口先退出后仍保留已归属的受管进程组，之后的优雅退出仍向同组存活后代发送 SIGTERM，并在全部组退出前不提前回收；无法确认存活状态时保留原截止点，后续确认归属后对尚未尝试发送信号的组补发一次 SIGTERM。Execd 每轮统一采样所有受管进程组，退出进度通过既有运行时控制流事件通知 adxlet，adxlet 等待退出完成不轮询 Status；HTTP 模式保留有界状态轮询。未启用宽限期时普通入口退出按直接入口进程退出立即上报失败，不等待后代自然退出，但会立即 SIGKILL 清理同组后代；失败分支不因失败者是最后一个直接子进程而跳过清理。控制断流且送达未知时最多等到原截止点，重复删除共享原截止点且不续期或重复发信号。删除已暂停实例沿用普通清理，不唤醒运行时。节点失联、进程崩溃和强制回收不保证信号送达。
 
 Ingress 先完成租户和数据面策略校验，再发出 `EnsureRunning`；被动订阅、health/metrics
 不产生唤醒需求。Coordinator 在 Redis CAS 中记录恢复意图和固定 operation ID，并按

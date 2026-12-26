@@ -66,6 +66,74 @@ pub enum CheckpointPhase {
     Restored,
     Failed,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointPurpose {
+    /// Reusable snapshot preparation; never triggers pause hooks.
+    #[default]
+    ReusableSnapshot,
+    /// Pause preparation; may carry pre-pause hooks and a preparation budget.
+    Pause,
+    /// Workload-originated checkpoint; never triggers pause hooks.
+    Workload,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminationPhase {
+    Signaled,
+    Exited,
+    NoProcesses,
+    Failed,
+}
+pub const RESTORE_PURPOSE_ENV: &str = "ADX_RESTORE_PURPOSE";
+pub const RESTORE_DEADLINE_UNIX_MILLIS_ENV: &str = "ADX_RESTORE_DEADLINE_UNIX_MILLIS";
+pub const RESTORE_OPERATION_ID_ENV: &str = "ADX_RESTORE_OPERATION_ID";
+pub const RESTORE_POST_RESUME_ENV: &str = "ADX_RESTORE_POST_RESUME";
+/// Upper bound for abort recovery work (status, rollback compensation and
+/// readiness confirmation) after a preparation budget has elapsed.
+pub const MAX_ABORT_RECOVERY_BUDGET_MILLIS: u64 = 5_000;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestorePurpose {
+    #[default]
+    Other,
+    Pause,
+    Reload,
+    Clone,
+    Snapshot,
+}
+impl RestorePurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            Self::Pause => "pause",
+            Self::Reload => "reload",
+            Self::Clone => "clone",
+            Self::Snapshot => "snapshot",
+        }
+    }
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "other" => Ok(Self::Other),
+            "pause" => Ok(Self::Pause),
+            "reload" => Ok(Self::Reload),
+            "clone" => Ok(Self::Clone),
+            "snapshot" => Ok(Self::Snapshot),
+            _ => Err(Error::Invalid("invalid restore purpose".into())),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminationStatus {
+    pub operation_id: String,
+    pub phase: TerminationPhase,
+    #[serde(default)]
+    pub delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointStatus {
     pub operation_id: String,
@@ -97,6 +165,9 @@ pub struct RuntimeStatus {
     /// readiness requirements.
     #[serde(default)]
     pub required_services: BTreeMap<String, RequiredServiceStatus>,
+    /// Managed workload termination progress for a planned DELETE or `/stop`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination: Option<TerminationStatus>,
 }
 
 impl RuntimeStatus {
@@ -143,26 +214,38 @@ pub struct RequiredServiceStatus {
     pub error: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PrepareCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_default_checkpoint_purpose")]
+    pub purpose: CheckpointPurpose,
+    /// Effective pre-pause hook for a Pause preparation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<crate::lifecycle::LifecycleHooks>,
+    /// Absolute preparation deadline in Unix milliseconds, fixed before retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation_deadline_unix_millis: Option<u64>,
     pub identity: RuntimeIdentity,
     pub operation_id: String,
     pub expected_revision: u64,
 }
+fn is_default_checkpoint_purpose(purpose: &CheckpointPurpose) -> bool {
+    *purpose == CheckpointPurpose::default()
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AbortCheckpoint {
     pub identity: RuntimeIdentity,
     pub operation_id: String,
     pub expected_revision: u64,
+    /// Absolute recovery deadline in Unix milliseconds. Older adxlet versions
+    /// omit it and Execd then uses a bounded fallback budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_deadline_unix_millis: Option<u64>,
 }
 
 /// Backend-supplied restore context, never accepted from a public HTTP request.
 /// Cloning is allowed only when the embedded identity matches the exact source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RuntimeRestore {
     pub target: RuntimeIdentity,
     pub origin: Option<RuntimeIdentity>,
@@ -197,12 +280,19 @@ impl RuntimeRestore {
 
 /// Node acknowledgement after the local recovery point is committed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FinishWorkloadCheckpoint {
     pub identity: RuntimeIdentity,
     pub operation_id: String,
     /// A failure wakes the workload without asserting that a checkpoint exists.
     pub error: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeginTermination {
+    pub identity: RuntimeIdentity,
+    pub operation_id: String,
+    pub expected_revision: u64,
+    /// Remaining grace in seconds; zero means signal and immediately reclaim.
+    pub grace_period_seconds: u64,
 }
 
 #[cfg(test)]
@@ -236,5 +326,67 @@ mod required_service_tests {
             status.required_services.get_mut("helper").unwrap().phase = phase;
             assert!(status.validate_required_services([]).is_err());
         }
+    }
+
+    #[test]
+    fn control_requests_tolerate_future_optional_fields() {
+        let identity = serde_json::json!({
+            "environment_id": "i",
+            "runtime_id": "i-1",
+            "ownership_generation": 1
+        });
+        let prepare: PrepareCheckpoint = serde_json::from_value(serde_json::json!({
+            "identity": identity,
+            "operation_id": "prepare-1",
+            "expected_revision": 1,
+            "purpose": "pause",
+            "future_control_field": {"version": 2},
+            "hooks": {
+                "future_hooks_field": true,
+                "pre_pause": {
+                    "exec": {"command": ["/hook"], "future_exec_field": 1},
+                    "timeout_seconds": 5,
+                    "future_hook_field": 1
+                }
+            }
+        }))
+        .expect("Execd control requests must tolerate future optional fields");
+        assert_eq!(prepare.operation_id, "prepare-1");
+        assert_eq!(
+            prepare.hooks.unwrap().pre_pause.unwrap().exec.command,
+            vec!["/hook"]
+        );
+        let abort: AbortCheckpoint = serde_json::from_value(serde_json::json!({
+            "identity": identity,
+            "operation_id": "abort-1",
+            "expected_revision": 2,
+            "future_abort_field": true
+        }))
+        .unwrap();
+        assert_eq!(abort.operation_id, "abort-1");
+        let finish: FinishWorkloadCheckpoint = serde_json::from_value(serde_json::json!({
+            "identity": identity,
+            "operation_id": "finish-1",
+            "error": null,
+            "future_finish_field": 1
+        }))
+        .unwrap();
+        assert_eq!(finish.operation_id, "finish-1");
+        let termination: BeginTermination = serde_json::from_value(serde_json::json!({
+            "identity": identity,
+            "operation_id": "terminate-1",
+            "expected_revision": 2,
+            "grace_period_seconds": 30,
+            "future_termination_field": 1
+        }))
+        .unwrap();
+        assert_eq!(termination.operation_id, "terminate-1");
+        let restore: RuntimeRestore = serde_json::from_value(serde_json::json!({
+            "target": identity,
+            "origin": null,
+            "future_restore_field": 1
+        }))
+        .unwrap();
+        assert_eq!(restore.target.environment_id, "i");
     }
 }

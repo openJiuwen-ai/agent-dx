@@ -201,7 +201,10 @@ impl Controller {
     ) -> Result<Option<OperationResult>> {
         if self.record.state == EnvironmentState::Paused {
             self.operation_intent(adx_core::observation::OperationIntent::Policy);
-            return self.delete(false, None).await.map(Some);
+            return self
+                .delete(false, DeleteReason::FailureCleanup, None)
+                .await
+                .map(Some);
         }
         if self.record.state != EnvironmentState::Running
             && self.record.state != EnvironmentState::Failed
@@ -394,6 +397,40 @@ impl Controller {
         let profile = tokio::time::timeout_at(deadline, self.capture_profile(storage))
             .await
             .map_err(|_| Error::Unavailable("pause timed out preparing Execd".into()))??;
+        let manual_pre_hook = !planned
+            && self.auto_pause_guard.is_none()
+            && self
+                .record
+                .spec
+                .lifecycle
+                .hooks
+                .as_ref()
+                .is_some_and(|hooks| hooks.pre_pause.is_some());
+        let mut manual_pre_closed = false;
+        if manual_pre_hook {
+            match tokio::time::timeout_at(
+                deadline,
+                self.services.routes.close_admission(&self.record),
+            )
+            .await
+            {
+                Ok(Ok(())) => manual_pre_closed = true,
+                Ok(Err(error)) => {
+                    if self.record.state == EnvironmentState::Running {
+                        self.restore_planned_pause_route(false).await;
+                    }
+                    return Err(error);
+                }
+                Err(_) => {
+                    if self.record.state == EnvironmentState::Running {
+                        self.restore_planned_pause_route(false).await;
+                    }
+                    return Err(Error::Unavailable(
+                        "pause timed out closing stream admission".into(),
+                    ));
+                }
+            }
+        }
         // Release the slot during the passive upgrade grace period. Ordinary
         // pauses keep their original admission through capture.
         let permit = (!planned).then_some(permit);
@@ -493,6 +530,9 @@ impl Controller {
         if planned && self.record.state == EnvironmentState::Running {
             self.restore_planned_pause_route(suspended).await;
         }
+        if manual_pre_closed && self.record.state == EnvironmentState::Running {
+            self.restore_planned_pause_route(false).await;
+        }
         result
     }
 
@@ -505,6 +545,77 @@ impl Controller {
         self.trace_observation_error("upgrade.pause.reopen", &result);
     }
 
+    async fn discard_staged_after_failure(
+        &mut self,
+        services: &crate::checkpoint::CheckpointServices,
+        staged: &Path,
+        retain_reference: bool,
+    ) -> Option<Error> {
+        self.capture_preparation = None;
+        match services.store.discard_staged(staged).await {
+            Ok(()) => None,
+            Err(error) => {
+                if retain_reference {
+                    let references =
+                        services
+                            .store
+                            .capture_references(staged)
+                            .unwrap_or_else(|_| {
+                                if services.store.storage_alias() == "local" {
+                                    vec![adx_core::CheckpointArtifact {
+                                        storage: "local".into(),
+                                        scope: String::new(),
+                                        location: staged.to_string_lossy().into_owned(),
+                                        size_bytes: 0,
+                                    }]
+                                } else {
+                                    Vec::new()
+                                }
+                            });
+                    for reference in references {
+                        if !self.record.execution_artifacts.contains(&reference) {
+                            self.record.execution_artifacts.push(reference);
+                        }
+                    }
+                }
+                Some(error)
+            }
+        }
+    }
+
+    async fn fail_aborted_capture(
+        &mut self,
+        services: &crate::checkpoint::CheckpointServices,
+        staged: &Path,
+        context: &str,
+        abort: Error,
+    ) -> Error {
+        // Close admission and enter failure handling before collecting any
+        // cleanup result; cleanup errors must never bypass this path. The
+        // failure transition advances the revision, and retained cleanup
+        // references are included in the single following commit.
+        let transition = self.transition(Event::Fail).err();
+        let retire = self.services.routes.retire(&self.record).await;
+        let cleanup = self
+            .discard_staged_after_failure(services, staged, true)
+            .await;
+        let commit = self.sync().await;
+        let commit_status = match commit {
+            Ok(_) => "accepted".to_string(),
+            Err(error) => format!("unavailable ({error})"),
+        };
+        let mut message = format!(
+            "{context}; abort failed: {abort}; route retirement: {retire:?}; state commit: {commit_status}"
+        );
+        if let Some(error) = transition {
+            message.push_str(&format!("; fail transition: {error}"));
+        }
+        if let Some(cleanup) = cleanup {
+            message.push_str(&format!("; staged cleanup failed: {cleanup}"));
+        }
+        Error::Unavailable(message)
+    }
+
     fn checkpoint_deadline(
         timeout_seconds: u64,
         grace_seconds: u64,
@@ -515,6 +626,15 @@ impl Controller {
             ));
         }
         Ok(tokio::time::Instant::now() + Duration::from_secs(timeout_seconds + grace_seconds))
+    }
+
+    fn deadline_unix_millis(deadline: tokio::time::Instant) -> u64 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        now.saturating_add(remaining.as_millis() as u64)
     }
 
     async fn checkpoint_admission(
@@ -582,12 +702,24 @@ impl Controller {
                 "pause deadline exceeded before capture".into(),
             ));
         }
+        let next_revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
         let expires_at = request.retention.expires_at(now()?)?;
         let services = self
             .services
             .checkpoint
             .clone()
             .ok_or_else(|| Error::Invalid("checkpoint storage is not configured".into()))?;
+        if let Some(guard) = &self.auto_pause_guard {
+            let activity = self.services.readiness.activity(&self.record).await;
+            let unchanged = activity
+                .is_ok_and(|(revision, active)| revision == guard.stamp.2 && active == 0)
+                && self.demand.load(std::sync::atomic::Ordering::Acquire) == guard.demand;
+            if !unchanged {
+                // A request revoked automatic pause before preparation began;
+                // no pre-pause hook has started, so no compensation is needed.
+                return self.sync().await.map(Some);
+            }
+        }
         let staged = self
             .capture_directory(
                 services.store.as_ref(),
@@ -599,21 +731,24 @@ impl Controller {
         // Preparation errors can be ambiguous: abort is valid only before the backend call.
         let idle_revision =
             idle_revision.or_else(|| self.auto_pause_guard.as_ref().map(|guard| guard.stamp.2));
+        let hooks = self
+            .record
+            .spec
+            .lifecycle
+            .hooks
+            .clone()
+            .filter(|hooks| !hooks.is_empty());
+        let deadline_unix_millis = Self::deadline_unix_millis(deadline);
+        let plan = crate::checkpoint::PreparePlan {
+            operation_id: request.operation_id.clone(),
+            purpose: adx_core::runtime::CheckpointPurpose::Pause,
+            idle_revision,
+            hooks,
+            preparation_deadline_unix_millis: Some(deadline_unix_millis),
+            deadline,
+        };
         let preparation = tokio::time::timeout_at(deadline, async {
-            match idle_revision {
-                Some(revision) => {
-                    services
-                        .cooperation
-                        .prepare_idle(&self.record, &request.operation_id, revision)
-                        .await
-                }
-                None => {
-                    services
-                        .cooperation
-                        .prepare(&self.record, &request.operation_id)
-                        .await
-                }
-            }
+            services.cooperation.prepare_plan(&self.record, plan).await
         })
         .await
         .map_err(|_| Error::Unavailable("pause preparation timed out".into()))
@@ -622,8 +757,17 @@ impl Controller {
             if idle_revision.is_some() && error == Error::Conflict {
                 // A definitive idle-barrier rejection has not changed runtime
                 // state. In particular, do not abort another workload checkpoint.
-                services.store.discard_staged(&staged).await?;
-                self.capture_preparation = None;
+                let cleanup = self
+                    .discard_staged_after_failure(&services, &staged, false)
+                    .await;
+                if let Some(cleanup) = cleanup {
+                    if self.auto_pause_guard.is_some() {
+                        let _ = self.sync().await;
+                    }
+                    return Err(Error::Unavailable(format!(
+                        "{error}; staged cleanup failed: {cleanup}"
+                    )));
+                }
                 return if self.auto_pause_guard.is_some() {
                     self.sync().await.map(Some)
                 } else {
@@ -632,25 +776,27 @@ impl Controller {
             }
             let abort = services
                 .cooperation
-                .abort_unstarted(&self.record, &request.operation_id)
+                .abort_unstarted_until(
+                    &self.record,
+                    &request.operation_id,
+                    crate::checkpoint::abort_deadline(self.services.operation_timeout),
+                )
                 .await;
-            services.store.discard_staged(&staged).await?;
-            self.capture_preparation = None;
             if let Err(abort) = abort {
-                self.transition(Event::Fail)?;
-                let retire = self.services.routes.retire(&self.record).await;
-                let commit = self.sync().await;
-                let commit_status = if commit.is_ok() {
-                    "accepted"
-                } else {
-                    "unavailable"
-                };
-                return Err(Error::Unavailable(format!(
-                    "prepare failed: {error}; abort failed: {abort}; route retirement: \
-                     {retire:?}; state commit: {commit_status}"
-                )));
+                let context = format!("prepare failed: {error}");
+                return Err(self
+                    .fail_aborted_capture(&services, &staged, &context, abort)
+                    .await);
             }
-            return Err(error);
+            let cleanup = self
+                .discard_staged_after_failure(&services, &staged, false)
+                .await;
+            return Err(match cleanup {
+                Some(cleanup) => {
+                    Error::Unavailable(format!("{error}; staged cleanup failed: {cleanup}"))
+                }
+                None => error,
+            });
         }
         if let Some(guard) = &self.auto_pause_guard {
             let proxy = self.services.routes.activity(&self.record).await;
@@ -659,40 +805,92 @@ impl Controller {
             {
                 let abort = services
                     .cooperation
-                    .abort_unstarted(&self.record, &request.operation_id)
+                    .abort_unstarted_until(
+                        &self.record,
+                        &request.operation_id,
+                        crate::checkpoint::abort_deadline(self.services.operation_timeout),
+                    )
                     .await;
-                services.store.discard_staged(&staged).await?;
-                self.capture_preparation = None;
-                if let Err(error) = abort {
-                    self.transition(Event::Fail)?;
-                    self.services.routes.retire(&self.record).await?;
-                    self.sync().await?;
-                    return Err(error);
+                if let Err(abort) = abort {
+                    return Err(self
+                        .fail_aborted_capture(
+                            &services,
+                            &staged,
+                            "pause revoked before capture",
+                            abort,
+                        )
+                        .await);
                 }
-                return self.sync().await.map(Some);
+                let cleanup = self
+                    .discard_staged_after_failure(&services, &staged, false)
+                    .await;
+                let synced = self.sync().await;
+                if let Some(cleanup) = cleanup {
+                    return Err(Error::Unavailable(format!(
+                        "pause revoked before capture; staged cleanup failed: {cleanup}"
+                    )));
+                }
+                return synced.map(Some);
             }
         }
-        for reference in services
-            .store
-            .capture_references(&staged)?
-            .into_iter()
-            .filter(|a| {
-                storage != adx_core::lifecycle::CheckpointStorage::Local || a.storage == "local"
-            })
-        {
+        let references = match services.store.capture_references(&staged) {
+            Ok(references) => references,
+            Err(error) => {
+                let abort = services
+                    .cooperation
+                    .abort_unstarted_until(
+                        &self.record,
+                        &request.operation_id,
+                        crate::checkpoint::abort_deadline(self.services.operation_timeout),
+                    )
+                    .await;
+                if let Err(abort) = abort {
+                    let context = format!("capture references failed: {error}");
+                    return Err(self
+                        .fail_aborted_capture(&services, &staged, &context, abort)
+                        .await);
+                }
+                let cleanup = self
+                    .discard_staged_after_failure(&services, &staged, false)
+                    .await;
+                return Err(match cleanup {
+                    Some(cleanup) => {
+                        Error::Unavailable(format!("{error}; staged cleanup failed: {cleanup}"))
+                    }
+                    None => error,
+                });
+            }
+        };
+        for reference in references.into_iter().filter(|a| {
+            storage != adx_core::lifecycle::CheckpointStorage::Local || a.storage == "local"
+        }) {
             if !self.record.execution_artifacts.contains(&reference) {
                 self.record.execution_artifacts.push(reference);
             }
         }
         self.operation_intent(self.pause_intent());
-        self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+        self.record.revision = next_revision;
         match self.sync().await {
             Ok(result) if result.durability == Durability::Published => {}
             _ => {
-                services
+                let abort = services
                     .cooperation
-                    .abort_unstarted(&self.record, &request.operation_id)
-                    .await?;
+                    .abort_unstarted_until(
+                        &self.record,
+                        &request.operation_id,
+                        crate::checkpoint::abort_deadline(self.services.operation_timeout),
+                    )
+                    .await;
+                if let Err(abort) = abort {
+                    return Err(self
+                        .fail_aborted_capture(
+                            &services,
+                            &staged,
+                            "capture input reservation publication pending",
+                            abort,
+                        )
+                        .await);
+                }
                 return Err(Error::Unavailable(
                     "capture input reservation publication pending".into(),
                 ));
@@ -721,25 +919,39 @@ impl Controller {
         if let Err(error) = detached {
             let abort = services
                 .cooperation
-                .abort_unstarted(&self.record, &request.operation_id)
+                .abort_unstarted_until(
+                    &self.record,
+                    &request.operation_id,
+                    crate::checkpoint::abort_deadline(self.services.operation_timeout),
+                )
                 .await;
-            services.store.discard_staged(&staged).await?;
-            self.capture_preparation = None;
             if let Err(abort) = abort {
-                self.transition(Event::Fail)?;
-                self.sync().await?;
-                return Err(Error::Unavailable(format!(
-                    "route retirement failed: {error}; abort failed: {abort}"
-                )));
+                let context = format!("route retirement failed: {error}");
+                return Err(self
+                    .fail_aborted_capture(&services, &staged, &context, abort)
+                    .await);
             }
+            let cleanup = self
+                .discard_staged_after_failure(&services, &staged, false)
+                .await;
             self.transition(Event::Rollback)?;
             if let Err(activate) = self.services.activate_route(&self.record).await {
                 self.transition(Event::Fail)?;
                 self.sync().await?;
-                return Err(activate);
+                return Err(match cleanup {
+                    Some(cleanup) => Error::Unavailable(format!(
+                        "{error}; staged cleanup failed: {cleanup}; route activation failed: {activate}"
+                    )),
+                    None => activate,
+                });
             }
             self.sync().await?;
-            return Err(error);
+            return Err(match cleanup {
+                Some(cleanup) => {
+                    Error::Unavailable(format!("{error}; staged cleanup failed: {cleanup}"))
+                }
+                None => error,
+            });
         }
         // This accepted call runs to settlement even if the HTTP caller disconnects.
         if let Err(error) = self
@@ -821,7 +1033,12 @@ impl Controller {
                     .clone();
                 let path = services.store.prepare_restore(&artifact).await?;
                 let rollback = self
-                    .restore_execution(&path, execution)
+                    .restore_execution(
+                        &path,
+                        execution,
+                        adx_core::runtime::RestorePurpose::Pause,
+                        Some(&request.operation_id),
+                    )
                     .await
                     .map_err(|failure| failure.error);
                 if self.held
@@ -888,6 +1105,8 @@ impl Controller {
         &mut self,
         path: &Path,
         _accepted: &ExecutionLease,
+        purpose: adx_core::runtime::RestorePurpose,
+        operation_id: Option<&str>,
     ) -> std::result::Result<(), ResumeFailure> {
         // An admitted pause/resume settles under its original lease, including
         // rollback after new execution grants have been revoked.
@@ -916,6 +1135,7 @@ impl Controller {
             self.services.operation_timeout
         };
         let restore_started = Instant::now();
+        let restore_deadline = tokio::time::Instant::now() + initialization_timeout;
         let mut execution_admitted = false;
         let submissions = self.submissions.clone();
         let initialization = async {
@@ -935,17 +1155,23 @@ impl Controller {
             self.record.runtime.ip = Some(
                 self.services
                     .runtime
-                    .restore_from(
+                    .restore_from_with_deadline(
                         launch,
                         &self.record.runtime.id,
                         self.record.assignment.generation,
                         &self.record.assignment.devices,
-                        path,
-                        self.record
-                            .checkpoint
-                            .as_ref()
-                            .or(self.record.snapshot_source.as_ref())
-                            .and_then(|cp| cp.origin.as_ref()),
+                        crate::RestoreSource {
+                            path,
+                            origin: self
+                                .record
+                                .checkpoint
+                                .as_ref()
+                                .or(self.record.snapshot_source.as_ref())
+                                .and_then(|cp| cp.origin.as_ref()),
+                            purpose,
+                            operation_id,
+                        },
+                        restore_deadline,
                     )
                     .await?,
             );
@@ -976,7 +1202,7 @@ impl Controller {
             _ = submissions.cancelled() => Err(ResumeFailure::from(Error::Unavailable(
                 "restore interrupted by accepted deletion".into(),
             ))),
-            result = tokio::time::timeout(initialization_timeout, initialization) => result.unwrap_or_else(|_| {
+            result = tokio::time::timeout_at(restore_deadline, initialization) => result.unwrap_or_else(|_| {
             let error = Error::Unavailable("restore initialization timed out".into());
             Err(if execution_admitted {
                 error.into()
@@ -1016,7 +1242,11 @@ impl Controller {
         self.transition(Event::Ready)?;
         Ok(())
     }
-    pub(super) async fn recover(&mut self, mut request: ResumeRequest) -> Result<OperationResult> {
+    pub(super) async fn recover(
+        &mut self,
+        mut request: ResumeRequest,
+        restore_purpose: adx_core::runtime::RestorePurpose,
+    ) -> Result<OperationResult> {
         self.services.upgrade.check(
             &self.record.spec.id,
             self.record.assignment.generation,
@@ -1058,7 +1288,7 @@ impl Controller {
             }
             request.expected_revision = operation.expected_revision;
         }
-        let attempt = self.resume_attempt(request).await;
+        let attempt = self.resume_attempt(request, restore_purpose).await;
         let retry_admission = attempt
             .as_ref()
             .is_err_and(|failure| failure.retry_admission);
@@ -1092,7 +1322,7 @@ impl Controller {
         result
     }
     pub(super) async fn resume(&mut self, request: ResumeRequest) -> Result<OperationResult> {
-        self.resume_attempt(request)
+        self.resume_attempt(request, adx_core::runtime::RestorePurpose::Pause)
             .await
             .map_err(|failure| failure.error)
     }
@@ -1100,6 +1330,7 @@ impl Controller {
     async fn resume_attempt(
         &mut self,
         mut request: ResumeRequest,
+        purpose: adx_core::runtime::RestorePurpose,
     ) -> std::result::Result<OperationResult, ResumeFailure> {
         // Pinning a restore input advances the record before publication. A
         // retry may confirm that revision while the same resume is still pending.
@@ -1206,7 +1437,9 @@ impl Controller {
         self.capture_preparation = None;
         let input_commit_ms = input_started.elapsed().as_secs_f64() * 1_000.0;
         let execution_started = Instant::now();
-        let restored = self.restore_execution(&path, &execution).await;
+        let restored = self
+            .restore_execution(&path, &execution, purpose, Some(&request.operation_id))
+            .await;
         let restore_execution_ms = execution_started.elapsed().as_secs_f64() * 1_000.0;
         if matches!(&restored, Err(failure) if failure.error == Error::NoCapacity) && !already_held
         {

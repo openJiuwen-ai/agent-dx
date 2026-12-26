@@ -269,8 +269,35 @@ class LifecycleTests(unittest.TestCase):
     def test_delete_uses_environment_id_without_name_namespace_variant(self):
         self.assertEqual(
             list(inspect.signature(Environment.delete).parameters),
-            ["environment_id", "connection"],
+            ["environment_id", "connection", "grace_period_seconds"],
         )
+
+    def test_delete_and_kill_forward_configured_grace_to_transport(self):
+        seen = []
+
+        class Client(_CloseTracker):
+            def delete(self, environment_id, *, grace_period_seconds=0):
+                seen.append((environment_id, grace_period_seconds))
+                super().delete(environment_id)
+
+        with (
+            patch("adx_environment.environment_api.EnvironmentClient", Client),
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            Environment.delete("environment-1", grace_period_seconds=300)
+        environment = object.__new__(Environment)
+        environment.__dict__.update({
+            "_detached": False,
+            "_termination_grace_period_seconds": 45,
+            "_tunnel_client": None,
+            "_shells": _Shells(),
+            "_pty": _PTY(),
+            "_client": Client(),
+            "_sid": "environment-2",
+            "_closed": False,
+        })
+        environment.kill()
+        self.assertEqual(seen, [("environment-1", 300), ("environment-2", 45)])
 
     def test_delete_accepts_explicit_connection_config(self):
         seen = {}

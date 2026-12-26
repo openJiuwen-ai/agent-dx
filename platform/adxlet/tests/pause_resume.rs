@@ -40,6 +40,9 @@ struct Backend {
     checkpoint_commit_failures: Mutex<usize>,
     workload_ack_failures: Mutex<usize>,
     prepare_ids: Mutex<Vec<String>>,
+    prepare_pause_calls: Mutex<Vec<PreparePauseCall>>,
+    restore_calls: Mutex<Vec<(adx_core::runtime::RestorePurpose, Option<String>)>>,
+    restore_deadlines: Mutex<Vec<tokio::time::Instant>>,
     prepare_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     prepare_entered: tokio::sync::Notify,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -79,6 +82,8 @@ struct Backend {
     measurement_error: Mutex<Option<Error>>,
     fail_prepare: Mutex<bool>,
     fail_abort: Mutex<bool>,
+    fail_discard: Mutex<bool>,
+    strict_revision: Mutex<bool>,
     fail_remove: Mutex<bool>,
     remove_then_timeout: Mutex<bool>,
     observed_failure: Mutex<Option<adx_core::RuntimeFailure>>,
@@ -90,7 +95,14 @@ struct Backend {
     fail_workload_checkpoint: Mutex<bool>,
     workload_prepared: Mutex<bool>,
     background_restore: Mutex<bool>,
+    last_control_token: Mutex<Option<String>>,
+    observe_proxy_activity: std::sync::atomic::AtomicBool,
 }
+type PreparePauseCall = (
+    String,
+    Option<adx_core::lifecycle::LifecycleHooks>,
+    Option<u64>,
+);
 impl Backend {
     fn event(&self, e: &str) {
         self.events.lock().unwrap().push(e.into());
@@ -165,12 +177,13 @@ impl RuntimeDriver for Backend {
     }
     async fn start(
         &self,
-        _: adxlet::RuntimeLaunch<'_>,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<std::net::IpAddr> {
         self.event("start");
+        *self.last_control_token.lock().unwrap() = launch.control_token.map(str::to_owned);
         if *self.fail_start.lock().unwrap() {
             return Err(Error::Unavailable("start rejected".into()));
         }
@@ -267,6 +280,27 @@ impl RuntimeDriver for Backend {
         }
         self.restore(launch, id, generation, devices, path).await
     }
+    async fn restore_from_with_deadline(
+        &self,
+        launch: adxlet::RuntimeLaunch<'_>,
+        id: &str,
+        generation: u64,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        source: adxlet::RestoreSource<'_>,
+        deadline: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        self.restore_calls
+            .lock()
+            .unwrap()
+            .push((source.purpose, source.operation_id.map(str::to_owned)));
+        self.restore_deadlines.lock().unwrap().push(deadline);
+        tokio::time::timeout_at(
+            deadline,
+            self.restore_from(launch, id, generation, devices, source.path, source.origin),
+        )
+        .await
+        .map_err(|_| Error::Unavailable("runtime restore deadline exceeded".into()))?
+    }
     async fn restore(
         &self,
         _: adxlet::RuntimeLaunch<'_>,
@@ -298,17 +332,35 @@ impl RuntimeDriver for Backend {
 }
 #[async_trait]
 impl CheckpointCooperation for Backend {
-    async fn prepare_idle(
+    async fn prepare_plan(
         &self,
-        record: &EnvironmentRecord,
-        id: &str,
-        revision: u64,
+        _: &EnvironmentRecord,
+        plan: adxlet::checkpoint::PreparePlan,
     ) -> Result<()> {
-        self.event("prepare-idle");
-        if *self.activity.lock().unwrap() != Some((revision, 0)) {
-            return Err(Error::Conflict);
+        if plan.purpose == adx_core::runtime::CheckpointPurpose::Pause {
+            self.prepare_pause_calls.lock().unwrap().push((
+                plan.operation_id.clone(),
+                plan.hooks,
+                plan.preparation_deadline_unix_millis,
+            ));
         }
-        self.prepare(record, id).await
+        if let Some(revision) = plan.idle_revision {
+            self.event("prepare-idle");
+            if *self.activity.lock().unwrap() != Some((revision, 0)) {
+                return Err(Error::Conflict);
+            }
+        }
+        self.prepare_ids.lock().unwrap().push(plan.operation_id);
+        self.event("prepare");
+        self.prepare_entered.notify_one();
+        let gate = self.prepare_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        if *self.fail_prepare.lock().unwrap() {
+            return Err(Error::Unavailable("prepare reply lost".into()));
+        }
+        Ok(())
     }
     async fn workload_status(
         &self,
@@ -336,6 +388,7 @@ impl CheckpointCooperation for Backend {
                 active_requests: 1,
                 active_commands: 0,
                 activity_revision: 1,
+                termination: None,
             }
         }))
     }
@@ -370,20 +423,12 @@ impl CheckpointCooperation for Backend {
         self.workload_request.lock().unwrap().take();
         Ok(())
     }
-    async fn prepare(&self, _: &EnvironmentRecord, operation_id: &str) -> Result<()> {
-        self.prepare_ids.lock().unwrap().push(operation_id.into());
-        self.event("prepare");
-        self.prepare_entered.notify_one();
-        let gate = self.prepare_gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.notified().await;
-        }
-        if *self.fail_prepare.lock().unwrap() {
-            return Err(Error::Unavailable("prepare reply lost".into()));
-        }
-        Ok(())
-    }
-    async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn abort_unstarted_until(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+        _: tokio::time::Instant,
+    ) -> Result<()> {
         self.event("abort");
         if *self.fail_abort.lock().unwrap() {
             return Err(Error::Unavailable("abort unavailable".into()));
@@ -449,6 +494,24 @@ impl Routes for Backend {
         Ok(("proxy".into(), activity.0 + 1, activity.1))
     }
 
+    async fn activity_changed(
+        &self,
+        record: &EnvironmentRecord,
+        previous: Option<(String, u64, u64)>,
+    ) -> Result<(String, u64, u64)> {
+        if !self
+            .observe_proxy_activity
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return std::future::pending().await;
+        }
+        let current = Routes::activity(self, record).await?;
+        if previous.as_ref() != Some(&current) {
+            return Ok(current);
+        }
+        std::future::pending().await
+    }
+
     async fn quiesce(&self, _: &EnvironmentRecord, session: &str, revision: u64) -> Result<bool> {
         {
             let mut activity = self.proxy_activity.lock().unwrap();
@@ -498,6 +561,14 @@ impl StateSink for Backend {
         Ok(record.spec.clone())
     }
     async fn commit(&self, r: &EnvironmentRecord) -> Result<Durability> {
+        if *self.strict_revision.lock().unwrap() {
+            let records = self.committed_records.lock().unwrap();
+            if let Some(previous) = records.get(&r.spec.id) {
+                if previous != r && r.revision <= previous.revision {
+                    return Err(Error::Conflict);
+                }
+            }
+        }
         self.event(&format!("commit:{:?}", r.state));
         if r.state == EnvironmentState::Running
             && r.last_operation.is_none()
@@ -587,7 +658,10 @@ fn fixture() -> (
         backend.clone(),
     )
     .with_checkpointing(
-        Arc::new(LocalCheckpointStore::new(temp.path().into()).unwrap()),
+        Arc::new(FixtureStore {
+            local: LocalCheckpointStore::new(temp.path().into()).unwrap(),
+            backend: backend.clone(),
+        }),
         backend.clone(),
     )
     .unwrap()
@@ -1059,6 +1133,84 @@ async fn failed_prepare_and_abort_retire_route_and_keep_uncertain_capacity() {
     assert!(backend.events.lock().unwrap().iter().any(|s| s == "retire"));
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn auto_pause_abort_failure_keeps_route_closed_and_fails() {
+    let (_temp, backend, node, mut spec, assignment) = fixture();
+    spec.lifecycle.idle_timeout_seconds = 10;
+    spec.lifecycle.idle_action = adx_core::lifecycle::IdleAction::Pause;
+    let handle = node.environment(spec, assignment).unwrap();
+    handle.create().await.unwrap();
+    backend.events.lock().unwrap().clear();
+    *backend.activity.lock().unwrap() = Some((1, 0));
+    handle.tick().await.unwrap();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    *backend.unavailable_commit.lock().unwrap() = true;
+    *backend.fail_abort.lock().unwrap() = true;
+    *backend.fail_discard.lock().unwrap() = true;
+    let error = handle.tick().await.unwrap_err();
+    assert!(error.to_string().contains("abort unavailable"), "{error}");
+    assert!(
+        error.to_string().contains("staged cleanup unavailable"),
+        "{error}"
+    );
+    *backend.unavailable_commit.lock().unwrap() = false;
+    let record = handle.sync().await.unwrap().record;
+    assert_eq!(record.state, EnvironmentState::Failed);
+    assert!(
+        record
+            .execution_artifacts
+            .iter()
+            .any(|artifact| artifact.size_bytes == 0 && Path::new(&artifact.location).exists()),
+        "failed staged cleanup must retain its pending reference"
+    );
+    let events = backend.events.lock().unwrap().clone();
+    assert!(events.iter().any(|event| event == "abort"));
+    assert!(events.iter().any(|event| event == "retire"));
+    assert!(
+        !events.iter().any(|event| event == "activate"),
+        "a failed pre-capture abort must not reopen the route"
+    );
+    assert!(
+        backend.proxy_activity.lock().unwrap().2,
+        "Relay admission must remain closed"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prepare_abort_and_cleanup_failures_commit_pending_reference_once() {
+    let (_temp, backend, node, mut spec, assignment) = fixture();
+    spec.lifecycle.idle_timeout_seconds = 10;
+    spec.lifecycle.idle_action = adx_core::lifecycle::IdleAction::Pause;
+    let handle = node.environment(spec, assignment).unwrap();
+    handle.create().await.unwrap();
+    backend.events.lock().unwrap().clear();
+    *backend.activity.lock().unwrap() = Some((1, 0));
+    handle.tick().await.unwrap();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    *backend.strict_revision.lock().unwrap() = true;
+    *backend.fail_prepare.lock().unwrap() = true;
+    *backend.fail_abort.lock().unwrap() = true;
+    *backend.fail_discard.lock().unwrap() = true;
+    let error = handle.tick().await.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("prepare failed"), "{text}");
+    assert!(text.contains("abort unavailable"), "{text}");
+    assert!(text.contains("staged cleanup unavailable"), "{text}");
+    let persisted = backend.committed_records.lock().unwrap()["environment"].clone();
+    assert_eq!(persisted.state, EnvironmentState::Failed);
+    assert!(
+        persisted
+            .execution_artifacts
+            .iter()
+            .any(|artifact| artifact.size_bytes == 0 && Path::new(&artifact.location).exists()),
+        "persisted Failed record must retain the pending cleanup reference"
+    );
+    let events = backend.events.lock().unwrap().clone();
+    assert!(events.iter().any(|event| event == "retire"));
+    assert!(!events.iter().any(|event| event == "activate"));
+    assert!(backend.proxy_activity.lock().unwrap().2);
+}
 #[tokio::test]
 async fn restore_cleanup_failure_keeps_resources_and_invalidates_previous_operation() {
     let (_temp, backend, node, spec, assignment) = fixture();
@@ -1108,6 +1260,49 @@ impl adxlet::checkpoint::CheckpointAccess for UnavailablePublication {
 }
 
 struct SharedPublication {
+    local: LocalCheckpointStore,
+    backend: Arc<Backend>,
+}
+#[async_trait]
+impl adxlet::checkpoint::CheckpointAccess for FixtureStore {
+    fn storage_alias(&self) -> &str {
+        self.local.storage_alias()
+    }
+    fn shared_scope(&self) -> Option<&str> {
+        self.local.shared_scope()
+    }
+    fn capture_references(&self, staged: &Path) -> Result<Vec<adx_core::CheckpointArtifact>> {
+        self.local.capture_references(staged)
+    }
+    async fn begin_capture(&self) -> Result<std::path::PathBuf> {
+        self.local.begin_capture().await
+    }
+    async fn discard_staged(&self, path: &Path) -> Result<()> {
+        if *self.backend.fail_discard.lock().unwrap() {
+            return Err(Error::Unavailable("staged cleanup unavailable".into()));
+        }
+        self.local.discard_staged(path).await
+    }
+    async fn retain_staged(&self, path: &Path) -> Result<adx_core::CheckpointArtifact> {
+        self.local.retain_staged(path).await
+    }
+    async fn seal(&self, path: &Path) -> Result<adx_core::CheckpointArtifact> {
+        self.local.seal(path).await
+    }
+    async fn prepare_restore(
+        &self,
+        artifact: &adx_core::CheckpointArtifact,
+    ) -> Result<adxlet::checkpoint::RestoreAccess> {
+        self.local.prepare_restore(artifact).await
+    }
+    async fn release(&self, artifact: &adx_core::CheckpointArtifact) -> Result<()> {
+        self.local.release(artifact).await
+    }
+    async fn reconcile_local(&self, retained: &[adx_core::CheckpointArtifact]) -> Result<()> {
+        self.local.reconcile_local(retained).await
+    }
+}
+struct FixtureStore {
     local: LocalCheckpointStore,
     backend: Arc<Backend>,
 }
@@ -1175,6 +1370,18 @@ async fn failed_publication_restores_local_staging_and_reports_pause_failure() {
     let h = node.environment(spec.clone(), assignment).unwrap();
     let created = h.create().await.unwrap();
     assert!(h.pause(pause(created.record.revision)).await.is_err());
+    assert!(
+        backend
+            .restore_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(purpose, operation)| {
+                *purpose == adx_core::runtime::RestorePurpose::Pause
+                    && operation.as_deref() == Some("pause-a")
+            }),
+        "publish rollback must restore with Pause semantics"
+    );
     let after = h.sync().await.unwrap();
     assert_eq!(after.record.state, EnvironmentState::Running);
     assert_ne!(after.record.runtime.id, created.record.runtime.id);
@@ -2267,6 +2474,13 @@ async fn assert_snapshot_clone_lifecycle(kind: adx_core::snapshots::SnapshotKind
     assert!(clone.create().await.is_err());
     let created = clone.create_from_snapshot(snapshot.clone()).await.unwrap();
     assert_eq!(created.record.spec.id, "clone");
+    let restores = backend.restore_calls.lock().unwrap().clone();
+    assert!(restores
+        .iter()
+        .any(|(purpose, _)| *purpose == adx_core::runtime::RestorePurpose::Snapshot));
+    assert!(!restores
+        .iter()
+        .any(|(purpose, _)| *purpose == adx_core::runtime::RestorePurpose::Pause));
     assert_eq!(created.record.spec.resources, clone_resources);
     assert_eq!(created.record.spec.execution.limits, clone_limits);
     assert!(created.record.checkpoint.is_none());
@@ -2482,6 +2696,26 @@ async fn transferred_checkpoint_rechecks_capture_profile_before_backend_restore(
             .any(|event| event == "restore"));
         assert!(backend.running.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn transferred_pause_recovery_passes_pause_restore_purpose() {
+    let (_temp, backend, target, seed, _) = shared_recovery_fixture().await;
+    backend.restore_calls.lock().unwrap().clear();
+    let restored = target
+        .recover_environment_with_purpose(seed, None, adx_core::runtime::RestorePurpose::Pause)
+        .await
+        .unwrap();
+    assert_eq!(restored.record.state, EnvironmentState::Running);
+    assert!(backend
+        .restore_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(purpose, operation)| {
+            *purpose == adx_core::runtime::RestorePurpose::Pause
+                && operation.as_deref() == Some("recover-2")
+        }));
 }
 
 #[tokio::test]
@@ -3854,6 +4088,7 @@ async fn workload_retry_case(failure: WorkloadRetryFailure) {
         active_requests: 1,
         active_commands: 0,
         activity_revision: 1,
+        termination: None,
     };
     *backend.workload_request.lock().unwrap() = Some("retry-workload".into());
     match failure {
@@ -4979,4 +5214,622 @@ async fn skewed_stats_are_bounded_and_missing_samples_remain_unknown() {
         "adx_node_environment_resource_sample_available{runtime_class=\"firecracker\"} 1\n"
     ));
     eprintln!("runtime_sampling skewed_node_samples=64 slow_samples=32 injected_delay_ms=200 peak_concurrency={peak} elapsed_ms={}",start.elapsed().as_millis());
+}
+
+#[tokio::test]
+async fn pause_forwards_hooks_and_deadline_and_resume_uses_pause_restore_purpose() {
+    let (_temp, backend, node, mut spec, assignment) = fixture();
+    let hooks: adx_core::lifecycle::LifecycleHooks = serde_json::from_value(serde_json::json!({
+        "pre_pause": {"exec": {"command": ["/app/pre"]}, "timeout_seconds": 10},
+        "post_resume": {"exec": {"command": ["/app/post"]}, "timeout_seconds": 5}
+    }))
+    .unwrap();
+    spec.lifecycle.hooks = Some(hooks.clone());
+    let handle = node.environment(spec, assignment).unwrap();
+    let created = handle.create().await.unwrap();
+    let paused = handle.pause(pause(created.record.revision)).await.unwrap();
+    let calls = backend.prepare_pause_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "pause-a");
+    assert_eq!(calls[0].1, Some(hooks));
+    let deadline = calls[0].2.unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        deadline > now && deadline <= now + 60_000,
+        "{deadline} {now}"
+    );
+
+    let running = handle.resume(resume(paused.record.revision)).await.unwrap();
+    assert_eq!(running.record.state, EnvironmentState::Running);
+    let restores = backend.restore_calls.lock().unwrap().clone();
+    assert!(
+        restores.iter().any(|(purpose, operation)| {
+            *purpose == adx_core::runtime::RestorePurpose::Pause
+                && operation.as_deref() == Some("resume-b")
+        }),
+        "{restores:?}"
+    );
+}
+
+#[tokio::test]
+async fn restore_deadline_is_fixed_before_volume_preparation() {
+    let (_temp, backend, node, mut spec, assignment) = fixture();
+    spec.execution.init_timeout_seconds = 2;
+    let handle = node.environment(spec, assignment).unwrap();
+    let created = handle.create().await.unwrap();
+    let paused = handle.pause(pause(created.record.revision)).await.unwrap();
+    *backend.execution_admission_delay.lock().unwrap() = Duration::from_millis(300);
+    let running = handle.resume(resume(paused.record.revision)).await.unwrap();
+    assert_eq!(running.record.state, EnvironmentState::Running);
+    let deadline = *backend.restore_deadlines.lock().unwrap().last().unwrap();
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    assert!(
+        remaining < Duration::from_millis(1900),
+        "restore preparation must consume the original initialization budget; remaining={remaining:?}"
+    );
+}
+
+async fn pause_control_fixture() -> TickIdleControl {
+    use adx_protocol::{runtime as pb, runtime_stream::token_hash};
+    use adxlet::{control_stream::RuntimeControlHub, runtime_control::RuntimeControlClient};
+    use tokio::sync::mpsc;
+    let (temp, backend, _node, spec, assignment) = fixture();
+    let hub = RuntimeControlHub::new(Duration::from_secs(5)).unwrap();
+    let control = RuntimeControlClient::new(1, Duration::from_secs(2))
+        .unwrap()
+        .with_stream(hub.clone());
+    let node = Adxlet::new(
+        "node".into(),
+        backend.clone(),
+        backend.clone(),
+        backend.clone(),
+        backend.clone(),
+    )
+    .with_checkpointing(
+        Arc::new(FixtureStore {
+            local: LocalCheckpointStore::new(temp.path().into()).unwrap(),
+            backend: backend.clone(),
+        }),
+        Arc::new(control.clone()),
+    )
+    .unwrap()
+    .with_runtime_control(control)
+    .unwrap()
+    .with_snapshot_catalog(backend.clone())
+    .unwrap();
+    node.update_capacity(spec.resources, Duration::from_secs(300))
+        .unwrap();
+    let handle = node.environment(spec, assignment).unwrap();
+    let created = handle.create().await.unwrap();
+    let token = backend
+        .last_control_token
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("runtime control token");
+    let identity = RuntimeControlClient::identity(&created.record);
+    hub.expect(&identity, token_hash(&token)).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let server_hub = hub.clone();
+    let server = tokio::spawn(async move {
+        server_hub.serve(listener).await.unwrap();
+    });
+    let mut client =
+        pb::runtime_control_service_client::RuntimeControlServiceClient::connect(address)
+            .await
+            .unwrap();
+    let (send, receive) = mpsc::channel(16);
+    let status = adx_core::runtime::RuntimeStatus {
+        required_services: Default::default(),
+        identity: identity.clone(),
+        revision: 1,
+        phase: adx_core::runtime::RuntimePhase::Running,
+        failure: None,
+        checkpoint: None,
+        requested_checkpoint: None,
+        requested_checkpoint_deadline_unix_millis: None,
+        active_requests: 0,
+        active_commands: 0,
+        activity_revision: 1,
+        termination: None,
+    };
+    send.send(pb::RuntimeEvent {
+        event: Some(pb::runtime_event::Event::Hello(pb::RuntimeHello {
+            token,
+            status_json: serde_json::to_vec(&status).unwrap(),
+        })),
+    })
+    .await
+    .unwrap();
+    let commands = client
+        .open_control(tokio_stream::wrappers::ReceiverStream::new(receive))
+        .await
+        .unwrap()
+        .into_inner();
+    hub.wait_ready(&identity).await.unwrap();
+    (temp, backend, handle, send, commands, server, status)
+}
+
+#[tokio::test]
+async fn pause_prepare_timeout_aborts_with_independent_budget_and_confirms_running() {
+    use adx_protocol::runtime_stream::ControlOperation;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_temp, backend, handle, send, mut commands, server, initial) =
+        pause_control_fixture().await;
+    let prepared = Arc::new(AtomicBool::new(false));
+    let aborted = Arc::new(AtomicBool::new(false));
+    let saw_preparing = Arc::new(AtomicBool::new(false));
+    let responder = {
+        let prepared = prepared.clone();
+        let aborted = aborted.clone();
+        let saw_preparing = saw_preparing.clone();
+        tokio::spawn(async move {
+            let mut revision = initial.revision;
+            let mut status = initial.clone();
+            let mut operation_id = None;
+            let mut conflict_once = true;
+            let mut preparing_seen = false;
+            while let Ok(Some(command)) = commands.message().await {
+                let operation: ControlOperation =
+                    serde_json::from_slice(&command.operation_json).unwrap();
+                let mut reply = adx_protocol::runtime::RuntimeReply {
+                    request_id: command.request_id,
+                    ..Default::default()
+                };
+                match operation {
+                    ControlOperation::Status => {
+                        if status.phase == adx_core::runtime::RuntimePhase::Preparing {
+                            if preparing_seen {
+                                revision += 1;
+                                status.revision = revision;
+                                status.phase = adx_core::runtime::RuntimePhase::Prepared;
+                                status.checkpoint = Some(adx_core::runtime::CheckpointStatus {
+                                    operation_id: operation_id.clone().unwrap(),
+                                    phase: adx_core::runtime::CheckpointPhase::Prepared,
+                                    error: None,
+                                });
+                            } else {
+                                preparing_seen = true;
+                                saw_preparing.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        reply.status_json = serde_json::to_vec(&status).unwrap();
+                    }
+                    ControlOperation::Prepare(request) => {
+                        prepared.store(true, Ordering::SeqCst);
+                        operation_id = Some(request.operation_id);
+                        revision += 1;
+                        status.revision = revision;
+                        status.phase = adx_core::runtime::RuntimePhase::Preparing;
+                        status.checkpoint = Some(adx_core::runtime::CheckpointStatus {
+                            operation_id: operation_id.clone().unwrap(),
+                            phase: adx_core::runtime::CheckpointPhase::Preparing,
+                            error: None,
+                        });
+                        continue;
+                    }
+                    ControlOperation::Abort(request) => {
+                        assert_eq!(Some(request.operation_id.clone()), operation_id);
+                        assert_eq!(
+                            status.phase,
+                            adx_core::runtime::RuntimePhase::Prepared,
+                            "Abort must not be sent while the same operation is still Preparing"
+                        );
+                        if conflict_once {
+                            conflict_once = false;
+                            revision += 1;
+                            status.revision = revision;
+                            reply.error_code = "CONFLICT".into();
+                            reply.error_message = "stale revision".into();
+                            reply.status_json = serde_json::to_vec(&status).unwrap();
+                        } else {
+                            assert_eq!(request.expected_revision, revision);
+                            aborted.store(true, Ordering::SeqCst);
+                            revision += 1;
+                            status.revision = revision;
+                            status.phase = adx_core::runtime::RuntimePhase::Running;
+                            status.checkpoint = Some(adx_core::runtime::CheckpointStatus {
+                                operation_id: request.operation_id,
+                                phase: adx_core::runtime::CheckpointPhase::Aborted,
+                                error: None,
+                            });
+                            reply.status_json = serde_json::to_vec(&status).unwrap();
+                        }
+                    }
+                    other => panic!("unexpected control operation: {other:?}"),
+                }
+                if send
+                    .send(adx_protocol::runtime::RuntimeEvent {
+                        event: Some(adx_protocol::runtime::runtime_event::Event::Reply(reply)),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
+    let expected_revision = handle.sync().await.unwrap().record.revision;
+    let error = handle
+        .pause(PauseRequest {
+            disconnect_streams_after_seconds: None,
+            operation_id: "pause-timeout".into(),
+            expected_revision,
+            retention: adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 600 },
+            timeout_seconds: 1,
+            storage: None,
+        })
+        .await
+        .expect_err("preparation deadline must fail the pause");
+    assert!(
+        error.to_string().contains("timed out") || error.to_string().contains("deadline"),
+        "{error}"
+    );
+    assert!(prepared.load(Ordering::SeqCst));
+    assert!(aborted.load(Ordering::SeqCst));
+    assert!(
+        saw_preparing.load(Ordering::SeqCst),
+        "HTTP status must report Preparing before abort retries"
+    );
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+    assert!(
+        !backend.proxy_activity.lock().unwrap().2,
+        "route admission must remain open after the aborted pause"
+    );
+    responder.abort();
+    server.abort();
+}
+
+type TickIdleControl = (
+    tempfile::TempDir,
+    Arc<Backend>,
+    adxlet::EnvironmentHandle,
+    tokio::sync::mpsc::Sender<adx_protocol::runtime::RuntimeEvent>,
+    tonic::Streaming<adx_protocol::runtime::RuntimeCommand>,
+    tokio::task::JoinHandle<()>,
+    adx_core::runtime::RuntimeStatus,
+);
+
+async fn tick_idle_control_fixture() -> TickIdleControl {
+    use adx_protocol::{runtime as pb, runtime_stream::token_hash};
+    use adxlet::{control_stream::RuntimeControlHub, runtime_control::RuntimeControlClient};
+    use tokio::sync::mpsc;
+    let (temp, backend, node, mut spec, assignment) = fixture();
+    backend
+        .observe_proxy_activity
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    spec.lifecycle.idle_timeout_seconds = 1;
+    spec.lifecycle.idle_action = adx_core::lifecycle::IdleAction::Delete;
+    spec.lifecycle.termination_grace_period_seconds = 2;
+    let hub = RuntimeControlHub::new(Duration::from_secs(2)).unwrap();
+    let node = node
+        .with_runtime_control(
+            RuntimeControlClient::new(1, Duration::from_secs(2))
+                .unwrap()
+                .with_stream(hub.clone()),
+        )
+        .unwrap();
+    let handle = node.environment(spec, assignment).unwrap();
+    let created = handle.create().await.unwrap();
+    let token = backend
+        .last_control_token
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("runtime control token");
+    let identity = RuntimeControlClient::identity(&created.record);
+    hub.expect(&identity, token_hash(&token)).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let server_hub = hub.clone();
+    let server = tokio::spawn(async move {
+        server_hub.serve(listener).await.unwrap();
+    });
+    let mut client =
+        pb::runtime_control_service_client::RuntimeControlServiceClient::connect(address)
+            .await
+            .unwrap();
+    let (send, receive) = mpsc::channel(16);
+    let status = adx_core::runtime::RuntimeStatus {
+        required_services: Default::default(),
+        identity,
+        revision: 1,
+        phase: adx_core::runtime::RuntimePhase::Running,
+        failure: None,
+        checkpoint: None,
+        requested_checkpoint: None,
+        requested_checkpoint_deadline_unix_millis: None,
+        active_requests: 0,
+        active_commands: 0,
+        activity_revision: 1,
+        termination: None,
+    };
+    send.send(pb::RuntimeEvent {
+        event: Some(pb::runtime_event::Event::Hello(pb::RuntimeHello {
+            token,
+            status_json: serde_json::to_vec(&status).unwrap(),
+        })),
+    })
+    .await
+    .unwrap();
+    let commands = client
+        .open_control(tokio_stream::wrappers::ReceiverStream::new(receive))
+        .await
+        .unwrap()
+        .into_inner();
+    *backend.activity.lock().unwrap() = Some((1, 0));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    (temp, backend, handle, send, commands, server, status)
+}
+
+#[tokio::test]
+async fn periodic_idle_delete_tick_closes_admissions_before_signal() {
+    use adx_protocol::runtime_stream::ControlOperation;
+    use std::sync::atomic::Ordering;
+    let (_temp, backend, handle, send, mut commands, server, initial) =
+        tick_idle_control_fixture().await;
+    let quiesced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signaled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let responder = {
+        let quiesced = quiesced.clone();
+        let signaled = signaled.clone();
+        let order = order.clone();
+        tokio::spawn(async move {
+            let mut revision = initial.revision;
+            let mut status = initial.clone();
+            let mut operation: Option<String> = None;
+            while let Ok(Some(command)) = commands.message().await {
+                let operation_value: ControlOperation =
+                    serde_json::from_slice(&command.operation_json).unwrap();
+                let mut complete = false;
+                match operation_value {
+                    ControlOperation::Status => {}
+                    ControlOperation::Quiesce {
+                        activity_revision, ..
+                    } => {
+                        assert_eq!(activity_revision, 1);
+                        quiesced.store(true, Ordering::SeqCst);
+                        order.lock().unwrap().push("quiesce");
+                        revision += 1;
+                        status.revision = revision;
+                    }
+                    ControlOperation::BeginTermination(request) => {
+                        assert!(quiesced.load(Ordering::SeqCst));
+                        signaled.store(true, Ordering::SeqCst);
+                        order.lock().unwrap().push("signal");
+                        operation = Some(request.operation_id.clone());
+                        revision += 1;
+                        status.revision = revision;
+                        status.termination = Some(adx_core::runtime::TerminationStatus {
+                            operation_id: request.operation_id,
+                            phase: adx_core::runtime::TerminationPhase::Signaled,
+                            delivered: true,
+                            exit_code: None,
+                            error: None,
+                        });
+                        complete = true;
+                    }
+                    ControlOperation::ReopenIdle { .. } => {
+                        order.lock().unwrap().push("reopen");
+                    }
+                    other => panic!("unexpected control operation: {other:?}"),
+                }
+                if send
+                    .send(adx_protocol::runtime::RuntimeEvent {
+                        event: Some(adx_protocol::runtime::runtime_event::Event::Reply(
+                            adx_protocol::runtime::RuntimeReply {
+                                request_id: command.request_id,
+                                status_json: serde_json::to_vec(&status).unwrap(),
+                                ..Default::default()
+                            },
+                        )),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if complete {
+                    revision += 1;
+                    status.revision = revision;
+                    status.termination = Some(adx_core::runtime::TerminationStatus {
+                        operation_id: operation.clone().unwrap(),
+                        phase: adx_core::runtime::TerminationPhase::Exited,
+                        delivered: true,
+                        exit_code: Some(0),
+                        error: None,
+                    });
+                    if send
+                        .send(adx_protocol::runtime::RuntimeEvent {
+                            event: Some(adx_protocol::runtime::runtime_event::Event::StatusJson(
+                                serde_json::to_vec(&status).unwrap(),
+                            )),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+    };
+    handle.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::timeout(Duration::from_secs(3), handle.tick())
+        .await
+        .expect("periodic idle deletion timed out")
+        .unwrap();
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Deleted
+    );
+    assert!(quiesced.load(Ordering::SeqCst));
+    assert!(signaled.load(Ordering::SeqCst));
+    assert_eq!(*order.lock().unwrap(), vec!["quiesce", "signal"]);
+    assert!(backend.events.lock().unwrap().iter().any(|e| e == "remove"));
+    responder.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn periodic_idle_delete_tick_cancels_on_stale_activity() {
+    use adx_protocol::runtime_stream::ControlOperation;
+    use std::sync::atomic::Ordering;
+    let (_temp, backend, handle, send, mut commands, server, initial) =
+        tick_idle_control_fixture().await;
+    let quiesced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reopened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signaled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let responder = {
+        let quiesced = quiesced.clone();
+        let reopened = reopened.clone();
+        let signaled = signaled.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(command)) = commands.message().await {
+                let operation: ControlOperation =
+                    serde_json::from_slice(&command.operation_json).unwrap();
+                let mut reply = adx_protocol::runtime::RuntimeReply {
+                    request_id: command.request_id,
+                    ..Default::default()
+                };
+                match operation {
+                    ControlOperation::Status => {
+                        reply.status_json = serde_json::to_vec(&initial).unwrap();
+                    }
+                    ControlOperation::Quiesce { .. } => {
+                        quiesced.store(true, Ordering::SeqCst);
+                        reply.error_code = "CONFLICT".into();
+                        reply.error_message = "activity revision changed".into();
+                    }
+                    ControlOperation::ReopenIdle { .. } => {
+                        reopened.store(true, Ordering::SeqCst);
+                        reply.status_json = serde_json::to_vec(&initial).unwrap();
+                    }
+                    ControlOperation::BeginTermination(_) => {
+                        signaled.store(true, Ordering::SeqCst);
+                        panic!("stale idle barrier must not signal the runtime");
+                    }
+                    other => panic!("unexpected control operation: {other:?}"),
+                }
+                if send
+                    .send(adx_protocol::runtime::RuntimeEvent {
+                        event: Some(adx_protocol::runtime::runtime_event::Event::Reply(reply)),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
+    handle.tick().await.unwrap();
+    *backend.idle_race.lock().unwrap() = true;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    handle.tick().await.unwrap();
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+    assert!(quiesced.load(Ordering::SeqCst));
+    assert!(reopened.load(Ordering::SeqCst));
+    assert!(!signaled.load(Ordering::SeqCst));
+    assert!(backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event == "activate"));
+    responder.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn periodic_idle_delete_tick_failure_reopens_both_admissions() {
+    use adx_protocol::runtime_stream::ControlOperation;
+    use std::sync::atomic::Ordering;
+    let (_temp, backend, handle, send, mut commands, server, initial) =
+        tick_idle_control_fixture().await;
+    let quiesced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reopened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signaled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let responder = {
+        let quiesced = quiesced.clone();
+        let reopened = reopened.clone();
+        let signaled = signaled.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(command)) = commands.message().await {
+                let operation: ControlOperation =
+                    serde_json::from_slice(&command.operation_json).unwrap();
+                let mut reply = adx_protocol::runtime::RuntimeReply {
+                    request_id: command.request_id,
+                    ..Default::default()
+                };
+                match operation {
+                    ControlOperation::Status => {}
+                    ControlOperation::Quiesce { .. } => {
+                        quiesced.store(true, Ordering::SeqCst);
+                        reply.status_json = serde_json::to_vec(&initial).unwrap();
+                    }
+                    ControlOperation::ReopenIdle { .. } => {
+                        reopened.store(true, Ordering::SeqCst);
+                        reply.status_json = serde_json::to_vec(&initial).unwrap();
+                    }
+                    ControlOperation::BeginTermination(_) => {
+                        signaled.store(true, Ordering::SeqCst);
+                        panic!("failed deletion intent must not signal the runtime");
+                    }
+                    other => panic!("unexpected control operation: {other:?}"),
+                }
+                if send
+                    .send(adx_protocol::runtime::RuntimeEvent {
+                        event: Some(adx_protocol::runtime::runtime_event::Event::Reply(reply)),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
+    handle.tick().await.unwrap();
+    *backend.unavailable_state.lock().unwrap() = Some(EnvironmentState::Running);
+    *backend.unavailable_commit.lock().unwrap() = true;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    handle.tick().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !reopened.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("idle deletion failure did not reopen admission");
+    *backend.unavailable_commit.lock().unwrap() = false;
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+    assert!(quiesced.load(Ordering::SeqCst));
+    assert!(reopened.load(Ordering::SeqCst));
+    assert!(!signaled.load(Ordering::SeqCst));
+    assert!(!backend.proxy_activity.lock().unwrap().2);
+    assert!(backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event == "activate"));
+    responder.abort();
+    server.abort();
 }

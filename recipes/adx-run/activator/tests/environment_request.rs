@@ -249,6 +249,45 @@ fn template_idle_pause_policy_reaches_the_public_environment_request() {
 }
 
 #[test]
+fn template_lifecycle_hooks_and_grace_reach_the_public_environment_request() {
+    let template: adx_agent_core::TemplateVersion = serde_json::from_value(json!({
+        "name":"app", "version":"1", "image":"app:1", "isolation_runtime":"runsc",
+        "resources":{"cpu_millis":500,"memory_mib":1024},
+        "lifecycle":{
+            "hooks":{
+                "pre_pause":{"exec":{"command":["/app/pre.sh"]},"timeout_seconds":10},
+                "post_resume":{"exec":{"command":["/app/post.sh","--ready"]},"timeout_seconds":5}
+            },
+            "termination_grace_period_seconds":30
+        }
+    }))
+    .unwrap();
+    template.validate().unwrap();
+    let mut hook_request = request();
+    hook_request.execution = (&template).into();
+    let input = create_input(&hook_request, Duration::from_secs(60), None).unwrap();
+    assert_eq!(
+        input["lifecycleHooks"],
+        json!({
+            "prePause":{"exec":{"command":["/app/pre.sh"]},"timeoutSeconds":10},
+            "postResume":{"exec":{"command":["/app/post.sh","--ready"]},"timeoutSeconds":5}
+        })
+    );
+    assert_eq!(input["terminationGracePeriodSeconds"], 30);
+
+    let default: adx_agent_core::TemplateVersion = serde_json::from_value(json!({
+        "name":"app", "version":"1", "image":"app:1", "isolation_runtime":"runsc",
+        "resources":{"cpu_millis":500,"memory_mib":1024}
+    }))
+    .unwrap();
+    let mut default_request = request();
+    default_request.execution = (&default).into();
+    let input = create_input(&default_request, Duration::from_secs(60), None).unwrap();
+    assert!(input.get("lifecycleHooks").is_none());
+    assert!(input.get("terminationGracePeriodSeconds").is_none());
+}
+
+#[test]
 fn template_readiness_reaches_the_public_environment_request() {
     let template: adx_agent_core::TemplateVersion = serde_json::from_value(json!({
         "name":"jiuwen", "version":"1", "image":"jiuwen:1", "isolation_runtime":"runsc",

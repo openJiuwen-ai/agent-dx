@@ -172,7 +172,17 @@ impl Controller {
         self.publish_snapshot_state(deadline).await?;
         let prepared = services
             .cooperation
-            .prepare(&self.record, &request.operation_id)
+            .prepare_plan(
+                &self.record,
+                crate::checkpoint::PreparePlan {
+                    operation_id: request.operation_id.clone(),
+                    purpose: adx_core::runtime::CheckpointPurpose::ReusableSnapshot,
+                    idle_revision: None,
+                    hooks: None,
+                    preparation_deadline_unix_millis: None,
+                    deadline,
+                },
+            )
             .await
             .and_then(|()| super::workload_checkpoint::remaining_backend_timeout(Some(deadline)));
         let timeout = match prepared {
@@ -180,7 +190,11 @@ impl Controller {
             Err(error) => {
                 let aborted = services
                     .cooperation
-                    .abort_unstarted(&self.record, &request.operation_id)
+                    .abort_unstarted_until(
+                        &self.record,
+                        &request.operation_id,
+                        crate::checkpoint::abort_deadline(self.services.operation_timeout),
+                    )
                     .await;
                 if aborted.is_err() {
                     self.cleanup(EgressTeardown::Terminal).await?;

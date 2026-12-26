@@ -549,6 +549,7 @@ impl Sandboxd {
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
         source: crate::RestoreSource<'_>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Request<proto::StartRequest>> {
         let spec = launch.spec;
         let path = source.path;
@@ -574,6 +575,41 @@ impl Sandboxd {
                 "ADX_RESTORE_ORIGIN".into(),
                 serde_json::to_string(origin).map_err(unavailable)?,
             );
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let remaining = deadline
+            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .unwrap_or(self.config.rpc_timeout);
+        let deadline_unix_millis = now.saturating_add(remaining.as_millis() as u64);
+        request.get_mut().envs.insert(
+            adx_core::runtime::RESTORE_PURPOSE_ENV.into(),
+            source.purpose.as_str().into(),
+        );
+        request.get_mut().envs.insert(
+            adx_core::runtime::RESTORE_DEADLINE_UNIX_MILLIS_ENV.into(),
+            deadline_unix_millis.to_string(),
+        );
+        if let Some(operation_id) = source.operation_id.filter(|id| !id.is_empty()) {
+            request.get_mut().envs.insert(
+                adx_core::runtime::RESTORE_OPERATION_ID_ENV.into(),
+                operation_id.into(),
+            );
+        }
+        if source.purpose == adx_core::runtime::RestorePurpose::Pause {
+            if let Some(hook) = spec
+                .lifecycle
+                .hooks
+                .as_ref()
+                .and_then(|hooks| hooks.post_resume.as_ref())
+            {
+                request.get_mut().envs.insert(
+                    adx_core::runtime::RESTORE_POST_RESUME_ENV.into(),
+                    serde_json::to_string(hook).map_err(unavailable)?,
+                );
+            }
         }
         request.get_mut().checkpoint_info = Some(proto::CheckpointInfo {
             checkpoint_dir: path
@@ -1012,6 +1048,10 @@ pub(crate) fn build_start_request(
         envs.insert("ADX_RUNTIME_CONTROL_TOKEN".into(), token.to_owned());
     }
     envs.remove("ADX_RESTORE_ORIGIN");
+    envs.remove(adx_core::runtime::RESTORE_PURPOSE_ENV);
+    envs.remove(adx_core::runtime::RESTORE_DEADLINE_UNIX_MILLIS_ENV);
+    envs.remove(adx_core::runtime::RESTORE_OPERATION_ID_ENV);
+    envs.remove(adx_core::runtime::RESTORE_POST_RESUME_ENV);
     envs.insert("ADX_ENVIRONMENT_ID".into(), spec.id.clone());
     envs.insert("ADX_RUNTIME_ID".into(), runtime_id.into());
     envs.insert(
@@ -1940,7 +1980,13 @@ impl RuntimeDriver for Sandboxd {
                 runtime_id,
                 generation,
                 devices,
-                crate::RestoreSource { path, origin },
+                crate::RestoreSource {
+                    path,
+                    origin,
+                    purpose: adx_core::runtime::RestorePurpose::Other,
+                    operation_id: None,
+                },
+                None,
             )
             .await?;
         let request_ms = started.elapsed().as_secs_f64() * 1_000.0;
@@ -1965,7 +2011,14 @@ impl RuntimeDriver for Sandboxd {
         deadline: tokio::time::Instant,
     ) -> Result<IpAddr> {
         let request = self
-            .restore_request(launch, runtime_id, generation, devices, source)
+            .restore_request(
+                launch,
+                runtime_id,
+                generation,
+                devices,
+                source,
+                Some(deadline),
+            )
             .await?;
         self.execute_start(runtime_id, request, Some(deadline))
             .await
@@ -2680,6 +2733,22 @@ mod tests {
                 ("USER_VALUE".into(), "preserved".into()),
                 ("ADX_ENVIRONMENT_ID".into(), "spoofed-by-spec".into()),
                 ("ADX_RESTORE_ORIGIN".into(), "spoofed-origin".into()),
+                (
+                    adx_core::runtime::RESTORE_PURPOSE_ENV.into(),
+                    "clone".into(),
+                ),
+                (
+                    adx_core::runtime::RESTORE_DEADLINE_UNIX_MILLIS_ENV.into(),
+                    "1".into(),
+                ),
+                (
+                    adx_core::runtime::RESTORE_OPERATION_ID_ENV.into(),
+                    "spoofed-operation".into(),
+                ),
+                (
+                    adx_core::runtime::RESTORE_POST_RESUME_ENV.into(),
+                    "spoofed-hook".into(),
+                ),
             ]
             .into(),
             scheduling: Default::default(),
@@ -2712,6 +2781,18 @@ mod tests {
         };
         let request = start_request((&spec).into(), "i-7", 7, &[], &config).unwrap();
         assert!(!request.envs.contains_key("ADX_RESTORE_ORIGIN"));
+        assert!(!request
+            .envs
+            .contains_key(adx_core::runtime::RESTORE_PURPOSE_ENV));
+        assert!(!request
+            .envs
+            .contains_key(adx_core::runtime::RESTORE_DEADLINE_UNIX_MILLIS_ENV));
+        assert!(!request
+            .envs
+            .contains_key(adx_core::runtime::RESTORE_OPERATION_ID_ENV));
+        assert!(!request
+            .envs
+            .contains_key(adx_core::runtime::RESTORE_POST_RESUME_ENV));
         assert_eq!(request.envs["ADX_ENVIRONMENT_ID"], "i");
         assert_eq!(request.envs["ADX_RUNTIME_ID"], "i-7");
         assert_eq!(request.envs["ADX_OWNERSHIP_GENERATION"], "7");

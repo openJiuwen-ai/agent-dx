@@ -1276,6 +1276,18 @@ components:
             Idle pause produces the same Paused state as manual pause and remains
             eligible for manual resume or authorized traffic-triggered resume.
         pauseOptions: {$ref: "#/components/schemas/PausePolicy"}
+        lifecycleHooks: {$ref: "#/components/schemas/LifecycleHooks"}
+        terminationGracePeriodSeconds:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 3600
+          default: 0
+          description: >-
+            Grace in seconds for a running Environment's DELETE, /stop or idle
+            deletion. Zero disables graceful termination and keeps the existing
+            immediate cleanup path. The grace covers application drain and exit;
+            it does not wait for long-lived connections to close naturally.
         restartPolicy: {$ref: "#/components/schemas/RestartPolicy"}
         failover:
           type: boolean
@@ -1861,6 +1873,48 @@ components:
           enum: [configured, local, shared]
           default: configured
           description: Anonymous checkpoint publication policy. Shared requires complete object-store publication and supports compatible cross-node resume.
+    LifecycleHookExec:
+      type: object
+      additionalProperties: false
+      required: [command]
+      properties:
+        command:
+          type: array
+          minItems: 1
+          maxItems: 256
+          description: >-
+            Direct argv without an implicit shell. The first item must be
+            non-empty, arguments must not contain NUL, and the total UTF-8 byte
+            length must not exceed 16384.
+          items: {type: string}
+    LifecycleHook:
+      type: object
+      additionalProperties: false
+      required: [exec, timeoutSeconds]
+      properties:
+        exec: {$ref: "#/components/schemas/LifecycleHookExec"}
+        timeoutSeconds:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            Hook timeout in seconds, further bounded by the remaining phase
+            budget. Failure or timeout is recorded and does not block the
+            lifecycle operation.
+    LifecycleHooks:
+      type: object
+      additionalProperties: false
+      description: >-
+        Optional in-sandbox commands executed for Environment Pause and Resume.
+        prePause runs before checkpoint capture; postResume runs after a paused
+        execution restores and before readiness. Both run with the same command
+        identity, working directory and environment semantics as an Exec probe.
+        Normal creation, snapshot preparation, cloning and workload-initiated
+        checkpoints never trigger these hooks. The combined compact JSON size of
+        the hook pair is limited to 32768 bytes.
+      properties:
+        prePause: {$ref: "#/components/schemas/LifecycleHook"}
+        postResume: {$ref: "#/components/schemas/LifecycleHook"}
     EnvironmentAccessConfig:
       type: object
       additionalProperties: false

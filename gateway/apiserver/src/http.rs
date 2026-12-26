@@ -514,6 +514,7 @@ impl Api {
                 "host-path-lookup-v1",
                 "workspace-quota-termination-v1",
                 "inline-access-v1",
+                "lifecycle-hooks-v1",
             ];
             return plain(200, json!({"capabilities": capabilities}));
         }

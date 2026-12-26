@@ -286,15 +286,24 @@ impl RuntimeDriver for Backend {
 
 #[async_trait]
 impl CheckpointCooperation for Backend {
-    async fn prepare(&self, _: &EnvironmentRecord, operation_id: &str) -> Result<()> {
-        self.prepare_ids.lock().unwrap().push(operation_id.into());
+    async fn prepare_plan(
+        &self,
+        _: &EnvironmentRecord,
+        plan: adxlet::checkpoint::PreparePlan,
+    ) -> Result<()> {
+        self.prepare_ids.lock().unwrap().push(plan.operation_id);
         self.event("prepare");
         if *self.fail_prepare.lock().unwrap() {
             return Err(adx_core::Error::Unavailable("prepare reply lost".into()));
         }
         Ok(())
     }
-    async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn abort_unstarted_until(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+        _: tokio::time::Instant,
+    ) -> Result<()> {
         self.event("abort");
         Ok(())
     }
@@ -388,6 +397,8 @@ fn spec(id: &str, action: adx_core::lifecycle::IdleAction) -> EnvironmentSpec {
             idle_action: action,
             pause: None,
             restart: None,
+            hooks: None,
+            termination_grace_period_seconds: 0,
         },
         id: id.into(),
         tenant_id: "tenant".into(),
@@ -482,6 +493,7 @@ fn runtime_status(identity: &RuntimeIdentity) -> RuntimeStatus {
         active_commands: 0,
         activity_revision: 1,
         required_services: Default::default(),
+        termination: None,
     }
 }
 

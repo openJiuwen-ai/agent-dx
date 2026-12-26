@@ -139,6 +139,7 @@ fn delete_request() -> Request<pb::DeleteEnvironmentRequest> {
         }),
         coordinator_epoch: 0,
         termination: None,
+        reason: Default::default(),
     });
     request.metadata_mut().insert(
         "adx-component",
@@ -160,6 +161,7 @@ fn coordinator_delete_request(
         caller: None,
         coordinator_epoch: 0,
         termination: None,
+        reason: Default::default(),
     });
     request.metadata_mut().insert(
         "adx-component",
@@ -252,6 +254,28 @@ async fn coordinator_failed_gc_rejects_ambiguous_or_untrusted_fences() {
             .code(),
         tonic::Code::FailedPrecondition
     );
+    assert!(manager
+        .metrics()
+        .contains("adx_node_managed_environments 1\n"));
+}
+
+#[tokio::test]
+async fn delete_rpc_rejects_internal_idle_and_unknown_reasons() {
+    use adx_protocol::control::node_service_server::NodeService;
+
+    let (manager, service, _) = running_service().await;
+    for reason in [pb::DeleteReason::Idle as i32, 99] {
+        let mut request = delete_request();
+        request.get_mut().reason = reason;
+        assert_eq!(
+            service
+                .delete_environment(request)
+                .await
+                .expect_err("internal or unknown delete reason must be rejected")
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
     assert!(manager
         .metrics()
         .contains("adx_node_managed_environments 1\n"));

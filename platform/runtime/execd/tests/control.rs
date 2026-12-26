@@ -1,7 +1,10 @@
 use adx_core::runtime::{
-    CheckpointPhase, PrepareCheckpoint, RuntimeIdentity, RuntimePhase, RuntimeStatus,
+    CheckpointPhase, CheckpointPurpose, PrepareCheckpoint, RuntimeIdentity, RuntimePhase,
+    RuntimeStatus,
 };
-use adx_execd::runtime::control::{CheckpointHooks, Controller, Handoff, HandoffOutcome};
+use adx_execd::runtime::control::{
+    CheckpointHooks, Controller, Handoff, HandoffOutcome, HookExecution,
+};
 use std::{
     io,
     sync::{
@@ -48,6 +51,9 @@ async fn prepare_ack_requires_reader_and_abort_reuses_it() {
         identity: identity(),
         operation_id: "a".into(),
         expected_revision: 1,
+        purpose: Default::default(),
+        hooks: None,
+        preparation_deadline_unix_millis: None,
     };
     let first = control.prepare(request.clone()).await.unwrap();
     assert_eq!(
@@ -65,6 +71,9 @@ async fn prepare_ack_requires_reader_and_abort_reuses_it() {
             identity: identity(),
             operation_id: "b".into(),
             expected_revision: control.status().revision,
+            purpose: Default::default(),
+            hooks: None,
+            preparation_deadline_unix_millis: None,
         })
         .await
         .unwrap();
@@ -98,6 +107,9 @@ async fn restore_refreshes_identity_and_rejects_old_owner() {
             identity: identity(),
             operation_id: "a".into(),
             expected_revision: 1,
+            purpose: Default::default(),
+            hooks: None,
+            preparation_deadline_unix_millis: None,
         })
         .await
         .unwrap();
@@ -116,7 +128,10 @@ async fn restore_refreshes_identity_and_rejects_old_owner() {
             idle_revision: None,
             identity: identity(),
             operation_id: "b".into(),
-            expected_revision: control.status().revision
+            expected_revision: control.status().revision,
+            purpose: Default::default(),
+            hooks: None,
+            preparation_deadline_unix_millis: None,
         })
         .await
         .is_err());
@@ -139,6 +154,9 @@ async fn missing_handoff_never_acknowledges_prepared() {
         identity: identity(),
         operation_id: "a".into(),
         expected_revision: 1,
+        purpose: Default::default(),
+        hooks: None,
+        preparation_deadline_unix_millis: None,
     };
     let status = control.prepare(request.clone()).await.unwrap();
     assert_eq!(status.phase, RuntimePhase::Running);
@@ -147,10 +165,22 @@ async fn missing_handoff_never_acknowledges_prepared() {
         CheckpointPhase::Failed
     );
     assert_eq!(control.prepare(request).await.unwrap(), status);
-    assert!(control
+    let aborted = control
         .abort_unstarted("a", &identity(), status.revision)
         .await
-        .is_err());
+        .expect("a safely recovered failed preparation must acknowledge abort");
+    assert_eq!(aborted.phase, RuntimePhase::Running);
+    assert_eq!(
+        aborted.checkpoint.as_ref().unwrap().phase,
+        CheckpointPhase::Aborted
+    );
+    assert_eq!(
+        control
+            .abort_unstarted("a", &identity(), aborted.revision)
+            .await
+            .unwrap(),
+        aborted
+    );
 }
 
 struct DelayedOpen {
@@ -192,6 +222,9 @@ async fn disconnected_prepare_keeps_operation_and_stale_revision_is_rejected() {
         identity: identity(),
         operation_id: "a".into(),
         expected_revision: 1,
+        purpose: Default::default(),
+        hooks: None,
+        preparation_deadline_unix_millis: None,
     };
     let task = {
         let control = control.clone();
@@ -217,7 +250,10 @@ async fn disconnected_prepare_keeps_operation_and_stale_revision_is_rejected() {
             idle_revision: None,
             identity: identity(),
             operation_id: "b".into(),
-            expected_revision: 1
+            expected_revision: 1,
+            purpose: Default::default(),
+            hooks: None,
+            preparation_deadline_unix_millis: None,
         })
         .await
         .is_err());
@@ -255,6 +291,9 @@ async fn clone_handoff_rebinds_identity_and_rejects_source_requests() {
             identity: identity(),
             operation_id: "clone-source".into(),
             expected_revision: 1,
+            purpose: Default::default(),
+            hooks: None,
+            preparation_deadline_unix_millis: None,
         })
         .await
         .unwrap();
@@ -272,7 +311,10 @@ async fn clone_handoff_rebinds_identity_and_rejects_source_requests() {
             idle_revision: None,
             identity: identity(),
             operation_id: "old-source-request".into(),
-            expected_revision: control.status().revision
+            expected_revision: control.status().revision,
+            purpose: Default::default(),
+            hooks: None,
+            preparation_deadline_unix_millis: None,
         })
         .await
         .is_err());
@@ -323,6 +365,9 @@ async fn workload_checkpoint_waits_for_handoff_and_durable_completion() {
             identity: identity(),
             operation_id: "local-a".into(),
             expected_revision: control.status().revision,
+            purpose: Default::default(),
+            hooks: None,
+            preparation_deadline_unix_millis: None,
         })
         .await
         .unwrap();
@@ -367,6 +412,9 @@ async fn restored_runtime_discards_workload_request() {
             identity: identity(),
             operation_id: "source".into(),
             expected_revision: control.status().revision,
+            purpose: Default::default(),
+            hooks: None,
+            preparation_deadline_unix_millis: None,
         })
         .await
         .unwrap();
@@ -402,6 +450,9 @@ fn checkpoint_request(operation: &str, expected_revision: u64) -> PrepareCheckpo
         identity: identity(),
         operation_id: operation.into(),
         expected_revision,
+        purpose: Default::default(),
+        hooks: None,
+        preparation_deadline_unix_millis: None,
     }
 }
 
@@ -498,6 +549,7 @@ struct GuestHooks {
     prepare_gate: tokio::sync::Semaphore,
     release_gate: tokio::sync::Semaphore,
     release_fails: bool,
+    post_resume: AtomicUsize,
 }
 impl GuestHooks {
     async fn unfreeze(&self, counter: &AtomicUsize) -> io::Result<()> {
@@ -517,18 +569,46 @@ impl CheckpointHooks for GuestHooks {
     fn restore(&self, previous: &RuntimeIdentity) -> io::Result<RuntimeIdentity> {
         self.backend.restore(previous)
     }
-    fn prepare_checkpoint(&self) -> adx_execd::runtime::control::Cooperation<'_> {
+    fn prepare_checkpoint(
+        &self,
+        _: &adx_core::runtime::PrepareCheckpoint,
+    ) -> adx_execd::runtime::control::Cooperation<'_> {
         Box::pin(async {
             self.prepared.fetch_add(1, Ordering::SeqCst);
             self.prepare_gate.acquire().await.unwrap().forget();
             Ok(())
         })
     }
-    fn rollback_checkpoint_prepare(&self) -> adx_execd::runtime::control::Cooperation<'_> {
+    fn rollback_checkpoint_prepare(
+        &self,
+        _: Option<&adx_core::runtime::PrepareCheckpoint>,
+    ) -> adx_execd::runtime::control::Cooperation<'_> {
         Box::pin(self.unfreeze(&self.rolled_back))
     }
-    fn resume_after_checkpoint(&self) -> adx_execd::runtime::control::Cooperation<'_> {
+    fn resume_after_checkpoint(
+        &self,
+        _: Option<&adx_core::runtime::PrepareCheckpoint>,
+    ) -> adx_execd::runtime::control::Cooperation<'_> {
         Box::pin(self.unfreeze(&self.resumed))
+    }
+    fn execute_hook<'a>(
+        &'a self,
+        name: &'static str,
+        _: &'a adx_core::lifecycle::LifecycleHook,
+        _: std::time::Duration,
+    ) -> adx_execd::runtime::control::HookRun<'a> {
+        Box::pin(async move {
+            if name == "post_resume" {
+                self.post_resume.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(HookExecution {
+                started: true,
+                skipped: false,
+                timed_out: false,
+                success: true,
+                exit_code: Some(0),
+            })
+        })
     }
 }
 fn guest_hooks(rx: oneshot::Receiver<HandoffOutcome>, release_fails: bool) -> Arc<GuestHooks> {
@@ -543,6 +623,7 @@ fn guest_hooks(rx: oneshot::Receiver<HandoffOutcome>, release_fails: bool) -> Ar
         prepare_gate: tokio::sync::Semaphore::new(0),
         release_gate: tokio::sync::Semaphore::new(0),
         release_fails,
+        post_resume: AtomicUsize::new(0),
     })
 }
 async fn wait_counter(counter: &AtomicUsize, value: usize) {
@@ -636,6 +717,86 @@ async fn source_resume_waits_for_unfreeze_and_failure_never_publishes_running() 
                 }
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn source_continuation_compensates_post_resume_once() {
+    for (outcome, expected) in [
+        (HandoffOutcome::Resume, CheckpointPhase::Resumed),
+        (HandoffOutcome::Error, CheckpointPhase::Failed),
+    ] {
+        let (tx, rx) = oneshot::channel();
+        let hooks = guest_hooks(rx, false);
+        let controller = Controller::new(identity(), hooks.clone()).unwrap();
+        hooks.prepare_gate.add_permits(1);
+        let mut request = checkpoint_request("a", 1);
+        request.purpose = CheckpointPurpose::Pause;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        request.preparation_deadline_unix_millis = Some(now + 40);
+        request.hooks = Some(adx_core::lifecycle::LifecycleHooks {
+            pre_pause: Some(adx_core::lifecycle::LifecycleHook {
+                exec: adx_core::lifecycle::HookExec {
+                    command: vec!["/hook".into()],
+                },
+                timeout_seconds: 1,
+            }),
+            post_resume: Some(adx_core::lifecycle::LifecycleHook {
+                exec: adx_core::lifecycle::HookExec {
+                    command: vec!["/hook".into()],
+                },
+                timeout_seconds: 1,
+            }),
+        });
+        controller.prepare(request).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        tx.send(outcome).unwrap();
+        wait_counter(&hooks.resumed, 1).await;
+        hooks.release_gate.add_permits(1);
+        wait_runtime(&controller, |status| {
+            status.phase == RuntimePhase::Running
+                && status
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|checkpoint| checkpoint.phase == expected)
+        })
+        .await;
+        assert_eq!(hooks.post_resume.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn source_continuation_release_failure_does_not_compensate_post_resume() {
+    for outcome in [HandoffOutcome::Resume, HandoffOutcome::Error] {
+        let (tx, rx) = oneshot::channel();
+        let hooks = guest_hooks(rx, true);
+        let controller = Controller::new(identity(), hooks.clone()).unwrap();
+        hooks.prepare_gate.add_permits(1);
+        let mut request = checkpoint_request("a", 1);
+        request.purpose = CheckpointPurpose::Pause;
+        request.hooks = Some(adx_core::lifecycle::LifecycleHooks {
+            pre_pause: Some(adx_core::lifecycle::LifecycleHook {
+                exec: adx_core::lifecycle::HookExec {
+                    command: vec!["/hook".into()],
+                },
+                timeout_seconds: 1,
+            }),
+            post_resume: Some(adx_core::lifecycle::LifecycleHook {
+                exec: adx_core::lifecycle::HookExec {
+                    command: vec!["/hook".into()],
+                },
+                timeout_seconds: 1,
+            }),
+        });
+        controller.prepare(request).await.unwrap();
+        tx.send(outcome).unwrap();
+        wait_counter(&hooks.resumed, 1).await;
+        hooks.release_gate.add_permits(1);
+        wait_runtime(&controller, |status| status.phase == RuntimePhase::Failed).await;
+        assert_eq!(hooks.post_resume.load(Ordering::SeqCst), 0);
     }
 }
 

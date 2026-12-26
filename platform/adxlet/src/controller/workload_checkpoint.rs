@@ -220,16 +220,32 @@ impl Controller {
                 "capture input reservation publication pending".into(),
             ));
         }
+        let prepare_deadline = deadline
+            .unwrap_or_else(|| tokio::time::Instant::now() + DEFAULT_BACKEND_CHECKPOINT_TIMEOUT);
         if let Err(error) = before_deadline(
             deadline,
             "runtime preparation",
-            services.cooperation.prepare(&self.record, &id),
+            services.cooperation.prepare_plan(
+                &self.record,
+                crate::checkpoint::PreparePlan {
+                    operation_id: id.clone(),
+                    purpose: adx_core::runtime::CheckpointPurpose::Workload,
+                    idle_revision: None,
+                    hooks: None,
+                    preparation_deadline_unix_millis: None,
+                    deadline: prepare_deadline,
+                },
+            ),
         )
         .await
         {
             let abort = services
                 .cooperation
-                .abort_unstarted(&self.record, &id)
+                .abort_unstarted_until(
+                    &self.record,
+                    &id,
+                    crate::checkpoint::abort_deadline(self.services.operation_timeout),
+                )
                 .await;
             let ack = services
                 .cooperation

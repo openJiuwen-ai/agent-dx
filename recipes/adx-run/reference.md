@@ -375,6 +375,24 @@ Agent 模板无需逐镜像注册预装 profile。Environment Running 仍不等�
 
 Platform 检测空闲、保存 checkpoint 并释放执行资源。持续 HTTP/WS/SSH 业务流仍视为活跃；长时间连接会阻止空闲暂停，断开后才开始计时。不能把网关连接存活检查的 `idle_timeout_seconds` 当成模板空闲回收策略。后台进程本身不一定阻止休眠，具体语义见 [节点生命周期](../../docs/testing/node-lifecycle.md)。
 
+模板 `lifecycle` 还可声明暂停/恢复钩子和运行中实例的优雅退出宽限期，由 Activator 透传为公共 Environment 的 `lifecycleHooks` 与 `terminationGracePeriodSeconds`：
+
+```yaml
+lifecycle:
+  hooks:
+    pre_pause:
+      exec:
+        command: ["/app/hooks/pre-pause.sh"]
+      timeout_seconds: 10
+    post_resume:
+      exec:
+        command: ["/app/hooks/post-resume.sh"]
+      timeout_seconds: 10
+  termination_grace_period_seconds: 30
+```
+
+钩子命令直接执行 argv，不经隐式 shell，执行身份、工作目录和环境与 Exec 探针一致；仅 Pause/Resume 执行，冷启动、快照制备、克隆、reload 和主动 checkpoint 不触发。`pre_pause` 在关闭准入后、捕获检查点前执行，失败或超时记录后继续；暂停撤销且钩子已成功 spawn 时，恢复流程最多补偿一次 `post_resume`。正常恢复在恢复执行上下文后、就绪检查前执行 `post_resume`。退出宽限期为正时，运行中实例的 DELETE、`/stop` 和空闲删除先关流并确认，再由 Execd 向受管业务进程组发送 SIGTERM；全部退出即清理，到期强制回收。删除已暂停实例不唤醒运行时。完整语义与边界见 [Environment 生命周期 API](../../gateway/apiserver/docs/environment-lifecycle-api.md#lifecycle-hooks-and-graceful-termination)。
+
 Paused/Pausing/Resuming 保留原 AgentBinding generation 和 Sandbox ID；`resolve` 在冷缓存和 bypass 查询时都可以返回该身份，不创建第二个 Sandbox，也不调用 resume。鉴权后的业务 HTTP/WS/SSH 或文件访问经共享 Gateway 请求 Platform EnsureRunning，等待已提交 Running 路由后转发。并发首请求的恢复去重由 Platform 负责；管理查询、未授权访问和被动健康探测不唤醒。`Target` 表示可路由身份，不保证业务进程已 Ready；Failed/Deleted 和未就绪的创建仍返回原有错误。恢复超时沿用原身份重试，不能据此重建实例。
 
 调用方也可以主动暂停和恢复：`pause` 请求 Platform 保存检查点，`resume` 请求 Platform 恢复运行并等到提交 Running 后返回，两者都不改变 Binding 的 generation 和 Environment ID，见 [显式激活、状态、暂停与恢复](#显式激活状态暂停与恢复)。显式暂停不会阻止唤醒，暂停后继续访问业务入口仍会恢复 Environment。恢复由请求触发，Activator 不在后台轮询或恢复 Environment。

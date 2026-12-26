@@ -38,6 +38,10 @@ struct Create {
     idle_action: adx_core::lifecycle::IdleAction,
     #[serde(rename = "pauseOptions")]
     pause: Option<Pause>,
+    #[serde(rename = "lifecycleHooks")]
+    lifecycle_hooks: Option<LifecycleHooksInput>,
+    #[serde(rename = "terminationGracePeriodSeconds")]
+    termination_grace_period_seconds: i64,
     #[serde(rename = "restartPolicy")]
     restart: Option<Restart>,
     #[serde(rename = "scheduleAffinities")]
@@ -201,6 +205,31 @@ impl From<Retention> for adx_core::lifecycle::RetentionPolicy {
 struct PauseRequest {
     retention: Option<Retention>,
     timeout_seconds: Option<u64>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct LifecycleHooksInput {
+    pre_pause: Option<LifecycleHookInput>,
+    post_resume: Option<LifecycleHookInput>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LifecycleHookInput {
+    exec: ExecProbe,
+    timeout_seconds: u64,
+}
+impl LifecycleHookInput {
+    fn encode(self) -> Result<adx_core::lifecycle::LifecycleHook, Status> {
+        let hook = adx_core::lifecycle::LifecycleHook {
+            exec: adx_core::lifecycle::HookExec {
+                command: self.exec.command,
+            },
+            timeout_seconds: self.timeout_seconds,
+        };
+        hook.validate()
+            .map_err(|error| invalid(&error.to_string()))?;
+        Ok(hook)
+    }
 }
 pub fn pause_retention(
     body: &Value,
@@ -911,6 +940,33 @@ pub fn create_spec_with_oversubscription(
     if r.create_timeout < 0 || r.schedule_timeout < 0 || r.init_timeout < 0 || r.idle < 0 {
         return Err(invalid("timeouts cannot be negative"));
     }
+    if r.termination_grace_period_seconds < 0 {
+        return Err(invalid("terminationGracePeriodSeconds cannot be negative"));
+    }
+    let hooks = r
+        .lifecycle_hooks
+        .map(
+            |hooks| -> Result<adx_core::lifecycle::LifecycleHooks, Status> {
+                let hooks = adx_core::lifecycle::LifecycleHooks {
+                    pre_pause: hooks
+                        .pre_pause
+                        .map(LifecycleHookInput::encode)
+                        .transpose()?,
+                    post_resume: hooks
+                        .post_resume
+                        .map(LifecycleHookInput::encode)
+                        .transpose()?,
+                };
+                if !hooks.is_empty() {
+                    hooks
+                        .validate()
+                        .map_err(|error| invalid(&error.to_string()))?;
+                }
+                Ok(hooks)
+            },
+        )
+        .transpose()?
+        .filter(|hooks| !hooks.is_empty());
     let lifecycle = adx_core::lifecycle::LifecyclePolicy {
         idle_timeout_seconds: r.idle as u64,
         idle_action: r.idle_action,
@@ -920,6 +976,8 @@ pub fn create_spec_with_oversubscription(
             storage: p.storage,
         }),
         restart: None,
+        hooks,
+        termination_grace_period_seconds: r.termination_grace_period_seconds as u64,
     };
     lifecycle.validate().map_err(|e| invalid(&e.to_string()))?;
     if r.storage.is_some_and(|v| v <= 0) || r.storage_limit_mb < 0 {
@@ -1289,6 +1347,8 @@ pub fn create_spec_with_oversubscription(
                     adx_core::lifecycle::CheckpointStorage::Shared => 2,
                 },
             }),
+            hooks: lifecycle.hooks.map(Into::into),
+            termination_grace_period_seconds: lifecycle.termination_grace_period_seconds,
         }),
         snapshot_id: snapshot,
         execution: Some(environment.into()),

@@ -611,6 +611,20 @@ impl Adxlet {
         record: EnvironmentRecord,
         run_timeout_seconds: Option<u64>,
     ) -> Result<crate::OperationResult> {
+        self.recover_environment_with_purpose(
+            record,
+            run_timeout_seconds,
+            adx_core::runtime::RestorePurpose::Other,
+        )
+        .await
+    }
+
+    pub async fn recover_environment_with_purpose(
+        &self,
+        record: EnvironmentRecord,
+        run_timeout_seconds: Option<u64>,
+        restore_purpose: adx_core::runtime::RestorePurpose,
+    ) -> Result<crate::OperationResult> {
         if self.is_stopping() {
             return Err(Error::Unavailable("node is exiting".into()));
         }
@@ -730,6 +744,6 @@ impl Adxlet {
                 handle
             }
         };
-        handle.recover(request).await
+        handle.recover_with_purpose(request, restore_purpose).await
     }
 }

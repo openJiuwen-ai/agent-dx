@@ -137,7 +137,7 @@ incarnation 在进程生命周期内保持稳定：初始化重试复用同一�
 
 ## 休眠实例的解析
 
-模板 `lifecycle` 的空闲窗口、暂停保留期、超时和存储设置映射到 `idleTimeoutSeconds`、`idleAction`、`pauseOptions`。默认策略不额外写入请求字段。生命周期状态只作为平台观察值，不持久化到 `AgentBinding`。暂停相关状态返回稳定的目标身份，`ready` 仍为 `false`。业务请求通过鉴权后，由网关发起 `EnsureRunning` 唤醒环境。缓存命中、缓存未命中和显式绕过缓存时均使用这一流程。[自动暂停与按需恢复](../reference.md#自动暂停与按需恢复)
+模板 `lifecycle` 的空闲窗口、暂停保留期、超时和存储设置映射到 `idleTimeoutSeconds`、`idleAction`、`pauseOptions`；可选 `hooks` 映射到 `lifecycleHooks`，`termination_grace_period_seconds` 映射到 `terminationGracePeriodSeconds`。默认策略不额外写入请求字段。生命周期状态只作为平台观察值，不持久化到 `AgentBinding`。暂停相关状态返回稳定的目标身份，`ready` 仍为 `false`。业务请求通过鉴权后，由网关发起 `EnsureRunning` 唤醒环境。缓存命中、缓存未命中和显式绕过缓存时均使用这一流程。[自动暂停与按需恢复](../reference.md#自动暂停与按需恢复)
 
 `bindings/status`、`bindings/pause` 和 `bindings/resume` 由请求触发，经 `Environment` 接口的 `pause` 和 `resume` 访问 Platform。`Environment::resume` 默认返回 `Unsupported`，HTTP 适配器调用 Platform 的恢复接口。Activator 仍不实现恢复控制器，不在后台轮询或恢复 Environment。
 

@@ -110,6 +110,8 @@ message RecoverEnvironmentRequest {
   uint64 coordinator_epoch = 4;
   reserved 5;
   reserved "access";
+  // Actual recovery semantics; Pause restores lifecycle post-delivery hooks.
+  RestorePurpose restore_purpose = 6;
 }
 message EnsureRunningRequest {
   string environment_id = 1; CallerContext caller = 2; reserved 3;
@@ -288,6 +290,16 @@ message DeleteEnvironmentRequest {
   uint64 coordinator_epoch = 9;
   // Present only for a quota termination; absence keeps the plain delete semantics.
   Termination termination = 10;
+  // Distinguishes graceful-exit-eligible deletes from cleanup-only deletes.
+  DeleteReason reason = 11;
+}
+enum DeleteReason {
+  DELETE_REASON_UNSPECIFIED = 0;
+  DELETE_REASON_USER = 1;
+  DELETE_REASON_STOP = 2;
+  DELETE_REASON_IDLE = 3;
+  DELETE_REASON_QUOTA = 4;
+  DELETE_REASON_FAILURE_CLEANUP = 5;
 }
 
 // Why a caller asked a delete to end in Failed instead of Deleted. The message

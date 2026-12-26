@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     net::TcpStream,
@@ -374,46 +374,80 @@ impl RuntimeControlClient {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<RuntimeStatus> {
+        self.request_until(
+            record,
+            path,
+            body,
+            tokio::time::Instant::now() + self.timeout,
+        )
+        .await
+    }
+    async fn request_until(
+        &self,
+        record: &EnvironmentRecord,
+        path: &str,
+        body: Option<Vec<u8>>,
+        deadline: tokio::time::Instant,
+    ) -> Result<RuntimeStatus> {
         let expected = Self::identity(record);
         if let Some(stream) = &self.stream {
             use adx_protocol::runtime_stream::ControlOperation;
-            let parse = |bytes: Option<Vec<u8>>| {
-                bytes.ok_or_else(|| Error::Invalid("control body required".into()))
-            };
-            let operation = match path {
-                "status" => ControlOperation::Status,
-                "checkpoint/prepare" => ControlOperation::Prepare(
-                    serde_json::from_slice(&parse(body)?).map_err(unavailable)?,
-                ),
-                "checkpoint/abort-unstarted" => ControlOperation::Abort(
-                    serde_json::from_slice(&parse(body)?).map_err(unavailable)?,
-                ),
-                "checkpoint/finish" => ControlOperation::Finish(
-                    serde_json::from_slice(&parse(body)?).map_err(unavailable)?,
-                ),
-                _ => return Err(Error::Invalid("unknown runtime control operation".into())),
-            };
-            let attempts = if matches!(operation, ControlOperation::Status) {
-                1
-            } else {
-                2
-            };
-            for attempt in 0..attempts {
-                stream.wait_connected(&expected).await?;
-                match stream.request(&expected, operation.clone()).await {
-                    Err(Error::Unavailable(_)) if attempt + 1 < attempts => continue,
+            let operation = control_operation(path, body.as_deref())?;
+            let mut retry = Duration::from_millis(25);
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(unavailable("runtime control deadline exceeded"));
+                }
+                tokio::time::timeout_at(deadline, stream.wait_connected_until(&expected, deadline))
+                    .await
+                    .map_err(|_| unavailable("runtime control deadline exceeded"))??;
+                match stream
+                    .request_until(&expected, operation.clone(), deadline)
+                    .await
+                {
+                    Ok(status) => return Ok(status),
+                    Err(Error::Unavailable(error)) => {
+                        if matches!(operation, ControlOperation::Status)
+                            || tokio::time::Instant::now() >= deadline
+                        {
+                            return Err(unavailable(error));
+                        }
+                        let sleep = retry
+                            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+                        if !sleep.is_zero() {
+                            tokio::time::sleep(sleep).await;
+                        }
+                        retry = (retry * 2).min(Duration::from_millis(250));
+                    }
                     result => return result,
                 }
             }
-            return Err(unavailable("runtime control unavailable"));
         }
-        self.http_request(record, path, body, false).await
+        self.http_request_until(record, path, body, deadline, false)
+            .await
     }
     async fn http_request(
         &self,
         record: &EnvironmentRecord,
         path: &str,
         body: Option<Vec<u8>>,
+        fresh_connection: bool,
+    ) -> Result<RuntimeStatus> {
+        self.http_request_until(
+            record,
+            path,
+            body,
+            tokio::time::Instant::now() + self.timeout,
+            fresh_connection,
+        )
+        .await
+    }
+    async fn http_request_until(
+        &self,
+        record: &EnvironmentRecord,
+        path: &str,
+        body: Option<Vec<u8>>,
+        deadline: tokio::time::Instant,
         fresh_connection: bool,
     ) -> Result<RuntimeStatus> {
         let expected = Self::identity(record);
@@ -430,7 +464,7 @@ impl RuntimeControlClient {
         };
         let attempts = if body.is_some() { 2 } else { 1 };
         let body = body.unwrap_or_default();
-        let result = tokio::time::timeout(self.timeout, async {
+        let result = tokio::time::timeout_at(deadline, async {
             // Mutations are fenced by identity, operation ID and revision. Retrying
             // the identical mutation once closes a lost-response gap. Status is
             // retried by its caller's readiness loop so one failed probe does not
@@ -512,6 +546,13 @@ impl RuntimeControlClient {
     pub async fn status(&self, record: &EnvironmentRecord) -> Result<RuntimeStatus> {
         self.request(record, "status", None).await
     }
+    pub async fn status_until(
+        &self,
+        record: &EnvironmentRecord,
+        deadline: tokio::time::Instant,
+    ) -> Result<RuntimeStatus> {
+        self.request_until(record, "status", None, deadline).await
+    }
     pub async fn finish_checkpoint(
         &self,
         record: &EnvironmentRecord,
@@ -550,16 +591,63 @@ impl RuntimeControlClient {
     ) -> Result<RuntimeStatus> {
         let request = PrepareCheckpoint {
             idle_revision,
+            purpose: CheckpointPurpose::ReusableSnapshot,
+            hooks: None,
+            preparation_deadline_unix_millis: None,
             identity: Self::identity(record),
             operation_id: operation_id.into(),
             expected_revision,
         };
+        self.prepare_request(record, request).await
+    }
+    pub async fn prepare_request(
+        &self,
+        record: &EnvironmentRecord,
+        request: PrepareCheckpoint,
+    ) -> Result<RuntimeStatus> {
+        let deadline = match request.preparation_deadline_unix_millis {
+            Some(deadline) if request.purpose == CheckpointPurpose::Pause => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                tokio::time::Instant::now() + Duration::from_millis(deadline.saturating_sub(now))
+            }
+            _ => tokio::time::Instant::now() + self.timeout,
+        };
+        self.prepare_request_until(record, request, deadline).await
+    }
+    pub(crate) async fn prepare_request_until(
+        &self,
+        record: &EnvironmentRecord,
+        request: PrepareCheckpoint,
+        deadline: tokio::time::Instant,
+    ) -> Result<RuntimeStatus> {
+        let operation_id = request.operation_id.clone();
+        if operation_id.trim().is_empty() || operation_id.len() > 128 {
+            return Err(Error::Invalid("operation id required".into()));
+        }
+        if request.identity != Self::identity(record) {
+            return Err(Error::Conflict);
+        }
+        if request.purpose != CheckpointPurpose::Pause
+            && (request.hooks.is_some() || request.preparation_deadline_unix_millis.is_some())
+        {
+            return Err(Error::Invalid(
+                "only pause preparation may carry lifecycle hooks or a deadline".into(),
+            ));
+        }
+        if let Some(hooks) = &request.hooks {
+            hooks.validate()?;
+        }
+        let encoded = serde_json::to_vec(&request).map_err(unavailable)?;
+        if encoded.len() > adx_protocol::runtime_stream::MAX_CONTROL_MESSAGE_BYTES {
+            return Err(Error::Invalid(
+                "prepared checkpoint request exceeds the control message bound".into(),
+            ));
+        }
         let status = self
-            .request(
-                record,
-                "checkpoint/prepare",
-                Some(serde_json::to_vec(&request).map_err(unavailable)?),
-            )
+            .request_until(record, "checkpoint/prepare", Some(encoded), deadline)
             .await?;
         if status.phase != RuntimePhase::Prepared
             || status.checkpoint.as_ref().is_none_or(|c| {
@@ -583,6 +671,7 @@ impl RuntimeControlClient {
             identity: Self::identity(record),
             operation_id: operation_id.into(),
             expected_revision,
+            abort_deadline_unix_millis: None,
         };
         let status = self
             .request(
@@ -591,7 +680,7 @@ impl RuntimeControlClient {
                 Some(serde_json::to_vec(&request).map_err(unavailable)?),
             )
             .await?;
-        if status.phase != RuntimePhase::Running
+        if status.identity != Self::identity(record)
             || status.checkpoint.as_ref().is_none_or(|c| {
                 c.operation_id != operation_id || c.phase != CheckpointPhase::Aborted
             })
@@ -600,9 +689,311 @@ impl RuntimeControlClient {
         }
         Ok(status)
     }
+    pub async fn abort_unstarted_before(
+        &self,
+        record: &EnvironmentRecord,
+        operation_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let expected = Self::identity(record);
+        let mut conflicted = None;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(unavailable("runtime control deadline exceeded"));
+            }
+            let status = self.status_until(record, deadline).await?;
+            if status.identity != expected {
+                return Err(Error::Conflict);
+            }
+            let Some(checkpoint) = &status.checkpoint else {
+                return Err(unavailable(
+                    "runtime did not report checkpoint state for abort",
+                ));
+            };
+            if checkpoint.operation_id != operation_id {
+                return Err(Error::Conflict);
+            }
+            if checkpoint.phase == CheckpointPhase::Aborted {
+                if status.phase == RuntimePhase::Running {
+                    return Ok(());
+                }
+                return self.wait_running(record, operation_id, deadline).await;
+            }
+            if status.phase == RuntimePhase::Preparing
+                || checkpoint.phase == CheckpointPhase::Preparing
+            {
+                let wait = Duration::from_millis(25)
+                    .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+                if wait.is_zero() {
+                    return Err(unavailable("runtime control deadline exceeded"));
+                }
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            let key = (status.revision, status.phase, checkpoint.phase);
+            if conflicted == Some(key) {
+                return Err(Error::Conflict);
+            }
+            let request = AbortCheckpoint {
+                identity: expected.clone(),
+                operation_id: operation_id.into(),
+                expected_revision: status.revision,
+                abort_deadline_unix_millis: abort_deadline_unix_millis(deadline),
+            };
+            match self
+                .request_until(
+                    record,
+                    "checkpoint/abort-unstarted",
+                    Some(serde_json::to_vec(&request).map_err(unavailable)?),
+                    deadline,
+                )
+                .await
+            {
+                Ok(status) => {
+                    if status.identity != expected
+                        || status.checkpoint.as_ref().is_none_or(|checkpoint| {
+                            checkpoint.operation_id != operation_id
+                                || checkpoint.phase != CheckpointPhase::Aborted
+                        })
+                    {
+                        return Err(unavailable("runtime did not acknowledge checkpoint abort"));
+                    }
+                    if status.phase == RuntimePhase::Running {
+                        return Ok(());
+                    }
+                    return self.wait_running(record, operation_id, deadline).await;
+                }
+                Err(Error::Conflict) => {
+                    conflicted = Some(key);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    /// Wait until the aborted execution is Running again. With a readiness
+    /// probe Execd leaves Initializing until the probe passes; failures and
+    /// execution changes never authorize reopening admission.
+    pub async fn wait_running(
+        &self,
+        record: &EnvironmentRecord,
+        operation_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let expected = Self::identity(record);
+        let check = |status: &RuntimeStatus| -> Result<bool> {
+            if status.identity != expected {
+                return Err(Error::Conflict);
+            }
+            if let Some(failure) = &status.failure {
+                return Err(Error::ProbeFailed(failure.clone()));
+            }
+            if status.phase == RuntimePhase::Failed {
+                return Err(Error::Unavailable(
+                    "runtime failed while initializing".into(),
+                ));
+            }
+            let Some(checkpoint) = &status.checkpoint else {
+                return Err(Error::Unavailable("checkpoint abort not confirmed".into()));
+            };
+            if checkpoint.operation_id != operation_id {
+                return Err(Error::Conflict);
+            }
+            if checkpoint.phase == CheckpointPhase::Failed {
+                return Err(Error::Unavailable("checkpoint abort failed".into()));
+            }
+            if checkpoint.phase != CheckpointPhase::Aborted {
+                return Ok(false);
+            }
+            Ok(status.phase == RuntimePhase::Running)
+        };
+        if let Some(stream) = &self.stream {
+            let mut changes = stream.subscribe(&expected)?;
+            loop {
+                if let Some(status) = changes.borrow_and_update().clone() {
+                    if check(&status)? {
+                        return Ok(());
+                    }
+                }
+                match tokio::time::timeout_at(deadline, changes.changed()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        return Err(Error::Conflict);
+                    }
+                    Err(_) => {
+                        return Err(Error::Unavailable(
+                            "runtime readiness deadline exceeded after abort".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Unavailable(
+                    "runtime readiness deadline exceeded after abort".into(),
+                ));
+            }
+            match tokio::time::timeout_at(deadline, self.status(record)).await {
+                Ok(Ok(status)) => {
+                    if check(&status)? {
+                        return Ok(());
+                    }
+                }
+                Ok(Err(Error::ProbeFailed(failure))) => return Err(Error::ProbeFailed(failure)),
+                Ok(Err(error)) if error == Error::Conflict => return Err(error),
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    return Err(Error::Unavailable(
+                        "runtime readiness deadline exceeded after abort".into(),
+                    ))
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    pub async fn begin_termination(
+        &self,
+        record: &EnvironmentRecord,
+        operation_id: &str,
+        expected_revision: u64,
+        grace_period_seconds: u64,
+    ) -> Result<RuntimeStatus> {
+        let request = BeginTermination {
+            identity: Self::identity(record),
+            operation_id: operation_id.into(),
+            expected_revision,
+            grace_period_seconds,
+        };
+        let status = self
+            .request(
+                record,
+                "termination/begin",
+                Some(serde_json::to_vec(&request).map_err(unavailable)?),
+            )
+            .await?;
+        if status
+            .termination
+            .as_ref()
+            .is_none_or(|termination| termination.operation_id != operation_id)
+        {
+            return Err(unavailable("runtime did not acknowledge termination"));
+        }
+        Ok(status)
+    }
+    /// Wait until all managed workload groups exit or the original grace
+    /// deadline expires. Transport loss leaves the outcome unknown and waits
+    /// until the same deadline; it never extends the grace period.
+    pub async fn wait_termination(
+        &self,
+        record: &EnvironmentRecord,
+        operation_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let expected = Self::identity(record);
+        let check = |status: &RuntimeStatus| -> Result<bool> {
+            if status.identity != expected {
+                return Err(Error::Conflict);
+            }
+            match status.termination.as_ref() {
+                Some(termination) if termination.operation_id == operation_id => {
+                    match termination.phase {
+                        TerminationPhase::Exited | TerminationPhase::NoProcesses => Ok(true),
+                        TerminationPhase::Failed => Err(Error::Unavailable(
+                            termination
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "runtime termination failed".into()),
+                        )),
+                        TerminationPhase::Signaled => Ok(false),
+                    }
+                }
+                Some(_) => Err(Error::Conflict),
+                None => Ok(false),
+            }
+        };
+        if let Some(stream) = &self.stream {
+            let mut changes = stream.subscribe(&expected)?;
+            loop {
+                if let Some(status) = changes.borrow_and_update().clone() {
+                    if check(&status)? {
+                        return Ok(());
+                    }
+                }
+                match tokio::time::timeout_at(deadline, changes.changed()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return Err(Error::Conflict),
+                    Err(_) => {
+                        return Err(Error::Unavailable(
+                            "termination grace period elapsed".into(),
+                        ))
+                    }
+                }
+            }
+        }
+        loop {
+            match tokio::time::timeout_at(deadline, self.status(record)).await {
+                Ok(Ok(status)) => {
+                    if check(&status)? {
+                        return Ok(());
+                    }
+                }
+                Ok(Err(Error::Conflict)) => return Err(Error::Conflict),
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    return Err(Error::Unavailable(
+                        "termination grace period elapsed".into(),
+                    ))
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Unavailable(
+                    "termination grace period elapsed".into(),
+                ));
+            }
+            let sleep = Duration::from_millis(50)
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if !sleep.is_zero() {
+                tokio::time::sleep(sleep).await;
+            }
+        }
+    }
 }
 fn unavailable(error: impl std::fmt::Display) -> Error {
     Error::Unavailable(format!("runtime HTTP control: {error}"))
+}
+
+fn control_operation(
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<adx_protocol::runtime_stream::ControlOperation> {
+    use adx_protocol::runtime_stream::ControlOperation;
+    match path {
+        "status" => Ok(ControlOperation::Status),
+        "checkpoint/prepare" => Ok(ControlOperation::Prepare(
+            serde_json::from_slice(control_body(body)?).map_err(unavailable)?,
+        )),
+        "checkpoint/abort-unstarted" => Ok(ControlOperation::Abort(
+            serde_json::from_slice(control_body(body)?).map_err(unavailable)?,
+        )),
+        "checkpoint/finish" => Ok(ControlOperation::Finish(
+            serde_json::from_slice(control_body(body)?).map_err(unavailable)?,
+        )),
+        "termination/begin" => Ok(ControlOperation::BeginTermination(
+            serde_json::from_slice(control_body(body)?).map_err(unavailable)?,
+        )),
+        _ => Err(Error::Invalid("unknown runtime control operation".into())),
+    }
+}
+fn control_body(body: Option<&[u8]>) -> Result<&[u8]> {
+    body.ok_or_else(|| Error::Invalid("control body required".into()))
+}
+
+fn abort_deadline_unix_millis(deadline: tokio::time::Instant) -> Option<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let now_millis = u64::try_from(now.as_millis()).ok()?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let remaining_millis = u64::try_from(remaining.as_millis()).ok()?;
+    now_millis.checked_add(remaining_millis)
 }
 
 #[cfg(test)]
@@ -736,6 +1127,7 @@ mod tests {
             active_commands: 0,
             activity_revision: 1,
             required_services: Default::default(),
+            termination: None,
         };
         let encoded = serde_json::to_vec(&expected).unwrap();
         let server = thread::spawn(move || {
@@ -822,6 +1214,7 @@ mod tests {
             active_commands: 0,
             activity_revision: 1,
             required_services: Default::default(),
+            termination: None,
         };
         let encoded = serde_json::to_vec(&expected).unwrap();
         let server = thread::spawn(move || {
@@ -880,6 +1273,7 @@ mod tests {
                     active_commands: 0,
                     activity_revision: 1,
                     required_services: Default::default(),
+                    termination: None,
                 })
                 .unwrap()
             })
