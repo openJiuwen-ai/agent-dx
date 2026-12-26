@@ -9,6 +9,41 @@ fn template() -> serde_json::Value {
 }
 
 #[test]
+fn legacy_receipt_without_retry_fields_deserializes_safely() {
+    let legacy = json!({
+        "admission_id": "admission-1",
+        "request": {
+            "scope": {
+                "tenant": "tenant",
+                "template": "chat",
+                "alias": "prod",
+                "session": "S1"
+            },
+            "request_id": "request-1",
+            "owner": "ingress",
+            "service": {"protocol": "http", "port": null},
+            "ttl_seconds": 120
+        },
+        "mapping": {
+            "version": "1",
+            "member_id": "member-1",
+            "binding_generation": "generation-1",
+            "environment_id": "environment-1",
+            "runtime_id": "runtime-1",
+            "revision": "revision-1"
+        },
+        "port": 8080,
+        "phase": "completed",
+        "updated_unix_ms": 1000,
+        "lease_until_unix_ms": 2000,
+        "forwarding_unix_ms": null
+    });
+    let receipt: adx_agent_core::session::Receipt = serde_json::from_value(legacy).unwrap();
+    assert_eq!(receipt.attempt, 0);
+    assert!(!receipt.unsent);
+}
+
+#[test]
 fn template_preserves_shared_http_ws_port() {
     let t: TemplateVersion = serde_json::from_value(template()).unwrap();
     t.validate().unwrap();

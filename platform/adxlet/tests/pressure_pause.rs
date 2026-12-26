@@ -896,6 +896,56 @@ async fn a_resumed_environment_wakes_on_pressure_without_a_tick() {
         .all(|id| !id.starts_with("pressure-")));
 }
 
+#[tokio::test]
+async fn sandbox_pressure_alone_can_pause_an_idle_environment_but_events_cannot() {
+    use adxlet::resources::{Pressure, PressureGate, PressurePolicy, SandboxMemory};
+    let (temp, backend, node, handle, _) =
+        fixture(immediate(0), adx_core::lifecycle::IdleAction::Pause).await;
+    let dir = temp.path();
+    for (file, contents) in [
+        ("meminfo", "MemTotal: 1000 kB\n"),
+        ("zoneinfo", "low 0\n"),
+        ("memory.max", "1000"),
+        ("memory.current", "950"),
+        ("memory.events", "max 5000\noom_kill 7\n"),
+    ] {
+        std::fs::write(dir.join(file), contents).unwrap();
+    }
+    let mut gate = PressureGate::new(PressurePolicy::default()).unwrap();
+    let host = Pressure {
+        memory_percent: 30,
+        disk_percent: 20,
+    };
+    for cache in [800, 0] {
+        std::fs::write(
+            dir.join("memory.stat"),
+            format!("inactive_file {cache}\nactive_file 0\nslab_reclaimable 0\n"),
+        )
+        .unwrap();
+        node.set_sandbox_memory(
+            Some(SandboxMemory::read(dir, dir).unwrap()),
+            Duration::from_secs(5),
+        );
+        node.record_pressure(&mut gate, host);
+        handle.tick().await.unwrap();
+        let state = handle.sync().await.unwrap().record.state;
+        if cache == 800 {
+            assert_eq!(node.pressure_state().memory.percent, 30);
+            assert!(node.accepting_allocations());
+            assert_eq!(state, EnvironmentState::Running);
+            assert!(backend.operation_ids().is_empty());
+        } else {
+            assert_eq!(node.pressure_state().memory.percent, 95);
+            assert!(!node.accepting_allocations());
+            assert_eq!(state, EnvironmentState::Paused);
+            assert_eq!(
+                backend.intent("environment"),
+                Some(adx_core::observation::OperationIntent::Pressure)
+            );
+        }
+    }
+}
+
 /// A pressure pause lands long before the 3600-second idle deadline, carries
 /// the pressure attribution, and prefixes its operation ids.
 #[tokio::test]

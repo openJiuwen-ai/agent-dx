@@ -383,6 +383,53 @@ async fn pressure_gauges_report_the_board_values() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn readiness_ignores_only_complete_pressure_isolation() {
+    let manager = node();
+    manager.mark_pressure_configured(Default::default());
+    manager
+        .update_capacity(Resources::default(), Duration::from_secs(60))
+        .unwrap();
+    manager
+        .update_devices(vec![], Duration::from_secs(30))
+        .unwrap();
+    let mut gate = gate();
+    let check = |ready, accepting| {
+        let metrics = manager.metrics();
+        assert_eq!(gauge_value(&metrics, "adx_node_ready"), ready);
+        assert_eq!(
+            gauge_value(&metrics, "adx_node_accepting_allocations"),
+            accepting
+        );
+    };
+    check(1, 1);
+    for (memory_percent, disk_percent) in [(95, 10), (75, 85), (10, 95), (95, 95)] {
+        manager.record_pressure(
+            &mut gate,
+            Pressure {
+                memory_percent,
+                disk_percent,
+            },
+        );
+        check(1, 0);
+        manager.set_maintenance(true);
+        check(0, 0);
+        manager.set_maintenance(false);
+        manager.set_sandboxd_healthy(false).unwrap();
+        check(0, 0);
+        manager.set_sandboxd_healthy(true).unwrap();
+        check(1, 0);
+    }
+    tokio::time::advance(Duration::from_secs(30)).await;
+    check(0, 0);
+    manager
+        .update_devices(vec![], Duration::from_secs(60))
+        .unwrap();
+    check(1, 0);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    check(0, 0);
+}
+
 #[tokio::test]
 async fn list_metrics_keep_only_last_good_values() {
     use adxlet::resources::{DiskSamples, PressureResources};
@@ -431,4 +478,261 @@ async fn list_metrics_keep_only_last_good_values() {
     for series in [usage, available, observed] {
         assert_eq!(gauge_value(&failed, series), gauge_value(&good, series));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sandbox_pressure_drives_the_gate_until_unavailable_or_expired() {
+    use adxlet::resources::{PressureResources, SandboxMemory};
+    let manager = node();
+    manager
+        .update_capacity(Resources::default(), Duration::from_secs(300))
+        .unwrap();
+    manager.mark_pressure_configured(PressureResources::default());
+    let mut gate = gate();
+    let host = Pressure {
+        memory_percent: 30,
+        disk_percent: 20,
+    };
+    manager.record_pressure(&mut gate, host);
+    let mut signal = manager.pressure_signal();
+    let available = "adx_node_sandbox_memory_sample_available";
+    assert!(!manager.metrics().contains(available));
+
+    let period = Duration::from_secs(5);
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    for (name, value) in [
+        ("memory.max", "1000"),
+        ("memory.current", "995"),
+        (
+            "memory.stat",
+            "inactive_file 30\nactive_file 10\nslab_reclaimable 5\n",
+        ),
+        ("meminfo", "MemTotal: 1000 kB\n"),
+        ("zoneinfo", "low 0\n"),
+    ] {
+        std::fs::write(root.join(name), value).unwrap();
+    }
+    let publish = || manager.set_sandbox_memory(SandboxMemory::read(root, root).ok(), period);
+    let assert_unavailable = || {
+        let text = manager.metrics();
+        assert_eq!(gauge_value(&text, available), 0);
+        for kind in ["pressure", "usage", "working_set"] {
+            assert!(!text.contains(&format!("adx_node_sandbox_memory_{kind}_percent")));
+        }
+    };
+    publish();
+    // A sandbox read alone cannot create a second decision or Pause budget window.
+    assert!(manager.accepting_allocations());
+    assert!(!signal.has_changed().unwrap());
+    manager.record_pressure(&mut gate, host);
+    let text = manager.metrics();
+    assert_eq!(gauge_value(&text, available), 1);
+    assert!(text.contains("adx_node_sandbox_memory_pressure_percent 95\n"));
+    assert!(text.contains("adx_node_sandbox_memory_usage_percent 99.5\n"));
+    assert!(text.contains("adx_node_sandbox_memory_working_set_percent 96.5\n"));
+    assert_eq!(
+        gauge_value(&text, "adx_node_host_memory_pressure_percent"),
+        30
+    );
+    assert_eq!(
+        gauge_value(&text, r#"adx_node_pressure_percent{resource="memory"}"#),
+        95
+    );
+    assert!(!manager.accepting_allocations());
+    assert!(signal.has_changed().unwrap());
+    signal.borrow_and_update();
+    let report = adxlet::resources::report_from(&manager.pressure_state()).unwrap();
+    assert_eq!(report.memory.unwrap().percent, 95);
+
+    // Host can dominate. Removing sandboxd must not clear real host pressure.
+    let high = Pressure {
+        memory_percent: 98,
+        ..host
+    };
+    manager.record_pressure(&mut gate, high);
+    assert_eq!(manager.pressure_state().memory.percent, 98);
+    manager.clear_sandbox_memory();
+    manager.record_pressure(&mut gate, high);
+    assert!(!manager.accepting_allocations());
+    manager.record_pressure(&mut gate, host);
+    assert!(manager.accepting_allocations());
+
+    // Both sources share the same 90/80 hysteresis.
+    for (current, expected, open) in [
+        (945, 90, false),
+        (895, 85, false),
+        (845, 80, true),
+        (995, 95, false),
+    ] {
+        std::fs::write(root.join("memory.current"), current.to_string()).unwrap();
+        publish();
+        manager.record_pressure(&mut gate, host);
+        assert_eq!(manager.pressure_state().memory.percent, expected);
+        assert_eq!(manager.accepting_allocations(), open);
+    }
+    tokio::time::advance(period * 2).await;
+    assert_unavailable();
+    manager.record_pressure(&mut gate, host);
+    assert_eq!(manager.pressure_state().memory.percent, 30);
+    assert!(manager.accepting_allocations());
+    // A large watermark retains half of each cache separately. Ignore shmem
+    // and the aggregate file count even when they dominate current usage.
+    std::fs::write(root.join("zoneinfo"), "low 1000\n").unwrap();
+    std::fs::write(
+        root.join("memory.stat"),
+        "file 940\nshmem 900\nactive_file 10\ninactive_file 30\nslab_reclaimable 5\n",
+    )
+    .unwrap();
+    publish();
+    assert!(manager
+        .metrics()
+        .contains("adx_node_sandbox_memory_pressure_percent 97.2\n"));
+    for (name, bad) in [
+        ("memory.max", "max"),
+        ("memory.max", "0"),
+        ("memory.max", "invalid"),
+        ("memory.current", "-1"),
+        ("memory.stat", "inactive_file 0\nactive_file 0\n"),
+        ("zoneinfo", "boost 1"),
+        ("meminfo", "MemTotal: 0 kB"),
+    ] {
+        let path = root.join(name);
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, bad).unwrap();
+        publish();
+        assert_unavailable();
+        manager.record_pressure(&mut gate, host);
+        assert_eq!(manager.pressure_state().memory.percent, 30);
+        assert_eq!(manager.pressure_state().consecutive_failures, 0);
+        assert!(manager.accepting_allocations());
+        std::fs::write(path, original).unwrap();
+    }
+    std::fs::write(root.join("memory.current"), "0").unwrap();
+    publish();
+    assert_eq!(gauge_value(&manager.metrics(), available), 1);
+    assert_eq!(
+        gauge_value(
+            &manager.metrics(),
+            "adx_node_sandbox_memory_pressure_percent"
+        ),
+        0
+    );
+    tokio::time::advance(period * 2).await;
+    assert_unavailable();
+    manager.record_pressure(&mut gate, host);
+    assert_eq!(manager.pressure_state().memory.percent, 30);
+    assert!(manager.accepting_allocations());
+    manager.record_pressure(&mut gate, high);
+    std::fs::remove_file(root.join("memory.stat")).unwrap();
+    publish();
+    assert_unavailable();
+    manager.record_pressure(&mut gate, high);
+    assert_eq!(manager.pressure_state().memory.percent, 98);
+    assert!(!manager.accepting_allocations());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn multi_disk_round_uses_sandbox_pressure_without_publishing_partial_samples() {
+    use adxlet::resources::{DiskSamples, SandboxMemory};
+    let manager = node();
+    manager
+        .update_capacity(Resources::default(), Duration::from_secs(300))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let paths = vec![root.into(), root.join("second")];
+    manager.configure_pressure(Default::default(), &paths);
+    manager
+        .update_devices(vec![], Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(gauge_value(&manager.metrics(), "adx_node_ready"), 0);
+    let mut gate = gate();
+    let signal = manager.pressure_signal();
+    for (file, contents) in [
+        ("memory.max", "100"),
+        ("memory.current", "100"),
+        (
+            "memory.stat",
+            "inactive_file 0\nactive_file 0\nslab_reclaimable 0\n",
+        ),
+    ] {
+        std::fs::write(root.join(file), contents).unwrap();
+    }
+    let sample = SandboxMemory::read(root, std::path::Path::new("/proc")).unwrap();
+    manager.set_sandbox_memory(Some(sample), Duration::from_secs(5));
+    let collect = || DiskSamples::collect(paths.clone(), false, true);
+    manager.set_disk_pressure(&mut gate, collect().await);
+    assert_eq!(manager.pressure_state().consecutive_failures, 1);
+    assert_eq!(gauge_value(&manager.metrics(), "adx_node_ready"), 0);
+    assert_eq!(manager.pressure_state().observed_at_unix_seconds, 0);
+    assert!(!manager.accepting_allocations());
+    assert!(!signal.has_changed().unwrap());
+    std::fs::create_dir(&paths[1]).unwrap();
+    manager.set_disk_pressure(&mut gate, collect().await);
+    assert_eq!(manager.pressure_state().memory.percent, 100);
+    assert_eq!(gauge_value(&manager.metrics(), "adx_node_ready"), 1);
+    assert_eq!(manager.pressure_state().consecutive_failures, 0);
+    assert!(!manager.accepting_allocations());
+    assert!(signal.has_changed().unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sandbox_memory_events_are_independent_kernel_counters() {
+    use adxlet::resources::SandboxMemory;
+    let manager = node();
+    manager
+        .update_capacity(Resources::default(), Duration::from_secs(300))
+        .unwrap();
+    manager.mark_pressure_configured(Default::default());
+    let mut gate = gate();
+    let host = Pressure {
+        memory_percent: 30,
+        disk_percent: 20,
+    };
+    manager.record_pressure(&mut gate, host);
+    assert!(manager.accepting_allocations());
+    let signal = manager.pressure_signal();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let period = Duration::from_secs(5);
+    let mut publish = || {
+        manager.set_sandbox_memory(SandboxMemory::read(root, root).ok(), period);
+        manager.record_pressure(&mut gate, host);
+        manager.metrics()
+    };
+    let family = "adx_node_sandbox_memory_events_total";
+    let max = r#"adx_node_sandbox_memory_events_total{event="max"}"#;
+    let kill = r#"adx_node_sandbox_memory_events_total{event="oom_kill"}"#;
+    let available = "adx_node_sandbox_memory_sample_available";
+    // An unlimited parent still reports events from its limited children.
+    std::fs::write(root.join("memory.max"), "max\n").unwrap();
+    let events = root.join("memory.events");
+    std::fs::write(&events, "oom 42\noom_group_kill 5\noom_kill 2\nmax 4000\n").unwrap();
+    for _ in 0..2 {
+        let text = publish();
+        assert_eq!(text.matches(&format!("# TYPE {family} counter")).count(), 1);
+        assert_eq!(gauge_value(&text, max), 4000);
+        assert_eq!(gauge_value(&text, kill), 2);
+        assert_eq!(gauge_value(&text, available), 0);
+    }
+    for (input, valid, missing) in [
+        ("max invalid\noom_kill 0\n", kill, max),
+        ("max 0\noom 3\n", max, kill),
+    ] {
+        std::fs::write(&events, input).unwrap();
+        let text = publish();
+        assert_eq!(gauge_value(&text, valid), 0);
+        assert!(!text.contains(missing));
+    }
+    tokio::time::advance(period * 2).await;
+    assert!(!manager.metrics().contains(family));
+    std::fs::write(&events, "max 7\noom_kill 1\n").unwrap();
+    assert_eq!(gauge_value(&publish(), max), 7);
+    std::fs::remove_file(events).unwrap();
+    assert!(!publish().contains(family));
+    assert!(manager.accepting_allocations());
+    assert_eq!(manager.pressure_state().memory.percent, 30);
+    assert!(!signal.has_changed().unwrap());
 }

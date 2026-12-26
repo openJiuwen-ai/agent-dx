@@ -3,6 +3,23 @@
 {{- $execdToken := "${ADX_NODE_EXECD_TOKEN}" -}}
 {{- $tls := dict "ca" "/secrets/ca.pem" "certificate" "/node-identity/tls.pem" "private_key" "/node-identity/tls.key" "server_name" "adx.internal" "peers" (dict "coordinator" "/secrets/coordinator.der" "apiserver" "/secrets/apiserver.der") -}}
 {{- $node := dict "node_id" "${POD_NAME}" "listen" "0.0.0.0:17001" "advertised_address" "${ADX_NODE_HOST}:17001" "proxy_address" "${ADX_NODE_HOST}:18443" "tls" $tls "sandboxd_socket" "/work/sandboxd/sandboxd.sock" "proxy_socket" "/work/proxy/route.sock" "resource_source" (dict "kind" "auto" "disk_path" "/work" "valid_for_seconds" 30) "report_interval_seconds" 5 "rpc_timeout_seconds" 120 "execd_port" 50090 "execd_env" (dict "EXECD_HTTP_TOKEN" $execdToken) "runtime_logs" (dict "directory" "/work/runtime-logs") "metrics_listen" "0.0.0.0:17091" -}}
+{{- if hasKey $n "pressure" -}}
+{{- $pressure := omit $n.pressure "sandbox_cgroup_root" -}}
+{{- if dig "disk_enabled" true $pressure -}}
+{{- $seen := dict -}}
+{{- range $path := $pressure.disk_paths -}}
+{{- $key := clean $path -}}
+{{- if hasKey $seen $key -}}
+{{- fail (printf "node.pressure.disk_paths contains duplicate path %q" $path) -}}
+{{- end -}}
+{{- $_ := set $seen $key true -}}
+{{- end -}}
+{{- end -}}
+{{- if dig "memory_enabled" true $pressure -}}
+{{- $_ := set $pressure "sandbox_cgroup_root" (include "adx.runtime.sandboxCgroupRoot" $v) -}}
+{{- end -}}
+{{- $_ := set $node "pressure" $pressure -}}
+{{- end -}}
 {{- if hasKey $n "runtime_control_port" -}}
 {{- $_ := set $node "runtime_control" (dict "listen" (printf "0.0.0.0:%v" $n.runtime_control_port) "advertised_address" (printf "http://${ADX_NODE_HOST}:%v" $n.runtime_control_port)) -}}
 {{- end -}}

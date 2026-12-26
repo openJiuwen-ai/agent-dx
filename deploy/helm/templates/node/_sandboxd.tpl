@@ -6,6 +6,10 @@
 {{- $endpoint -}}
 {{- end -}}
 
+{{- define "adx.runtime.sandboxCgroupRoot" -}}
+{{- printf "/%s" .namespace -}}
+{{- end -}}
+
 {{- define "adx.runtime.sandboxdConfig" -}}
 rootDir = "/work/sandboxd/root"
 storeDir = "/work/sandboxd/store"
@@ -28,7 +32,7 @@ disable_cgroup = false
 cpu_limit_mode = "quota"
 cgroup_cache_size = 1
 interface_cache_size = 2
-cgroup_root_name = {{ printf "/%s" .namespace | toJson }}
+cgroup_root_name = {{ include "adx.runtime.sandboxCgroupRoot" . | toJson }}
 max_instance_num = {{ .node.max_sandboxes }}
 pids_max = 512
 [plugin.runtime]

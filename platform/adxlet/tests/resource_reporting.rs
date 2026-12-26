@@ -5,7 +5,10 @@ mod observations;
 
 use adx_core::{volumes::StorageMount, EnvironmentSpec, Resources, Result};
 use adx_protocol::control::NodeAdmissionBlocker;
-use adxlet::{resources::Observation, RuntimeDriver, RuntimeObservation};
+use adxlet::{
+    resources::{Observation, SandboxMemory},
+    RuntimeDriver, RuntimeObservation,
+};
 use async_trait::async_trait;
 use observations::{observe, publish_capabilities, SandboxdHealth, Snapshot};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -45,6 +48,113 @@ fn creating_spec(id: &str) -> EnvironmentSpec {
         "resources": {"cpu_millis": 1, "memory_bytes": 1, "disk_bytes": 0}
     }))
     .unwrap()
+}
+
+#[tokio::test]
+async fn sandbox_samples_follow_health_without_changing_admission() {
+    use std::fs;
+    let node = authority::manager(Arc::new(Runtime::default()));
+    node.mark_pressure_configured(Default::default());
+    let fixture = tempfile::tempdir().unwrap();
+    let procfs = fixture.path();
+    fs::write(procfs.join("meminfo"), "MemTotal: 1000 kB\n").unwrap();
+    fs::write(procfs.join("zoneinfo"), "low 0\n").unwrap();
+    let pool = procfs.join("pool");
+    fs::create_dir(&pool).unwrap();
+    fs::write(pool.join("memory.max"), "100").unwrap();
+    fs::write(
+        pool.join("memory.stat"),
+        "inactive_file 0\nactive_file 0\nslab_reclaimable 0\n",
+    )
+    .unwrap();
+    let (tx, rx) = watch::channel(observations::SandboxParent::default());
+    let sample = observations::observe_sandbox_memory(
+        &node,
+        rx,
+        Duration::from_secs(5),
+        |path| async move { SandboxMemory::read(&path, procfs) },
+    );
+    let checks = async {
+        let publish = |healthy: bool| {
+            observations::publish_sandbox_parent(&node, &tx, healthy.then_some(pool.as_path()))
+        };
+        publish(false);
+        assert!(!node.metrics().contains("adx_node_sandbox_memory_"));
+        for current in [11, 22, 33] {
+            fs::write(pool.join("memory.current"), current.to_string()).unwrap();
+            fs::write(
+                pool.join("memory.events"),
+                format!("max {current}\noom_kill 0\n"),
+            )
+            .unwrap();
+            publish(true);
+            let expected = format!("adx_node_sandbox_memory_pressure_percent {current}\n");
+            while !node.metrics().contains(&expected) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(node.metrics().contains(&format!(
+                "adx_node_sandbox_memory_events_total{{event=\"max\"}} {current}\n"
+            )));
+            if current == 22 {
+                publish(false);
+                assert!(!node.metrics().contains("adx_node_sandbox_memory_"));
+                assert!(node.accepting_allocations());
+            }
+        }
+    };
+    tokio::select! {
+        result = sample => panic!("observation stopped early: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), checks) => result.unwrap(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_sandbox_reads_survive_refresh_but_not_health_or_parent_changes() {
+    let node = authority::manager(Arc::new(Runtime::default()));
+    node.mark_pressure_configured(Default::default());
+    let dir = tempfile::tempdir().unwrap();
+    let pool = dir.path();
+    let other = pool.join("other");
+    std::fs::create_dir(&other).unwrap();
+    for path in [pool, &other] {
+        std::fs::write(path.join("memory.events"), "max 7\n").unwrap();
+    }
+    let (tx, rx) = watch::channel(observations::SandboxParent::default());
+    let publish = |path| observations::publish_sandbox_parent(&node, &tx, path);
+    let period = Duration::from_secs(5);
+    let sample = observations::observe_sandbox_memory(&node, rx, period, |path| async move {
+        let reading = SandboxMemory::read(&path, pool);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        reading
+    });
+    let checks = async {
+        let visible = || {
+            node.metrics()
+                .contains("adx_node_sandbox_memory_events_total")
+        };
+        publish(Some(pool));
+        tokio::time::sleep(period).await;
+        publish(Some(pool));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            visible(),
+            "a healthy refresh must not discard the first read"
+        );
+        // The second read started at t=6. Recovery can coalesce with failure.
+        publish(None);
+        publish(Some(pool));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(!visible(), "the pre-failure read must not reappear");
+        publish(Some(&other));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(!visible(), "the previous parent must not reappear");
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(visible(), "sampling resumes on the new parent");
+    };
+    tokio::select! {
+        result = sample => panic!("observation stopped early: {result:?}"),
+        _ = checks => {}
+    }
 }
 
 #[tokio::test(start_paused = true)]

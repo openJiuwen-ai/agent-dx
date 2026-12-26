@@ -2179,18 +2179,336 @@ async fn unified_reference_traffic_reuses_the_requested_version_or_alias_scope()
     }
 }
 
+struct SessionRetryRepository {
+    inner: MemoryRepository,
+    armed: std::sync::atomic::AtomicBool,
+    receipt_present: std::sync::atomic::AtomicBool,
+    paused_once: std::sync::atomic::AtomicBool,
+    paused: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    reject_commits: std::sync::atomic::AtomicUsize,
+    lose_forwarding_reply: std::sync::atomic::AtomicBool,
+    fail_receipt_read: std::sync::atomic::AtomicBool,
+}
+
+impl SessionRetryRepository {
+    fn new() -> Self {
+        Self {
+            inner: MemoryRepository::default(),
+            armed: Default::default(),
+            receipt_present: Default::default(),
+            paused_once: Default::default(),
+            paused: Default::default(),
+            resume: Default::default(),
+            reject_commits: Default::default(),
+            lose_forwarding_reply: Default::default(),
+            fail_receipt_read: Default::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl adx_agent_store::Repository for SessionRetryRepository {
+    async fn time_ms(&self) -> adx_agent_store::Result<u64> {
+        self.inner.time_ms().await
+    }
+
+    async fn get(
+        &self,
+        key: &adx_agent_store::Key,
+    ) -> adx_agent_store::Result<Option<adx_agent_store::Record>> {
+        let receipt = key.as_str().starts_with("service-receipt:");
+        if receipt {
+            if self.fail_receipt_read.swap(false, Ordering::SeqCst) {
+                return Err(adx_agent_store::Error::Unavailable(
+                    "injected lost receipt read".into(),
+                ));
+            }
+            let record = self.inner.get(key).await?;
+            if record.is_some() {
+                self.receipt_present.store(true, Ordering::SeqCst);
+            }
+            return Ok(record);
+        }
+        if key.as_str().starts_with("service-member:")
+            && self.armed.load(Ordering::SeqCst)
+            && self.receipt_present.swap(false, Ordering::SeqCst)
+            && !self.paused_once.swap(true, Ordering::SeqCst)
+        {
+            self.paused.notify_one();
+            self.resume.notified().await;
+        }
+        self.inner.get(key).await
+    }
+
+    async fn commit(
+        &self,
+        transaction: &adx_agent_store::Transaction,
+    ) -> adx_agent_store::Result<bool> {
+        if self.reject_commits.load(Ordering::SeqCst) > 0 {
+            self.reject_commits.fetch_sub(1, Ordering::SeqCst);
+            return Ok(false);
+        }
+        if self.lose_forwarding_reply.swap(false, Ordering::SeqCst) {
+            let committed = self.inner.commit(transaction).await?;
+            if committed {
+                self.fail_receipt_read.store(true, Ordering::SeqCst);
+                return Err(adx_agent_store::Error::OutcomeUnknown(
+                    "injected lost forwarding reply".into(),
+                ));
+            }
+            return Ok(false);
+        }
+        self.inner.commit(transaction).await
+    }
+
+    async fn page(
+        &self,
+        index: &adx_agent_store::Index,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> adx_agent_store::Result<Vec<(String, adx_agent_store::Record)>> {
+        self.inner.page(index, cursor, limit).await
+    }
+}
+
+struct SessionRetryFixture {
+    state: AgentState,
+    control: Arc<SessionRetryRepository>,
+    gateway: Arc<Ingress>,
+    members: Vec<adx_agent_store::ServiceMember>,
+    scope: adx_agent_core::session::SessionScope,
+    request_id: String,
+    backend_hits: Arc<std::sync::atomic::AtomicUsize>,
+    _tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl SessionRetryFixture {
+    async fn receipt(&self) -> adx_agent_core::session::Receipt {
+        let key = adx_agent_store::Key::new(
+            "service-receipt",
+            &[
+                &self.scope.tenant,
+                &self.scope.template,
+                &self.scope.alias,
+                &self.scope.session,
+                &self.request_id,
+            ],
+        )
+        .unwrap();
+        adx_agent_store::Repository::get(&self.control.inner, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .decode()
+            .unwrap()
+    }
+
+    async fn receipts_for_request(
+        &self,
+        request_id: &str,
+    ) -> Vec<adx_agent_core::session::Receipt> {
+        let keys = adx_agent_store::Repository::catalog_keys(
+            &self.control.inner,
+            "service-receipt",
+            &[&self.scope.tenant],
+            None,
+        )
+        .await
+        .unwrap();
+        adx_agent_store::Repository::catalog_records(&self.control.inner, &keys)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, record)| record.decode().unwrap())
+            .filter(|receipt: &adx_agent_core::session::Receipt| {
+                receipt.request.request_id == request_id
+            })
+            .collect()
+    }
+}
+
+async fn session_retry_fixture() -> SessionRetryFixture {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = backend_listener.local_addr().unwrap().port();
+    let backend_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend_task = {
+        let hits = backend_hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = backend_listener.accept().await.unwrap();
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |_request: Request<Incoming>| {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"ok")))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        })
+    };
+    let control = Arc::new(SessionRetryRepository::new());
+    let state = AgentState::new(control.clone());
+    let alias = shared_pool_with_port(&state, 2, 1, port).await;
+    let members = state
+        .service_members(&alias.config, None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, member)| member)
+        .collect::<Vec<_>>();
+    assert_eq!(members.len(), 2);
+    let node = Arc::new(
+        Relay::new(GatewayPolicy::for_local_mock(vec!["127.0.0.0/8"
+            .parse()
+            .unwrap()]))
+        .with_route_enforcement(),
+    );
+    let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_address = node_listener.local_addr().unwrap();
+    let relay_node = node.clone();
+    let relay_task = tokio::spawn(async move {
+        loop {
+            let (stream, _) = node_listener.accept().await.unwrap();
+            let node = relay_node.clone();
+            tokio::spawn(async move {
+                let _ = node.serve_h2(stream).await;
+            });
+        }
+    });
+    let (_unused, _, routes) = fixture_with_routes().await;
+    for member in &members {
+        let route: RouteInfo = serde_json::from_value(serde_json::json!({
+            "instanceID": member.environment_id,
+            "instanceStatus": {"code": 3},
+            "tenantID": "tenant",
+            "environmentID": member.runtime_id.clone().unwrap(),
+            "environmentIP": "127.0.0.1",
+            "nodeProxyAddress": node_address.to_string()
+        }))
+        .unwrap();
+        node.activate_route(
+            route.instance_id.clone(),
+            route.environment_id.clone(),
+            route.environment_ip.parse().unwrap(),
+        )
+        .await;
+        routes.put(route);
+    }
+    let api = Arc::new(AgentApi {
+        managed: Arc::new(
+            adx_agent_api::managed::ManagedService::new(Arc::new(
+                remote_control(adx_activator::Activator::new(
+                    state.clone(),
+                    Arc::new(Backend::default()),
+                ))
+                .await,
+            ))
+            .with_sessions(state.clone()),
+        ),
+        request_timeout: std::time::Duration::from_secs(5),
+        execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+        execd_access: false,
+    });
+    let gateway = Arc::new(
+        Ingress::new(
+            Arc::new(IngressRouteResolver::new(routes)),
+            DataPlaneL4Connector::new(H2PoolConfig::default()),
+            IngressAuthenticator::with_verifier(Arc::new(Identity)),
+            50090,
+            8765,
+            "127.0.0.1:1",
+            vec![],
+        )
+        .with_extension(Arc::new(AgentExtension::new(api))),
+    );
+    SessionRetryFixture {
+        state,
+        control,
+        gateway,
+        members,
+        scope: adx_agent_core::session::SessionScope {
+            tenant: "tenant".into(),
+            template: "chat".into(),
+            alias: "stable".into(),
+            session: "retry-window-session".into(),
+        },
+        request_id: "retry-window-request".into(),
+        backend_hits,
+        _tasks: vec![backend_task, relay_task],
+    }
+}
+
+async fn spawn_session_request(
+    fixture: &SessionRetryFixture,
+) -> tokio::task::JoinHandle<(StatusCode, Bytes)> {
+    spawn_session_request_with_headers(fixture, Some(fixture.scope.session.clone()), None).await
+}
+
+async fn spawn_session_request_with_headers(
+    fixture: &SessionRetryFixture,
+    session: Option<String>,
+    binding_id: Option<String>,
+) -> tokio::task::JoinHandle<(StatusCode, Bytes)> {
+    let (mut sender, serving, client) =
+        connection(fixture.gateway.clone(), IngressSecurity::Tls).await;
+    let request_id = fixture.request_id.clone();
+    let task = tokio::spawn(async move {
+        let mut request = Request::get("/agent/http/echo?target=urn:adx:template:chat:stable")
+            .header("x-adx-auth", "Bearer tenant")
+            .header("x-request-id", request_id);
+        if let Some(session) = session {
+            request = request.header("x-adx-session", session);
+        }
+        if let Some(binding_id) = binding_id {
+            request = request.header("x-adx-binding-id", binding_id);
+        }
+        let response = sender
+            .send_request(request.body(Full::new(Bytes::new())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        drop(sender);
+        serving.abort();
+        client.abort();
+        (status, body)
+    });
+    task
+}
+
 async fn shared_pool(
     state: &AgentState,
     members: u32,
     concurrency: u32,
+) -> adx_agent_core::activator::AliasSnapshot {
+    shared_pool_with_port(state, members, concurrency, 8080).await
+}
+
+async fn shared_pool_with_port(
+    state: &AgentState,
+    members: u32,
+    concurrency: u32,
+    port: u16,
 ) -> adx_agent_core::activator::AliasSnapshot {
     use adx_agent_core::{activator::AliasUpdate, TemplateDraft};
 
     let draft: TemplateDraft = serde_json::from_value(serde_json::json!({
         "name":"chat", "image":"app:1", "isolation_runtime":"runc", "shared_service":true,
         "resources":{"cpu_millis":100,"memory_mib":128},
-        "service":[{"protocol":"http","port":8080},{"protocol":"ws","port":8080}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+        "service":[{"protocol":"http","port":port},{"protocol":"ws","port":port}],
+        "readiness_probe":{"http_get":{"port":port,"path":"/ready"}}
     }))
     .unwrap();
     state.publish("tenant", &draft).await.unwrap();
@@ -2312,6 +2630,170 @@ async fn two_ingresses_admit_distinct_sessions_under_load() {
         assert_eq!(session.in_flight, 1);
         assert!(ids.insert(session.mapping.member_id));
     }
+}
+
+#[tokio::test]
+async fn fenced_member_before_forwarding_reenters_same_request_on_backup() {
+    let fixture = session_retry_fixture().await;
+    fixture.control.armed.store(true, Ordering::SeqCst);
+    let response = spawn_session_request(&fixture).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fixture.control.paused.notified(),
+    )
+    .await
+    .expect("request must pause after connecting and before Forwarding");
+    let session = fixture
+        .state
+        .session(&fixture.scope)
+        .await
+        .unwrap()
+        .unwrap();
+    let old = fixture
+        .members
+        .iter()
+        .find(|member| member.environment_id == session.mapping.environment_id)
+        .unwrap()
+        .clone();
+    let backup = fixture
+        .members
+        .iter()
+        .find(|member| member.environment_id != old.environment_id)
+        .unwrap()
+        .clone();
+    fixture.state.fence_service_member(&old).await.unwrap();
+    fixture.control.resume.notify_one();
+    let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, Bytes::from_static(b"ok"));
+    assert_eq!(fixture.backend_hits.load(Ordering::SeqCst), 1);
+    let current = fixture
+        .state
+        .session(&fixture.scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.mapping.environment_id, backup.environment_id);
+    let receipt = fixture.receipt().await;
+    assert_eq!(receipt.attempt, 2);
+    assert_eq!(receipt.mapping.environment_id, backup.environment_id);
+    assert!(!receipt.unsent);
+}
+
+#[tokio::test]
+async fn fenced_directed_member_is_not_replaced_on_retry() {
+    for with_session in [true, false] {
+        let fixture = session_retry_fixture().await;
+        let old = fixture.members[0].clone();
+        let backup = fixture.members[1].clone();
+        fixture.control.armed.store(true, Ordering::SeqCst);
+        let response = spawn_session_request_with_headers(
+            &fixture,
+            with_session.then(|| fixture.scope.session.clone()),
+            Some(old.binding.binding_id.clone()),
+        )
+        .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.control.paused.notified(),
+        )
+        .await
+        .expect("request must pause after connecting and before Forwarding");
+        let admitted = fixture
+            .receipts_for_request(&fixture.request_id)
+            .await
+            .pop()
+            .expect("directed request must have a receipt");
+        assert_eq!(admitted.mapping.member_id, old.binding.binding_id);
+        assert_eq!(
+            admitted.request.member_id.as_deref(),
+            Some(old.binding.binding_id.as_str())
+        );
+        assert_eq!(admitted.request.transient, !with_session);
+        assert_eq!(admitted.request.ttl_seconds, (!with_session).then_some(0));
+        fixture.state.fence_service_member(&old).await.unwrap();
+        fixture.control.resume.notify_one();
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "UNAVAILABLE");
+        assert_eq!(body["outcome"], "not_started");
+        assert_eq!(fixture.backend_hits.load(Ordering::SeqCst), 0);
+        let receipts = fixture.receipts_for_request(&fixture.request_id).await;
+        assert_eq!(receipts.len(), 1);
+        let receipt = &receipts[0];
+        assert_eq!(receipt.attempt, 1);
+        assert_eq!(
+            receipt.phase,
+            adx_agent_core::session::ReceiptPhase::Completed
+        );
+        assert!(receipt.unsent);
+        assert_eq!(receipt.mapping.member_id, old.binding.binding_id);
+        assert_ne!(receipt.mapping.member_id, backup.binding.binding_id);
+        assert!(fixture
+            .state
+            .session(&receipt.request.scope)
+            .await
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn forwarding_conflict_without_fenced_runtime_does_not_retry() {
+    let fixture = session_retry_fixture().await;
+    fixture.control.armed.store(true, Ordering::SeqCst);
+    let response = spawn_session_request(&fixture).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fixture.control.paused.notified(),
+    )
+    .await
+    .expect("request must pause before Forwarding");
+    fixture
+        .control
+        .reject_commits
+        .store(adx_agent_core::limits::CAS_ATTEMPTS, Ordering::SeqCst);
+    fixture.control.resume.notify_one();
+    let (status, _) = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(fixture.backend_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.receipt().await.attempt, 1);
+}
+
+#[tokio::test]
+async fn lost_forwarding_reply_is_not_retried_as_unforwarded() {
+    let fixture = session_retry_fixture().await;
+    fixture.control.armed.store(true, Ordering::SeqCst);
+    let response = spawn_session_request(&fixture).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fixture.control.paused.notified(),
+    )
+    .await
+    .expect("request must pause before Forwarding");
+    fixture
+        .control
+        .lose_forwarding_reply
+        .store(true, Ordering::SeqCst);
+    fixture.control.resume.notify_one();
+    let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(String::from_utf8_lossy(&body).contains("OUTCOME_UNKNOWN"));
+    assert_eq!(fixture.backend_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.receipt().await.attempt, 1);
 }
 
 #[tokio::test]

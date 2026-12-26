@@ -124,6 +124,17 @@ thresholds:
   memory_low_percent: 80
 ```
 
+When generating a node config with memory sampling enabled, use sandboxd's
+`[plugin.resource].cgroup_root_name` for `pressure.sandbox_cgroup_root`.
+Helm supplies this value automatically. For example, a parent named
+`/adx-sandboxd` must be visible to adxlet at `/sys/fs/cgroup/adx-sandboxd`.
+Omit the field when the deployment does not manage a sandboxd cgroup.
+Without the field or a healthy sandboxd, host sampling continues on its own.
+With a fresh parent reading, admission, heartbeat reports and enabled
+automatic Pause use the higher of host and estimated sandbox memory pressure.
+[Raw usage, working set and memory events](../../../docs/testing/sandbox-observability.md)
+are diagnostic only. The existing high and low thresholds apply to the combined value.
+
 Disabled resources do not participate in pressure isolation, recovery or
 automatic Pause. Their pressure metrics and heartbeat resource fields are
 omitted. Setting both switches to `false` disables pressure sampling and its
