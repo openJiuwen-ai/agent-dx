@@ -16,7 +16,6 @@ async fn claimant(session: &adx_coordinator::storage::Session, id: &str, boot: &
         .await
         .unwrap();
     LocalClaim {
-        resource_policy: None,
         request_id: String::new(),
         node_id: id.into(),
         node_session_id: boot.into(),
@@ -272,7 +271,6 @@ async fn closed_session_includes_prior_claim_and_rejects_late_claim() {
         .await
         .unwrap();
     let claim = LocalClaim {
-        resource_policy: None,
         request_id: String::new(),
         node_id: "old".into(),
         node_session_id: "boot".into(),

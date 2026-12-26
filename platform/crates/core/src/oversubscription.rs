@@ -1,22 +1,13 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Deployment-owned ratios for new Environment scheduling reservations.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Oversubscription {
     pub cpu: f64,
     pub memory: f64,
     pub disk: f64,
 }
-impl PartialEq for Oversubscription {
-    fn eq(&self, other: &Self) -> bool {
-        [self.cpu, self.memory, self.disk].map(f64::to_bits)
-            == [other.cpu, other.memory, other.disk].map(f64::to_bits)
-    }
-}
-
-impl Eq for Oversubscription {}
-
 impl Default for Oversubscription {
     fn default() -> Self {
         Self {

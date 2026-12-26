@@ -171,6 +171,14 @@ An explicit object, including `{}` or all ratios set to 1, enables limit-based
 requests. Each omitted ratio in that object defaults to 1. Ratios can be fractional
 and must be at least 1. Setting the value to `null` disables the policy.
 
+Upgrade Coordinator before changing live ratios so that Pending retries can
+reuse their first admitted resources while API Server replicas converge.
+Upgrade the chart with an API Server image that supports
+`oversubscription_file`. The chart writes this key even when the policy is
+disabled, and older API Server images reject it at startup. To roll back to
+an older image, restore the corresponding chart configuration in the same
+rollback.
+
 Run `helm upgrade` with the updated values. Ratio-only changes update the
 `adx-oversubscription` ConfigMap without restarting API Server Pods. Each
 replica reloads the policy as kubelet projects the update, so replicas can

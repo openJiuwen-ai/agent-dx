@@ -247,12 +247,9 @@ async fn native_and_e2b_snapshot_creates_forward_deployment_resource_policy() {
         }
         let policies = fixture.state.snapshot_resource_policies.lock().unwrap();
         assert_eq!(policies.len(), 2);
-        let recorded = fixture.state.creation_resource_policies.lock().unwrap();
-        assert_eq!(recorded.len(), policies.len());
-        for (applied, recorded) in policies.iter().zip(recorded.iter()) {
+        for applied in policies.iter() {
             let applied = applied.as_ref().unwrap();
             assert_eq!((applied.cpu, applied.memory, applied.disk), (4.0, 2.0, 8.0));
-            assert_eq!(recorded.as_ref().unwrap().ratios.as_ref(), Some(applied));
         }
     }
 }
@@ -395,16 +392,21 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         "volume": {"id":volume_id,"source":{"type":"directory","storage_domain":"sfs","path":"test/workspaces/golden-seeds/a"},
             "access_mode":"exclusive","create_if_missing":true,"create_options":{"uid":10001,"gid":10001,"mode":"0700"}}
     });
-    let send = |body: String| {
-        let api = fixture.api.clone();
+    let mut config = fixture.clients.config.clone();
+    config.oversubscription.as_mut().unwrap().cpu = 2.0;
+    let replica = Api::new(Clients::new(config).unwrap()).unwrap();
+    *fixture.state.native_initial_lookups.lock().unwrap() =
+        Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let send = |api, key: &str, body: String| {
         let path = path.clone();
+        let authorization = format!("Bearer {}", key.repeat(4));
         async move {
             http::request(
                 api,
                 "PUT",
                 &path,
                 &[
-                    ("authorization", format!("Bearer {}", "seed-test".repeat(4))),
+                    ("authorization", authorization),
                     ("content-type", "application/json".into()),
                 ],
                 &body,
@@ -416,8 +418,16 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         let value: Value = serde_json::from_slice(response.body()).unwrap();
         serde_json::from_slice(&STANDARD.decode(value["data"].as_str().unwrap()).unwrap()).unwrap()
     };
-    for _ in 0..2 {
-        let response = send(input.to_string()).await;
+    let responses = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            send(fixture.api.clone(), "seed-test", input.to_string()),
+            send(replica, "seed-test", input.to_string()),
+        )
+    })
+    .await
+    .unwrap();
+    *fixture.state.native_initial_lookups.lock().unwrap() = None;
+    for response in [responses.0, responses.1] {
         assert_eq!(
             response.status(),
             200,
@@ -432,7 +442,7 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         let request = &requests[0];
         assert_eq!(request.preparation_id, id);
         let spec: adx_core::EnvironmentSpec = request.spec.clone().unwrap().try_into().unwrap();
-        assert_eq!(spec.resources.cpu_millis, 500);
+        assert!([500, 1000].contains(&spec.resources.cpu_millis));
         assert_eq!(spec.resources.memory_bytes, 2048 << 20);
         assert_eq!(spec.execution.limits.cpu_millis, 2000);
         assert_eq!(spec.execution.limits.memory_bytes, 4096 << 20);
@@ -445,7 +455,7 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
                 .as_ref()
                 .unwrap()
                 .cpu_millis,
-            500
+            spec.resources.cpu_millis
         );
         let adx_core::execution::MountSource::Volume(target) = &spec.execution.mounts[0].source
         else {
@@ -465,15 +475,26 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         view.snapshot_available = true;
         view.snapshot_id = "snapshot-ready".into();
     }
-    let response = send(input.to_string()).await;
+    let response = send(fixture.api.clone(), "seed-test", input.to_string()).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
         decode(response),
         json!({"status":"ready","snapshot_id":"snapshot-ready"})
     );
-    let mut changed = input;
-    changed["environment"]["image"] = json!("repo/dm:2");
-    assert_eq!(send(changed.to_string()).await.status(), 409);
+    let mut changed = input.clone();
+    changed["environment"]["cpu"] = json!(4000);
+    assert_eq!(
+        send(fixture.api.clone(), "seed-test", changed.to_string())
+            .await
+            .status(),
+        409
+    );
+    assert_eq!(
+        send(fixture.api.clone(), "other-seed", input.to_string())
+            .await
+            .status(),
+        409
+    );
     assert_eq!(fixture.state.native_starts.lock().unwrap().len(), 1);
 }
 
@@ -3655,11 +3676,11 @@ async fn replica_with_new_ratio_replays_original_reservation() {
             body["image"] = json!("tools:1");
             body["name"] = json!(format!("ratio-{i}"));
             let apis = match i {
-                0 => vec![fixture.api.clone(), replica.clone()],
+                0 => vec![fixture.api.clone(), fixture.api.clone(), replica.clone()],
                 3 => vec![replica.clone()],
-                _ => vec![fixture.api.clone()],
+                _ => vec![fixture.api.clone(), fixture.api.clone()],
             };
-            for api in apis {
+            for (attempt, api) in apis.into_iter().enumerate() {
                 let response = http::request(
                     api,
                     "POST",
@@ -3673,6 +3694,11 @@ async fn replica_with_new_ratio_replays_original_reservation() {
                 )
                 .await;
                 assert_eq!(response.status(), 200, "{:?}", response.body());
+                if attempt == 0 {
+                    let id = format!("ratio-{i}");
+                    let local_requests = fixture.state.local_requests.lock().unwrap();
+                    assert_eq!(local_requests.contains(&id), local_first, "{id}");
+                }
             }
         }
         let owners = fixture.state.owners.lock().unwrap();
@@ -3696,10 +3722,6 @@ async fn replica_with_new_ratio_replays_original_reservation() {
             );
         }
         assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 4);
-        assert_eq!(
-            !fixture.state.local_persistence.lock().unwrap().is_empty(),
-            local_first
-        );
     }
 }
 

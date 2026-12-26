@@ -551,11 +551,6 @@ pub fn inject_headers(headers: &mut http::HeaderMap) {
         }
     }
 }
-/// Whether the current span records attributes.
-pub fn is_recording() -> bool {
-    Context::current().span().is_recording()
-}
-
 pub fn attribute(key: &'static str, value: String) {
     Context::current()
         .span()

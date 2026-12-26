@@ -165,13 +165,17 @@ runtime and checkpoint compatibility constraints still apply.
 
 The API Server passes its deployment-owned ratios to Coordinator for snapshot
 creation. Coordinator resolves the source defaults and consumes the policy before
-scheduling or persisting the specification. Deploy API Server, Coordinator and
-adxlet together to retain policy history and replay across ratio changes on the
-LocalFirst path. No SDK argument or public HTTP field is required. Coordinator stores the selected system policy
-with creation metadata and attaches the applied ratios, scheduling requests
-and effective runtime limits to its first successful creation trace. A zero
-stored limit falls back to the corresponding request at runtime. API Server
-metrics report each replica's current policy.
+scheduling or persisting the specification. Deploy API Server and Coordinator
+together to use this snapshot resource policy. No SDK argument or public HTTP
+field is required.
+
+For a queued or Pending Environment, a retry with the same tenant, Environment
+ID and nonempty request ID reuses the first admitted scheduling requests and
+execution limits. This also applies when an API Server has a different active
+ratio or the retry supplies different valid resource values. Input validation,
+authorization and comparison of other specification fields still apply.
+Published creations use the existing create replay rules. API Server metrics
+report each replica's active policy.
 
 `inheritEntrypoint=true` is a fresh-create option, not a snapshot override.
 Combining it with `snapshotId` is rejected with HTTP 400, matching the native

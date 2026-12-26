@@ -111,48 +111,6 @@ pub enum CreationResult {
     Failure,
     Timeout,
 }
-/// A missing policy is legacy unknown. A present policy with no ratios means
-/// that oversubscription was disabled when the create was admitted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreationResourcePolicy {
-    ratios: Option<adx_core::oversubscription::Oversubscription>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    request_resources_digest: Option<[u8; 32]>,
-}
-
-impl TryFrom<adx_protocol::control::CreationResourcePolicy> for CreationResourcePolicy {
-    type Error = Error;
-
-    fn try_from(value: adx_protocol::control::CreationResourcePolicy) -> Result<Self> {
-        let ratios = value.ratios.map(TryInto::try_into).transpose()?;
-        let request_resources_digest = if value.request_resources_digest.is_empty() {
-            None
-        } else {
-            Some(
-                value
-                    .request_resources_digest
-                    .try_into()
-                    .map_err(|_| Error::Invalid("invalid resource inputs digest".into()))?,
-            )
-        };
-        Ok(Self {
-            ratios,
-            request_resources_digest,
-        })
-    }
-}
-
-impl From<CreationResourcePolicy> for adx_protocol::control::CreationResourcePolicy {
-    fn from(value: CreationResourcePolicy) -> Self {
-        Self {
-            ratios: value.ratios.map(Into::into),
-            request_resources_digest: value
-                .request_resources_digest
-                .map_or_else(Vec::new, |digest| digest.to_vec()),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreationSummary {
     pub request_id: String,
@@ -160,18 +118,9 @@ pub struct CreationSummary {
     pub reason: Option<String>,
     pub settled_at_unix_millis: Option<u64>,
     pub started_at_unix_millis: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resource_policy: Option<CreationResourcePolicy>,
 }
 impl CreationSummary {
     pub(crate) fn new(request_id: &str) -> Result<Self> {
-        Self::with_policy(request_id, None)
-    }
-
-    pub(crate) fn with_policy(
-        request_id: &str,
-        resource_policy: Option<CreationResourcePolicy>,
-    ) -> Result<Self> {
         if request_id.len() > 256 {
             return Err(Error::Invalid("request ID too long".into()));
         }
@@ -181,7 +130,6 @@ impl CreationSummary {
             reason: None,
             settled_at_unix_millis: None,
             started_at_unix_millis: now_millis()?,
-            resource_policy,
         })
     }
 
@@ -190,11 +138,7 @@ impl CreationSummary {
         admitted: &EnvironmentSpec,
         retry: &mut EnvironmentSpec,
         request_id: &str,
-        policy: Option<&CreationResourcePolicy>,
     ) -> bool {
-        let Some((original, current)) = self.resource_policy.as_ref().zip(policy) else {
-            return false;
-        };
         if !matches!(
             self.result,
             CreationResult::Unsettled | CreationResult::Success
@@ -202,9 +146,6 @@ impl CreationSummary {
             || request_id != self.request_id
             || admitted.id != retry.id
             || admitted.tenant_id != retry.tenant_id
-            || original.ratios == current.ratios
-            || original.request_resources_digest.is_none()
-            || original.request_resources_digest != current.request_resources_digest
         {
             return false;
         }
@@ -250,59 +191,6 @@ pub struct InterruptionSummary {
 }
 
 impl StoredEnvironment {
-    pub(super) fn trace_creation_resources(&self) {
-        use adx_observability::trace::{attribute, is_recording};
-        if !is_recording() {
-            return;
-        }
-        let policy = self
-            .creation
-            .as_ref()
-            .and_then(|creation| creation.resource_policy.as_ref());
-        let ratios = policy.and_then(|policy| policy.ratios);
-        let state = match (policy, ratios) {
-            (_, Some(_)) => "enabled",
-            (Some(_), None) => "disabled",
-            (None, None) => "unknown",
-        };
-        let request = self.spec.resources;
-        let limit = &self.spec.execution.limits;
-        attribute("environment.id", self.spec.id.clone());
-        attribute(
-            "environment.creation_generation",
-            self.creation_generation.to_string(),
-        );
-        attribute("resource.oversubscription.state", state.into());
-        if let Some(ratios) = ratios {
-            attribute("resource.oversubscription.cpu", ratios.cpu.to_string());
-            attribute(
-                "resource.oversubscription.memory",
-                ratios.memory.to_string(),
-            );
-            attribute("resource.oversubscription.disk", ratios.disk.to_string());
-        }
-        // Match the runtime fallback for an omitted limit.
-        for (key, value) in [
-            ("resource.request.cpu_millis", request.cpu_millis),
-            ("resource.request.memory_bytes", request.memory_bytes),
-            ("resource.request.disk_bytes", request.disk_bytes),
-            (
-                "resource.limit.cpu_millis",
-                limit.cpu_millis.max(request.cpu_millis),
-            ),
-            (
-                "resource.limit.memory_bytes",
-                limit.memory_bytes.max(request.memory_bytes),
-            ),
-            (
-                "resource.limit.disk_bytes",
-                limit.disk_bytes.max(request.disk_bytes),
-            ),
-        ] {
-            attribute(key, value.to_string());
-        }
-    }
-
     pub(super) fn observe_result(
         &mut self,
         next: &EnvironmentRecord,

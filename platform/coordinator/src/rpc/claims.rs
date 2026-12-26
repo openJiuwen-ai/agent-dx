@@ -195,11 +195,11 @@ impl CoordinatorRpc {
             )?)
         };
         let request_id = request.request_id.clone();
-        let mut raw = request
+        let mut spec: EnvironmentSpec = request
             .spec
-            .ok_or_else(|| Status::invalid_argument("spec required"))?;
-        let resource_policy = raw.creation_resource_policy.take();
-        let mut spec: EnvironmentSpec = raw.try_into().map_err(status)?;
+            .ok_or_else(|| Status::invalid_argument("spec required"))?
+            .try_into()
+            .map_err(status)?;
         tenant(request.caller.as_ref(), &spec.tenant_id)?;
         let _publication = self.create_guard(format!("publication:{}", spec.id)).await;
         let fresh_transport = if !persistent
@@ -285,10 +285,6 @@ impl CoordinatorRpc {
         }
         let candidate = LocalClaim {
             request_id: request.request_id,
-            resource_policy: resource_policy
-                .map(TryInto::try_into)
-                .transpose()
-                .map_err(status)?,
             node_id: node.clone(),
             node_session_id: request.node_session_id,
             devices: request
@@ -323,11 +319,7 @@ impl CoordinatorRpc {
             }
         }
         if let Some(existing) = state.specs.get(&spec.id) {
-            let _ = state.normalize_create_retry(
-                &mut spec,
-                &request_id,
-                candidate.resource_policy.as_ref(),
-            );
+            let _ = state.normalize_create_retry(&mut spec, &request_id);
             if existing != &spec {
                 return Err(Status::already_exists("environment specification conflict"));
             }
@@ -461,13 +453,7 @@ impl CoordinatorRpc {
             };
             let record = StoredEnvironment {
                 creation_generation: generation,
-                creation: Some(
-                    crate::storage::CreationSummary::with_policy(
-                        &candidate.request_id,
-                        candidate.resource_policy.clone(),
-                    )
-                    .map_err(status)?,
-                ),
+                creation: Some(CreationSummary::new(&candidate.request_id).map_err(status)?),
                 last_interruption: None,
                 volume_execution: None,
                 spec: spec.clone(),

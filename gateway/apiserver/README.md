@@ -167,9 +167,13 @@ falling back to the request when the limit is omitted or zero, and reserves
 `ceil(limit / ratio)`. CPU uses millicores and memory/disk use bytes after MiB
 conversion. Runtime limits remain unchanged. With neither supplied, CPU and
 memory limits default to 1000 millicores and 2048 MiB; disk defaults to zero.
-Native snapshot preparations use the same conversion. Existing Environments and
-resumes keep their persisted resources. New snapshot-based Environments resolve
-source defaults and apply the current creation policy before admission. See the
+Native snapshot preparations use the same conversion and reuse the first
+registered resources for the same tenant, preparation UUID and input. A queued
+or Pending create with the same tenant, Environment ID and nonempty request ID
+keeps its first admitted requests and limits, including after a ratio change.
+Existing Environments and resumes keep their persisted resources. New
+snapshot-based Environments resolve source defaults and apply the current
+creation policy before admission. See the
 [create contract](../../platform/api/http/environment-create.md) for resource
 precedence and the [Helm configuration](../../deploy/helm/README.md).
 

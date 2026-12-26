@@ -6,7 +6,6 @@ impl StoredEnvironment {
         &self,
         retry: &mut EnvironmentSpec,
         request_id: &str,
-        policy: Option<&CreationResourcePolicy>,
     ) -> Option<&CreationSummary> {
         use adx_core::execution::{MountSource, StorageSource};
 
@@ -36,7 +35,7 @@ impl StoredEnvironment {
             Some(_) => return None,
         }
         creation
-            .restore_admitted_resources(&self.spec, retry, request_id, policy)
+            .restore_admitted_resources(&self.spec, retry, request_id)
             .then_some(creation)
     }
 }
@@ -46,17 +45,14 @@ impl State {
         &self,
         retry: &mut EnvironmentSpec,
         request_id: &str,
-        policy: Option<&CreationResourcePolicy>,
     ) -> Option<CreationSummary> {
         if let Some(stored) = self.lifecycle.environments.get(&retry.id) {
-            return stored
-                .normalize_create_retry(retry, request_id, policy)
-                .cloned();
+            return stored.normalize_create_retry(retry, request_id).cloned();
         }
         let (spec, creation) = self.specs.0.get(&retry.id)?;
         let creation = creation.as_deref()?;
         creation
-            .restore_admitted_resources(spec, retry, request_id, policy)
+            .restore_admitted_resources(spec, retry, request_id)
             .then(|| creation.clone())
     }
 }
@@ -127,7 +123,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_resource_replay_requires_matching_original_inputs() {
+    fn pending_resource_replay_uses_first_resources_for_same_identity() {
         let mut admitted: EnvironmentSpec = serde_json::from_value(serde_json::json!({
             "id":"pending","tenant_id":"tenant","image":"image","runtime_class":"runsc",
             "priority":0,"resources":{"cpu_millis":500,"memory_bytes":128,"disk_bytes":0}
@@ -136,41 +132,16 @@ mod tests {
         admitted.execution.limits.cpu_millis = 1000;
         let mut retry = admitted.clone();
         retry.resources.cpu_millis = 1000;
-        let policy = |digest, ratios| {
-            CreationResourcePolicy::try_from(pb::CreationResourcePolicy {
-                ratios,
-                request_resources_digest: vec![digest; 32],
-            })
-            .unwrap()
-        };
-        let mut creation = CreationSummary::with_policy(
-            "request",
-            Some(policy(
-                1,
-                Some(pb::ResourceOversubscription {
-                    cpu: 2.0,
-                    memory: 1.0,
-                    disk: 1.0,
-                }),
-            )),
-        )
-        .unwrap();
-        let current = policy(1, None);
-        for (request, policy) in [("request", &policy(2, None)), ("other", &current)] {
-            assert!(!creation.restore_admitted_resources(
-                &admitted,
-                &mut retry,
-                request,
-                Some(policy),
-            ));
-        }
+        let mut creation = CreationSummary::new("request").unwrap();
+        assert!(!creation.restore_admitted_resources(&admitted, &mut retry, "other"));
+        retry.execution.limits.cpu_millis = 2000;
         for result in [
             crate::storage::CreationResult::Unsettled,
             crate::storage::CreationResult::Success,
         ] {
             creation.result = result;
             let mut replay = retry.clone();
-            creation.restore_admitted_resources(&admitted, &mut replay, "request", Some(&current));
+            creation.restore_admitted_resources(&admitted, &mut replay, "request");
             assert_eq!(admitted, replay);
         }
     }

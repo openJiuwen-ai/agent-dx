@@ -118,7 +118,6 @@ impl From<adx_core::EnvironmentSpec> for control::EnvironmentSpec {
     fn from(value: adx_core::EnvironmentSpec) -> Self {
         Self {
             snapshot_oversubscription: None,
-            creation_resource_policy: None,
             run_policy: value.run_policy.map(Into::into),
             envd: value.envd.map(Into::into),
             access: value.access.map(Into::into),

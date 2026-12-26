@@ -136,8 +136,6 @@ impl NodeRpc {
                     reservation: reservation.clone(),
                 });
         }
-        let mut claim_spec: pb::EnvironmentSpec = spec.clone().into();
-        claim_spec.creation_resource_policy = raw.creation_resource_policy.clone();
         let claim = pb::ClaimEnvironmentRequest {
             create_deadline_unix_millis: request
                 .create
@@ -148,7 +146,7 @@ impl NodeRpc {
                 .as_ref()
                 .map(|r| r.request_id.clone())
                 .unwrap_or_default(),
-            spec: Some(claim_spec),
+            spec: Some(spec.clone().into()),
             caller,
             node_session_id: self.session_id.clone(),
             devices: reservation

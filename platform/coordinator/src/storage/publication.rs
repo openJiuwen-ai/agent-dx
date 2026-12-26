@@ -567,7 +567,6 @@ impl Session {
                     if code == 2 {
                         return self.resolve_receipt(winner).await;
                     }
-                    winner.trace_creation_resources();
                     return Ok(winner);
                 }
                 0 => (),

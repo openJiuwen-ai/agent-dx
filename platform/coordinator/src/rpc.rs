@@ -55,8 +55,8 @@ mod volumes;
 mod worker_release;
 use crate::{
     storage::{
-        ClaimOutcome, CreationResourcePolicy, CreationSummary, LocalClaim, NodeSession, Session,
-        StoredEnvironment, StoredNode,
+        ClaimOutcome, CreationSummary, LocalClaim, NodeSession, Session, StoredEnvironment,
+        StoredNode,
     },
     Coordinator, Node, Placement,
 };
@@ -1862,7 +1862,7 @@ impl CoordinatorRpc {
 
     async fn create_attempt_inner(
         &self,
-        mut raw: pb::EnvironmentSpec,
+        raw: pb::EnvironmentSpec,
         prepared_spec: &mut Option<EnvironmentSpec>,
         schedule_timeout: Duration,
         create_deadline: adx_transport::deadline::Deadline,
@@ -1931,18 +1931,11 @@ impl CoordinatorRpc {
         let missing = pending.is_none();
         // Resolve replay before normalizing a snapshot request: the source
         // snapshot can already be gone when the same request is retried.
-        let resource_policy = raw
-            .creation_resource_policy
-            .take()
-            .map(TryInto::try_into)
-            .transpose()
-            .map_err(status)?;
         let mut spec = cloning::normalize(&session, raw).await.map_err(status)?;
-        let mut creation =
-            CreationSummary::with_policy(&request_id, resource_policy).map_err(status)?;
+        let mut creation = CreationSummary::new(&request_id).map_err(status)?;
         if let Some(previous) = pending.as_ref().and_then(|record| {
             record
-                .normalize_create_retry(&mut spec, &request_id, creation.resource_policy.as_ref())
+                .normalize_create_retry(&mut spec, &request_id)
                 .cloned()
         }) {
             creation = previous;
@@ -2001,11 +1994,7 @@ impl CoordinatorRpc {
                 state.lifecycle.requests.remove(&spec.id);
             }
             if let Some(old) = state.specs.get(&spec.id) {
-                if let Some(previous) = state.normalize_create_retry(
-                    &mut spec,
-                    &request_id,
-                    creation.resource_policy.as_ref(),
-                ) {
+                if let Some(previous) = state.normalize_create_retry(&mut spec, &request_id) {
                     creation = previous;
                 }
                 if old != &spec {
@@ -2127,11 +2116,7 @@ impl CoordinatorRpc {
                     // Batch admission can hand back an existing owner after
                     // releasing its publication guard. Compare against the
                     // request resources frozen by that owner.
-                    if let Some(previous) = state.normalize_create_retry(
-                        &mut spec,
-                        &request_id,
-                        creation.resource_policy.as_ref(),
-                    ) {
+                    if let Some(previous) = state.normalize_create_retry(&mut spec, &request_id) {
                         creation = previous;
                     }
                     if existing != &spec {

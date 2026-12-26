@@ -45,8 +45,7 @@ mod observability;
 use observability::CounterUpdate;
 mod recovery;
 pub use observability::{
-    BusinessCounters, CreationResourcePolicy, CreationResult, CreationSummary, InterruptionSummary,
-    RecoveryState,
+    BusinessCounters, CreationResult, CreationSummary, InterruptionSummary, RecoveryState,
 };
 pub(crate) use recovery::scoped_migration_receiver;
 pub(crate) use recovery::validate_checkpoint_target;
@@ -2986,11 +2985,6 @@ impl Session {
             // runtime, while every placement and resource field remains
             // fenced by `next_result` above.
             let previous_observation = stored_environment.last_interruption.clone();
-            let first_running = result.state == EnvironmentState::Running
-                && stored_environment.creation.as_ref().map_or_else(
-                    || stored_environment.result.is_none(),
-                    |creation| creation.result == CreationResult::Unsettled,
-                );
             stored_environment.observe_result(&result, &mut counters.value)?;
             stored_environment.spec = result.spec.clone();
             stored_environment.result = Some(result.clone());
@@ -3050,9 +3044,6 @@ impl Session {
                 Err(error) => return Err(error),
             };
             if applied {
-                if first_running {
-                    stored_environment.trace_creation_resources();
-                }
                 stored_environment.log_observation_change(previous_observation.as_ref());
                 let stored =
                     (result.state != EnvironmentState::Deleted).then_some(stored_environment);

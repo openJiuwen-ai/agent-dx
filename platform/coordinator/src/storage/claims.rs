@@ -46,7 +46,6 @@ return 1
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalClaim {
     pub request_id: String,
-    pub resource_policy: Option<CreationResourcePolicy>,
     pub node_id: String,
     pub node_session_id: String,
     /// Cards already tentatively held by the node's shared Admission ledger.
@@ -63,12 +62,7 @@ impl LocalClaim {
         }
         let mut retry = spec.clone();
         existing.creation.as_ref().is_some_and(|creation| {
-            creation.restore_admitted_resources(
-                &existing.spec,
-                &mut retry,
-                &self.request_id,
-                self.resource_policy.as_ref(),
-            )
+            creation.restore_admitted_resources(&existing.spec, &mut retry, &self.request_id)
         }) && existing.spec == retry
     }
 }
@@ -114,7 +108,8 @@ impl Session {
 
     /// Register one globally unique owner for a normalized EnvironmentSpec.
     ///
-    /// The spec (including tenant) must match on every retry. The Environment ID is
+    /// The spec (including tenant) must match on every retry after restoring the
+    /// admitted resources for a matching pending creation. The Environment ID is
     /// the idempotency key; retries must not generate a new ID. Generation and
     /// ownership are committed in the same Redis CAS. On an unavailable result,
     /// retry this operation or query `get`; a timeout does not prove no write.
@@ -203,10 +198,7 @@ impl Session {
             let generation = self.next_generation()?;
             let record = StoredEnvironment {
                 creation_generation: generation,
-                creation: Some(CreationSummary::with_policy(
-                    &candidate.request_id,
-                    candidate.resource_policy.clone(),
-                )?),
+                creation: Some(CreationSummary::new(&candidate.request_id)?),
                 last_interruption: None,
                 volume_execution: None,
                 resume: None,
@@ -413,10 +405,7 @@ impl Session {
 
                     let record = StoredEnvironment {
                         creation_generation: generation,
-                        creation: Some(CreationSummary::with_policy(
-                            &candidate.request_id,
-                            candidate.resource_policy.clone(),
-                        )?),
+                        creation: Some(CreationSummary::new(&candidate.request_id)?),
                         last_interruption: None,
                         volume_execution: None,
                         resume: None,

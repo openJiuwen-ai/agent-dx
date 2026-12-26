@@ -15,7 +15,6 @@ async fn claimant(s: &adx_coordinator::storage::Session, id: &str) -> LocalClaim
     .await
     .unwrap();
     LocalClaim {
-        resource_policy: None,
         request_id: String::new(),
         node_id: id.into(),
         node_session_id: format!("boot-{id}"),
@@ -50,94 +49,43 @@ async fn competing_local_claims_return_one_owner_and_replay_without_mutation() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
-async fn pending_claim_replays_admitted_resource_policy() {
-    use adx_observability::trace::Trace;
-    use adx_protocol::control::{CreationResourcePolicy, ResourceOversubscription};
-    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
-
+async fn pending_claim_replays_first_admitted_requests_and_limits() {
     let rig = common::Redis::new().await;
     let session = rig.store().await.begin(1).await.unwrap();
-    let policy = |cpu| {
-        Some(
-            CreationResourcePolicy {
-                ratios: Some(ResourceOversubscription {
-                    cpu,
-                    memory: 1.0,
-                    disk: 1.0,
-                }),
-                request_resources_digest: vec![1; 32],
-            }
-            .try_into()
-            .unwrap(),
-        )
-    };
-    let first = LocalClaim {
+    let claimant = LocalClaim {
         request_id: "same-request".into(),
-        resource_policy: policy(2.0),
         ..claimant(&session, "a").await
     };
-    let mut original = spec("pending-policy");
+    let mut original = spec("pending-resources");
     original.execution.limits.cpu_millis = 200;
-    let owned = session.claim(original.clone(), &first).await.unwrap();
-    let mut retry = LocalClaim {
-        resource_policy: policy(4.0),
-        ..first.clone()
-    };
-    let mut normalized = original.clone();
-    normalized.resources.cpu_millis = 50;
-    let outcomes = session
-        .claim_batch(vec![(normalized.clone(), retry.clone())])
-        .await
-        .unwrap();
-    assert_eq!(outcomes, vec![Ok(owned.clone())]);
-    retry.request_id = "different-request".into();
-    assert_eq!(
-        session.claim(normalized, &retry).await,
-        Err(Error::Conflict)
-    );
-    let durable = session.get(&original.id).await.unwrap();
-    assert_eq!(&durable, owned.record());
-    assert_eq!(
-        durable.creation.unwrap().resource_policy,
-        first.resource_policy
-    );
-
-    let exporter = InMemorySpanExporter::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exporter.clone())
-        .build();
-    opentelemetry::global::set_tracer_provider(provider.clone());
-    let record = running(original, owned.record().assignment.clone());
-    for span in ["first-publication", "replayed-publication"] {
-        Trace::child(span)
-            .run_result(session.publish_initial(record.clone(), &first.request_id, "boot-a"))
-            .await
-            .unwrap();
+    let owned = session.claim(original.clone(), &claimant).await.unwrap();
+    for limit in [200, 400] {
+        let mut retry = original.clone();
+        retry.resources.cpu_millis = 50;
+        retry.execution.limits.cpu_millis = limit;
+        assert_eq!(
+            session.claim(retry.clone(), &claimant).await.unwrap(),
+            owned
+        );
+        assert_eq!(
+            session
+                .claim_batch(vec![(retry.clone(), claimant.clone())])
+                .await
+                .unwrap(),
+            vec![Ok(owned.clone())]
+        );
+        let other = LocalClaim {
+            request_id: "different-request".into(),
+            ..claimant.clone()
+        };
+        assert_eq!(
+            session.claim(retry.clone(), &other).await,
+            Err(Error::Conflict)
+        );
+        retry.image = "other-image".into();
+        assert_eq!(session.claim(retry, &claimant).await, Err(Error::Conflict));
     }
-    let spans = exporter.get_finished_spans().unwrap();
-    let attributes = |name: &str| {
-        &spans
-            .iter()
-            .find(|span| span.name == name)
-            .unwrap()
-            .attributes
-    };
-    for (key, value) in [
-        ("environment.id", "pending-policy"),
-        ("resource.oversubscription.state", "enabled"),
-        ("resource.oversubscription.cpu", "2"),
-        ("resource.request.cpu_millis", "100"),
-        ("resource.limit.cpu_millis", "200"),
-        ("resource.limit.memory_bytes", "128"),
-    ] {
-        assert!(attributes("first-publication").iter().any(|attribute| {
-            attribute.key.as_str() == key && attribute.value.to_string() == value
-        }));
-    }
-    assert!(!attributes("replayed-publication")
-        .iter()
-        .any(|attribute| attribute.key.as_str() == "resource.oversubscription.state"));
-    provider.shutdown().unwrap();
+    assert_eq!(&session.get(&original.id).await.unwrap(), owned.record());
 }
 
 #[tokio::test]
@@ -453,7 +401,6 @@ async fn batch_claims_isolate_expired_and_missing_nodes() {
         .await
         .unwrap();
     let missing = LocalClaim {
-        resource_policy: None,
         request_id: String::new(),
         node_id: "missing".into(),
         node_session_id: "boot".into(),

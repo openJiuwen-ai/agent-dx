@@ -136,12 +136,7 @@ pub(super) async fn create_spec(
     adx_core::EnvironmentSpec::try_from(spec)
         .map(|spec| {
             let mut spec = pb::EnvironmentSpec::from(spec);
-            let ratios = api.clients.oversubscription().map(Into::into);
-            spec.snapshot_oversubscription = ratios;
-            spec.creation_resource_policy = Some(pb::CreationResourcePolicy {
-                ratios,
-                request_resources_digest: Vec::new(),
-            });
+            spec.snapshot_oversubscription = api.clients.oversubscription().map(Into::into);
             spec
         })
         .map_err(|error| Status::invalid_argument(error.to_string()))

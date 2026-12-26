@@ -253,7 +253,6 @@ async fn inspection_reports_latest_authorized_volume_execution() {
         .claim(
             source.clone(),
             &LocalClaim {
-                resource_policy: None,
                 request_id: String::new(),
                 node_id: "node".into(),
                 node_session_id: "boot".into(),
@@ -596,7 +595,6 @@ async fn drained_coordinator_still_grants_volume_authorization_for_an_admitted_c
         .claim(
             source.clone(),
             &LocalClaim {
-                resource_policy: None,
                 request_id: String::new(),
                 node_id: "node".into(),
                 node_session_id: "boot".into(),
