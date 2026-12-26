@@ -287,7 +287,7 @@ def test_local_deadline_after_noop_kill_returns_authoritative_result(clock, runn
     collection, handle = running
     terminal = CommandResult("done", "", 0, status=CommandStatus.SUCCEEDED)
 
-    def wait(timeout):
+    def wait(timeout, *, _raise_on_read_timeout=False):
         if clock.now < 3:
             clock.now += 3
             return CommandResult("", "", None, status=CommandStatus.RUNNING, error_code="WAIT_TIMEOUT")
@@ -302,7 +302,7 @@ def test_local_deadline_after_noop_kill_returns_authoritative_result(clock, runn
     handle.kill.return_value = False
     assert collection._run_with_poll("sleep 3", None, None, 3) is terminal
     handle.kill.assert_called_once_with()
-    assert handle.wait.call_args_list == [mock_call(3), mock_call(10)]
+    assert handle.wait.call_args_list == [mock_call(3), mock_call(10, _raise_on_read_timeout=True)]
     assert clock.now == pytest.approx(3.02)
 
 
@@ -317,7 +317,7 @@ def test_local_deadline_racing_remote_completion_returns_terminal_result(clock, 
     collection, handle = running
     waits = []
 
-    def wait(timeout):
+    def wait(timeout, *, _raise_on_read_timeout=False):
         waits.append(timeout)
         if len(waits) == 1:
             clock.now += 3
@@ -343,7 +343,7 @@ def test_local_deadline_racing_remote_completion_returns_terminal_result(clock, 
 def test_final_wait_preserves_nonretryable_and_early_failures(clock, running, error, elapsed):
     collection, handle = running
 
-    def wait(timeout):
+    def wait(timeout, *, _raise_on_read_timeout=False):
         if clock.now == 0:
             clock.now += timeout
             raise CommandWaitTimeout("environment", handle.id, timeout)
@@ -355,7 +355,7 @@ def test_final_wait_preserves_nonretryable_and_early_failures(clock, running, er
     with pytest.raises(EnvironmentError) as raised:
         collection._run_with_poll("sleep 3", None, None, 3)
     assert raised.value is error
-    assert handle.wait.call_args_list == [mock_call(3), mock_call(10)]
+    assert handle.wait.call_args_list == [mock_call(3), mock_call(10, _raise_on_read_timeout=True)]
     handle.kill.assert_called_once_with()
 
 

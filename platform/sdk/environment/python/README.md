@@ -1093,7 +1093,7 @@ eviction wakes pending waits and releases their output budget for other commands
 Output written after the capture deadline is discarded from the command result.
 To retain output beyond that budget, redirect it to a file and download it.
 The capture deadline does not terminate a background child that outlives the
-tracked process. The `run()` and `wait()` call signatures are unchanged. Use SDK
+tracked process. Existing `run()` and `wait()` calls need no changes. Use SDK
 0.1.0rc18 or later for foreground runs: after the local execution deadline it
 allows one normal observation interval to retrieve a result still being
 published. This does not renew the execution or output-capture budget.

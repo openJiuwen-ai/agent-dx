@@ -259,6 +259,8 @@ def test_forwarded_504_requires_explicit_unknown_outcome(
 
 @pytest.mark.parametrize(("final_read", "timeout_error"), [
     ("forwarded-504", None),
+    ("periodic-504", None),
+    ("periodic-timeout", httpx.ReadTimeout),
     ("still-pending", None),
     ("read-timeout", httpx.ReadTimeout),
     ("connect-timeout", httpx.ConnectTimeout),
@@ -268,6 +270,10 @@ def test_foreground_final_wait_requires_terminal_result(
     service, direct_client, monkeypatch, final_read, timeout_error,
 ):
     requests = []
+    periodic = final_read.startswith("periodic-")
+    if periodic:
+        # Wake the final watch before its deadline so process.get runs again.
+        service.finishes_at = 32
 
     def handler(request):
         body = json.loads(request.content)
@@ -282,10 +288,12 @@ def test_foreground_final_wait_requires_terminal_result(
             if final_read == "504-then-timeout" and service.now == 31:
                 service.now += 1
                 return processing_timeout(request)
+            if periodic and service.now == 31:
+                return httpx.Response(200, json={"command_id": body["args"]["command_id"], "status": "RUNNING"})
             if timeout_error is not None:
                 service.now += remaining
                 raise timeout_error("final status read timed out", request=request)
-            if final_read == "forwarded-504":
+            if final_read in ("forwarded-504", "periodic-504"):
                 service.now += remaining
                 return processing_timeout(request)
         response = service.request("environment", action, body["args"])
@@ -306,14 +314,19 @@ def test_foreground_final_wait_requires_terminal_result(
         assert service.now == 41
         actions = [req["action"] for req in requests]
         assert actions[:2] == ["process.capabilities", "process.start"]
-        final_reads = 2 if final_read == "504-then-timeout" else 1
+        final_reads = 2 if periodic or final_read == "504-then-timeout" else 1
         assert actions[2:] == ["process.get"] * 4 + ["process.kill"] + ["process.get"] * final_reads
         assert error.operation_id == requests[1]["args"]["command_id"]
         assert all(req["args"]["command_id"] == error.operation_id for req in requests[1:])
-        if timeout_error is not None:
+        if final_read != "still-pending":
             assert error.request_id == requests[-1]["requestId"]
             assert isinstance(error.__cause__, SDKEnvironmentError)
             assert error.__cause__.request_id == error.request_id
+        if final_read in ("forwarded-504", "periodic-504"):
+            assert isinstance(error.__cause__, _transport.EnvironmentHTTPError)
+            assert error.__cause__.status_code == 504
+            assert error.__cause__.code == "PROCESSING_DEADLINE_EXCEEDED"
+        if timeout_error is not None:
             assert isinstance(error.__cause__.__cause__, timeout_error)
         if final_reads == 2:
             assert requests[-2]["requestId"] != requests[-1]["requestId"]
