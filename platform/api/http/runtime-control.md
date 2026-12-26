@@ -55,9 +55,19 @@ healthcheck 连续失败计数；相同身份恢复也有内部阶段代次隔�
 ## Checkpoint 顺序
 
 1. Adxlet 读取运行时身份和 revision。
-2. `POST /control/v1/checkpoint/prepare`，正文为 `identity`、`operation_id`、`expected_revision`，以及可选 `idle_revision`。
+2. `POST /control/v1/checkpoint/prepare`，正文为 `identity`、`operation_id`、`expected_revision`、`purpose`（`reusable_snapshot`/`pause`/`workload`），以及可选 `idle_revision`；仅 Pause 可携带可选 `hooks` 与固定的 `preparation_deadline_unix_millis`。
+   本版起 Execd 控制请求及嵌套结构容忍未知可选字段，同时保留已知字段类型、必填字段、身份和代次校验，便于后续增加可选字段。本版 adxlet 仍发送真实 `purpose`（Pause 还发送准备预算和 hooks）；旧版严格读取的 Execd 会拒绝带新字段的请求，不保证新旧控制面与 Execd 混跑。存量运行实例和旧暂停点可能随身携带旧 Execd，升级前必须盘点并排空、重建或先用旧版本恢复迁出。
 3. EXECD 进入 Preparing，先成功打开后端 handoff 文件，随后返回 Prepared。接受后的任务独立于 HTTP 连接，断线不会取消它。Adxlet 必须同时验证返回的身份、operation_id、运行阶段和 checkpoint 阶段都是预期值，再允许调用 sandboxd Checkpoint。
 4. sandboxd 负责实际 checkpoint。EXECD 根据 handoff 的 `resume`、`restore` 或 `error` 处理后续运行。Adxlet 负责等待后端结果、制品上传、元数据持久化以及路由更新。
+
+## 生命周期钩子与计划终止
+
+执行已在 Prepared 前按 `purpose=pause` 执行 `hooks.pre_pause`，完成、超时或失败均记录后继续，且不向业务进程发信号；只有命令成功 spawn 才记录 started，撤销回滚或原执行续跑时仅在确认原执行继续运行时补偿执行一次 `post_resume`。恢复时 sandboxd 通过受平台控制的恢复环境传递用途与本次预算，Execd 校验来源、目标身份和用途，仅 pause 恢复在刷新环境与监听器后、就绪检查前执行 `post_resume`；用户环境不能覆盖这些键。
+
+Prepare 与同请求重传共用原准备截止点；单次控制 RPC 的普通超时不截断长钩子准备，也不允许通过重试续期。准备超时或撤销时使用独立恢复预算（`now + min(operation_timeout, 5s)`），5 秒是总上限而不是原准备截止点后的兜底：原预算尚有较长剩余或已经过期，都按该上限计算。状态查询、Abort 请求、撤销补偿和撤销后的 readiness 确认共用该同一恢复截止点。`AbortCheckpoint.abort_deadline_unix_millis` 携带该绝对时间；Execd 在第一次确认原执行继续时记录该截止点并封顶为当前时间后最多 5 秒，重复 Abort/续跑通知沿用已记录的截止点，不续期。`pre_pause` 已启动且回滚/续跑成功时，`post_resume` 在重新放流前使用该恢复预算执行一次，即使原准备截止点已过期也不会跳过；补偿执行从恢复截止点固定预留 1 秒，用于进程回收等待（最多 200ms）和 Abort 回包，启用 readiness 时再叠加探针 `initial_delay_seconds` 与一次探针尝试的 `timeout_seconds`，钩子配置的 `timeout_seconds` 仍是本次执行上限。预留后无可用预算或未启动 `pre_pause` 时不补偿，预算不足的补偿记录 skipped，未执行的补偿不会标记为完成。若 readiness 探针在恢复截止点内仍未通过，Abort 确认失败，节点保持关流并进入失败处理，不能提前放流。正常 Pause 恢复的 `post_resume` 使用恢复请求的剩余预算，不使用失败补偿的 5 秒封顶。
+
+`POST /control/v1/termination/begin` 携带身份、操作 ID、预期版本与剩余宽限，快速返回已受理、已退出或无受管进程；控制流使用 `ControlOperation::BeginTermination`。Execd 先登记计划退出，再仅向当前身份仍存活的受管业务进程组发送 SIGTERM；全部退出后状态报告 `exited`。不扫描全沙箱，不向 Execd、envd、探针或临时命令发信号；宽限期到期后的强制回收由 adxlet 保持。
+终止受理与 checkpoint prepare 并发互斥：发送信号前校验执行身份、Running 阶段和 revision，并发 Prepare/Abort 准备在此期间被拒绝；发出信号后确认同一执行身份和终止操作冲突，保留并发服务与探针健康状态更新，同一操作重放幂等且不重复发信号。
 
 自动暂停携带观测到的 `activity_revision` 作为 `idle_revision`。Execd 在同一准入锁下确认无活跃客户端操作且活动版本未变，再关闭新操作准入；不满足返回 Conflict，保持 Running。abort 或成功恢复后重新开放准入。后台命令不改变原有空闲判定语义。
 

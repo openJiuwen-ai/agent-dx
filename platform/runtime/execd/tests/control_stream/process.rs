@@ -453,7 +453,7 @@ async fn restored_binary_reconnects_to_target_node_with_scoped_credential() {
         .is_none());
 
     let environment = process.temp.path().join("restored-env");
-    std::fs::write(&environment, format!("ADX_ENVIRONMENT_ID=i\nADX_RUNTIME_ID=i-2\nADX_OWNERSHIP_GENERATION=2\nADX_RUNTIME_CONTROL_ADDRESS={}\nADX_RUNTIME_CONTROL_TOKEN={}\n", target_node.address, target_token)).unwrap();
+    std::fs::write(&environment, format!("ADX_ENVIRONMENT_ID=i\nADX_RUNTIME_ID=i-2\nADX_OWNERSHIP_GENERATION=2\nADX_RUNTIME_CONTROL_ADDRESS={}\nADX_RUNTIME_CONTROL_TOKEN={}\nADX_RESTORE_PURPOSE=other\nADX_RESTORE_DEADLINE_UNIX_MILLIS=9999999999999\n", target_node.address, target_token)).unwrap();
     // The existing boot-time path is refreshed only after backend handoff.
     std::fs::copy(&environment, process.temp.path().join("env")).unwrap();
     test.hub.retire(&identity());

@@ -118,10 +118,8 @@ impl Controller {
                             {
                                 match self.record.spec.lifecycle.idle_action {
                                     adx_core::lifecycle::IdleAction::Delete => {
-                                        self.operation_intent(
-                                            adx_core::observation::OperationIntent::Idle,
-                                        );
-                                        self.delete(false, None).await?;
+                                        let stamp = stamp.clone();
+                                        self.idle_delete(&stamp).await?;
                                     }
                                     adx_core::lifecycle::IdleAction::Pause => {
                                         let policy = self

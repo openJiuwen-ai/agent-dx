@@ -1,4 +1,5 @@
 import ipaddress
+import json
 import math
 import os
 import re
@@ -108,6 +109,130 @@ class RestartPolicy:
             "initialBackoffSeconds": self.initial_backoff_seconds,
             "maxBackoffSeconds": self.max_backoff_seconds,
         }
+
+
+def _hook_command(value: Any, name: str) -> Tuple[str, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise TypeError(f"{name}.exec.command must be an argv sequence")
+    command = tuple(value)
+    if not command:
+        raise ValueError(f"{name}.exec.command must be a bounded nonempty argv without NUL")
+    if not isinstance(command[0], str) or not command[0]:
+        raise ValueError(f"{name}.exec.command must be a bounded nonempty argv without NUL")
+    if len(command) > 256:
+        raise ValueError(f"{name}.exec.command must be a bounded nonempty argv without NUL")
+    if any(not isinstance(arg, str) or "\0" in arg for arg in command):
+        raise ValueError(f"{name}.exec.command must be a bounded nonempty argv without NUL")
+    if sum(len(arg.encode()) for arg in command) > 16384:
+        raise ValueError(f"{name}.exec.command must be a bounded nonempty argv without NUL")
+    return command
+
+
+def _hook_timeout(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 3600:
+        raise ValueError(f"{name}.timeout_seconds must be an integer from 1 through 3600")
+    return value
+
+
+@dataclass(frozen=True)
+class LifecycleHook:
+    """One in-sandbox lifecycle hook with the Template command/timeout shape."""
+
+    command: Tuple[str, ...]
+    timeout_seconds: int
+
+    def __post_init__(self):
+        object.__setattr__(self, "command", _hook_command(self.command, "hook"))
+        _hook_timeout(self.timeout_seconds, "hook")
+
+    @classmethod
+    def from_value(cls, value: Any, name: str = "hook") -> "LifecycleHook":
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, Mapping):
+            raise TypeError(f"{name} must be a mapping or LifecycleHook")
+        if set(value.keys()) != {"exec", "timeout_seconds"}:
+            raise ValueError(f"{name} requires only exec and timeout_seconds")
+        exec_spec = value["exec"]
+        if not isinstance(exec_spec, Mapping):
+            raise TypeError(f"{name}.exec must be a mapping")
+        if set(exec_spec.keys()) != {"command"}:
+            raise ValueError(f"{name}.exec requires only command")
+        return cls(
+            command=_hook_command(exec_spec["command"], name),
+            timeout_seconds=_hook_timeout(value["timeout_seconds"], name),
+        )
+
+    def to_wire(self) -> Dict[str, Any]:
+        return {
+            "exec": {"command": list(self.command)},
+            "timeoutSeconds": self.timeout_seconds,
+        }
+
+
+@dataclass(frozen=True)
+class LifecycleHooks:
+    """Optional pause/resume hook pair using Template's snake_case keys."""
+
+    pre_pause: Optional[Union[LifecycleHook, Mapping[str, Any]]] = None
+    post_resume: Optional[Union[LifecycleHook, Mapping[str, Any]]] = None
+
+    def __post_init__(self):
+        if self.pre_pause is not None:
+            object.__setattr__(
+                self, "pre_pause", LifecycleHook.from_value(self.pre_pause, "pre_pause")
+            )
+        if self.post_resume is not None:
+            object.__setattr__(
+                self, "post_resume", LifecycleHook.from_value(self.post_resume, "post_resume")
+            )
+        _validate_hooks_budget(self)
+
+    @classmethod
+    def from_value(cls, value: Any) -> "LifecycleHooks":
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, Mapping):
+            raise TypeError("lifecycle_hooks must be a mapping or LifecycleHooks")
+        unknown = set(value.keys()) - {"pre_pause", "post_resume"}
+        if unknown:
+            raise ValueError(f"unknown lifecycle_hooks keys: {sorted(unknown)}")
+        hooks = cls(
+            pre_pause=value.get("pre_pause"),
+            post_resume=value.get("post_resume"),
+        )
+        return hooks
+
+    def is_empty(self) -> bool:
+        return self.pre_pause is None and self.post_resume is None
+
+    def to_wire(self) -> Dict[str, Any]:
+        value: Dict[str, Any] = {}
+        if self.pre_pause is not None:
+            value["prePause"] = self.pre_pause.to_wire()
+        if self.post_resume is not None:
+            value["postResume"] = self.post_resume.to_wire()
+        return value
+
+
+def _validate_hooks_budget(hooks: LifecycleHooks) -> None:
+    encoded = json.dumps(
+        hooks.to_wire(), separators=(",", ":"), ensure_ascii=False
+    ).encode()
+    template_hooks = {}
+    for key, hook in (("pre_pause", hooks.pre_pause), ("post_resume", hooks.post_resume)):
+        if hook is not None:
+            template_hooks[key] = {
+                "exec": {"command": list(hook.command)},
+                "timeout_seconds": hook.timeout_seconds,
+            }
+    template_encoded = json.dumps(
+        template_hooks,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode()
+    if max(len(encoded), len(template_encoded)) > 32 * 1024:
+        raise ValueError("encoded lifecycle_hooks exceed the control message budget")
 
 
 _DNS_LABEL_PATTERN = re.compile(r"^[a-z0-9_-]+$")

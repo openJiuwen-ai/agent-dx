@@ -139,10 +139,19 @@ impl CheckpointAccess for Store {
 struct Cooperation;
 #[async_trait]
 impl CheckpointCooperation for Cooperation {
-    async fn prepare(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn prepare_plan(
+        &self,
+        _: &EnvironmentRecord,
+        _: adxlet::checkpoint::PreparePlan,
+    ) -> Result<()> {
         Ok(())
     }
-    async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn abort_unstarted_until(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+        _: tokio::time::Instant,
+    ) -> Result<()> {
         Ok(())
     }
 }

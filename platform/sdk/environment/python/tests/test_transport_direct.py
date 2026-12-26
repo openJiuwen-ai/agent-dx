@@ -642,7 +642,9 @@ def test_delete_transport_retries_are_bounded_and_contextual():
     try:
         c.delete("default-environment-timeout")
     except EnvironmentError as exc:
-        _check("failed after 3 attempts" in str(exc), f"attempts missing: {exc}")
+        _check(exc.code == "OUTCOME_UNKNOWN", f"error code: {exc.code}")
+        _check(exc.retry == "same_operation", f"retry strategy: {exc.retry}")
+        _check(exc.outcome == "unknown", f"outcome: {exc.outcome}")
         _check("requestId=delete-" in str(exc), f"request id missing: {exc}")
         _check("TLS handshake timed out" in str(exc), f"cause missing: {exc}")
     else:

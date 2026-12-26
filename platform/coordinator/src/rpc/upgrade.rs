@@ -3586,6 +3586,15 @@ impl CoordinatorRpc {
                     Duration::from_secs(600),
                     true,
                     session.epoch(),
+                    if stored
+                        .result
+                        .as_ref()
+                        .is_some_and(|record| record.checkpoint.is_some())
+                    {
+                        adx_core::runtime::RestorePurpose::Pause
+                    } else {
+                        adx_core::runtime::RestorePurpose::Other
+                    },
                 )
                 .await?;
                 stored = session.get(&r.environment_id).await?;

@@ -34,6 +34,108 @@ fn idle_pause_options_are_typed_and_validated() {
         assert!(create_spec(value.clone(), &caller()).is_err(), "{value}");
     }
 }
+
+#[test]
+fn lifecycle_hooks_and_termination_grace_are_typed_and_validated() {
+    let spec = create_spec(
+        json!({
+            "image": "image",
+            "lifecycleHooks": {
+                "prePause": {"exec": {"command": ["/hooks/pre"]}, "timeoutSeconds": 10},
+                "postResume": {"exec": {"command": ["/hooks/post", "--ready"]}, "timeoutSeconds": 5}
+            },
+            "terminationGracePeriodSeconds": 30
+        }),
+        &caller(),
+    )
+    .unwrap();
+    let lifecycle = spec.lifecycle.unwrap();
+    assert_eq!(lifecycle.termination_grace_period_seconds, 30);
+    let hooks = lifecycle.hooks.unwrap();
+    assert_eq!(
+        hooks.pre_pause.unwrap().exec.unwrap().command,
+        ["/hooks/pre"]
+    );
+    assert_eq!(
+        hooks.post_resume.unwrap().exec.unwrap().command,
+        ["/hooks/post", "--ready"]
+    );
+
+    let only_pre = create_spec(
+        json!({
+            "image": "image",
+            "lifecycleHooks": {
+                "prePause": {"exec": {"command": ["/hooks/pre"]}, "timeoutSeconds": 1}
+            }
+        }),
+        &caller(),
+    )
+    .unwrap();
+    let only_pre = only_pre.lifecycle.unwrap().hooks.unwrap();
+    assert!(only_pre.pre_pause.is_some());
+    assert!(only_pre.post_resume.is_none());
+
+    let only_grace = create_spec(
+        json!({"image": "image", "terminationGracePeriodSeconds": 1}),
+        &caller(),
+    )
+    .unwrap();
+    assert!(only_grace.lifecycle.unwrap().hooks.is_none());
+
+    let omitted = create_spec(json!({"image": "image"}), &caller()).unwrap();
+    let lifecycle = omitted.lifecycle.unwrap();
+    assert!(lifecycle.hooks.is_none());
+    assert_eq!(lifecycle.termination_grace_period_seconds, 0);
+
+    for value in [
+        json!({"image":"image","terminationGracePeriodSeconds":-1}),
+        json!({"image":"image","terminationGracePeriodSeconds":3601}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"exec":{"command":[]},"timeoutSeconds":1}}}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"exec":{"command":["/bin/hook"]},"timeoutSeconds":0}}}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"exec":{"command":["/bin/hook"]},"timeoutSeconds":3601}}}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"httpGet":{"port":80},"timeoutSeconds":1}}}),
+        json!({"image":"image","lifecycleHooks":{"unknown":{"exec":{"command":["/bin/hook"]},"timeoutSeconds":1}}}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"exec":{"command":["/bin/hook"]},"timeoutSeconds":1,"extra":true}}}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"exec":{"command":[format!("/{}", "a".repeat(16384))]},"timeoutSeconds":1}}}),
+        json!({"image":"image","lifecycleHooks":{
+            "prePause":{"exec":{"command":[format!("/{}", "a".repeat(16383))]},"timeoutSeconds":1},
+            "postResume":{"exec":{"command":[format!("/{}", "b".repeat(16383))]},"timeoutSeconds":1}
+        }}),
+    ] {
+        assert!(create_spec(value.clone(), &caller()).is_err(), "{value}");
+    }
+    // The same validation applies to snapshot-based creates.
+    let snapshot = create_spec(
+        json!({
+            "snapshotId": "golden-snapshot",
+            "lifecycleHooks": {"prePause": {"exec": {"command": ["/hooks/pre"]}, "timeoutSeconds": 2}},
+            "terminationGracePeriodSeconds": 5
+        }),
+        &caller(),
+    )
+    .unwrap();
+    let snapshot_lifecycle = snapshot.lifecycle.unwrap();
+    assert_eq!(snapshot_lifecycle.termination_grace_period_seconds, 5);
+    assert_eq!(
+        snapshot_lifecycle
+            .hooks
+            .unwrap()
+            .pre_pause
+            .unwrap()
+            .exec
+            .unwrap()
+            .command,
+        ["/hooks/pre"]
+    );
+    assert!(create_spec(
+        json!({
+            "snapshotId": "golden-snapshot",
+            "lifecycleHooks": {"prePause": {"exec": {"command": []}, "timeoutSeconds": 1}}
+        }),
+        &caller()
+    )
+    .is_err());
+}
 #[test]
 fn public_create_maps_directly_to_instance_and_uses_verified_identity() {
     let spec=create_spec(json!({"name":"case","namespace":"ns","tenant":"spoofed","image":"image","cpu":125,"memory":32,"storageMb":4,"env":{"USER_VALUE":"ok"},"idleTimeoutSeconds":15}), &caller()).unwrap();

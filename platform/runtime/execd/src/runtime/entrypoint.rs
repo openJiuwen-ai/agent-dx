@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 
 pub(crate) const CONFIG_ENV: &str = "ADX_IMAGE_PROCESS_CONFIG";
 const CONFIG_VERSION: u32 = 1;
@@ -66,6 +67,153 @@ struct ManagedChild {
     stderr_tail: Arc<Mutex<Vec<u8>>>,
 }
 
+#[derive(Clone, Debug)]
+struct ManagedGroup {
+    id: i32,
+    alive: bool,
+    signaled: bool,
+    leader_start: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupLiveness {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+fn parse_proc_stat(stat: &[u8]) -> Option<(char, i32, u64)> {
+    let close = stat.iter().rposition(|&byte| byte == b')')?;
+    let fields = std::str::from_utf8(stat.get(close + 1..)?).ok()?;
+    let mut fields = fields.split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse::<i32>().ok()?;
+    for _ in 0..16 {
+        fields.next()?;
+    }
+    let start = fields.next()?.parse::<u64>().ok()?;
+    Some((state, pgrp, start))
+}
+
+pub(super) fn proc_stat(pid: u32) -> Option<(char, i32, u64)> {
+    parse_proc_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
+}
+
+fn scan_managed_groups(groups: &[ManagedGroup]) -> Vec<GroupLiveness> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return groups
+            .iter()
+            .map(|group| {
+                // SAFETY: signal zero only queries the tracked process group.
+                let result = unsafe { libc::kill(-group.id, 0) };
+                if result == 0 {
+                    GroupLiveness::Unknown
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    GroupLiveness::Dead
+                } else {
+                    GroupLiveness::Unknown
+                }
+            })
+            .collect();
+    };
+    let mut alive = vec![false; groups.len()];
+    let mut reused = vec![false; groups.len()];
+    let mut readable = false;
+    let mut uncertain = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            uncertain = true;
+            continue;
+        };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                uncertain = true;
+                continue;
+            }
+        };
+        let Some((state, pgrp, started)) = parse_proc_stat(&stat) else {
+            uncertain = true;
+            continue;
+        };
+        readable = true;
+        for (index, group) in groups.iter().enumerate() {
+            if pgrp != group.id {
+                continue;
+            }
+            if pid == group.id as u32
+                && group
+                    .leader_start
+                    .is_some_and(|expected| expected != started)
+            {
+                reused[index] = true;
+            } else if state != 'Z' && state != 'X' {
+                alive[index] = true;
+            }
+        }
+    }
+    groups
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            if reused[index] {
+                GroupLiveness::Dead
+            } else if alive[index] {
+                GroupLiveness::Alive
+            } else if uncertain || !readable {
+                GroupLiveness::Unknown
+            } else {
+                GroupLiveness::Dead
+            }
+        })
+        .collect()
+}
+
+fn send_sigterm(process_group: i32) -> bool {
+    // SAFETY: the negative ID targets only the tracked managed workload group.
+    unsafe { libc::kill(-process_group, libc::SIGTERM) == 0 }
+}
+
+fn update_group_states(
+    inner: &mut Inner,
+    snapshot: &[ManagedGroup],
+    liveness: &[GroupLiveness],
+) -> (bool, Vec<i32>) {
+    let mut pending = false;
+    let mut signals = Vec::new();
+    for (index, state) in snapshot.iter().enumerate() {
+        let Some(group) = inner.groups.iter_mut().find(|group| group.id == state.id) else {
+            continue;
+        };
+        if !group.alive {
+            continue;
+        }
+        match liveness[index] {
+            GroupLiveness::Alive => {
+                pending = true;
+                if !group.signaled {
+                    signals.push(group.id);
+                }
+            }
+            GroupLiveness::Unknown => pending = true,
+            GroupLiveness::Dead => {
+                group.alive = false;
+                inner.remaining_groups = inner.remaining_groups.saturating_sub(1);
+            }
+        }
+    }
+    (pending, signals)
+}
+
 fn terminate_process_group(process_group: i32) -> std::io::Result<()> {
     // SAFETY: every positive ID passed here belongs to a workload command that was
     // spawned as the leader of its own process group. The negative ID targets only
@@ -95,12 +243,20 @@ enum State {
 
 struct Inner {
     state: State,
+    groups: Vec<ManagedGroup>,
+    remaining_children: usize,
+    remaining_groups: usize,
+    last_exit: Option<ExitInfo>,
     create_completed: bool,
+    planned_exit: bool,
+    monitor_running: bool,
+    termination: Option<adx_core::runtime::TerminationStatus>,
 }
 
 struct Manager {
     inner: Mutex<Inner>,
     changed: Condvar,
+    termination_updates: watch::Sender<Option<adx_core::runtime::TerminationStatus>>,
 }
 
 static PROCESS_SPEC: OnceLock<ProcessSpec> = OnceLock::new();
@@ -117,9 +273,17 @@ impl Manager {
         Self {
             inner: Mutex::new(Inner {
                 state: State::Disabled,
+                groups: Vec::new(),
+                remaining_children: 0,
+                remaining_groups: 0,
+                last_exit: None,
                 create_completed: false,
+                planned_exit: false,
+                monitor_running: false,
+                termination: None,
             }),
             changed: Condvar::new(),
+            termination_updates: watch::channel(None).0,
         }
     }
 
@@ -329,23 +493,35 @@ fn start_from_environment(manager: Arc<Manager>) {
         .iter()
         .map(|child| (child.process.clone(), child.process_group))
         .collect();
+    let groups: Vec<_> = handles
+        .iter()
+        .map(|(_, id)| ManagedGroup {
+            id: *id,
+            alive: true,
+            signaled: false,
+            leader_start: proc_stat((*id) as u32).map(|(_, _, started)| started),
+        })
+        .collect();
     let pid = handles[0].0.lock().expect("entrypoint child poisoned").id();
-    manager
-        .inner
-        .lock()
-        .expect("entrypoint state poisoned")
-        .state = State::Running {
-        pid,
-        started_at,
-        children: handles.iter().map(|(child, _)| child.clone()).collect(),
-    };
-    let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(children.len()));
+    let child_count = children.len();
+    {
+        let mut inner = manager.inner.lock().expect("entrypoint state poisoned");
+        inner.state = State::Running {
+            pid,
+            started_at,
+            children: handles.iter().map(|(child, _)| child.clone()).collect(),
+        };
+        inner.groups = groups;
+        inner.remaining_children = child_count;
+        inner.remaining_groups = child_count;
+        inner.last_exit = None;
+        inner.monitor_running = false;
+    }
     for child in children {
         let stderr_tail = child.stderr_tail;
         let child = child.process;
         let manager = manager.clone();
         let handles = handles.clone();
-        let remaining = remaining.clone();
         std::thread::spawn(move || {
             let pid = child.lock().expect("entrypoint child poisoned").id();
             let status = loop {
@@ -357,11 +533,6 @@ fn start_from_environment(manager: Arc<Manager>) {
                 }
             };
             let failed = status.as_ref().map_or(true, |status| !status.success());
-            let mut inner = manager.inner.lock().expect("entrypoint state poisoned");
-            let last = remaining.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
-            if !failed && !last {
-                return;
-            }
             let exited_at = unix_millis();
             let runtime_ms = started.elapsed().as_millis() as u64;
             let stderr_tail =
@@ -387,18 +558,146 @@ fn start_from_environment(manager: Arc<Manager>) {
                     message: format!("failed to wait for image entrypoint: {error}"),
                 },
             };
-            if matches!(inner.state, State::Running { .. }) {
-                inner.state = State::Exited(info);
-            }
-            drop(inner);
-            if failed {
-                for (_, process_group) in &handles {
-                    let _ = terminate_process_group(*process_group);
+            let mut kill_groups = Vec::new();
+            let mut notify = false;
+            {
+                let mut inner = manager.inner.lock().expect("entrypoint state poisoned");
+                inner.remaining_children = inner.remaining_children.saturating_sub(1);
+                let direct_last = inner.remaining_children == 0;
+                let planned = inner.planned_exit;
+                if inner.last_exit.is_none() && (failed || direct_last) {
+                    inner.last_exit = Some(info);
+                }
+                if matches!(inner.state, State::Running { .. }) {
+                    if failed && !planned {
+                        kill_groups = handles.iter().map(|(_, id)| *id).collect();
+                    }
+                    if direct_last && (!planned || inner.remaining_groups == 0) {
+                        manager.publish_exited_locked(&mut inner);
+                        if inner.termination.is_some() {
+                            manager.publish_termination(&inner);
+                        }
+                        notify = true;
+                    }
                 }
             }
-            manager.changed.notify_all();
+            for process_group in kill_groups {
+                let _ = terminate_process_group(process_group);
+            }
+            if notify {
+                manager.changed.notify_all();
+            }
         });
     }
+}
+
+impl Manager {
+    fn publish_termination(&self, inner: &Inner) {
+        self.termination_updates
+            .send_replace(inner.termination.clone());
+    }
+
+    fn publish_exited_locked(&self, inner: &mut Inner) {
+        if !matches!(inner.state, State::Running { .. }) {
+            return;
+        }
+        let Some(info) = inner.last_exit.take() else {
+            return;
+        };
+        let exit_code = info.exit_code;
+        inner.state = State::Exited(info);
+        if inner.planned_exit || inner.termination.is_some() {
+            if let Some(termination) = inner.termination.as_mut() {
+                if termination.phase == adx_core::runtime::TerminationPhase::Signaled {
+                    termination.phase = adx_core::runtime::TerminationPhase::Exited;
+                    termination.exit_code = exit_code;
+                }
+            }
+        }
+    }
+}
+
+fn spawn_group_monitor(manager: Arc<Manager>) {
+    let groups = {
+        let mut inner = manager.inner.lock().expect("entrypoint state poisoned");
+        if inner.monitor_running {
+            return;
+        }
+        inner.monitor_running = true;
+        inner.groups.clone()
+    };
+    std::thread::spawn(move || loop {
+        let liveness = scan_managed_groups(&groups);
+        let (pending, signals) = {
+            let mut inner = manager.inner.lock().expect("entrypoint state poisoned");
+            update_group_states(&mut inner, &groups, &liveness)
+        };
+        let mut notify = false;
+        if !signals.is_empty() {
+            let mut delivered = false;
+            let mut delivered_groups = Vec::new();
+            for group in &signals {
+                if send_sigterm(*group) {
+                    delivered = true;
+                    delivered_groups.push(*group);
+                }
+            }
+            if delivered {
+                let mut inner = manager.inner.lock().expect("entrypoint state poisoned");
+                for group in delivered_groups {
+                    if let Some(group) = inner.groups.iter_mut().find(|item| item.id == group) {
+                        group.signaled = true;
+                    }
+                }
+                if let Some(termination) = inner.termination.as_mut() {
+                    if !termination.delivered {
+                        termination.delivered = true;
+                        manager.publish_termination(&inner);
+                        notify = true;
+                    }
+                }
+            }
+        }
+        if !pending {
+            let mut inner = manager.inner.lock().expect("entrypoint state poisoned");
+            inner.monitor_running = false;
+            let mut changed = false;
+            if inner.planned_exit
+                && matches!(inner.state, State::Running { .. })
+                && inner.remaining_children == 0
+                && inner.remaining_groups == 0
+            {
+                manager.publish_exited_locked(&mut inner);
+                manager.publish_termination(&inner);
+                changed = true;
+            }
+            if inner.planned_exit && inner.remaining_children == 0 && inner.remaining_groups == 0 {
+                let exit_code = match &inner.state {
+                    State::Exited(info) => info.exit_code,
+                    _ => None,
+                };
+                if let Some(termination) = inner.termination.as_mut() {
+                    if termination.phase == adx_core::runtime::TerminationPhase::Signaled {
+                        termination.phase = adx_core::runtime::TerminationPhase::Exited;
+                        termination.exit_code = exit_code;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    manager.publish_termination(&inner);
+                }
+            }
+            drop(inner);
+            if changed || notify {
+                manager.changed.notify_all();
+            }
+            return;
+        }
+        if notify {
+            manager.changed.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    });
 }
 
 fn apply_identity(command: &mut Command, identity: Option<Identity>) {
@@ -804,6 +1103,128 @@ pub(crate) fn poll(wait_timeout: f64) -> Value {
     global().poll(Duration::from_secs_f64(wait_timeout))
 }
 
+pub(crate) fn begin_termination(
+    operation_id: &str,
+) -> adx_core::Result<adx_core::runtime::TerminationStatus> {
+    use adx_core::runtime::{TerminationPhase, TerminationStatus};
+    let manager = global().clone();
+    let groups = {
+        let mut inner = manager
+            .inner
+            .lock()
+            .map_err(|_| adx_core::Error::Unavailable("entrypoint state poisoned".into()))?;
+        if let Some(existing) = &inner.termination {
+            if existing.operation_id == operation_id {
+                return Ok(existing.clone());
+            }
+            if existing.phase == TerminationPhase::Signaled {
+                return Err(adx_core::Error::Conflict);
+            }
+        }
+        if !matches!(inner.state, State::Running { .. } | State::Exited(_)) {
+            let status = match &inner.state {
+                State::Disabled | State::Failed(_) | State::Running { .. } => TerminationStatus {
+                    operation_id: operation_id.to_string(),
+                    phase: TerminationPhase::NoProcesses,
+                    delivered: false,
+                    exit_code: None,
+                    error: None,
+                },
+                State::Exited(_) => unreachable!(),
+            };
+            inner.termination = Some(status.clone());
+            manager.publish_termination(&inner);
+            drop(inner);
+            return Ok(status);
+        }
+        inner.groups.clone()
+    };
+    let liveness = scan_managed_groups(&groups);
+    let (status, signals) = {
+        let mut inner = manager
+            .inner
+            .lock()
+            .map_err(|_| adx_core::Error::Unavailable("entrypoint state poisoned".into()))?;
+        if let Some(existing) = &inner.termination {
+            if existing.operation_id == operation_id {
+                return Ok(existing.clone());
+            }
+            if existing.phase == TerminationPhase::Signaled {
+                return Err(adx_core::Error::Conflict);
+            }
+        }
+        let (pending_groups, signals) = update_group_states(&mut inner, &groups, &liveness);
+        if let State::Exited(info) = &inner.state {
+            if !pending_groups {
+                let status = TerminationStatus {
+                    operation_id: operation_id.to_string(),
+                    phase: TerminationPhase::Exited,
+                    delivered: false,
+                    exit_code: info.exit_code,
+                    error: None,
+                };
+                inner.termination = Some(status.clone());
+                manager.publish_termination(&inner);
+                drop(inner);
+                return Ok(status);
+            }
+        }
+        inner.planned_exit = true;
+        let status = TerminationStatus {
+            operation_id: operation_id.to_string(),
+            phase: TerminationPhase::Signaled,
+            delivered: false,
+            exit_code: None,
+            error: None,
+        };
+        inner.termination = Some(status.clone());
+        manager.publish_termination(&inner);
+        (status, signals)
+    };
+    let mut status = status;
+    let mut delivered = false;
+    let mut delivered_groups = Vec::new();
+    for group in &signals {
+        if send_sigterm(*group) {
+            delivered = true;
+            delivered_groups.push(*group);
+        }
+    }
+    if delivered {
+        let mut inner = manager
+            .inner
+            .lock()
+            .map_err(|_| adx_core::Error::Unavailable("entrypoint state poisoned".into()))?;
+        for group in delivered_groups {
+            if let Some(group) = inner.groups.iter_mut().find(|item| item.id == group) {
+                group.signaled = true;
+            }
+        }
+        if let Some(termination) = inner.termination.as_mut() {
+            if termination.operation_id == status.operation_id {
+                termination.delivered = true;
+                status.delivered = true;
+            }
+        }
+        manager.publish_termination(&inner);
+    }
+    spawn_group_monitor(manager);
+    Ok(status)
+}
+
+pub(crate) fn termination_status() -> Option<adx_core::runtime::TerminationStatus> {
+    global()
+        .inner
+        .lock()
+        .ok()
+        .and_then(|inner| inner.termination.clone())
+}
+
+pub(crate) fn subscribe_termination(
+) -> watch::Receiver<Option<adx_core::runtime::TerminationStatus>> {
+    global().termination_updates.subscribe()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,5 +1368,12 @@ mod tests {
             });
         }
         assert!(manager.complete_create().is_ok());
+    }
+
+    #[test]
+    fn parses_proc_stat_with_truncated_multibyte_comm() {
+        let stat = b"22 (abcdefghijklm\xe5) S 1 18 18 0 -1 4194560 100 0 0 0 5 0 0 0 20 0 1 0 12345 1000 10\n";
+        assert_eq!(parse_proc_stat(stat), Some(('S', 18, 12345)));
+        assert_eq!(parse_proc_stat(b"1 (x) S 1"), None);
     }
 }

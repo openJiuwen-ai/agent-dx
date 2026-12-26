@@ -41,12 +41,20 @@ struct Backend {
     stats_delay: AtomicU64,
     cleanup_failures: AtomicUsize,
     reopens: AtomicUsize,
+    close_admissions: AtomicUsize,
+    close_admission_error: std::sync::Mutex<Option<adx_core::Error>>,
     activations: AtomicUsize,
     retirements: AtomicUsize,
     proxy: watch::Sender<u64>,
     proxy_streams: AtomicU64,
     reported_proxy_revision: AtomicU64,
     idle_prepared_revision: AtomicU64,
+    runtime_activity: std::sync::Mutex<Option<(u64, u64)>>,
+    quiesces: AtomicUsize,
+    allow_quiesce: AtomicBool,
+    quiesce_error_after_close: AtomicBool,
+    reopen_failures: std::sync::Mutex<usize>,
+    route_closed: AtomicBool,
 }
 impl Default for Backend {
     fn default() -> Self {
@@ -69,12 +77,20 @@ impl Default for Backend {
             stats_delay: AtomicU64::new(0),
             cleanup_failures: AtomicUsize::new(0),
             reopens: AtomicUsize::new(0),
+            close_admissions: AtomicUsize::new(0),
+            close_admission_error: std::sync::Mutex::new(None),
             activations: AtomicUsize::new(0),
             retirements: AtomicUsize::new(0),
             proxy: watch::channel(1).0,
             proxy_streams: AtomicU64::new(0),
             reported_proxy_revision: AtomicU64::new(0),
             idle_prepared_revision: AtomicU64::new(0),
+            runtime_activity: std::sync::Mutex::new(None),
+            quiesces: AtomicUsize::new(0),
+            allow_quiesce: AtomicBool::new(true),
+            quiesce_error_after_close: AtomicBool::new(false),
+            reopen_failures: std::sync::Mutex::new(0),
+            route_closed: AtomicBool::new(false),
         }
     }
 }
@@ -211,9 +227,24 @@ impl Readiness for EventReadiness {
     async fn wait_ready(&self, _: &EnvironmentRecord) -> Result<()> {
         Ok(())
     }
+
+    async fn activity(&self, _: &EnvironmentRecord) -> Result<(u64, u64)> {
+        self.1
+            .runtime_activity
+            .lock()
+            .unwrap()
+            .ok_or_else(|| adx_core::Error::Unavailable("runtime activity unavailable".into()))
+    }
 }
 #[async_trait]
 impl Routes for Backend {
+    async fn close_admission(&self, _: &EnvironmentRecord) -> Result<()> {
+        self.close_admissions.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.close_admission_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        Ok(())
+    }
     async fn runtime_admission(&self, _: &EnvironmentRecord) -> Option<bool> {
         Some(*self.runtime_admission.borrow())
     }
@@ -222,7 +253,6 @@ impl Routes for Backend {
         self.runtime_admission.send_replace(closed);
         Ok(())
     }
-
     async fn activate(&self, _: &EnvironmentRecord) -> Result<()> {
         self.activations.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -260,11 +290,233 @@ impl Routes for Backend {
     }
     async fn reopen(&self, _: &EnvironmentRecord) -> Result<()> {
         self.reopens.fetch_add(1, Ordering::SeqCst);
+        let mut failures = self.reopen_failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(adx_core::Error::Unavailable(
+                "Relay reopen transient failure".into(),
+            ));
+        }
+        drop(failures);
+        self.route_closed.store(false, Ordering::SeqCst);
         Ok(())
     }
     async fn quiesce(&self, _: &EnvironmentRecord, _: &str, revision: u64) -> Result<bool> {
-        Ok(revision == *self.proxy.borrow())
+        self.quiesces.fetch_add(1, Ordering::SeqCst);
+        if !self.allow_quiesce.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if !self.quiesce_error_after_close.swap(false, Ordering::SeqCst) {
+            return Ok(revision == *self.proxy.borrow());
+        }
+        if revision == *self.proxy.borrow() {
+            self.route_closed.store(true, Ordering::SeqCst);
+            Err(adx_core::Error::Unavailable(
+                "Relay quiesce reply lost".into(),
+            ))
+        } else {
+            Ok(false)
+        }
     }
+}
+
+#[tokio::test]
+async fn graceful_delete_closes_admission_signals_and_reclaims_without_waiting_streams() {
+    use adx_protocol::runtime_stream::ControlOperation;
+    let test =
+        Fixture::with_lifecycle(serde_json::json!({"termination_grace_period_seconds": 2})).await;
+    test.backend.proxy_streams.store(1, Ordering::SeqCst);
+    *test.backend.close_admission_error.lock().unwrap() = Some(adx_core::Error::Unavailable(
+        "Relay admission synchronization pending".into(),
+    ));
+    let initial = test.status();
+    let (send, mut commands) = test.connect(initial.clone()).await;
+    test.hub.wait_ready(&test.identity).await.unwrap();
+    let revision = initial.revision;
+    let responder = tokio::spawn(async move {
+        let mut revision = revision;
+        let mut operation: Option<String> = None;
+        while let Ok(Some(command)) = commands.message().await {
+            let operation_value: ControlOperation =
+                serde_json::from_slice(&command.operation_json).unwrap();
+            let mut status = initial.clone();
+            let mut complete = false;
+            match operation_value {
+                ControlOperation::Status => {
+                    revision += 1;
+                    status.revision = revision;
+                    if let Some(operation_id) = &operation {
+                        status.termination = Some(adx_core::runtime::TerminationStatus {
+                            operation_id: operation_id.clone(),
+                            phase: adx_core::runtime::TerminationPhase::Exited,
+                            delivered: true,
+                            exit_code: Some(0),
+                            error: None,
+                        });
+                    }
+                }
+                ControlOperation::BeginTermination(request) => {
+                    assert_eq!(request.expected_revision, revision);
+                    assert_eq!(request.identity, initial.identity);
+                    revision += 1;
+                    operation = Some(request.operation_id.clone());
+                    status.revision = revision;
+                    status.termination = Some(adx_core::runtime::TerminationStatus {
+                        operation_id: request.operation_id,
+                        phase: adx_core::runtime::TerminationPhase::Signaled,
+                        delivered: true,
+                        exit_code: None,
+                        error: None,
+                    });
+                    complete = true;
+                }
+                other => panic!("unexpected control operation: {other:?}"),
+            }
+            if send
+                .send(pb::RuntimeEvent {
+                    event: Some(pb::runtime_event::Event::Reply(pb::RuntimeReply {
+                        request_id: command.request_id,
+                        status_json: serde_json::to_vec(&status).unwrap(),
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if complete {
+                revision += 1;
+                let mut completed = initial.clone();
+                completed.revision = revision;
+                completed.termination = Some(adx_core::runtime::TerminationStatus {
+                    operation_id: operation.clone().unwrap(),
+                    phase: adx_core::runtime::TerminationPhase::Exited,
+                    delivered: true,
+                    exit_code: Some(0),
+                    error: None,
+                });
+                if send
+                    .send(pb::RuntimeEvent {
+                        event: Some(pb::runtime_event::Event::StatusJson(
+                            serde_json::to_vec(&completed).unwrap(),
+                        )),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+    let record = test.backend.records.borrow().clone().unwrap();
+    let handle = test
+        .node
+        .environment(record.spec.clone(), record.assignment.clone())
+        .unwrap();
+    let deleted = tokio::time::timeout(Duration::from_secs(2), handle.delete())
+        .await
+        .expect("graceful deletion must not wait for active streams")
+        .unwrap();
+    assert_eq!(deleted.record.state, EnvironmentState::Deleted);
+    assert!(!deleted.record.resources_held);
+    assert_eq!(test.backend.close_admissions.load(Ordering::SeqCst), 2);
+    assert_eq!(test.backend.proxy_streams.load(Ordering::SeqCst), 1);
+    assert!(!*test.backend.live.borrow());
+    responder.abort();
+}
+
+#[tokio::test]
+async fn graceful_delete_does_not_retry_or_signal_after_owner_loss() {
+    use adx_protocol::runtime_stream::ControlOperation;
+    let test =
+        Fixture::with_lifecycle(serde_json::json!({"termination_grace_period_seconds": 2})).await;
+    let initial = test.status();
+    let (send, mut commands) = test.connect(initial.clone()).await;
+    test.hub.wait_ready(&test.identity).await.unwrap();
+    let signaled = Arc::new(AtomicBool::new(false));
+    let responder = {
+        let signaled = signaled.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(command)) = commands.message().await {
+                let operation: ControlOperation =
+                    serde_json::from_slice(&command.operation_json).unwrap();
+                let mut reply = adx_protocol::runtime::RuntimeReply {
+                    request_id: command.request_id,
+                    ..Default::default()
+                };
+                match operation {
+                    ControlOperation::Status => {
+                        reply.status_json = serde_json::to_vec(&initial).unwrap();
+                    }
+                    ControlOperation::BeginTermination(_) => {
+                        signaled.store(true, Ordering::SeqCst);
+                        panic!("lost Relay ownership must not signal the runtime");
+                    }
+                    other => panic!("unexpected control operation: {other:?}"),
+                }
+                if send
+                    .send(adx_protocol::runtime::RuntimeEvent {
+                        event: Some(adx_protocol::runtime::runtime_event::Event::Reply(reply)),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
+    test.backend
+        .close_admission_error
+        .lock()
+        .unwrap()
+        .replace(adx_core::Error::Conflict);
+    let record = test.backend.records.borrow().clone().unwrap();
+    let handle = test
+        .node
+        .environment(record.spec.clone(), record.assignment.clone())
+        .unwrap();
+    let deleted = tokio::time::timeout(Duration::from_secs(2), handle.delete())
+        .await
+        .expect("failed admission close must still reclaim")
+        .unwrap();
+    assert_eq!(deleted.record.state, EnvironmentState::Deleted);
+    assert_eq!(test.backend.close_admissions.load(Ordering::SeqCst), 1);
+    assert!(!signaled.load(Ordering::SeqCst));
+    responder.abort();
+}
+
+#[tokio::test]
+async fn quota_termination_keeps_failure_cleanup_without_graceful_exit() {
+    let test =
+        Fixture::with_lifecycle(serde_json::json!({"termination_grace_period_seconds": 2})).await;
+    let record = test.backend.records.borrow().clone().unwrap();
+    let handle = test
+        .node
+        .environment(record.spec.clone(), record.assignment.clone())
+        .unwrap();
+    let failure = adx_core::RuntimeFailure {
+        reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+        exit_code: None,
+        message: "quota exceeded".into(),
+        probe_failure: None,
+        quota: Some(adx_core::WorkspaceQuota {
+            host_path: "/workspace".into(),
+            quota_bytes: 1,
+            usage_bytes: 2,
+            sampled_at_unix_millis: 1,
+        }),
+    };
+    let result = tokio::time::timeout(Duration::from_secs(2), handle.terminate(failure))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.record.state, EnvironmentState::Failed);
+    assert!(!result.record.resources_held);
+    assert_eq!(test.backend.close_admissions.load(Ordering::SeqCst), 0);
+    assert!(!*test.backend.live.borrow());
 }
 #[async_trait]
 impl StateSink for Backend {
@@ -275,16 +527,24 @@ impl StateSink for Backend {
 }
 #[async_trait]
 impl adxlet::checkpoint::CheckpointCooperation for Backend {
-    async fn prepare(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn prepare_plan(
+        &self,
+        _: &EnvironmentRecord,
+        plan: adxlet::checkpoint::PreparePlan,
+    ) -> Result<()> {
+        if let Some(revision) = plan.idle_revision {
+            assert_eq!(self.proxy_streams.load(Ordering::SeqCst), 0);
+            self.idle_prepared_revision
+                .store(revision, Ordering::SeqCst);
+        }
         Ok(())
     }
-    async fn prepare_idle(&self, _: &EnvironmentRecord, _: &str, revision: u64) -> Result<()> {
-        assert_eq!(self.proxy_streams.load(Ordering::SeqCst), 0);
-        self.idle_prepared_revision
-            .store(revision, Ordering::SeqCst);
-        Ok(())
-    }
-    async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn abort_unstarted_until(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+        _: tokio::time::Instant,
+    ) -> Result<()> {
         Ok(())
     }
 }
@@ -384,6 +644,7 @@ impl Fixture {
             active_requests: 0,
             active_commands: 0,
             activity_revision: 1,
+            termination: None,
         }
     }
     async fn connect(&self, status: RuntimeStatus) -> ControlConnection {
@@ -986,6 +1247,201 @@ async fn idle_deadline_uses_fresh_two_sided_barrier_without_polling() {
 }
 
 #[tokio::test]
+async fn periodic_idle_delete_closes_both_admissions_before_signal() {
+    use adx_protocol::runtime_stream::ControlOperation;
+    let test = Fixture::with_lifecycle(serde_json::json!({
+        "idle_timeout_seconds": 1,
+        "termination_grace_period_seconds": 2
+    }))
+    .await;
+    *test.backend.runtime_activity.lock().unwrap() = Some((1, 0));
+    let initial = test.status();
+    let (send, mut commands) = test.connect(initial.clone()).await;
+    test.hub.wait_ready(&test.identity).await.unwrap();
+    let quiesced = Arc::new(AtomicBool::new(false));
+    let signaled = Arc::new(AtomicBool::new(false));
+    let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let responder = {
+        let quiesced = quiesced.clone();
+        let signaled = signaled.clone();
+        let order = order.clone();
+        tokio::spawn(async move {
+            let mut revision = initial.revision;
+            let mut operation: Option<String> = None;
+            while let Ok(Some(command)) = commands.message().await {
+                let value: ControlOperation =
+                    serde_json::from_slice(&command.operation_json).unwrap();
+                let mut status = initial.clone();
+                let mut complete = false;
+                match value {
+                    ControlOperation::Quiesce { .. } => {
+                        quiesced.store(true, Ordering::SeqCst);
+                        order.lock().unwrap().push("quiesce");
+                        revision += 1;
+                        status.revision = revision;
+                    }
+                    ControlOperation::BeginTermination(request) => {
+                        assert!(
+                            quiesced.load(Ordering::SeqCst),
+                            "the periodic idle signal must follow the idle barrier"
+                        );
+                        order.lock().unwrap().push("signal");
+                        signaled.store(true, Ordering::SeqCst);
+                        operation = Some(request.operation_id.clone());
+                        revision += 1;
+                        status.revision = revision;
+                        status.termination = Some(adx_core::runtime::TerminationStatus {
+                            operation_id: request.operation_id,
+                            phase: adx_core::runtime::TerminationPhase::Signaled,
+                            delivered: true,
+                            exit_code: None,
+                            error: None,
+                        });
+                        complete = true;
+                    }
+                    ControlOperation::Status => {
+                        revision += 1;
+                        status.revision = revision;
+                        if let Some(operation_id) = &operation {
+                            status.termination = Some(adx_core::runtime::TerminationStatus {
+                                operation_id: operation_id.clone(),
+                                phase: adx_core::runtime::TerminationPhase::Exited,
+                                delivered: true,
+                                exit_code: Some(0),
+                                error: None,
+                            });
+                        }
+                    }
+                    ControlOperation::ReopenIdle { .. } => {
+                        order.lock().unwrap().push("reopen");
+                    }
+                    other => panic!("unexpected control operation: {other:?}"),
+                }
+                if send
+                    .send(pb::RuntimeEvent {
+                        event: Some(pb::runtime_event::Event::Reply(pb::RuntimeReply {
+                            request_id: command.request_id,
+                            status_json: serde_json::to_vec(&status).unwrap(),
+                            ..Default::default()
+                        })),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if complete {
+                    revision += 1;
+                    let mut completed = initial.clone();
+                    completed.revision = revision;
+                    completed.termination = Some(adx_core::runtime::TerminationStatus {
+                        operation_id: operation.clone().unwrap(),
+                        phase: adx_core::runtime::TerminationPhase::Exited,
+                        delivered: true,
+                        exit_code: Some(0),
+                        error: None,
+                    });
+                    if send
+                        .send(pb::RuntimeEvent {
+                            event: Some(pb::runtime_event::Event::StatusJson(
+                                serde_json::to_vec(&completed).unwrap(),
+                            )),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+    };
+    let record = test.backend.records.borrow().clone().unwrap();
+    let handle = test
+        .node
+        .environment(record.spec.clone(), record.assignment.clone())
+        .unwrap();
+    handle.tick().await.unwrap();
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+    assert!(!signaled.load(Ordering::SeqCst));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::timeout(Duration::from_secs(3), handle.tick())
+        .await
+        .expect("periodic idle deletion timed out")
+        .unwrap();
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Deleted
+    );
+    assert!(quiesced.load(Ordering::SeqCst));
+    assert!(signaled.load(Ordering::SeqCst));
+    assert_eq!(*order.lock().unwrap(), vec!["quiesce", "signal"]);
+    assert_eq!(test.backend.quiesces.load(Ordering::SeqCst), 1);
+    responder.abort();
+}
+
+#[tokio::test]
+async fn periodic_idle_delete_does_not_signal_when_quiesce_is_rejected() {
+    use adx_protocol::runtime_stream::ControlOperation;
+    let test = Fixture::with_lifecycle(serde_json::json!({
+        "idle_timeout_seconds": 1,
+        "termination_grace_period_seconds": 2
+    }))
+    .await;
+    *test.backend.runtime_activity.lock().unwrap() = Some((1, 0));
+    test.backend.allow_quiesce.store(false, Ordering::SeqCst);
+    let initial = test.status();
+    let (send, mut commands) = test.connect(initial.clone()).await;
+    test.hub.wait_ready(&test.identity).await.unwrap();
+    let responder = tokio::spawn(async move {
+        let mut revision = initial.revision;
+        while let Ok(Some(command)) = commands.message().await {
+            let operation: ControlOperation =
+                serde_json::from_slice(&command.operation_json).unwrap();
+            assert!(
+                matches!(operation, ControlOperation::Status),
+                "rejected admission must not reach the runtime control handler: {operation:?}"
+            );
+            revision += 1;
+            let mut status = initial.clone();
+            status.revision = revision;
+            if send
+                .send(pb::RuntimeEvent {
+                    event: Some(pb::runtime_event::Event::Reply(pb::RuntimeReply {
+                        request_id: command.request_id,
+                        status_json: serde_json::to_vec(&status).unwrap(),
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let record = test.backend.records.borrow().clone().unwrap();
+    let handle = test
+        .node
+        .environment(record.spec.clone(), record.assignment.clone())
+        .unwrap();
+    handle.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    handle.tick().await.unwrap();
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+    assert_eq!(test.backend.quiesces.load(Ordering::SeqCst), 1);
+    assert_eq!(test.backend.retirements.load(Ordering::SeqCst), 0);
+    assert!(*test.backend.live.borrow());
+    responder.abort();
+}
+
+#[tokio::test]
 async fn lost_control_stream_confirms_backend_only_after_recovery_grace() {
     let test = Fixture::new().await;
     let (send, commands) = test.connect(test.status()).await;
@@ -1202,4 +1658,91 @@ async fn node_recovery_reopens_runtime_admission_before_publishing_route() {
         .unwrap()
         .unwrap();
     assert_eq!(test.backend.activations.load(Ordering::SeqCst), before + 1);
+}
+
+#[tokio::test]
+async fn idle_delete_recovers_when_relay_quiesce_reply_is_lost() {
+    use adx_protocol::runtime_stream::ControlOperation;
+    let test = Fixture::with_lifecycle(serde_json::json!({
+        "idle_timeout_seconds": 1,
+        "termination_grace_period_seconds": 2
+    }))
+    .await;
+    *test.backend.runtime_activity.lock().unwrap() = Some((1, 0));
+    let initial = test.status();
+    let (send, mut commands) = test.connect(initial.clone()).await;
+    test.hub.wait_ready(&test.identity).await.unwrap();
+    let reopened = Arc::new(AtomicBool::new(false));
+    let signaled = Arc::new(AtomicBool::new(false));
+    let responder = {
+        let reopened = reopened.clone();
+        let signaled = signaled.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(command)) = commands.message().await {
+                let operation: ControlOperation =
+                    serde_json::from_slice(&command.operation_json).unwrap();
+                let mut reply = adx_protocol::runtime::RuntimeReply {
+                    request_id: command.request_id,
+                    ..Default::default()
+                };
+                match operation {
+                    ControlOperation::Status => {
+                        reply.status_json = serde_json::to_vec(&initial).unwrap();
+                    }
+                    ControlOperation::ReopenIdle { .. } => {
+                        reopened.store(true, Ordering::SeqCst);
+                        reply.status_json = serde_json::to_vec(&initial).unwrap();
+                    }
+                    ControlOperation::Quiesce { .. } => {
+                        panic!("Relay failure must stop before the Execd idle barrier")
+                    }
+                    ControlOperation::BeginTermination(_) => {
+                        signaled.store(true, Ordering::SeqCst);
+                        panic!("lost Relay reply must not signal the runtime")
+                    }
+                    other => panic!("unexpected control operation: {other:?}"),
+                }
+                if send
+                    .send(adx_protocol::runtime::RuntimeEvent {
+                        event: Some(adx_protocol::runtime::runtime_event::Event::Reply(reply)),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
+    test.backend
+        .quiesce_error_after_close
+        .store(true, Ordering::SeqCst);
+    *test.backend.reopen_failures.lock().unwrap() = 1;
+    let record = test.backend.records.borrow().clone().unwrap();
+    let handle = test
+        .node
+        .environment(record.spec.clone(), record.assignment.clone())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if test.backend.reopens.load(Ordering::SeqCst) >= 2
+                && !test.backend.route_closed.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Relay admission did not recover after a lost quiesce reply");
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+    assert!(reopened.load(Ordering::SeqCst));
+    assert!(!signaled.load(Ordering::SeqCst));
+    assert_eq!(test.backend.quiesces.load(Ordering::SeqCst), 1);
+    assert_eq!(test.backend.retirements.load(Ordering::SeqCst), 0);
+    assert!(*test.backend.live.borrow());
+    responder.abort();
 }

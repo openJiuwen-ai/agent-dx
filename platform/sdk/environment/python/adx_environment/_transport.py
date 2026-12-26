@@ -241,8 +241,12 @@ _CREATE_RETRYABLE_ERRORS = (
     _CreateOutcomeUnknown,
 )
 _RETRYABLE_GATEWAY_STATUS_CODES = frozenset((502, 503, 504))
-_DELETE_MAX_ATTEMPTS = 3
 _DELETE_RETRY_BACKOFF_SECONDS = 0.1
+_DELETE_WAIT_BASE_SECONDS = 120.0
+_DELETE_MAX_GRACE_SECONDS = 3600
+_DELETE_MAX_CONNECT_ATTEMPTS = 3
+_DELETE_MAX_FAST_ATTEMPTS = 8
+_DELETE_RETRYABLE_ERRORS = _CREATE_RETRYABLE_ERRORS + (httpx.PoolTimeout,)
 _LIFECYCLE_MAX_ATTEMPTS = 3
 _LIFECYCLE_RETRY_BACKOFF_SECONDS = 0.1
 _CONTROL_READ_MAX_ATTEMPTS = 12
@@ -384,6 +388,10 @@ class EnvironmentClient:
     def require_inline_access(self) -> None:
         """Reject unsupported servers before sending an access-managed create."""
         self._require_capability("inline-access-v1", "inline egress access configuration")
+
+    def require_lifecycle_hooks(self) -> None:
+        """Reject unsupported servers before sending hooks or termination grace."""
+        self._require_capability("lifecycle-hooks-v1", "lifecycle hooks and termination grace")
 
     def _require_capability(self, name: str, description: str) -> None:
         response = self._control_read_get(f"{self._base}/capabilities", headers={"X-Auth": self._token}, timeout=10)
@@ -625,19 +633,47 @@ class EnvironmentClient:
         """Full decoded response from the most recent create call."""
         return self._last_create
 
-    def delete(self, environment_id: str) -> None:
-        """DELETE /environments/{id}."""
+    def delete(self, environment_id: str, *, grace_period_seconds: int = 0) -> None:
+        """DELETE /environments/{id}, waiting through the configured grace period."""
+        if (
+            isinstance(grace_period_seconds, bool)
+            or not isinstance(grace_period_seconds, int)
+            or not 0 <= grace_period_seconds <= _DELETE_MAX_GRACE_SECONDS
+        ):
+            raise ValueError("grace_period_seconds must be an integer from 0 through 3600")
         request_id = f"delete-{uuid.uuid4()}"
         last_error: Optional[BaseException] = None
-        for attempt in range(1, _DELETE_MAX_ATTEMPTS + 1):
+        deadline = (
+            time.monotonic()
+            + _DELETE_WAIT_BASE_SECONDS
+            + grace_period_seconds
+            + self._connection.communication_margin_seconds
+        )
+        attempts = 0
+        connect_attempts = 0
+        fast_attempts = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            attempts += 1
+            started = time.monotonic()
             try:
                 resp = self._http.delete(
                     f"{self._base}/environments/{environment_id}",
                     headers={"X-Request-Id": request_id},
-                    timeout=60,
+                    timeout=remaining,
                 )
-            except _CREATE_RETRYABLE_ERRORS as exc:
+            except _DELETE_RETRYABLE_ERRORS as exc:
                 last_error = exc
+                if isinstance(
+                    exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+                ):
+                    connect_attempts += 1
+                    if connect_attempts >= _DELETE_MAX_CONNECT_ATTEMPTS:
+                        break
+                else:
+                    connect_attempts = 0
             else:
                 # Treat 404 as a successful idempotent teardown.
                 if resp.status_code in (200, 202, 204, 404):
@@ -651,25 +687,38 @@ class EnvironmentClient:
                     raise error
                 last_error = _RetryableHTTPStatus(error)
 
-            if attempt >= _DELETE_MAX_ATTEMPTS:
+            if time.monotonic() - started < 1.0:
+                fast_attempts += 1
+                if fast_attempts >= _DELETE_MAX_FAST_ATTEMPTS:
+                    break
+            else:
+                fast_attempts = 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            backoff = min(
+                _DELETE_RETRY_BACKOFF_SECONDS * (2 ** min(attempts - 1, 5)),
+                2.0,
+                remaining,
+            )
+            if backoff <= 0:
                 break
             logger.warning(
-                "environment delete transport error; retrying request_id=%s environment_id=%s attempt=%d/%d error=%s",
+                "environment delete transport error; retrying request_id=%s environment_id=%s attempt=%d error=%s",
                 request_id,
                 environment_id,
-                attempt,
-                _DELETE_MAX_ATTEMPTS,
+                attempts,
                 last_error,
             )
-            time.sleep(_DELETE_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+            time.sleep(backoff)
 
         raise EnvironmentError(
             (
                 f"delete "
                 f"{environment_id}"
-                f" failed after "
-                f"{_DELETE_MAX_ATTEMPTS}"
-                f" attempts (requestId="
+                f" result uncertain after "
+                f"{attempts}"
+                f" attempts within the delete wait budget (requestId="
                 f"{request_id}"
                 f"): "
                 f"{last_error}"

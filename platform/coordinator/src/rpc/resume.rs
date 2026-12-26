@@ -779,6 +779,7 @@ impl CoordinatorRpc {
             let mut client =
                 pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel));
             let transferred = stored.recovery.as_ref().is_some_and(|r| r.pending);
+            let restore_purpose = super::recovery::recovery_restore_purpose(&stored, &record);
             let result = if transferred {
                 client
                     .recover_environment(pb::RecoverEnvironmentRequest {
@@ -786,6 +787,7 @@ impl CoordinatorRpc {
                         record: Some(record.try_into().map_err(status)?),
                         node_session_id: session.clone(),
                         coordinator_epoch,
+                        restore_purpose: pb::RestorePurpose::from(restore_purpose) as i32,
                     })
                     .await
             } else {

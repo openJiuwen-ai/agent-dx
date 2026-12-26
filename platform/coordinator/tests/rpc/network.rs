@@ -402,6 +402,7 @@ async fn create_retries_ready_delivery_and_lost_response_within_original_deadlin
             failed_revision: None,
             coordinator_epoch: 0,
             termination: None,
+            reason: Default::default(),
         })
         .await
         .unwrap();

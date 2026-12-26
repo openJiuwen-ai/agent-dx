@@ -2441,6 +2441,15 @@ async fn blocked_restore_uses_target_node_control_endpoint_and_credential() {
         serde_json::from_str::<RuntimeIdentity>(&request.envs["ADX_RESTORE_ORIGIN"]).unwrap(),
         source
     );
+    assert_eq!(request.envs["ADX_RESTORE_PURPOSE"], "other");
+    assert!(
+        request.envs["ADX_RESTORE_DEADLINE_UNIX_MILLIS"]
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    assert!(!request.envs.contains_key("ADX_RESTORE_POST_RESUME"));
+    assert!(!request.envs.contains_key("ADX_RESTORE_OPERATION_ID"));
     let traffic = request
         .network_policy
         .as_ref()
@@ -2473,6 +2482,70 @@ async fn blocked_restore_uses_target_node_control_endpoint_and_credential() {
     assert_eq!(peer.port_range.as_ref().unwrap().first, 19004);
     assert_eq!(peer.port_range.as_ref().unwrap().last, 19004);
     assert_eq!(traffic.rules.len(), 2);
+}
+
+#[tokio::test]
+async fn pause_restore_purpose_budget_and_post_hook_override_user_environment() {
+    let mut spec = spec();
+    let post_hook: adx_core::lifecycle::LifecycleHook = serde_json::from_value(serde_json::json!({
+        "exec": {"command": ["/app/post-resume.sh", "--ready"]},
+        "timeout_seconds": 5
+    }))
+    .unwrap();
+    spec.lifecycle.hooks = Some(adx_core::lifecycle::LifecycleHooks {
+        pre_pause: None,
+        post_resume: Some(post_hook.clone()),
+    });
+    for key in [
+        adx_core::runtime::RESTORE_PURPOSE_ENV,
+        adx_core::runtime::RESTORE_DEADLINE_UNIX_MILLIS_ENV,
+        adx_core::runtime::RESTORE_OPERATION_ID_ENV,
+        adx_core::runtime::RESTORE_POST_RESUME_ENV,
+    ] {
+        spec.env.insert(key.into(), "spoofed".into());
+    }
+    let server = Server::default();
+    let (adapter, _harness) = connect(server.clone()).await;
+    let checkpoint = tempfile::tempdir().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    adapter
+        .restore_from_with_deadline(
+            (&spec).into(),
+            "i-2",
+            2,
+            &[],
+            adxlet::RestoreSource {
+                path: checkpoint.path(),
+                origin: None,
+                purpose: adx_core::runtime::RestorePurpose::Pause,
+                operation_id: Some("resume-1"),
+            },
+            deadline,
+        )
+        .await
+        .unwrap();
+    let starts = server.starts.lock().unwrap();
+    let request = &starts[0];
+    assert_eq!(request.envs["ADX_RESTORE_PURPOSE"], "pause");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let deadline_unix = request.envs["ADX_RESTORE_DEADLINE_UNIX_MILLIS"]
+        .parse::<u64>()
+        .unwrap();
+    assert!(
+        deadline_unix > now && deadline_unix <= now + 15_000,
+        "{deadline_unix} {now}"
+    );
+    assert_eq!(request.envs["ADX_RESTORE_OPERATION_ID"], "resume-1");
+    assert_eq!(
+        serde_json::from_str::<adx_core::lifecycle::LifecycleHook>(
+            &request.envs["ADX_RESTORE_POST_RESUME"]
+        )
+        .unwrap(),
+        post_hook
+    );
 }
 
 #[tokio::test]

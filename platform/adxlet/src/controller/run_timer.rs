@@ -287,7 +287,7 @@ impl Controller {
             .action;
         self.operation_intent(adx_core::observation::OperationIntent::Policy);
         let result = match action {
-            RunExpiryAction::Delete => self.delete(false, None).await,
+            RunExpiryAction::Delete => self.delete(false, DeleteReason::FailureCleanup, None).await,
             RunExpiryAction::Pause => {
                 let policy = self.record.spec.lifecycle.pause.clone().unwrap_or_default();
                 let prefix = format!(
@@ -340,7 +340,11 @@ impl Controller {
                     let cleanup = async {
                         checkpoint
                             .cooperation
-                            .abort_unstarted(&self.record, &operation.id)
+                            .abort_unstarted_until(
+                                &self.record,
+                                &operation.id,
+                                tokio::time::Instant::now() + self.services.operation_timeout,
+                            )
                             .await?;
                         let references = checkpoint.store.capture_references(&path)?;
                         checkpoint.store.discard_staged(&path).await?;

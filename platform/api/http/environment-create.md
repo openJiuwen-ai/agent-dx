@@ -197,6 +197,22 @@ entrypoint state from Execd rather than interpreting omitted create flags as
 an explicitly disabled workload. If no managed entrypoint exists, that query
 returns an error; it never starts a new process.
 
+Optional `lifecycleHooks` (`prePause` and `postResume`, each with an Exec
+command and timeout) and `terminationGracePeriodSeconds` are validated on the
+same create path, including snapshot-based creates. Hook commands are direct
+argv with the Exec probe bounds; the combined encoded pair is limited to 32768
+bytes and timeouts are 1–3600 seconds. Grace accepts 0–3600 seconds and 0
+disables graceful termination. Omitted fields remain omitted from normalized
+configuration. See the
+[lifecycle API](../../../gateway/apiserver/docs/environment-lifecycle-api.md#lifecycle-hooks-and-graceful-termination).
+API Server advertises `lifecycle-hooks-v1` from this version onward; the Python
+SDK checks it before sending a create that configures `lifecycleHooks` or
+`terminationGracePeriodSeconds`, and creates without those fields keep the
+existing path. Upgrade API Server, Coordinator, adxlet and Execd before enabling
+these fields. New Execd control requests tolerate unknown optional fields, but
+old strict Execd still rejects the new Prepare; drain, recreate or migrate
+existing old-Execd executions and paused points before enabling them.
+
 
 ## Local mount admission
 

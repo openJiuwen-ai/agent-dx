@@ -22,6 +22,43 @@ fn snapshot_resource_policy_survives_wire_but_requires_normalization() {
 }
 
 #[test]
+fn lifecycle_hooks_and_grace_survive_protocol_roundtrip_and_validate() {
+    let policy = adx_core::lifecycle::LifecyclePolicy {
+        idle_timeout_seconds: 30,
+        hooks: Some(adx_core::lifecycle::LifecycleHooks {
+            pre_pause: Some(adx_core::lifecycle::LifecycleHook {
+                exec: adx_core::lifecycle::HookExec {
+                    command: vec!["/app/pre.sh".into()],
+                },
+                timeout_seconds: 10,
+            }),
+            post_resume: Some(adx_core::lifecycle::LifecycleHook {
+                exec: adx_core::lifecycle::HookExec {
+                    command: vec!["/app/post.sh".into(), "--ready".into()],
+                },
+                timeout_seconds: 5,
+            }),
+        }),
+        termination_grace_period_seconds: 30,
+        ..Default::default()
+    };
+    let wire: control::LifecyclePolicy = policy.clone().into();
+    let restored: adx_core::lifecycle::LifecyclePolicy = wire.try_into().unwrap();
+    assert_eq!(restored, policy);
+    let invalid = control::LifecyclePolicy {
+        hooks: Some(control::LifecycleHooks {
+            pre_pause: Some(control::LifecycleHook {
+                exec: Some(control::HookExec { command: vec![] }),
+                timeout_seconds: 1,
+            }),
+            post_resume: None,
+        }),
+        ..Default::default()
+    };
+    assert!(adx_core::lifecycle::LifecyclePolicy::try_from(invalid).is_err());
+}
+
+#[test]
 fn start_options_preserve_presence_through_storage_and_wire() {
     use adx_core::execution::{ExecutionOptions, ProcessUser};
     use prost::Message;

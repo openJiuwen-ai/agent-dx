@@ -208,6 +208,27 @@ class CreateRequestTests(unittest.TestCase):
                                      connection=self.connection):
                         self.assertEqual(client.call_args.kwargs["max_inflight"], confirmed or 32)
 
+    def test_create_rollback_delete_uses_configured_termination_grace(self):
+        self.capabilities = ["lifecycle-hooks-v1"]
+        self.create_response["newlyCreated"] = True
+        self.create_response["tunnel"] = {}
+        with patch("adx_environment.tunnel_client.TunnelClient") as tunnel:
+            tunnel.return_value.start.return_value = False
+            with self.assertRaisesRegex(RuntimeError, "TunnelClient connection timeout"):
+                Environment(
+                    image="image", upstream="localhost:9000", detached=True,
+                    termination_grace_period_seconds=300, connection=self.connection,
+                )
+        deletes = []
+        for request in self.exchanges:
+            if request.method != "DELETE":
+                continue
+            if request.url.path != "/api/environment/v1/environments/create-contract":
+                continue
+            deletes.append(request)
+        self.assertEqual(len(deletes), 1)
+        self.assertGreaterEqual(deletes[0].extensions["timeout"]["read"], 300)
+
     def test_invalid_tunnel_concurrency_never_opens_transport(self):
         for value in (0, -1, 65, 1024, True, 1.5, "32"):
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -268,11 +289,22 @@ class CreateRequestTests(unittest.TestCase):
         ) as environment:
             self.assertEqual(environment.commands.list(), [])
         exchanged = self.exchanges[start:]
+        expected = []
+        if options.get("lifecycle_hooks") is not None or options.get(
+            "termination_grace_period_seconds", 0
+        ) > 0:
+            expected.append(("GET", "/api/environment/v1/capabilities"))
+        expected.extend(
+            [("POST", "/api/environment/v1/environments"), ("POST", "/direct/create-contract/invoke")]
+        )
         self.assertEqual(
             [(request.method, request.url.path) for request in exchanged],
-            [("POST", "/api/environment/v1/environments"), ("POST", "/direct/create-contract/invoke")],
+            expected,
         )
-        return json.loads(exchanged[0].content)
+        for request in exchanged:
+            if request.method == "POST" and request.url.path.endswith("/environments"):
+                return json.loads(request.content)
+        raise AssertionError("create request missing")
 
     def assert_no_transport_setup(self):
         self.pool_factory.assert_not_called()
@@ -500,3 +532,89 @@ class CreateRequestTests(unittest.TestCase):
         for options in ({"retention": 0}, {"timeout_seconds": 3601}, {"storage": "missing"}):
             with self.subTest(options=options), self.assertRaises((ValueError, TypeError)):
                 PausePolicy(**options)
+
+    def test_lifecycle_hooks_and_termination_grace_are_validated_and_encoded(self):
+        from adx_environment import LifecycleHook, LifecycleHooks
+        self.capabilities = ["lifecycle-hooks-v1"]
+        body = self.capture_create(
+            lifecycle_hooks={
+                "pre_pause": {"exec": {"command": ["/app/pre.sh"]}, "timeout_seconds": 10},
+                "post_resume": {"exec": {"command": ["/app/post.sh", "--ready"]}, "timeout_seconds": 5},
+            },
+            termination_grace_period_seconds=30,
+        )
+        self.assertEqual(
+            body["lifecycleHooks"],
+            {
+                "prePause": {"exec": {"command": ["/app/pre.sh"]}, "timeoutSeconds": 10},
+                "postResume": {"exec": {"command": ["/app/post.sh", "--ready"]}, "timeoutSeconds": 5},
+            },
+        )
+        self.assertEqual(body["terminationGracePeriodSeconds"], 30)
+        typed = self.capture_create(
+            lifecycle_hooks=LifecycleHooks(
+                pre_pause=LifecycleHook(command=["/app/pre.sh"], timeout_seconds=3),
+                post_resume={"exec": {"command": ["/app/post.sh"]}, "timeout_seconds": 4},
+            )
+        )
+        self.assertEqual(typed["lifecycleHooks"]["prePause"]["timeoutSeconds"], 3)
+        self.assertEqual(typed["lifecycleHooks"]["postResume"]["timeoutSeconds"], 4)
+        self.assertNotIn("terminationGracePeriodSeconds", typed)
+        self.assertNotIn("lifecycleHooks", self.capture_create())
+        self.pool_factory.reset_mock()
+        exchanges_before = len(self.exchanges)
+        with self.assertRaises(ValueError):
+            LifecycleHooks(
+                pre_pause=LifecycleHook(command=["/" + "a" * 16383], timeout_seconds=1),
+                post_resume=LifecycleHook(command=["/" + "b" * 16383], timeout_seconds=1),
+            )
+        for kwargs, error in (
+            ({"termination_grace_period_seconds": -1}, ValueError),
+            ({"termination_grace_period_seconds": 3601}, ValueError),
+            ({"termination_grace_period_seconds": True}, ValueError),
+            ({"lifecycle_hooks": {"pre_pause": {"exec": {"command": []}, "timeout_seconds": 1}}}, ValueError),
+            ({"lifecycle_hooks": {"pre_pause": {"exec": {"command": ["/h"]}, "timeout_seconds": 0}}}, ValueError),
+            ({"lifecycle_hooks": {"pre_pause": {"exec": {"command": ["/h"]}, "timeout_seconds": 3601}}}, ValueError),
+            ({"lifecycle_hooks": {"pre_pause": {"http_get": {"port": 80}, "timeout_seconds": 1}}}, ValueError),
+            ({"lifecycle_hooks": {"unknown": {"exec": {"command": ["/h"]}, "timeout_seconds": 1}}}, ValueError),
+            (
+                {
+                    "lifecycle_hooks": {
+                        "pre_pause": {
+                            "exec": {"command": ["/h"], "extra": 1},
+                            "timeout_seconds": 1,
+                        }
+                    }
+                },
+                ValueError,
+            ),
+            ({"lifecycle_hooks": {
+                "pre_pause": {"exec": {"command": ["/" + "a" * 16383]}, "timeout_seconds": 1},
+                "post_resume": {"exec": {"command": ["/" + "b" * 16383]}, "timeout_seconds": 1},
+            }}, ValueError),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(error):
+                Environment(image="fixture", connection=self.connection, **kwargs)
+        self.pool_factory.assert_not_called()
+        self.assertEqual(len(self.exchanges), exchanges_before)
+
+    def test_lifecycle_hooks_require_server_capability_before_create(self):
+        self.capabilities = []
+        for kwargs in (
+            {
+                "lifecycle_hooks": {
+                    "pre_pause": {"exec": {"command": ["/h"]}, "timeout_seconds": 1}
+                }
+            },
+            {"termination_grace_period_seconds": 1},
+        ):
+            with self.subTest(kwargs=kwargs):
+                start = len(self.exchanges)
+                with self.assertRaisesRegex(
+                    SDKEnvironmentError, "does not support lifecycle hooks"
+                ):
+                    Environment(image="fixture", connection=self.connection, **kwargs)
+                self.assertEqual(
+                    [(request.method, request.url.path) for request in self.exchanges[start:]],
+                    [("GET", "/api/environment/v1/capabilities")],
+                )

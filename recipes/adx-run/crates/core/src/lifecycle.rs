@@ -1,7 +1,48 @@
 //! Typed Agent template settings forwarded to the public Sandbox lifecycle API.
 //! Platform owns idle detection, checkpoint retention and on-demand recovery.
 use crate::ValidationResult;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StrictLifecycleHooks {
+    pre_pause: Option<StrictLifecycleHook>,
+    post_resume: Option<StrictLifecycleHook>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictLifecycleHook {
+    exec: StrictHookExec,
+    timeout_seconds: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictHookExec {
+    command: Vec<String>,
+}
+impl From<StrictLifecycleHooks> for adx_core::lifecycle::LifecycleHooks {
+    fn from(value: StrictLifecycleHooks) -> Self {
+        let convert = |hook: StrictLifecycleHook| adx_core::lifecycle::LifecycleHook {
+            exec: adx_core::lifecycle::HookExec {
+                command: hook.exec.command,
+            },
+            timeout_seconds: hook.timeout_seconds,
+        };
+        Self {
+            pre_pause: value.pre_pause.map(convert),
+            post_resume: value.post_resume.map(convert),
+        }
+    }
+}
+fn deserialize_strict_hooks<'de, D>(
+    deserializer: D,
+) -> Result<Option<adx_core::lifecycle::LifecycleHooks>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let hooks = Option::<StrictLifecycleHooks>::deserialize(deserializer)?;
+    Ok(hooks.map(Into::into))
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -11,6 +52,17 @@ pub struct LifecyclePolicy {
     pub idle_action: IdleAction,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pause: Option<PausePolicy>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_strict_hooks"
+    )]
+    pub hooks: Option<adx_core::lifecycle::LifecycleHooks>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub termination_grace_period_seconds: u64,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 impl LifecyclePolicy {
     pub fn is_default(&self) -> bool {
@@ -30,6 +82,12 @@ impl LifecyclePolicy {
             if matches!(pause.retention, RetentionPolicy::Ttl { ttl_seconds: 0 }) {
                 return Err("pause retention TTL must be positive".into());
             }
+        }
+        if let Some(hooks) = &self.hooks {
+            hooks.validate().map_err(|error| error.to_string())?;
+        }
+        if self.termination_grace_period_seconds > 3600 {
+            return Err("termination grace period must be between 0 and 3600 seconds".into());
         }
         Ok(())
     }

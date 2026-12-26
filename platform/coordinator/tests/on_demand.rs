@@ -300,10 +300,19 @@ impl Routes for Backend {
 }
 #[async_trait]
 impl CheckpointCooperation for Backend {
-    async fn prepare(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn prepare_plan(
+        &self,
+        _: &EnvironmentRecord,
+        _: adxlet::checkpoint::PreparePlan,
+    ) -> Result<()> {
         Ok(())
     }
-    async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn abort_unstarted_until(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+        _: tokio::time::Instant,
+    ) -> Result<()> {
         Ok(())
     }
 }
@@ -2453,6 +2462,7 @@ async fn delete_serializes_with_restore_and_fences_its_late_result() {
         node_session_id: String::new(),
         coordinator_epoch: 0,
         termination: None,
+        reason: Default::default(),
     }));
     assert!(futures_util::poll!(deleting.as_mut()).is_pending());
     gate.notify_one();
@@ -3116,6 +3126,7 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         node_session_id: String::new(),
         coordinator_epoch: 0,
         termination: None,
+        reason: Default::default(),
     })
     .await
     .unwrap();

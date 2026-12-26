@@ -403,6 +403,88 @@ resume converge on one intent even when they race. Either requires an unexpired,
 valid checkpoint; local-only restore requires the owning node. After successful
 resume the idle policy remains enabled and may pause the Environment again.
 
+## Lifecycle hooks and graceful termination
+
+Create accepts optional `lifecycleHooks` and `terminationGracePeriodSeconds`.
+The hook pair is independent of idle policy and of each other:
+
+```json
+{
+  "lifecycleHooks": {
+    "prePause": {
+      "exec": {"command": ["/app/hooks/pre-pause.sh"]},
+      "timeoutSeconds": 10
+    },
+    "postResume": {
+      "exec": {"command": ["/app/hooks/post-resume.sh"]},
+      "timeoutSeconds": 10
+    }
+  },
+  "terminationGracePeriodSeconds": 30
+}
+```
+
+`prePause` and `postResume` are optional. Each hook requires only
+`exec.command` and `timeoutSeconds` (1–3600). Commands execute directly as argv
+without an implicit shell, with the same command identity, working directory and
+environment semantics as an Exec probe. The argv is non-empty, has at most 256
+arguments, contains no NUL, and totals at most 16384 UTF-8 bytes. The compact
+JSON encoding of both hooks together is limited to 32768 bytes so runtime
+identity and operation fields fit in the 64 KiB control message bound. Unknown
+actions, fields, negative or out-of-range values and oversized commands are
+rejected at creation time. The same validation applies to snapshot-based
+creation, persisted restore and idempotent replay. Omitted values remain omitted
+from normalized configuration.
+
+These two fields require API Server, Coordinator, adxlet and Execd to be
+upgraded before use. API Server advertises `lifecycle-hooks-v1` in
+`GET /api/environment/v1/capabilities`; the Python SDK checks it before sending
+a create that configures hooks or grace, so an older server cannot silently
+ignore the policy. New Execd control requests and persisted lifecycle records
+tolerate unknown optional fields from this version onward. Old strict versions
+still reject fields they do not know: upgrade the control plane and nodes first,
+and inventory/drain/recreate or migrate existing old-Execd instances and paused
+points before enabling these fields or rolling back to a strict old reader.
+
+`prePause` runs after pause admission is closed and before checkpoint capture.
+Completion, non-zero exit, timeout or spawn failure are recorded and the pause
+continues; a hook never sends SIGTERM to the workload. If a started pre hook is
+rolled back because the original execution continues (pause revocation or
+prepare failure), `postResume` runs once as compensation before admission may
+reopen. A hook that never spawned does not trigger compensation. Normal resume
+and traffic-triggered wake-up run `postResume` after restoring the execution
+context and before readiness using the restore request's remaining budget; a
+configured readiness probe still gates traffic. Compensation uses the bounded
+recovery budget (at most five seconds) and reserves one second plus the
+readiness probe's `initialDelaySeconds` and one attempt's `timeoutSeconds` for
+process reaping, Abort reply and readiness confirmation; the configured hook
+timeout is still an upper bound and insufficient budget is recorded as skipped
+rather than completed. If the
+readiness probe does not pass before the recovery deadline, Abort confirmation
+fails and admission stays closed while failure handling runs.
+Ordinary cold creation, reusable snapshot preparation, cloning, reload and
+workload-originated checkpoints never trigger these hooks. Hook failure is
+observable with operation identity, hook name, duration, result and available
+exit code; commands are idempotent because crash recovery does not guarantee
+exactly-once execution.
+
+`terminationGracePeriodSeconds` accepts 0–3600 and defaults to 0 (disabled). For
+a running Environment deleted by `DELETE`, same-generation `/stop` or idle
+deletion, a positive grace period first closes new Relay stream admission,
+confirms the close, then asks Execd to send SIGTERM to every managed workload
+process group. Existing streams may continue within the grace window. Earlier
+exit of all managed groups proceeds to the existing route retirement, network
+and control-channel teardown, backend removal and resource release; reaching the
+deadline forces the same cleanup. Repeated delete shares the original deadline
+and does not signal again. If the control stream is lost with an unknown outcome,
+the caller waits at most until that deadline. Deleting a paused Environment uses
+the ordinary cleanup path without waking its runtime. Quota termination and
+failure cleanup do not enter the graceful path. Signals, process exit or
+accounting release alone are not success proofs: `/stop` still requires the
+matching generation's published `Deleted` state with `resourcesHeld=false`.
+The API Server delete/stop RPC timeout includes the Environment's configured
+grace period in addition to its normal RPC timeout.
+
 ## Reusable snapshots
 
 Creating a reusable snapshot leaves its source environment running and requests a

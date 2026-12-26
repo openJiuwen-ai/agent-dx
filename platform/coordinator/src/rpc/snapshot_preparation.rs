@@ -316,6 +316,7 @@ impl CoordinatorRpc {
                 node_session_id: node_session_id.clone(),
                 expected_revision: Some(record.revision),
                 coordinator_epoch,
+                reason: adx_protocol::control::DeleteReason::FailureCleanup as i32,
                 ..Default::default()
             }))
             .await

@@ -1,0 +1,21 @@
+{
+  "name": "lifecycle-hooks-example",
+  "image": "registry.example.com/your-project/agent:latest",
+  "isolation_runtime": "runsc",
+  "resources": {"cpu_millis": 1000, "memory_mib": 1024},
+  "lifecycle": {
+    "idle_timeout_seconds": 600,
+    "idle_action": "pause",
+    "hooks": {
+      "pre_pause": {
+        "exec": {"command": ["/app/hooks/pre-pause.sh"]},
+        "timeout_seconds": 10
+      },
+      "post_resume": {
+        "exec": {"command": ["/app/hooks/post-resume.sh"]},
+        "timeout_seconds": 10
+      }
+    },
+    "termination_grace_period_seconds": 30
+  }
+}

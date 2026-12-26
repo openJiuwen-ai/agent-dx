@@ -1,6 +1,9 @@
 //! Shared control messages and execution-scoped bearer credentials.
 use adx_core::{
-    runtime::{AbortCheckpoint, FinishWorkloadCheckpoint, PrepareCheckpoint, RuntimeIdentity},
+    runtime::{
+        AbortCheckpoint, BeginTermination, FinishWorkloadCheckpoint, PrepareCheckpoint,
+        RuntimeIdentity,
+    },
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -22,6 +25,7 @@ pub enum ControlOperation {
     Prepare(PrepareCheckpoint),
     Abort(AbortCheckpoint),
     Finish(FinishWorkloadCheckpoint),
+    BeginTermination(BeginTermination),
 }
 
 /// Hash the exact wire token. Its digest alone can never be used as a bearer token.

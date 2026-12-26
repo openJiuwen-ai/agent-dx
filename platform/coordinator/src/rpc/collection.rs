@@ -160,6 +160,7 @@ impl CoordinatorRpc {
                     failed_revision: Some(record.revision),
                     node_session_id: session_id.clone(),
                     coordinator_epoch,
+                    reason: pb::DeleteReason::FailureCleanup as i32,
                     termination: None,
                 })
                 .await

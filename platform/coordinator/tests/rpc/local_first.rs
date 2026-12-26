@@ -495,6 +495,7 @@ impl Rig {
                 caller: caller(),
                 coordinator_epoch: 0,
                 termination: None,
+                reason: Default::default(),
             })
             .await
             .unwrap();
@@ -953,6 +954,7 @@ async fn failed_gc_cleans_node_controller_redis_and_allows_same_name() {
         caller: None,
         coordinator_epoch: 0,
         termination: None,
+        reason: Default::default(),
     };
     let replayed = rig.coordinator_nodes[0]
         .delete_environment(replay.clone())
@@ -2247,6 +2249,7 @@ async fn existing_terminal_claim_reconciles_a_late_commit_into_scheduler_account
                 caller: caller(),
                 coordinator_epoch: 0,
                 termination: None,
+                reason: Default::default(),
             })
             .await
         }

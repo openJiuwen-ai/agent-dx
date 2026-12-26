@@ -165,6 +165,9 @@ async fn prepare_and_completion_use_the_stream_and_reconnect_preserves_pending_r
                 identity: identity(),
                 operation_id: "save".into(),
                 expected_revision: status.revision,
+                purpose: Default::default(),
+                hooks: None,
+                preparation_deadline_unix_millis: None,
             }),
         )
         .await
@@ -335,6 +338,9 @@ async fn probe_enabled_resume_rearms_initialization_before_ready() {
                 identity: identity(),
                 operation_id: "probe-resume".into(),
                 expected_revision: status.revision,
+                purpose: Default::default(),
+                hooks: None,
+                preparation_deadline_unix_millis: None,
             }),
         )
         .await

@@ -801,6 +801,7 @@ async fn lifecycle_rpc_scenario() {
         caller: caller(),
         coordinator_epoch: 0,
         termination: None,
+        reason: Default::default(),
     };
     bad_delete.caller.as_mut().unwrap().tenant_id = "other".into();
     assert_eq!(
@@ -824,6 +825,7 @@ async fn lifecycle_rpc_scenario() {
                 caller: caller(),
                 coordinator_epoch: 0,
                 termination: None,
+                reason: Default::default(),
             })
             .await
             .unwrap_err()
@@ -896,6 +898,7 @@ async fn lifecycle_rpc_scenario() {
         caller: caller(),
         coordinator_epoch: 0,
         termination: None,
+        reason: Default::default(),
     };
     node_frontend
         .delete_environment(delete.clone())
@@ -947,6 +950,7 @@ async fn lifecycle_rpc_scenario() {
         caller: caller(),
         coordinator_epoch: 0,
         termination: None,
+        reason: Default::default(),
     };
     assert!(node_frontend
         .delete_environment(delete.clone())
@@ -1001,6 +1005,7 @@ async fn lifecycle_rpc_scenario() {
             caller: caller(),
             coordinator_epoch: 0,
             termination: None,
+            reason: Default::default(),
         })
         .await
         .unwrap();
@@ -1259,6 +1264,7 @@ async fn lifecycle_rpc_scenario() {
                                         node_session_id: "boot-1".into(),
                                         coordinator_epoch: 0,
                                         termination: None,
+                                        reason: Default::default(),
                                     })
                                     .await
                                     .unwrap();
@@ -3215,10 +3221,19 @@ impl adxlet::checkpoint::CheckpointCooperation for LocalChecks {
     async fn resumed(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
         Ok(())
     }
-    async fn prepare(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn prepare_plan(
+        &self,
+        _: &EnvironmentRecord,
+        _: adxlet::checkpoint::PreparePlan,
+    ) -> Result<()> {
         Ok(())
     }
-    async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn abort_unstarted_until(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+        _: tokio::time::Instant,
+    ) -> Result<()> {
         Ok(())
     }
 }
@@ -3539,6 +3554,7 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
             caller: caller(),
             coordinator_epoch: 0,
             termination: None,
+            reason: Default::default(),
         })
         .await
         .unwrap();
@@ -3679,6 +3695,7 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
             caller: caller(),
             coordinator_epoch: 0,
             termination: None,
+            reason: Default::default(),
         })
         .await
         .unwrap();
@@ -4476,6 +4493,7 @@ async fn shared_checkpoint_recovery(
             record: Some(duplicate.try_into().unwrap()),
             node_session_id: "target-boot".into(),
             coordinator_epoch: 0,
+            restore_purpose: pb::RestorePurpose::Other as i32,
         })
         .await
         .unwrap();

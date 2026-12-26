@@ -35,6 +35,7 @@ from .types import (
     PortForwarding,
     RestartPolicy,
     PausePolicy,
+    LifecycleHooks,
     RetentionPolicy,
     IdleAction,
     ResumeResult,
@@ -427,6 +428,8 @@ class Environment:
         restart_policy: Optional[RestartPolicy] = None,
         idle_action: IdleAction = IdleAction.DELETE,
         pause_policy: Optional[PausePolicy] = None,
+        lifecycle_hooks: Optional[Union[LifecycleHooks, Mapping[str, Any]]] = None,
+        termination_grace_period_seconds: int = 0,
         failover: bool = False,
         inherit_entrypoint: bool = False,
         prefer_image_path: Optional[bool] = None,
@@ -471,6 +474,12 @@ class Environment:
             idle_action: delete (default) or pause at the end of the idle window.
             pause_policy: Anonymous checkpoint retention and local/shared storage.
             restart_policy: Optional bounded node-local restart after an unexpected exit.
+            lifecycle_hooks: Optional pause/resume hook mapping or ``LifecycleHooks``.
+                Requires an API Server advertising ``lifecycle-hooks-v1``
+                (available from SDK 0.1.0rc26).
+            termination_grace_period_seconds: Graceful workload termination window
+                from 0 through 3600 seconds (default 0, disabled). Requires
+                an API Server advertising ``lifecycle-hooks-v1``.
             create_timeout: Logical create budget in seconds. By default it is
                 derived as ``schedule_timeout + 60``. An
                 ``ADX_ENVIRONMENT_CREATE_TIMEOUT`` value or a legacy explicit pair
@@ -551,6 +560,17 @@ class Environment:
                 raise ValueError("idle pause requires a positive idle_timeout")
         if pause_policy is not None and not isinstance(pause_policy, PausePolicy):
             raise TypeError("pause_policy must be a PausePolicy")
+        if lifecycle_hooks is not None:
+            lifecycle_hooks = LifecycleHooks.from_value(lifecycle_hooks)
+        if (
+            isinstance(termination_grace_period_seconds, bool)
+            or not isinstance(termination_grace_period_seconds, int)
+            or not 0 <= termination_grace_period_seconds <= 3600
+        ):
+            raise ValueError(
+                "termination_grace_period_seconds must be an integer from 0 through 3600"
+            )
+        self._termination_grace_period_seconds = termination_grace_period_seconds
         if image is not None and (not isinstance(image, str) or not image.strip()):
             raise ValueError("image must be a non-empty string")
         if rootfs is not None and not isinstance(rootfs, (S3Config, LocalRootfs)):
@@ -719,6 +739,10 @@ class Environment:
             del body["snapshotId"]
         if pause_policy is not None:
             body["pauseOptions"] = pause_policy.to_dict()
+        if lifecycle_hooks is not None and not lifecycle_hooks.is_empty():
+            body["lifecycleHooks"] = lifecycle_hooks.to_wire()
+        if termination_grace_period_seconds > 0:
+            body["terminationGracePeriodSeconds"] = termination_grace_period_seconds
         if restart_policy is not None:
             if not isinstance(restart_policy, RestartPolicy):
                 raise TypeError("restart_policy must be a RestartPolicy")
@@ -838,6 +862,10 @@ class Environment:
                 self._client.require_tunnel_concurrency()
             if access is not None:
                 self._client.require_inline_access()
+            if (lifecycle_hooks is not None and not lifecycle_hooks.is_empty()) or (
+                termination_grace_period_seconds > 0
+            ):
+                self._client.require_lifecycle_hooks()
             create_info = self._create(body)
             environment_id = create_info.get("environmentId")
             if not isinstance(environment_id, str) or not environment_id:
@@ -924,7 +952,7 @@ class Environment:
                 self._tunnel_client = None
             try:
                 if self._sid and self._newly_created:
-                    self._client.delete(self._sid)
+                    self._delete_remote()
             except Exception as cleanup_error:
                 logger.warning(
                     "environment rollback failed: environment_id=%s error=%s",
@@ -1309,9 +1337,16 @@ class Environment:
             logger.debug("PTY cleanup during close failed: %s", e)
         try:
             if delete_remote and not self._detached:
-                self._client.delete(self._sid)
+                self._delete_remote()
         finally:
             self._client.close()
+
+    def _delete_remote(self) -> None:
+        grace = getattr(self, "_termination_grace_period_seconds", 0)
+        if grace:
+            self._client.delete(self._sid, grace_period_seconds=grace)
+        else:
+            self._client.delete(self._sid)
 
     def close(self) -> None:
         """Release local clients without deleting the remote environment.
@@ -1333,15 +1368,25 @@ class Environment:
         environment_id: str,
         *,
         connection: Optional[ConnectionConfig] = None,
+        grace_period_seconds: int = 0,
     ) -> None:
         if connection is not None and not isinstance(connection, ConnectionConfig):
             raise TypeError("connection must be a ConnectionConfig or None")
+        if (
+            isinstance(grace_period_seconds, bool)
+            or not isinstance(grace_period_seconds, int)
+            or not 0 <= grace_period_seconds <= 3600
+        ):
+            raise ValueError("grace_period_seconds must be an integer from 0 through 3600")
         if connection is None:
             client = EnvironmentClient()
         else:
             client = EnvironmentClient(connection=connection)
         try:
-            client.delete(environment_id)
+            if grace_period_seconds:
+                client.delete(environment_id, grace_period_seconds=grace_period_seconds)
+            else:
+                client.delete(environment_id)
         finally:
             client.close()
 

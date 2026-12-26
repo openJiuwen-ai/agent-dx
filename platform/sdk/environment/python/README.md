@@ -377,6 +377,69 @@ manual and automatic requests do not start two runtimes. The checkpoint must
 still be valid and unexpired; local-only restore requires the owning node.
 The idle policy stays enabled after resume.
 
+### Lifecycle hooks and graceful termination
+
+`lifecycle_hooks` and `termination_grace_period_seconds` were introduced in
+`adx-environment` `0.1.0rc26`. When either is configured, the SDK queries
+`GET /api/environment/v1/capabilities` and rejects a server without
+`lifecycle-hooks-v1` before sending create, so an older API Server cannot
+silently ignore the requested policy. Creates without these fields keep the
+existing path without a capability query. Upgrade API Server, Coordinator,
+adxlet and Execd before enabling these fields.
+
+The constructor accepts optional `lifecycle_hooks` and
+`termination_grace_period_seconds`. Hook mapping keys use the same nested
+snake_case shape as the Agent Template; the SDK encodes the catalog's
+camelCase wire fields and exports the matching `LifecycleHook` and
+`LifecycleHooks` types:
+
+```python
+environment = Environment(
+    image="example/execd:latest",
+    idle_timeout=60,
+    idle_action=IdleAction.PAUSE,
+    lifecycle_hooks={
+        "pre_pause": {"exec": {"command": ["/app/hooks/pre-pause.sh"]}, "timeout_seconds": 10},
+        "post_resume": {"exec": {"command": ["/app/hooks/post-resume.sh"]}, "timeout_seconds": 10},
+    },
+    termination_grace_period_seconds=30,
+)
+```
+
+Each hook requires a bounded argv (1–256 items, non-empty executable, no NUL,
+at most 16384 UTF-8 bytes) and an integral timeout from 1 through 3600 seconds;
+unknown actions or fields are rejected before transport. The combined encoded
+hook pair is limited to 32768 bytes. `pre_pause` runs after pause admission is
+closed and before checkpoint capture; `post_resume` runs after restore and
+before readiness, or once as compensation when a started pre hook is rolled
+back while the original execution continues. Failures and timeouts are logged
+and do not block the lifecycle flow, and commands should be idempotent.
+Normal creation, snapshot preparation, cloning, reload and workload checkpoints
+do not trigger hooks.
+
+`termination_grace_period_seconds` accepts 0–3600 (default 0, disabled). With a
+positive value, `DELETE`, `/stop` and idle deletion of a running Environment
+close new stream admission, send SIGTERM to all managed workload process
+groups, and reclaim immediately after every group exits or when the grace
+deadline expires. Existing streams may continue during the grace window;
+deleting a paused Environment never wakes it. Omitted hook and grace fields are
+not sent in the create body.
+
+`Environment.kill()`, context-manager teardown and `Environment.delete()` wait
+through the configured termination grace period; `Environment.delete()` accepts
+`grace_period_seconds` when the caller knows the created policy. Calling
+`Environment.delete(environment_id)` without that value uses a zero-grace
+client wait budget and cannot extend the server's policy; pass the configured
+grace explicitly for long-grace environments. This parameter only sizes the
+client wait and never overrides the server policy. Transport retries reuse the
+same request ID within one wait budget, cap rapid failures, allow slow requests
+to run to the original deadline, and do not renew the server deadline or send a
+second signal. Constructor rollback after a failed initialization reuses the
+same configured grace only for a newly created remote environment; handles
+attached with `from_id` remain detached and are not deleted by `close()` or
+`kill()`. Use `Environment.delete(id, grace_period_seconds=...)` for explicit
+teardown of attached environments.
+
 The existing idle window observes Execd client operations and Relay streams;
 health, metrics and command observation do not keep the environment busy. A detached
 background command can be checkpointed. Automatic pause atomically closes new

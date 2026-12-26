@@ -144,9 +144,17 @@ impl RuntimeControlHub {
         (status.is_some() == connected && session != 0).then_some(session)
     }
     pub async fn wait_connected(&self, identity: &RuntimeIdentity) -> Result<()> {
+        self.wait_connected_until(identity, tokio::time::Instant::now() + self.0.timeout)
+            .await
+    }
+    pub async fn wait_connected_until(
+        &self,
+        identity: &RuntimeIdentity,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
         let slot = self.slot(identity)?;
         let mut changes = slot.status.subscribe();
-        tokio::time::timeout(self.0.timeout, async {
+        tokio::time::timeout_at(deadline, async {
             loop {
                 if slot.retired.load(Ordering::Acquire) {
                     return Err(Error::Conflict);
@@ -257,6 +265,19 @@ impl RuntimeControlHub {
         identity: &RuntimeIdentity,
         operation: ControlOperation,
     ) -> Result<RuntimeStatus> {
+        self.request_until(
+            identity,
+            operation,
+            tokio::time::Instant::now() + self.0.timeout,
+        )
+        .await
+    }
+    pub async fn request_until(
+        &self,
+        identity: &RuntimeIdentity,
+        operation: ControlOperation,
+        deadline: tokio::time::Instant,
+    ) -> Result<RuntimeStatus> {
         let slot = self.slot(identity)?;
         let request_id = self
             .0
@@ -287,7 +308,7 @@ impl RuntimeControlHub {
             slot: slot.clone(),
             request_id,
         };
-        let result = tokio::time::timeout(self.0.timeout, result).await;
+        let result = tokio::time::timeout_at(deadline, result).await;
         if let Ok(mut current) = slot.session.lock() {
             if let Some(session) = current.as_mut() {
                 session.pending.remove(&request_id);
@@ -540,6 +561,7 @@ mod tests {
             active_commands: 0,
             activity_revision: 1,
             required_services: Default::default(),
+            termination: None,
         }
     }
     #[tokio::test]
@@ -609,6 +631,59 @@ mod tests {
             .unwrap()
             .pending
             .is_empty());
+    }
+    #[tokio::test]
+    async fn readiness_wait_stops_when_control_slot_is_retired() {
+        let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
+        hub.expect(&identity(), [1; 32]).unwrap();
+        let slot = hub.slot(&identity()).unwrap();
+        let (commands, _receiver) = mpsc::channel(16);
+        *slot.session.lock().unwrap() = Some(Session {
+            id: 1,
+            transport: None,
+            commands,
+            pending: HashMap::new(),
+        });
+        let mut aborted = status();
+        aborted.revision = 2;
+        aborted.phase = RuntimePhase::Initializing;
+        aborted.checkpoint = Some(adx_core::runtime::CheckpointStatus {
+            operation_id: "pause-a".into(),
+            phase: adx_core::runtime::CheckpointPhase::Aborted,
+            error: None,
+        });
+        hub.observe(&slot, 1, aborted, &identity()).unwrap();
+        drop(slot);
+        let record: adx_core::EnvironmentRecord = serde_json::from_value(serde_json::json!({
+            "spec": {
+                "id": "i", "tenant_id": "tenant", "image": "image",
+                "runtime_class": "runsc", "priority": 0,
+                "resources": {"cpu_millis": 1, "memory_bytes": 1, "disk_bytes": 1}
+            },
+            "assignment": {
+                "environment_id": "i", "node_id": "node",
+                "shard_id": 0, "generation": 1, "devices": []
+            },
+            "state": "Running", "revision": 1,
+            "runtime": {"id": "i-1", "ip": "127.0.0.1"},
+            "resources_held": true
+        }))
+        .unwrap();
+        let client =
+            crate::runtime_control::RuntimeControlClient::new(50090, Duration::from_secs(60))
+                .unwrap()
+                .with_stream(hub.clone());
+        let wait = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            client.wait_running(&record, "pause-a", deadline).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        hub.retire(&identity());
+        let result = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("wait_running must stop when the control slot retires")
+            .unwrap();
+        assert_eq!(result, Err(Error::Conflict));
     }
     #[tokio::test]
     async fn superseded_stream_cannot_publish_or_clear_replacement_status() {

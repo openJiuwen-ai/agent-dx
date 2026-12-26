@@ -609,9 +609,18 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     .ok_or_else(|| Status::invalid_argument("recovery record required"))?
                     .try_into()
                     .map_err(status)?;
+                let restore_purpose = adx_core::runtime::RestorePurpose::try_from(
+                    pb::RestorePurpose::try_from(r.restore_purpose)
+                        .map_err(|_| Status::invalid_argument("invalid restore purpose"))?,
+                )
+                .map_err(status)?;
                 response(
                     self.manager
-                        .recover_environment_with_timeout(record, r.run_timeout_seconds)
+                        .recover_environment_with_purpose(
+                            record,
+                            r.run_timeout_seconds,
+                            restore_purpose,
+                        )
                         .await
                         .map_err(status)?,
                 )
@@ -1181,7 +1190,31 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 } else {
                     match r.termination.map(TryInto::try_into).transpose() {
                         Ok(Some(failure)) => handle.terminate(failure).await,
-                        Ok(None) => handle.delete().await,
+                        Ok(None) => {
+                            let reason = match pb::DeleteReason::try_from(r.reason) {
+                                Ok(pb::DeleteReason::Unspecified) | Ok(pb::DeleteReason::User) => {
+                                    crate::controller::DeleteReason::User
+                                }
+                                Ok(pb::DeleteReason::Stop) => crate::controller::DeleteReason::Stop,
+                                // Idle deletion is controller-internal; authenticated RPC
+                                // callers must not bypass admission close confirmation.
+                                Ok(pb::DeleteReason::Idle) => {
+                                    return Err(Status::invalid_argument(
+                                        "idle deletion is controller-internal",
+                                    ));
+                                }
+                                Ok(pb::DeleteReason::Quota) => {
+                                    crate::controller::DeleteReason::Quota
+                                }
+                                Ok(pb::DeleteReason::FailureCleanup) => {
+                                    crate::controller::DeleteReason::FailureCleanup
+                                }
+                                Err(_) => {
+                                    return Err(Status::invalid_argument("unknown delete reason"));
+                                }
+                            };
+                            handle.delete_with_reason(reason).await
+                        }
                         Err(error) => Err(error),
                     }
                 }
