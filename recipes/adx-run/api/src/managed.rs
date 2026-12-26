@@ -78,6 +78,25 @@ impl ManagedService {
         .await
     }
 
+    /// Confirm and settle an attempt that failed before Forwarding because its
+    /// runtime generation was fenced. Any ambiguous write remains an error so
+    /// the caller cannot turn it into a retry.
+    pub async fn settle_fenced_unforwarded_attempt(
+        &self,
+        ctx: &RequestContext,
+        receipt: &session::Receipt,
+    ) -> Result<bool> {
+        let state = self.session_state()?;
+        ctx.run(async {
+            ctx.start_write();
+            let allowed = state
+                .settle_fenced_unforwarded_attempt(receipt, ctx.deadline_unix_ms())
+                .await?;
+            Ok(allowed)
+        })
+        .await
+    }
+
     pub async fn retire_golden(
         &self,
         ctx: &RequestContext,

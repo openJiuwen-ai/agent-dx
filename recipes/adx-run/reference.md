@@ -77,6 +77,8 @@ WebSocket 客户端还需生成标准握手头。每个 HTTP 请求、SSE 请求
 
 客户端提前结束共享 HTTP 请求时，Run Ingress 关闭该请求的上游转发后结算原收据。结算只扣除本次请求的计数。有效 TTL 为正且 Session 没有其他在途或排队请求时，开始空闲计时。该结算表示转发已结束，Harness 内业务任务的取消由业务自身处理。遇到结果未知的上游传输错误时，保留收据供核对。
 
+只有原入口可对已隔离运行代次上确认未转发的预留重新申请准入，沿用请求 ID、原始截止时间和收据关联。路由暂缺、已发出或结果未知均不能触发业务重放。
+
 ## 文件与命令访问
 
 `/agent/files/*` 和 `/agent/exec/*` 按 Binding 访问 Environment 内 Execd 的文件接口和命令接口，调用方不需要知道 Environment ID。寻址方式与 [统一 HTTP/WS 访问](#统一-httpws-访问) 相同，使用查询参数 `target=urn:adx:template:<name>:<reference>`，但 `X-ADX-Binding-Id` 请求头必须提供。Binding 不存在时返回 404，不会像 `/agent/http` 那样隐式创建；Binding 正在删除时返回 409。

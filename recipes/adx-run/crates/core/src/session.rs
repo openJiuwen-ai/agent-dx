@@ -45,6 +45,8 @@ pub struct AdmissionRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transient: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_digest: Option<String>,
 }
 
@@ -114,6 +116,10 @@ pub enum ReceiptPhase {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receipt {
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub unsent: bool,
     pub admission_id: String,
     pub request: AdmissionRequest,
     pub mapping: SessionMapping,
