@@ -25,6 +25,7 @@ impl TryFrom<Snapshot> for pb::ReusableSnapshot {
         s.template.access = None;
         s.validate()?;
         Ok(Self {
+            mode: pb::CaptureMode::from(s.mode) as i32,
             id: s.id,
             names: s.names,
             kind: pb::SnapshotKind::from(s.kind) as i32,
@@ -126,6 +127,7 @@ impl TryFrom<pb::ReusableSnapshot> for Snapshot {
             .try_into()?;
         template.access = None;
         let result = Snapshot {
+            mode: crate::capture_mode(s.mode)?,
             id: s.id,
             names: s.names,
             kind: kind.into(),

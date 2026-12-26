@@ -241,14 +241,7 @@ pub trait RuntimeDriver: Send + Sync {
     ) -> Result<std::net::IpAddr> {
         tokio::time::timeout_at(
             deadline,
-            self.restore_from(
-                launch,
-                runtime_id,
-                generation,
-                devices,
-                source.path,
-                source.origin,
-            ),
+            self.restore_from_source(launch, runtime_id, generation, devices, source),
         )
         .await
         .map_err(|_| Error::Unavailable("runtime restore deadline exceeded".into()))?
@@ -259,9 +252,39 @@ pub trait RuntimeDriver: Send + Sync {
     async fn stats(&self, _runtime_id: &str) -> Result<metrics::RuntimeUsage> {
         Err(Error::Unavailable("runtime usage is unavailable".into()))
     }
+    async fn checkpoint_mode_supported(
+        &self,
+        runtime: &str,
+        mode: adx_core::checkpoint::CaptureMode,
+    ) -> Result<()> {
+        match mode {
+            adx_core::checkpoint::CaptureMode::Full => self.checkpoint_supported(runtime).await,
+            adx_core::checkpoint::CaptureMode::Filesystem => Err(Error::UnsupportedCapability(
+                adx_core::UnsupportedCapability::CheckpointRestore,
+            )),
+        }
+    }
+    async fn checkpoint_filesystem(
+        &self,
+        _runtime_id: &str,
+        _path: &std::path::Path,
+        _timeout: Duration,
+        _leave_running: bool,
+    ) -> std::result::Result<(), CheckpointFailure> {
+        Err(Error::UnsupportedCapability(adx_core::UnsupportedCapability::CheckpointRestore).into())
+    }
     async fn checkpoint_supported(&self, _runtime: &str) -> Result<()> {
         Err(Error::Invalid(
             "runtime does not support checkpoint/restore".into(),
+        ))
+    }
+    /// Recheck the immutable deployment and return filesystem-specific capture evidence.
+    fn filesystem_profile(
+        &self,
+        _spec: &EnvironmentSpec,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        Err(Error::UnsupportedCapability(
+            adx_core::UnsupportedCapability::CheckpointRestore,
         ))
     }
     /// Immutable execution requirements captured before checkpointing. An empty
@@ -301,6 +324,29 @@ pub trait RuntimeDriver: Send + Sync {
         _path: &std::path::Path,
     ) -> Result<std::net::IpAddr> {
         Err(Error::Invalid("runtime does not support restore".into()))
+    }
+    async fn restore_from_source(
+        &self,
+        launch: RuntimeLaunch<'_>,
+        runtime_id: &str,
+        generation: u64,
+        devices: &[DeviceAllocation],
+        source: RestoreSource<'_>,
+    ) -> Result<std::net::IpAddr> {
+        if source.mode == adx_core::checkpoint::CaptureMode::Filesystem {
+            return Err(Error::UnsupportedCapability(
+                adx_core::UnsupportedCapability::CheckpointRestore,
+            ));
+        }
+        self.restore_from(
+            launch,
+            runtime_id,
+            generation,
+            devices,
+            source.path,
+            source.origin,
+        )
+        .await
     }
     async fn restore_from(
         &self,
@@ -397,7 +443,24 @@ pub trait RuntimeDriver: Send + Sync {
     async fn remove(&self, runtime_id: &str) -> Result<()>;
 }
 
+/// A failed filesystem RPC may have confirmed the source and its writer settled.
+#[derive(Debug)]
+pub struct CheckpointFailure {
+    pub error: Error,
+    pub source_running: bool,
+}
+
+impl From<Error> for CheckpointFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            source_running: false,
+        }
+    }
+}
+
 pub struct RestoreSource<'a> {
+    pub mode: adx_core::checkpoint::CaptureMode,
     pub path: &'a std::path::Path,
     pub origin: Option<&'a adx_core::runtime::RuntimeIdentity>,
 }

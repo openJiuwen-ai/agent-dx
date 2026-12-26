@@ -655,6 +655,7 @@ impl Rig {
             channel(&source.report.node_address, Principal::ApiServer).await,
         );
         node.pause_environment(pb::PauseEnvironmentRequest {
+            mode: 0,
             disconnect_streams_after_seconds: None,
             assignment: record.assignment,
             caller: caller(),
@@ -741,6 +742,7 @@ impl Rig {
             channel(&self.address, role).await,
         )
         .ensure_running(pb::EnsureRunningRequest {
+            explicit_resume: false,
             run_timeout_seconds: None,
             expected_runtime_id: "sleep-1".into(),
             environment_id: "sleep".into(),
@@ -1404,6 +1406,7 @@ async fn multiple_ingress_and_manual_resume_restore_once_on_original_node() {
                 .await,
             )
             .ensure_running(pb::EnsureRunningRequest {
+                explicit_resume: false,
                 run_timeout_seconds: None,
                 expected_runtime_id: "sleep-1".into(),
                 environment_id: "sleep".into(),
@@ -1720,6 +1723,7 @@ async fn cached_background_sweep_retries_a_live_committed_wake_after_timeout() {
         .unwrap();
     let error = client
         .ensure_running(pb::EnsureRunningRequest {
+            explicit_resume: false,
             run_timeout_seconds: None,
             expected_runtime_id: "sleep-1".into(),
             environment_id: "sleep".into(),
@@ -2429,6 +2433,7 @@ async fn delete_serializes_with_restore_and_fences_its_late_result() {
                 channel(&address, Principal::Ingress).await,
             )
             .ensure_running(pb::EnsureRunningRequest {
+                explicit_resume: false,
                 run_timeout_seconds: None,
                 environment_id: "sleep".into(),
                 caller: caller(),
@@ -2609,6 +2614,7 @@ async fn quota_termination_retire_keeps_the_failed_record_and_blocks_recovery() 
     // EnsureRunning answers as a structured terminal rejection.
     let error = client
         .ensure_running(pb::EnsureRunningRequest {
+            explicit_resume: false,
             environment_id: "sleep".into(),
             caller: caller(),
             timeout_seconds: 1,
@@ -3018,6 +3024,7 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
     );
     let paused = node
         .pause_environment(pb::PauseEnvironmentRequest {
+            mode: 0,
             disconnect_streams_after_seconds: None,
             node_session_id: String::new(),
             assignment: created.assignment,
@@ -3059,6 +3066,7 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
     let mut waking = tokio::spawn(async move {
         waking_client
             .ensure_running(pb::EnsureRunningRequest {
+                explicit_resume: false,
                 run_timeout_seconds: None,
                 environment_id: "sleep".into(),
                 caller: caller(),
@@ -3154,6 +3162,7 @@ async fn resume_duration_survives_delayed_followup_on_original_and_replacement_o
             channel(&rig.address, Principal::ApiServer).await,
         );
         let request = pb::EnsureRunningRequest {
+            explicit_resume: false,
             environment_id: "sleep".into(),
             caller: caller(),
             timeout_seconds: 3,

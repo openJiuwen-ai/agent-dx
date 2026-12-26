@@ -96,6 +96,7 @@ impl Controller {
             let original = &pending.request;
             if original.operation_id != request.operation_id
                 || original.expected_revision != request.expected_revision
+                || original.mode != request.mode
                 || original.kind != request.kind
                 || original.names != request.names
             {
@@ -107,6 +108,7 @@ impl Controller {
         match catalog.get(&id).await {
             Ok(snapshot) => {
                 if snapshot.kind != request.kind
+                    || snapshot.mode != request.mode
                     || snapshot.names != request.names
                     || !snapshot.matches_template(&self.record.spec)
                     || snapshot.state != SnapshotState::Ready
@@ -144,13 +146,19 @@ impl Controller {
                 size_bytes: 1,
             },
         )?;
+        snapshot.mode = request.mode;
+        snapshot.validate()?;
+        let filesystem = request.mode == adx_core::checkpoint::CaptureMode::Filesystem;
         self.services
             .runtime
-            .checkpoint_supported(&self.record.spec.runtime_class)
+            .checkpoint_mode_supported(&self.record.spec.runtime_class, request.mode)
             .await?;
         snapshot.recovery_profile = tokio::time::timeout_at(
             deadline,
-            self.capture_profile(adx_core::lifecycle::CheckpointStorage::Configured),
+            self.capture_profile(
+                adx_core::lifecycle::CheckpointStorage::Configured,
+                request.mode,
+            ),
         )
         .await
         .map_err(|_| Error::Unavailable("snapshot timed out preparing Execd".into()))??;
@@ -161,34 +169,47 @@ impl Controller {
                 &request.operation_id,
                 request.expected_revision,
                 LifecycleKind::Snapshot,
+                request.mode,
             )
             .await?;
-        for reference in services.store.capture_references(&staged)? {
-            if !self.record.execution_artifacts.contains(&reference) {
-                self.record.execution_artifacts.push(reference);
+        let staged_references = services.store.capture_references(&staged)?;
+        for reference in &staged_references {
+            if !self.record.execution_artifacts.contains(reference) {
+                self.record.execution_artifacts.push(reference.clone());
             }
         }
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
         self.publish_snapshot_state(deadline).await?;
-        let prepared = services
-            .cooperation
-            .prepare(&self.record, &request.operation_id)
-            .await
-            .and_then(|()| super::workload_checkpoint::remaining_backend_timeout(Some(deadline)));
+        let prepared = async {
+            if filesystem {
+                self.confirm_filesystem_source(true).await?;
+            } else {
+                services
+                    .cooperation
+                    .prepare(&self.record, &request.operation_id)
+                    .await?;
+            }
+            super::workload_checkpoint::remaining_backend_timeout(Some(deadline))
+        }
+        .await;
         let timeout = match prepared {
             Ok(timeout) => timeout,
             Err(error) => {
-                let aborted = services
-                    .cooperation
-                    .abort_unstarted(&self.record, &request.operation_id)
-                    .await;
+                let aborted = if filesystem {
+                    Ok(())
+                } else {
+                    services
+                        .cooperation
+                        .abort_unstarted(&self.record, &request.operation_id)
+                        .await
+                };
                 if aborted.is_err() {
                     self.cleanup(EgressTeardown::Terminal).await?;
                     self.transition(Event::Fail)?;
                 }
                 self.record
                     .execution_artifacts
-                    .retain(|a| a.size_bytes != 0);
+                    .retain(|artifact| !staged_references.contains(artifact));
                 self.record.revision =
                     self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
                 self.sync().await?;
@@ -202,7 +223,24 @@ impl Controller {
         // when the wire timeout rounds up, including while waiting for the
         // runtime to confirm it resumed. An exited runtime may never confirm.
         let mut phase = "runtime-capture";
+        let mut source_confirmed = false;
         let captured = tokio::time::timeout_at(deadline, async {
+            if filesystem {
+                let capture = self
+                    .services
+                    .runtime
+                    .checkpoint_filesystem(&self.record.runtime.id, &staged, timeout, true)
+                    .await;
+                phase = "filesystem-source-status";
+                match capture {
+                    Ok(()) => return self.confirm_filesystem_source(false).await,
+                    Err(failure) => {
+                        source_confirmed = failure.source_running
+                            && self.confirm_filesystem_source(false).await.is_ok();
+                        return Err(failure.error);
+                    }
+                }
+            }
             self.services
                 .runtime
                 .checkpoint_running(&self.record.runtime.id, &staged, timeout)
@@ -228,17 +266,26 @@ impl Controller {
                 "Reusable snapshot step failed"
             );
             // Outcome may be unknown: stop the writer before touching its files.
-            self.cleanup(EgressTeardown::Terminal).await?;
-            self.transition(Event::Fail)?;
+            if source_confirmed {
+                self.record
+                    .execution_artifacts
+                    .retain(|reference| !staged_references.contains(reference));
+                self.record.revision =
+                    self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+            } else {
+                self.cleanup(EgressTeardown::Terminal).await?;
+                self.transition(Event::Fail)?;
+            }
             self.sync().await?;
             services.store.discard_staged(&staged).await?;
             self.capture_preparation = None;
             return Err(error);
         }
-        let retains_capture = self
-            .services
-            .runtime
-            .retains_capture_files(&self.record.spec.runtime_class);
+        let retains_capture = !filesystem
+            && self
+                .services
+                .runtime
+                .retains_capture_files(&self.record.spec.runtime_class);
         self.snapshot_publication = Some(SnapshotPublication {
             request,
             snapshot,
@@ -306,7 +353,22 @@ impl Controller {
                         .prepare_restore(&pending.snapshot.artifact)
                         .await
                         .map_err(|error| step_error("prepare-artifact-hold", error))?;
-                    self.hold_artifact(pending.snapshot.artifact.clone(), access);
+                    if pending.request.mode == adx_core::checkpoint::CaptureMode::Filesystem {
+                        let artifact = pending.snapshot.artifact.clone();
+                        let staged = services.store.capture_references(&pending.staged)?;
+                        self.record
+                            .execution_artifacts
+                            .retain(|reference| !staged.contains(reference));
+                        if !self.record.execution_artifacts.contains(&artifact) {
+                            self.record.execution_artifacts.push(artifact.clone());
+                        }
+                        self.execution_files.push(super::ExecutionInput {
+                            artifact,
+                            files: access,
+                        });
+                    } else {
+                        self.hold_artifact(pending.snapshot.artifact.clone(), access);
+                    }
                     self.record.revision =
                         self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
                     pending.stage = PublicationStage::HoldRecorded;
@@ -338,7 +400,12 @@ impl Controller {
                             artifact != &pending.snapshot.artifact
                                 && artifact.location != pending.staged.to_string_lossy()
                         });
-                        self.recovery_files = None;
+                        if pending.request.mode == adx_core::checkpoint::CaptureMode::Full {
+                            self.recovery_files = None;
+                        } else {
+                            self.execution_files
+                                .retain(|input| input.artifact != pending.snapshot.artifact);
+                        }
                     }
                     self.record.revision =
                         self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
@@ -385,7 +452,9 @@ impl super::Controller {
             || !snapshot.references.contains(&Reference::Restore {
                 environment_id: spec.id.clone(),
             })
-            || (snapshot.artifact.storage == "local"
+            || ((snapshot.artifact.storage == "local"
+                || (snapshot.mode == adx_core::checkpoint::CaptureMode::Filesystem
+                    && spec.runtime_class != "runsc"))
                 && snapshot.source_node_id != self.record.assignment.node_id)
         {
             return Err(Error::Conflict);
@@ -408,6 +477,7 @@ impl super::Controller {
             return Err(error);
         }
         self.record.snapshot_source = Some(adx_core::RestorePoint {
+            mode: snapshot.mode,
             recovery_profile: snapshot.recovery_profile,
             id: snapshot.id.clone(),
             artifact: snapshot.artifact.clone(),

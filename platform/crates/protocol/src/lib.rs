@@ -642,9 +642,28 @@ pub fn quota_recovery_blocked(status: &tonic::Status) -> Option<adx_core::Runtim
         .filter(|failure| failure.reason == adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded)
 }
 
+impl From<adx_core::checkpoint::CaptureMode> for control::CaptureMode {
+    fn from(value: adx_core::checkpoint::CaptureMode) -> Self {
+        match value {
+            adx_core::checkpoint::CaptureMode::Full => Self::Full,
+            adx_core::checkpoint::CaptureMode::Filesystem => Self::Filesystem,
+        }
+    }
+}
+
+/// Decode capture mode at protobuf boundaries, including legacy zero values.
+pub fn capture_mode(value: i32) -> Result<adx_core::checkpoint::CaptureMode> {
+    match control::CaptureMode::try_from(value).ok() {
+        Some(control::CaptureMode::Full) => Ok(adx_core::checkpoint::CaptureMode::Full),
+        Some(control::CaptureMode::Filesystem) => Ok(adx_core::checkpoint::CaptureMode::Filesystem),
+        None => Err(Error::Invalid("invalid capture mode".into())),
+    }
+}
+
 impl From<adx_core::RestorePoint> for control::RestorePoint {
     fn from(v: adx_core::RestorePoint) -> Self {
         Self {
+            mode: control::CaptureMode::from(v.mode) as i32,
             id: v.id,
             expires_at_unix_seconds: v.expires_at_unix_seconds,
             origin: v.origin.map(Into::into),
@@ -675,6 +694,7 @@ impl TryFrom<control::RestorePoint> for adx_core::RestorePoint {
             return Err(Error::Invalid("invalid checkpoint metadata".into()));
         }
         Ok(Self {
+            mode: capture_mode(v.mode)?,
             id: v.id,
             expires_at_unix_seconds: v.expires_at_unix_seconds,
             origin: v.origin.map(TryInto::try_into).transpose()?,

@@ -112,6 +112,7 @@ message RecoverEnvironmentRequest {
   reserved "access";
 }
 message EnsureRunningRequest {
+  bool explicit_resume = 7;
   string environment_id = 1; CallerContext caller = 2; reserved 3;
   uint64 timeout_seconds = 4;
   // Observed execution before demand; callers coalesce onto a later Running result.
@@ -371,7 +372,7 @@ message NodeInspectionRecords {
   repeated ReusableSnapshot snapshots = 2;
 }
 
-message PauseEnvironmentRequest { Assignment assignment = 1; CallerContext caller = 2; string operation_id = 3; uint64 expected_revision = 4; reserved 5; uint64 timeout_seconds = 6; RetentionPolicy retention = 7; reserved 8; string node_session_id = 9; optional uint64 disconnect_streams_after_seconds = 10; }
+message PauseEnvironmentRequest { CaptureMode mode = 11; Assignment assignment = 1; CallerContext caller = 2; string operation_id = 3; uint64 expected_revision = 4; reserved 5; uint64 timeout_seconds = 6; RetentionPolicy retention = 7; reserved 8; string node_session_id = 9; optional uint64 disconnect_streams_after_seconds = 10; }
 
 message ResumeEnvironmentRequest { Assignment assignment = 1; CallerContext caller = 2; string operation_id = 3; uint64 expected_revision = 4; }
 

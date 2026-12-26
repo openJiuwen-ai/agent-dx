@@ -16,6 +16,7 @@ enum ResumeMutation {
         expected_runtime_id: String,
         run_timeout_seconds: Option<u64>,
         only_pending: bool,
+        explicit_resume: bool,
     },
     Reject {
         assignment: adx_core::Assignment,
@@ -176,10 +177,17 @@ impl CoordinatorRpc {
                 ResumeMutation::Admit {
                     expected_runtime_id,
                     run_timeout_seconds,
+                    explicit_resume,
                     ..
                 } => {
                     session
-                        .admit_resume(&id, now, &expected_runtime_id, run_timeout_seconds)
+                        .admit_resume(
+                            &id,
+                            now,
+                            &expected_runtime_id,
+                            run_timeout_seconds,
+                            explicit_resume,
+                        )
                         .await
                 }
                 ResumeMutation::Reject {
@@ -371,6 +379,7 @@ impl CoordinatorRpc {
                                 expected_runtime_id: request.expected_runtime_id.clone(),
                                 run_timeout_seconds: request.run_timeout_seconds,
                                 only_pending: false,
+                                explicit_resume: request.explicit_resume,
                             },
                             true,
                             request.caller.as_ref(),
@@ -481,6 +490,7 @@ impl CoordinatorRpc {
                         expected_runtime_id: String::new(),
                         run_timeout_seconds: None,
                         only_pending: true,
+                        explicit_resume: false,
                     },
                     wait_for_ready,
                     None,
@@ -779,6 +789,14 @@ impl CoordinatorRpc {
             let mut client =
                 pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel));
             let transferred = stored.recovery.as_ref().is_some_and(|r| r.pending);
+            let expected_revision = record
+                .checkpoint
+                .as_ref()
+                .filter(|cp| {
+                    record.state == EnvironmentState::Paused
+                        && cp.mode == adx_core::checkpoint::CaptureMode::Filesystem
+                })
+                .map(|_| record.revision);
             let result = if transferred {
                 client
                     .recover_environment(pb::RecoverEnvironmentRequest {
@@ -795,7 +813,7 @@ impl CoordinatorRpc {
                         assignment: Some(stored.assignment.clone().try_into().map_err(status)?),
                         operation_id: intent.operation_id.clone(),
                         node_session_id: session.clone(),
-                        expected_revision: None,
+                        expected_revision,
                         coordinator_epoch,
                     })
                     .await
@@ -981,6 +999,7 @@ mod tests {
         record.revision = 1;
         record.resources_held = false;
         record.checkpoint = Some(adx_core::RestorePoint {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             id: "point".into(),
             source_runtime_id: "resume-1".into(),
             artifact: adx_core::CheckpointArtifact {
@@ -1107,10 +1126,51 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn filesystem_pause_replaces_old_flow_demand_and_requires_explicit_resume() {
+        use adx_core::checkpoint::CaptureMode;
+        let (_redis, session, _rpc) = fixture().await;
+        let ResumeAdmission::Demanded(before) = session
+            .admit_resume("resume", 1, "", None, false)
+            .await
+            .unwrap()
+        else {
+            panic!("full pause should accept flow demand");
+        };
+        let mut paused = before.result.unwrap();
+        paused.revision += 1;
+        let point = paused.checkpoint.as_mut().unwrap();
+        point.mode = CaptureMode::Filesystem;
+        point.id = "filesystem-pause".into();
+        session.commit(paused.clone()).await.unwrap();
+
+        assert!(matches!(
+            session.admit_existing_resume("resume", 2).await.unwrap(),
+            ResumeAdmission::Idle
+        ));
+        assert!(matches!(
+            session.admit_resume("resume", 2, "", None, false).await,
+            Err(Error::Conflict)
+        ));
+        assert!(session.get("resume").await.unwrap().resume.is_none());
+        let ResumeAdmission::Demanded(admitted) = session
+            .admit_resume("resume", 3, "", None, true)
+            .await
+            .unwrap()
+        else {
+            panic!("native Resume should admit filesystem pause");
+        };
+        paused.revision += 1;
+        session.commit(paused).await.unwrap();
+        assert_eq!(session.get("resume").await.unwrap().resume, admitted.resume);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
     async fn resume_external_ensure_still_creates_demand() {
         let (_redis, session, rpc) = fixture().await;
         let result = rpc
             .ensure_running(pb::EnsureRunningRequest {
+                explicit_resume: false,
                 environment_id: "resume".into(),
                 timeout_seconds: 1,
                 caller: Some(pb::CallerContext {

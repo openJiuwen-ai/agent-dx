@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PauseRequest {
+    pub mode: adx_core::checkpoint::CaptureMode,
     /// Planned upgrades may disconnect streams after this explicit grace period.
     /// `None` waits for idle without disconnecting; `Some(0)` disconnects immediately.
     /// A value requires a `task:` operation and must be at most 3600 seconds.
@@ -48,6 +49,7 @@ pub struct ResumeRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotRequest {
+    pub mode: adx_core::checkpoint::CaptureMode,
     pub kind: adx_core::snapshots::SnapshotKind,
     pub operation_id: String,
     pub expected_revision: u64,
@@ -81,6 +83,11 @@ pub(crate) fn validate_operation(id: &str, revision: u64) -> Result<()> {
 }
 #[async_trait]
 pub trait CheckpointCooperation: Send + Sync {
+    async fn filesystem_status(&self, _record: &EnvironmentRecord, _preparing: bool) -> Result<()> {
+        Err(Error::Unavailable(
+            "filesystem capture requires runtime control".into(),
+        ))
+    }
     async fn workload_status(
         &self,
         _record: &EnvironmentRecord,
@@ -116,6 +123,18 @@ pub trait CheckpointCooperation: Send + Sync {
 }
 #[async_trait]
 impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
+    async fn filesystem_status(&self, record: &EnvironmentRecord, preparing: bool) -> Result<()> {
+        let status = self.status(record).await?;
+        if let Some(failure) = status.failure {
+            return Err(Error::ProbeFailed(failure));
+        }
+        if status.phase != adx_core::runtime::RuntimePhase::Running
+            || (preparing && status.requested_checkpoint.is_some())
+        {
+            return Err(Error::Conflict);
+        }
+        status.validate_required_services(record.spec.required_services())
+    }
     async fn prepare_idle(
         &self,
         record: &EnvironmentRecord,
@@ -196,6 +215,7 @@ mod pause_request_storage_tests {
 
     fn request(storage: Option<CheckpointStorage>) -> PauseRequest {
         PauseRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             disconnect_streams_after_seconds: None,
             operation_id: "pause-1".into(),
             expected_revision: 1,

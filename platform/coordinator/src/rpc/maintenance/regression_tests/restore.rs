@@ -535,6 +535,7 @@ async fn snapshot_retirement_reuses_only_the_committed_foreign_checkpoint() -> R
     let mut r = running(&session, stored).await;
     let source = snapshot(&session, "origin").await;
     let mut cp = adx_core::RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         origin: Some(source.origin()?),
         id: "copy".into(),
         recovery_profile: Default::default(),
@@ -566,10 +567,12 @@ async fn snapshot_retirement_reuses_only_the_committed_foreign_checkpoint() -> R
     changed_origin.origin.as_mut().unwrap().runtime_id = changed_origin.source_runtime_id.clone();
     for changed in [
         adx_core::RestorePoint {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             artifact: artifact("other"),
             ..cp.clone()
         },
         adx_core::RestorePoint {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             id: "other".into(),
             ..cp.clone()
         },

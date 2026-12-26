@@ -845,6 +845,7 @@ fn snapshot_source(config: &Config) -> pb::ReusableSnapshot {
     }];
     let source: pb::EnvironmentSpec = adx_core::EnvironmentSpec::try_from(source).unwrap().into();
     pb::ReusableSnapshot {
+        mode: 0,
         id: "base-snapshot".into(),
         source_node_id: "node".into(),
         source_runtime_id: format!("{}-1", source.id),

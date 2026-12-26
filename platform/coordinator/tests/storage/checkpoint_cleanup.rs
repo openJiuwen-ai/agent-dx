@@ -37,6 +37,7 @@ async fn create(session: &adx_coordinator::storage::Session, generation: u64) ->
         .unwrap();
     let mut record = running(spec("cleanup"), assignment);
     record.checkpoint = Some(RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         origin: None,
         id: "cp".into(),
@@ -224,6 +225,7 @@ async fn deleting_a_snapshot_clone_leaves_the_published_snapshot_artifact_alone(
         .unwrap();
     let mut clone = running(clone_spec, clone_assignment);
     clone.snapshot_source = Some(RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         origin: Some(snapshot.origin().unwrap()),
         id: snapshot.id.clone(),
@@ -302,6 +304,7 @@ async fn cleanup_rejects_local_snapshot_source_and_execution_artifact_aliases() 
         .unwrap();
     let mut clone = running(clone_spec, clone_assignment);
     clone.snapshot_source = Some(RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         origin: Some(snapshot.origin().unwrap()),
         id: snapshot.id,

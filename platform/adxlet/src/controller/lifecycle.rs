@@ -237,7 +237,7 @@ impl Controller {
                 Err(Error::Conflict)
             };
         }
-        if let Some((op, _)) = &self.capture_preparation {
+        if let Some((op, _, _)) = &self.capture_preparation {
             return if op.id == id && op.expected_revision == revision && op.kind == kind {
                 Ok(false)
             } else {
@@ -270,9 +270,14 @@ impl Controller {
         id: &str,
         revision: u64,
         kind: LifecycleKind,
+        mode: adx_core::checkpoint::CaptureMode,
     ) -> Result<std::path::PathBuf> {
-        if let Some((op, path)) = &self.capture_preparation {
-            if op.id == id && op.expected_revision == revision && op.kind == kind {
+        if let Some((op, path, original_mode)) = &self.capture_preparation {
+            if op.id == id
+                && op.expected_revision == revision
+                && op.kind == kind
+                && *original_mode == mode
+            {
                 return Ok(path.clone());
             }
             return Err(Error::Conflict);
@@ -285,6 +290,7 @@ impl Controller {
                 kind,
             },
             path.clone(),
+            mode,
         ));
         Ok(path)
     }
@@ -339,6 +345,10 @@ impl Controller {
         admission: Option<(tokio::time::Instant, tokio::sync::OwnedSemaphorePermit)>,
     ) -> Result<OperationResult> {
         let planned = request.operation_id.starts_with("task:");
+        let filesystem = request.mode == adx_core::checkpoint::CaptureMode::Filesystem;
+        if filesystem && planned {
+            return Err(Error::Invalid("upgrade pause requires full capture".into()));
+        }
         if request
             .disconnect_streams_after_seconds
             .is_some_and(|seconds| !planned || seconds > 3600)
@@ -360,6 +370,14 @@ impl Controller {
             request.expected_revision,
             LifecycleKind::Pause,
         )? {
+            if self
+                .record
+                .checkpoint
+                .as_ref()
+                .is_none_or(|cp| cp.id != request.operation_id || cp.mode != request.mode)
+            {
+                return Err(Error::Conflict);
+            }
             return self.replay_or_sync().await;
         }
         if self.record.state != EnvironmentState::Running {
@@ -389,11 +407,12 @@ impl Controller {
         )?;
         self.services
             .runtime
-            .checkpoint_supported(&self.record.spec.runtime_class)
+            .checkpoint_mode_supported(&self.record.spec.runtime_class, request.mode)
             .await?;
-        let profile = tokio::time::timeout_at(deadline, self.capture_profile(storage))
-            .await
-            .map_err(|_| Error::Unavailable("pause timed out preparing Execd".into()))??;
+        let profile =
+            tokio::time::timeout_at(deadline, self.capture_profile(storage, request.mode))
+                .await
+                .map_err(|_| Error::Unavailable("pause timed out preparing Execd".into()))??;
         // Release the slot during the passive upgrade grace period. Ordinary
         // pauses keep their original admission through capture.
         let permit = (!planned).then_some(permit);
@@ -582,6 +601,7 @@ impl Controller {
                 "pause deadline exceeded before capture".into(),
             ));
         }
+        let filesystem = request.mode == adx_core::checkpoint::CaptureMode::Filesystem;
         let expires_at = request.retention.expires_at(now()?)?;
         let services = self
             .services
@@ -594,12 +614,16 @@ impl Controller {
                 &request.operation_id,
                 request.expected_revision,
                 LifecycleKind::Pause,
+                request.mode,
             )
             .await?;
         // Preparation errors can be ambiguous: abort is valid only before the backend call.
         let idle_revision =
             idle_revision.or_else(|| self.auto_pause_guard.as_ref().map(|guard| guard.stamp.2));
         let preparation = tokio::time::timeout_at(deadline, async {
+            if filesystem {
+                return self.confirm_filesystem_source(true).await;
+            }
             match idle_revision {
                 Some(revision) => {
                     services
@@ -619,7 +643,7 @@ impl Controller {
         .map_err(|_| Error::Unavailable("pause preparation timed out".into()))
         .and_then(|result| result);
         if let Err(error) = preparation {
-            if idle_revision.is_some() && error == Error::Conflict {
+            if filesystem || (idle_revision.is_some() && error == Error::Conflict) {
                 // A definitive idle-barrier rejection has not changed runtime
                 // state. In particular, do not abort another workload checkpoint.
                 services.store.discard_staged(&staged).await?;
@@ -672,16 +696,12 @@ impl Controller {
                 return self.sync().await.map(Some);
             }
         }
-        for reference in services
-            .store
-            .capture_references(&staged)?
-            .into_iter()
-            .filter(|a| {
-                storage != adx_core::lifecycle::CheckpointStorage::Local || a.storage == "local"
-            })
-        {
-            if !self.record.execution_artifacts.contains(&reference) {
-                self.record.execution_artifacts.push(reference);
+        let staged_references = services.store.capture_references(&staged)?;
+        for reference in staged_references.iter().filter(|artifact| {
+            storage != adx_core::lifecycle::CheckpointStorage::Local || artifact.storage == "local"
+        }) {
+            if !self.record.execution_artifacts.contains(reference) {
+                self.record.execution_artifacts.push(reference.clone());
             }
         }
         self.operation_intent(self.pause_intent());
@@ -689,10 +709,12 @@ impl Controller {
         match self.sync().await {
             Ok(result) if result.durability == Durability::Published => {}
             _ => {
-                services
-                    .cooperation
-                    .abort_unstarted(&self.record, &request.operation_id)
-                    .await?;
+                if !filesystem {
+                    services
+                        .cooperation
+                        .abort_unstarted(&self.record, &request.operation_id)
+                        .await?;
+                }
                 return Err(Error::Unavailable(
                     "capture input reservation publication pending".into(),
                 ));
@@ -719,12 +741,21 @@ impl Controller {
             }
         });
         if let Err(error) = detached {
-            let abort = services
-                .cooperation
-                .abort_unstarted(&self.record, &request.operation_id)
-                .await;
+            let abort = if filesystem {
+                Ok(())
+            } else {
+                services
+                    .cooperation
+                    .abort_unstarted(&self.record, &request.operation_id)
+                    .await
+            };
             services.store.discard_staged(&staged).await?;
             self.capture_preparation = None;
+            if filesystem {
+                self.record
+                    .execution_artifacts
+                    .retain(|reference| !staged_references.contains(reference));
+            }
             if let Err(abort) = abort {
                 self.transition(Event::Fail)?;
                 self.sync().await?;
@@ -742,16 +773,49 @@ impl Controller {
             return Err(error);
         }
         // This accepted call runs to settlement even if the HTTP caller disconnects.
-        if let Err(error) = self
-            .services
-            .runtime
-            .checkpoint(
-                &self.record.runtime.id,
-                &staged,
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-            )
-            .await
-        {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let runtime = &self.services.runtime;
+        let capture = if filesystem {
+            match super::workload_checkpoint::remaining_backend_timeout(Some(deadline)) {
+                Ok(timeout) => {
+                    runtime
+                        .checkpoint_filesystem(&self.record.runtime.id, &staged, timeout, false)
+                        .await
+                }
+                Err(error) => Err(crate::CheckpointFailure {
+                    error,
+                    source_running: true,
+                }),
+            }
+        } else {
+            runtime
+                .checkpoint(&self.record.runtime.id, &staged, remaining)
+                .await
+                .map_err(crate::CheckpointFailure::from)
+        };
+        if let Err(failure) = capture {
+            let error = failure.error;
+            if failure.source_running
+                && tokio::time::timeout(
+                    self.services.operation_timeout,
+                    self.confirm_filesystem_source(false),
+                )
+                .await
+                .is_ok_and(|status| status.is_ok())
+            {
+                self.record
+                    .execution_artifacts
+                    .retain(|reference| !staged_references.contains(reference));
+                self.transition(Event::Rollback)?;
+                if let Err(activate) = self.services.activate_route(&self.record).await {
+                    self.transition(Event::Fail)?;
+                    self.sync().await?;
+                    return Err(activate);
+                }
+                self.sync().await?;
+                services.store.discard_staged(&staged).await?;
+                return Err(error);
+            }
             // The backend may have started checkpointing. Never tell EXECD to cancel an
             // "unstarted" checkpoint here, and never advertise the execution as ready.
             let cleanup = self.cleanup(EgressTeardown::Terminal).await;
@@ -804,6 +868,7 @@ impl Controller {
                 }
                 self.record.snapshot_source = None;
                 self.record.checkpoint = Some(RestorePoint {
+                    mode: request.mode,
                     recovery_profile: recovery_profile.clone(),
                     origin: None,
                     id: request.operation_id.clone(),
@@ -820,6 +885,14 @@ impl Controller {
                     .artifact
                     .clone();
                 let path = services.store.prepare_restore(&artifact).await?;
+                if filesystem {
+                    let point = self.record.checkpoint.as_ref().ok_or(Error::Conflict)?;
+                    if let Err(incompatible) = self.verify_restore(point).await {
+                        self.transition(Event::Fail)?;
+                        self.sync().await?;
+                        return Err(incompatible);
+                    }
+                }
                 let rollback = self
                     .restore_execution(&path, execution)
                     .await
@@ -846,6 +919,7 @@ impl Controller {
         }
         self.record.snapshot_source = None;
         self.record.checkpoint = Some(RestorePoint {
+            mode: request.mode,
             recovery_profile,
             origin: None,
             id: request.operation_id.clone(),
@@ -932,20 +1006,25 @@ impl Controller {
                 control_token: Some(&token),
             };
             let runtime_started = Instant::now();
+            let checkpoint = self
+                .record
+                .checkpoint
+                .as_ref()
+                .or(self.record.snapshot_source.as_ref())
+                .ok_or(Error::Conflict)?;
             self.record.runtime.ip = Some(
                 self.services
                     .runtime
-                    .restore_from(
+                    .restore_from_source(
                         launch,
                         &self.record.runtime.id,
                         self.record.assignment.generation,
                         &self.record.assignment.devices,
-                        path,
-                        self.record
-                            .checkpoint
-                            .as_ref()
-                            .or(self.record.snapshot_source.as_ref())
-                            .and_then(|cp| cp.origin.as_ref()),
+                        crate::RestoreSource {
+                            path,
+                            mode: checkpoint.mode,
+                            origin: checkpoint.origin.as_ref(),
+                        },
                     )
                     .await?,
             );
@@ -1035,7 +1114,7 @@ impl Controller {
         if let Some(operation) = self
             .capture_preparation
             .as_ref()
-            .map(|(operation, _)| operation)
+            .map(|(operation, _, _)| operation)
             .or(self.record.last_operation.as_ref())
             .filter(|operation| {
                 operation.id == request.operation_id && operation.kind == LifecycleKind::Resume
@@ -1103,10 +1182,15 @@ impl Controller {
     ) -> std::result::Result<OperationResult, ResumeFailure> {
         // Pinning a restore input advances the record before publication. A
         // retry may confirm that revision while the same resume is still pending.
-        if request.operation_id.starts_with("task:")
+        if (request.operation_id.starts_with("task:")
+            || self
+                .record
+                .checkpoint
+                .as_ref()
+                .is_some_and(|cp| cp.mode == adx_core::checkpoint::CaptureMode::Filesystem))
             && request.expected_revision == self.record.revision
         {
-            if let Some((op, _)) = &self.capture_preparation {
+            if let Some((op, _, _)) = &self.capture_preparation {
                 if op.kind == LifecycleKind::Resume && op.id == request.operation_id {
                     request.expected_revision = op.expected_revision;
                 }
@@ -1194,6 +1278,7 @@ impl Controller {
                     kind: LifecycleKind::Resume,
                 },
                 path.to_path_buf(),
+                cp.mode,
             ));
             self.record.execution_artifacts.push(cp.artifact.clone());
             self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;

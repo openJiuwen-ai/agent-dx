@@ -49,7 +49,10 @@ pub use observability::{
 };
 pub(crate) use recovery::scoped_migration_receiver;
 pub(crate) use recovery::validate_checkpoint_target;
-pub(crate) use recovery::{checkpoint_requirements, recovery_profile_requirements};
+pub(crate) use recovery::{
+    checkpoint_requirements, filesystem_requires_source_node, is_inline_host_mount,
+    recovery_profile_requirements,
+};
 pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
 #[cfg(test)]
 mod checkpoint_contention_tests;
@@ -2962,6 +2965,18 @@ impl Session {
             let cleanup = prepared_cleanup.as_ref().map(|(task, _guards)| task);
             if cleanup.is_some() && catalog.is_none() {
                 header.advance()?;
+            }
+            let new_filesystem_pause = result.state == EnvironmentState::Paused
+                && result
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|cp| cp.mode == adx_core::checkpoint::CaptureMode::Filesystem)
+                && stored_environment.result.as_ref().is_none_or(|previous| {
+                    previous.state != EnvironmentState::Paused
+                        || previous.checkpoint != result.checkpoint
+                });
+            if new_filesystem_pause {
+                stored_environment.resume = None;
             }
             if result.state != EnvironmentState::Paused {
                 stored_environment.resume = None;

@@ -222,6 +222,7 @@ message XpuAllocation {
 
 // CheckpointInfo selects checkpoint restore mode for Start.
 message CheckpointInfo {
+  string filesystem_dir = 2;
   // CheckpointDir is the caller-owned directory containing runtime artifacts.
   string checkpoint_dir = 1;
 }
@@ -305,6 +306,7 @@ message StartResponse {
 
 // CheckpointRequest describes a synchronous checkpoint operation.
 message CheckpointRequest {
+  string filesystem_dir = 7;
   // ID is the source sandbox ID.
   string id = 1;
   // CheckpointDir is an absolute caller-owned output directory.
@@ -519,6 +521,7 @@ message ListAvailableRuntimesRequest {}
 // RuntimeInfo describes one initialized runtime handler and its optional
 // checkpoint/restore application handoff interface.
 message RuntimeInfo {
+  bool supports_filesystem_checkpoint = 8;
   reserved 5;
   reserved "supports_read_only_oci_image_mounts";
 

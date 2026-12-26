@@ -208,6 +208,7 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
             size_bytes: 0,
         }],
         snapshot_source: Some(adx_core::RestorePoint {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             recovery_profile: std::collections::BTreeMap::from([(
                 "ADX_RECOVERY_RUNTIME_runc".into(),
                 "captured-runtime".into(),
@@ -469,6 +470,7 @@ fn capture_reservation_is_not_a_restorable_checkpoint() {
     let restored = control::CheckpointCleanup::try_from(cleanup).unwrap();
     assert_eq!(restored.artifacts, vec![artifact.clone()]);
     let point = control::RestorePoint {
+        mode: 0,
         recovery_profile: Default::default(),
         id: "capture".into(),
         artifact: Some(artifact),

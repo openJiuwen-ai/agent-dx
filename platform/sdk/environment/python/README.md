@@ -229,17 +229,20 @@ source.kill()
 The public signature is:
 
 ```python
-Environment.create_snapshot(*, name=None, timeout_seconds=300) -> SnapshotInfo
+Environment.create_snapshot(*, name=None, timeout_seconds=300, mode="full") -> SnapshotInfo
 ```
 
 `name` is optional, but if supplied it must be a nonblank string.
 `timeout_seconds` must be an integral, non-boolean value from 1 through 3600.
-The result is a frozen `SnapshotInfo(snapshot_id: str, names: tuple[str, ...])`.
+The result is a frozen `SnapshotInfo` with `snapshot_id`, `names`, and `mode`.
 The Snapshot has no TTL: delete it explicitly when it is no longer needed.
 Snapshots preserve fixed Volume UIDs and protect their definitions through completed
 Snapshot deletion, even after the last Binding is deleted. External directory data
-is not copied. Clones do not inherit the Snapshot mounts; explicitly requested
-Volume mounts use normal admission. Volume inspection exposes `snapshot_ids`.
+is not copied. Full clones declare their Volume mounts on create. Filesystem clones
+inherit configured Volume mounts and pass normal Volume admission. Declare any source
+host-path mounts again on clone creation with the same configuration so the current
+allowlist is checked. These snapshots are consumed on the source node. Volume
+inspection exposes `snapshot_ids`.
 
 ```python
 same_snapshot = Environment.get_snapshot(snapshot.snapshot_id)
@@ -324,7 +327,7 @@ print(running.route_address, running.port_mappings)
 The public signatures are:
 
 ```python
-Environment.pause(retention=None, *, timeout_seconds=300) -> PauseResult
+Environment.pause(retention=None, *, timeout_seconds=300, mode="full") -> PauseResult
 Environment.resume() -> ResumeResult
 ```
 
@@ -334,7 +337,7 @@ a positive integer TTL or `RetentionPolicy.forever()` to retain the point until
 explicit deletion or replacement. Finite retention begins after publication.
 Permanent pause returns `expires_at=None`; the stored record and RPC use an absent
 expiry, rather than a large timestamp. `PauseResult` also contains `environment_id`,
-`snapshot_id`, byte `size`, and `state="paused"`.
+`snapshot_id`, byte `size`, `state="paused"`, and `mode`.
 
 `timeout_seconds` is keyword-only, integral and non-boolean, from 1 through 3600.
 It bounds the sandboxd capture RPC and sets the SDK's per-attempt HTTP wait with
@@ -349,7 +352,28 @@ requires the response to identify this environment, report `"running"`, and
 include a route address and function-proxy ID. Resume uses Coordinator EnsureRunning, first admitting on the owning node. A shared checkpoint allows another compatible node after definitive NoCapacity or owner invalidation; an uncertain RPC result retains ownership and retries there. The selected node restores the checkpoint, rearms the runtime listener and commits Running. Route-cache convergence after
 that result is outside the resume success boundary.
 
-Pausing validates the configured store's artifact and commits Paused after removing the old execution. Local-only files are immediately readable on the owning node; adxlet does not force filesystem writeback, so publication does not guarantee survival of a host crash or power loss. S3 publication waits for upload completion. A SQLite-only result is not cluster success. Public resume uses authoritative ownership and a valid checkpoint. Local-only points remain tied to the original node; shared points preserve the Environment ID across a new ownership generation. Node loss preserves Paused until demand, expiry or deletion.
+Pausing validates the configured store's artifact and commits Paused after removing the old execution. Full local-only captures follow the configured runtime writeback policy. Filesystem capture synchronizes its local data before stopping the source. S3 publication waits for upload completion. A SQLite-only result is not cluster success. Public resume uses authoritative ownership and a valid checkpoint. Local-only points remain tied to the original node; shared points preserve the Environment ID across a new ownership generation. Node loss preserves Paused until demand, expiry or deletion.
+
+### Filesystem capture
+
+Use `source.create_snapshot(name="workspace", mode="filesystem")` to keep the
+source running and create a point for cold-starting independent clones. Use
+`environment.pause(mode="filesystem")` to stop the execution and release its
+resources after capture. Call `environment.resume()` to cold-start under the same
+Environment ID. Traffic leaves this pause in place. Get and list results expose
+`checkpoint_mode` while paused.
+
+Filesystem captures include the writable rootfs and its metadata. Cold start
+runs Execd and the declared startup processes. Clients reconnect, and each
+execution receives a fresh tmpfs. Supported external mounts are reattached with
+their current contents. Repeat the original host-path mounts in a clone request
+to authorize them. The snapshot supplies the pinned named volume references.
+Flush application state to the filesystem before capture.
+
+The mode defaults to `full` for each operation. Filesystem capture requires a
+matching sandboxd and runtime deployment. Firecracker uses the source node,
+including for shared storage. Runsc can use shared storage across nodes when
+both nodes meet the existing recovery requirements.
 
 ### Idle pause and traffic resume
 

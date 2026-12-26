@@ -140,11 +140,31 @@ pub(crate) fn checkpoint_requirements(
     Ok(required)
 }
 
+pub(crate) fn filesystem_requires_source_node(spec: &EnvironmentSpec) -> bool {
+    spec.runtime_class != "runsc" || has_inline_host_mounts(spec)
+}
+
+pub(crate) fn has_inline_host_mounts(spec: &EnvironmentSpec) -> bool {
+    spec.execution.mounts.iter().any(is_inline_host_mount)
+}
+
+pub(crate) fn is_inline_host_mount(mount: &adx_core::execution::Mount) -> bool {
+    use adx_core::execution::{MountSource, StorageSource};
+    matches!(&mount.source, MountSource::Inline(StorageSource::Local(path)) if path.starts_with('/'))
+}
+
 pub(crate) fn validate_checkpoint_target(
     spec: &EnvironmentSpec,
     checkpoint: &adx_core::RestorePoint,
     target: &StoredNode,
 ) -> Result<()> {
+    if checkpoint.mode == adx_core::checkpoint::CaptureMode::Filesystem
+        && filesystem_requires_source_node(spec)
+    {
+        return Err(Error::Invalid(
+            "filesystem checkpoint requires the source node".into(),
+        ));
+    }
     let mut required = checkpoint_requirements(spec, &checkpoint.recovery_profile, false)?;
     if spec.execd_bind().is_some_and(|bind| {
         bind.history_compatible(&checkpoint.recovery_profile)
@@ -206,7 +226,12 @@ impl StoredEnvironment {
             .checkpoint
             .as_ref()
             .or(record.snapshot_source.as_ref())
-            .filter(|cp| cp.artifact.storage != "local" && !cp.expired(now))
+            .filter(|cp| {
+                cp.artifact.storage != "local"
+                    && !cp.expired(now)
+                    && (cp.mode != adx_core::checkpoint::CaptureMode::Filesystem
+                        || !filesystem_requires_source_node(&self.spec))
+            })
     }
     pub fn recovery_point(&self, now: u64) -> Option<&adx_core::RestorePoint> {
         if !self.invalidated {

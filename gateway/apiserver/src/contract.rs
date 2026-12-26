@@ -199,6 +199,8 @@ impl From<Retention> for adx_core::lifecycle::RetentionPolicy {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct PauseRequest {
+    #[serde(rename = "mode")]
+    _mode: adx_core::checkpoint::CaptureMode,
     retention: Option<Retention>,
     timeout_seconds: Option<u64>,
 }
@@ -206,15 +208,15 @@ pub fn pause_retention(
     body: &Value,
     default: adx_core::lifecycle::RetentionPolicy,
 ) -> Result<adx_core::lifecycle::RetentionPolicy, Status> {
-    let request: PauseRequest =
-        serde_json::from_value(body.clone()).map_err(|_| invalid("invalid pause request"))?;
-    if request
-        .timeout_seconds
-        .is_some_and(|seconds| seconds == 0 || seconds > 3600)
-    {
+    let PauseRequest {
+        retention,
+        timeout_seconds,
+        ..
+    } = serde_json::from_value(body.clone()).map_err(|_| invalid("invalid pause request"))?;
+    if timeout_seconds.is_some_and(|seconds| seconds == 0 || seconds > 3600) {
         return Err(invalid("pause timeout must be from 1 through 3600 seconds"));
     }
-    let retention = request.retention.map_or(default, Into::into);
+    let retention = retention.map_or(default, Into::into);
     retention.validate().map_err(|e| invalid(&e.to_string()))?;
     Ok(retention)
 }

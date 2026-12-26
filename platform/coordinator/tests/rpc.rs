@@ -743,6 +743,7 @@ async fn lifecycle_rpc_scenario() {
         tonic::Code::PermissionDenied
     );
     let mut pause = pb::PauseEnvironmentRequest {
+        mode: 0,
         disconnect_streams_after_seconds: None,
         node_session_id: String::new(),
         assignment: Some(assignment.clone()),
@@ -3492,6 +3493,7 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
         .record
         .unwrap();
     let request = pb::CreateSnapshotRequest {
+        mode: 0,
         node_session_id: String::new(),
         kind: pb::SnapshotKind::Regular as i32,
         assignment: source.assignment.clone(),
@@ -4332,6 +4334,7 @@ async fn shared_checkpoint_recovery(
         },
         resources_held: true,
         checkpoint: Some(RestorePoint {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             recovery_profile: profile,
             id: "pause".into(),
             artifact: artifact.clone(),
@@ -4418,6 +4421,7 @@ async fn shared_checkpoint_recovery(
     if dormant {
         pb::coordinator_service_client::CoordinatorServiceClient::new(channel(ma, "ingress").await)
             .ensure_running(pb::EnsureRunningRequest {
+                explicit_resume: false,
                 run_timeout_seconds: None,
                 environment_id: "held".into(),
                 expected_runtime_id: old.runtime.id.clone(),

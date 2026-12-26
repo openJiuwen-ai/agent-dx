@@ -428,6 +428,7 @@ mod tests {
         })).unwrap();
         let profile = crate::rpc::recovery_test_profile::qualify(&mut stored.spec);
         let point = adx_core::RestorePoint {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             recovery_profile: profile.clone(),
             origin: None,
             id: "checkpoint".into(),
@@ -483,6 +484,36 @@ mod tests {
             scheduler.recovery_candidate(&rejected).unwrap().as_deref(),
             Some("target")
         );
+    }
+
+    #[test]
+    fn lost_source_cannot_transfer_a_source_local_filesystem_pause() {
+        let (mut stored, mut point, _) = fixture();
+        point.mode = adx_core::checkpoint::CaptureMode::Filesystem;
+        stored.invalidated = true;
+        stored.resume = Some(crate::storage::ResumeIntent {
+            operation_id: "explicit-resume".into(),
+            run_timeout_seconds: None,
+            local_rejected: false,
+            rejected_nodes: BTreeSet::new(),
+            retry_after_unix_seconds: 0,
+        });
+        let mut record = stored.effective_record();
+        record.state = EnvironmentState::Paused;
+        record.resources_held = false;
+        record.checkpoint = Some(point.clone());
+        stored.result = Some(record);
+        assert_eq!(stored.resume_point(0), Some(&point));
+
+        let mut firecracker = stored.clone();
+        firecracker.spec.runtime_class = "firecracker".into();
+        assert!(firecracker.resume_point(0).is_none());
+        assert_eq!(firecracker.result.as_ref().unwrap().checkpoint, Some(point));
+
+        let local = stored.result.as_mut().unwrap().checkpoint.as_mut().unwrap();
+        local.artifact.storage = "local".into();
+        local.artifact.scope.clear();
+        assert!(stored.resume_point(0).is_none());
     }
 
     #[test]
@@ -1105,6 +1136,7 @@ mod tests {
         assert_eq!(checkpoint.recovery_profile, point.recovery_profile);
         let resume = rpc
             .ensure_running(pb::EnsureRunningRequest {
+                explicit_resume: false,
                 environment_id: "resumable".into(),
                 caller: Some(pb::CallerContext {
                     tenant_id: "tenant".into(),

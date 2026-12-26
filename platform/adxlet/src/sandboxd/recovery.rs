@@ -280,6 +280,7 @@ mod tests {
             ),
             config,
             rootfs_identity,
+            vm_bootstrap_identity: None,
             recovery_profiles: published,
             starts: Default::default(),
             backend_ids: Default::default(),

@@ -2,7 +2,7 @@
 use super::*;
 
 enum ResumeAdmitMode {
-    CreateOrJoin,
+    CreateOrJoin { explicit_resume: bool },
     ExistingOnly,
 }
 
@@ -88,7 +88,10 @@ impl Session {
         now: u64,
         run_timeout_seconds: Option<u64>,
     ) -> Result<StoredEnvironment> {
-        match self.admit_resume(id, now, "", run_timeout_seconds).await? {
+        match self
+            .admit_resume(id, now, "", run_timeout_seconds, true)
+            .await?
+        {
             ResumeAdmission::Running(stored) | ResumeAdmission::Demanded(stored) => Ok(stored),
             ResumeAdmission::Upgrading => Err(Error::Unavailable(
                 "environment is being evacuated; retry after ownership settles".into(),
@@ -103,13 +106,14 @@ impl Session {
         now: u64,
         expected_runtime_id: &str,
         run_timeout_seconds: Option<u64>,
+        explicit_resume: bool,
     ) -> Result<ResumeAdmission> {
         self.admit_resume_mode(
             id,
             now,
             expected_runtime_id,
             run_timeout_seconds,
-            ResumeAdmitMode::CreateOrJoin,
+            ResumeAdmitMode::CreateOrJoin { explicit_resume },
         )
         .await
     }
@@ -180,6 +184,19 @@ impl Session {
                 record.state,
                 EnvironmentState::Paused | EnvironmentState::Running
             ) {
+                return Err(Error::Conflict);
+            }
+            if matches!(
+                mode,
+                ResumeAdmitMode::CreateOrJoin {
+                    explicit_resume: false
+                }
+            ) && record.state == EnvironmentState::Paused
+                && record
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|cp| cp.mode == adx_core::checkpoint::CaptureMode::Filesystem)
+            {
                 return Err(Error::Conflict);
             }
             // A stale Ingress binding may already have a published replacement.

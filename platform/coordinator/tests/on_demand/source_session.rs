@@ -1327,6 +1327,7 @@ async fn abort_rebinds_late_original(restart_after_verify: bool) {
         report(&mut restarted, &rig.address, period).await.unwrap();
         let running = coordinator
             .ensure_running(pb::EnsureRunningRequest {
+                explicit_resume: false,
                 environment_id: "late-sandbox".into(),
                 caller: caller(),
                 timeout_seconds: 3,
@@ -1394,6 +1395,7 @@ async fn create_paused_on_late_original(
     );
     let paused = node
         .pause_environment(pb::PauseEnvironmentRequest {
+            mode: 0,
             disconnect_streams_after_seconds: None,
             assignment: Some(assignment.clone()),
             caller: caller(),
@@ -1540,6 +1542,7 @@ async fn abort_after_lost_original_release(keep_paused: bool) {
             channel(&rig.address, Principal::ApiServer).await,
         );
         let mut resume = Box::pin(client.ensure_running(pb::EnsureRunningRequest {
+            explicit_resume: false,
             expected_runtime_id: "sleep-1".into(),
             environment_id: "sleep".into(),
             caller: caller(),

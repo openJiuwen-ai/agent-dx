@@ -101,6 +101,12 @@ impl RuntimeDriver for RuntimeRouter {
     fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
         self.sandboxd.as_ref()?.execd_history()
     }
+    fn filesystem_profile(
+        &self,
+        spec: &EnvironmentSpec,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        self.class(&spec.runtime_class)?.filesystem_profile(spec)
+    }
     fn recovery_profile(
         &self,
         spec: &EnvironmentSpec,
@@ -284,6 +290,27 @@ impl RuntimeDriver for RuntimeRouter {
     async fn stats(&self, id: &str) -> Result<crate::metrics::RuntimeUsage> {
         self.owner(id).await?.stats(id).await
     }
+    async fn checkpoint_mode_supported(
+        &self,
+        class: &str,
+        mode: adx_core::checkpoint::CaptureMode,
+    ) -> Result<()> {
+        self.class(class)?
+            .checkpoint_mode_supported(class, mode)
+            .await
+    }
+    async fn checkpoint_filesystem(
+        &self,
+        id: &str,
+        path: &Path,
+        timeout: Duration,
+        leave_running: bool,
+    ) -> std::result::Result<(), crate::CheckpointFailure> {
+        self.owner(id)
+            .await?
+            .checkpoint_filesystem(id, path, timeout, leave_running)
+            .await
+    }
     async fn checkpoint_supported(&self, class: &str) -> Result<()> {
         self.class(class)?.checkpoint_supported(class).await
     }
@@ -306,6 +333,18 @@ impl RuntimeDriver for RuntimeRouter {
     ) -> Result<IpAddr> {
         self.class(&launch.spec.runtime_class)?
             .restore(launch, id, generation, devices, path)
+            .await
+    }
+    async fn restore_from_source(
+        &self,
+        launch: crate::RuntimeLaunch<'_>,
+        id: &str,
+        generation: u64,
+        devices: &[DeviceAllocation],
+        source: RestoreSource<'_>,
+    ) -> Result<IpAddr> {
+        self.class(&launch.spec.runtime_class)?
+            .restore_from_source(launch, id, generation, devices, source)
             .await
     }
     async fn restore_from(

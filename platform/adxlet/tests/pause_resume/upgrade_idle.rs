@@ -326,6 +326,7 @@ async fn coordinator_pause_rpc_forwards_explicit_disconnect_policy() {
     backend.proxy_activity.lock().unwrap().1 = 1;
     let rpc = adxlet::rpc::NodeRpc::new(Arc::new(node), Peers::network(), "session".into());
     let mut request = tonic::Request::new(pb::PauseEnvironmentRequest {
+        mode: 0,
         operation_id: request.operation_id,
         expected_revision: record.revision,
         assignment: Some(record.assignment.try_into().unwrap()),
@@ -503,6 +504,7 @@ async fn disconnect_pause_rpc_requires_coordinator_task_and_bounded_grace() {
         let (_temp, _backend, node, _handle, _) = planned_fixture().await;
         let rpc = adxlet::rpc::NodeRpc::new(Arc::new(node), Peers::network(), "session".into());
         let mut request = tonic::Request::new(pb::PauseEnvironmentRequest {
+            mode: 0,
             operation_id: operation.into(),
             disconnect_streams_after_seconds: Some(grace),
             ..Default::default()
