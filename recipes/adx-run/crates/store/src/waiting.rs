@@ -41,7 +41,7 @@ impl QueueLimits {
         };
         let defaults = Self::default();
         Ok(Self {
-            affinity: limit("ADX_RUN_AFFINITY_QUEUE_LIMIT", defaults.affinity)?,
+            affinity: limit("ADX_RUN_SESSION_QUEUE_LIMIT", defaults.affinity)?,
             pool: limit("ADX_RUN_POOL_QUEUE_LIMIT", defaults.pool)?,
         })
     }
@@ -457,7 +457,7 @@ mod tests {
         assert_eq!((defaults.affinity, defaults.pool), (32, 1000));
         let custom = QueueLimits::read(|key| {
             Some(
-                if key == "ADX_RUN_AFFINITY_QUEUE_LIMIT" {
+                if key == "ADX_RUN_SESSION_QUEUE_LIMIT" {
                     "5"
                 } else {
                     "17"

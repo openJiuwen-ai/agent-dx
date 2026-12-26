@@ -40,7 +40,7 @@
   "timeout_seconds": 120,
   "affinity_store": {
     "redis_url": "redis://redis:6379/",
-    "redis_password_env": "ADX_REDIS_PASSWORD",
+    "redis_password_env": "ADX_RUN_SESSION_REDIS_PASSWORD",
     "namespace": "agent"
   },
   "execd_http_port": 50090,
@@ -52,7 +52,7 @@
 }
 ```
 
-共享池客户端和上游代理需在 HTTP、SSE 请求与 WebSocket 握手中传递 `X-ADX-Affinity`。只传业务查询参数（如 `sessionId`）而不传亲和键头会进入普通 Binding 路径。多副本 Activator 应启用注册发现，静态未注册模式由各副本独立对账。
+共享池客户端和上游代理需在 HTTP、SSE 请求与 WebSocket 握手中传递 `X-ADX-Affinity`。只传 URL 查询参数 `sessionId` 会进入普通 Binding 路径。多副本 Activator 应启用注册发现，静态未注册模式由各副本独立对账。
 
 共享池入口必须连接到与 Activator 相同的 Redis 数据库和 namespace。静态地址和动态发现部署均须显式配置 `affinity_store`，密码通过 Secret 注入。普通访问可以省略该项，`activator.discovery` 只用于服务发现。Helm 仅在指定 `run.shared_pool` 时生成 Affinity 存储配置。启用 Redis 键空间通知 `K$g` 并允许入口订阅 `service-member` 的变更，可在其他副本释放名额时立即唤醒本地队首。订阅失效期间由 150 ms 周期检查兜底。仅有注册目录读取权限的账号无法执行准入事务，需允许产品 schema 检查、模板和池状态读取，以及亲和、收据、队列、成员计数和关联索引的原子读写。上线前验证该身份的权限。
 
@@ -198,7 +198,7 @@ make -C recipes/adx-run release JOBS=4
 - 共享池查询与模板、别名管理共用 Run Ingress 和租户鉴权。通过可信网关的路由规则限制管理端点的访问，并用网络策略限制原生 Environment API、底层 Gateway 和 Relay 的调用方。
 - 最终用户的 Session 访问授权由受信业务入口处理，Harness 按会话隔离请求上下文、工作区与业务凭据。转发可以携带 Harness 所需的业务 Authorization。
 - 并发扩容和空闲缩容使用共享 Redis 中的亲和、等待、转发和创建记录。无需额外部署资源采集服务。
-- 所有 Run Ingress 配置相同的 `ADX_RUN_AFFINITY_QUEUE_LIMIT` 和 `ADX_RUN_POOL_QUEUE_LIMIT`。省略时分别为 32 和 1000。使用新存储命名空间部署，避免不同协议版本共写。详见[自动扩缩容及运维配置](../reference.md#自动扩缩容及运维配置)。
+- 所有 Run Ingress 配置相同的 `ADX_RUN_SESSION_QUEUE_LIMIT` 和 `ADX_RUN_POOL_QUEUE_LIMIT`。省略时分别为 32 和 1000。使用新存储命名空间部署，避免不同协议版本共写。详见[自动扩缩容及运维配置](../reference.md#自动扩缩容及运维配置)。
 
 ### 组件重启与恢复
 
