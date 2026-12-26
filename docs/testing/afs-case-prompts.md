@@ -278,6 +278,7 @@ python3 -B build/e2e/run.py --profile standalone --case afs-sdk \
 | `afs-sdk-pressure` | 固定 4 并发 × 8 写 × 64 KiB，验证对端全量内容、EEXIST 和准确计数。DFS 核对远端读证据，回收所有 Environment。 | 同上，固定 Base236 有实跑 |
 | `afs-component-specials` | 按登记复跑重启、同步进度、副本恢复、失败 close 退役，核对被选中阶段实际执行且正常清理。 | [专项编排](../../build/e2e/afs_specials.py)。组成用例沿用组件 ID |
 | 连续运行／长稳 | 固定拓扑及候选，持续写读、命令与 Environment churn，到时才能判通过。记录实际时长、内容、进展、FD／RSS／盘、错误和取消时回收。 | [固定包 soak](../../build/e2e/soak.py)。时长和后端以每次回执为准 |
+| `ownerfs.performance.compare` | 固定两版同目标制品，按旧新、新旧交错，每轮验证实际进程、挂载和同一个 Home。在本地 bind、本地 FUSE 和远端 FUSE 测小文件并发发布、首读、复读、删除与大文件同步读写。Linux 可另选原生 ext4、跨机 NFS 及解包和相邻目录干扰。错正文、漏阶段、错导出或清理失败必须拦截。无预算只报变化，启用预算后稳定超限和波动过大的看护项都不能通过。 | [固定制品入口](../../afs/tests/tools/README.md#ownerfs-固定制品性能回归) · [手动 Buildkite](../../build/e2e/README.md#ownerfs-performance-comparison) 的 `afs-component-ownerfs-performance` |
 | 性能 bench 与对照 | 固定硬件、拓扑、负载、预热与持久屏障。记录尾延迟、吞吐和资源。校验正文和实际路径，zero sample 必须失败。 | [DFS 和 Meta bench](../../build/e2e/afs/perf/README.md)。环境不同或只跑 smoke 时仅记录该范围 |
 | 标准 POSIX／Linux 兼容 | 按选定的 pjdfstest／LTP／FSx／随机种子验返回码和内容，报告总数、预期跳过和真实执行。0 项或环境不符要明确。 | [标准套件入口](../../build/e2e/afs/acceptance/README.md)。旧适配器的 ARM64 和 Full 环境限制见入口 |
 
