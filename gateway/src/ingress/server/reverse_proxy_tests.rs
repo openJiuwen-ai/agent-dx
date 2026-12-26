@@ -279,7 +279,7 @@ impl Fixture {
         let ingress = Ingress::new(
             Arc::new(IngressRouteResolver::new(Arc::new(RouteStore::new()))),
             DataPlaneL4Connector::new(H2PoolConfig::default()),
-            IngressAuthenticator::new(true, false, "", Duration::from_secs(30)).unwrap(),
+            IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::from_secs(30)),
             8888,
             8765,
             upstream,

@@ -57,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ingress::new(
             Arc::new(IngressRouteResolver::new(Arc::new(RouteStore::new()))),
             DataPlaneL4Connector::new(H2PoolConfig::default()),
-            IngressAuthenticator::new(true, false, "", Duration::from_secs(30))?,
+            IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::from_secs(30)),
             8888,
             config.tunnel_ws_port,
             "127.0.0.1:9",

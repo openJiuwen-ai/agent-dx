@@ -4513,7 +4513,10 @@ mod tests {
                 super::super::RouteStore::new(),
             ))),
             DataPlaneL4Connector::new(super::super::H2PoolConfig::default()),
-            IngressAuthenticator::new(true, false, "", std::time::Duration::from_secs(30)).unwrap(),
+            IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(
+                true,
+                std::time::Duration::from_secs(30),
+            ),
             50090,
             8765,
             "127.0.0.1:18888",
