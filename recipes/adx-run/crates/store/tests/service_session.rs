@@ -117,8 +117,8 @@ fn request(
         },
         ttl_seconds: ttl,
         member_id: None,
-
         transient: false,
+        retry_of: None,
         metadata_digest: None,
     }
 }
@@ -362,6 +362,7 @@ struct PauseRead {
     prefix: &'static str,
     inner: Arc<MemoryRepository>,
     armed: std::sync::atomic::AtomicBool,
+    skip: std::sync::atomic::AtomicUsize,
     paused: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
@@ -376,14 +377,65 @@ impl Repository for PauseRead {
         &self,
         key: &adx_agent_store::Key,
     ) -> adx_agent_store::Result<Option<adx_agent_store::Record>> {
-        if key.as_str().starts_with(self.prefix) && self.armed.swap(false, Ordering::SeqCst) {
-            self.paused.notify_one();
-            self.resume.notified().await;
+        if key.as_str().starts_with(self.prefix) && self.armed.load(Ordering::SeqCst) {
+            if self.skip.load(Ordering::SeqCst) > 0 {
+                self.skip.fetch_sub(1, Ordering::SeqCst);
+            } else if self.armed.swap(false, Ordering::SeqCst) {
+                self.paused.notify_one();
+                self.resume.notified().await;
+            }
         }
         self.inner.get(key).await
     }
 
     async fn commit(&self, tx: &adx_agent_store::Transaction) -> adx_agent_store::Result<bool> {
+        self.inner.commit(tx).await
+    }
+
+    async fn page(
+        &self,
+        index: &adx_agent_store::Index,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> adx_agent_store::Result<Vec<(String, adx_agent_store::Record)>> {
+        self.inner.page(index, cursor, limit).await
+    }
+}
+
+struct DeferCommitReply {
+    inner: Arc<MemoryRepository>,
+    armed: std::sync::atomic::AtomicBool,
+    pending: std::sync::Mutex<Option<adx_agent_store::Transaction>>,
+}
+
+impl DeferCommitReply {
+    async fn commit_pending(&self) -> bool {
+        let pending = self
+            .pending
+            .lock()
+            .unwrap()
+            .take()
+            .expect("a deferred admission transaction");
+        self.inner.commit(&pending).await.unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl Repository for DeferCommitReply {
+    async fn get(
+        &self,
+        key: &adx_agent_store::Key,
+    ) -> adx_agent_store::Result<Option<adx_agent_store::Record>> {
+        self.inner.get(key).await
+    }
+
+    async fn commit(&self, tx: &adx_agent_store::Transaction) -> adx_agent_store::Result<bool> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            *self.pending.lock().unwrap() = Some(tx.clone());
+            return Err(adx_agent_store::Error::OutcomeUnknown(
+                "deferred admission commit".into(),
+            ));
+        }
         self.inner.commit(tx).await
     }
 
@@ -403,6 +455,7 @@ async fn duplicate_completion_racing_with_zero_ttl_rebind_is_idempotent() {
         prefix: "service-session:",
         inner: Arc::new(MemoryRepository::default()),
         armed: Default::default(),
+        skip: Default::default(),
         paused: Default::default(),
         resume: Default::default(),
     });
@@ -452,6 +505,7 @@ async fn idle_sweep_deletes_the_mapping_while_admission_rechecks_it() {
         prefix: "service-member:",
         inner: repository,
         armed: std::sync::atomic::AtomicBool::new(true),
+        skip: Default::default(),
         paused: tokio::sync::Notify::new(),
         resume: tokio::sync::Notify::new(),
     });
@@ -578,7 +632,7 @@ async fn expired_forwarding_releases_capacity_once_without_replay() {
     complete(&a, &two, &second).await;
     assert!(matches!(
         a.try_admit_service(&two, 200_000).await.unwrap(),
-        Admission::Duplicate(saved) if saved.phase == adx_agent_core::session::ReceiptPhase::Suspect
+        Admission::Duplicate(saved) if !saved.unsent && saved.phase == adx_agent_core::session::ReceiptPhase::Suspect
     ));
     for receipt in [&first, &second] {
         assert!(a
@@ -807,6 +861,300 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
     assert_eq!(drained.target, 0);
     assert_eq!(drained.committed_slots(), 3);
     assert_eq!(drained.draining_by_version["1"], 3);
+}
+
+#[tokio::test]
+async fn unknown_reservation_is_not_retryable_even_after_member_fence() {
+    use adx_agent_core::session::ReceiptUpdateKind;
+    let a = AgentState::new(Arc::new(MemoryRepository::default()));
+    ready_pool(&a, "tenant", "prod").await;
+    let mut r = request("tenant", "prod", "retry-suspect", "operation", None);
+    let deadline = adx_agent_core::unix_time_millis() + 120000;
+    let first = reserve(&a, &r, deadline).await;
+    let member = member_for(&a, &first).await;
+    a.fence_service_member(&member).await.unwrap();
+    a.transition_receipt(&first, ReceiptUpdateKind::Suspect, deadline)
+        .await
+        .unwrap();
+    r.retry_of = Some(first.admission_id.clone());
+    assert!(matches!(
+        a.try_admit_service(&r, deadline).await.unwrap(),
+        Admission::Duplicate(saved) if !saved.unsent
+    ));
+}
+
+#[tokio::test]
+async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_stop() {
+    let a = AgentState::new(Arc::new(MemoryRepository::default()));
+    ready_pool(&a, "tenant", "prod").await;
+    let mut r = request("tenant", "prod", "retry", "operation", None);
+    let deadline = adx_agent_core::unix_time_millis() + 120000;
+    let first = reserve(&a, &r, deadline).await;
+    let m = member_for(&a, &first).await;
+    r.retry_of = Some(first.admission_id.clone());
+    assert!(matches!(
+        a.try_admit_service(&r, deadline).await.unwrap(),
+        Admission::Duplicate(_)
+    ));
+    a.fence_service_member(&m).await.unwrap();
+    let m = a
+        .service_member_by_binding(&m.binding)
+        .await
+        .unwrap()
+        .unwrap();
+    a.sweep_service_activity(&m).await.unwrap();
+    assert!(matches!(
+        a.try_admit_service(&r, deadline).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    let mut external = r.clone();
+    external.retry_of = None;
+    assert!(matches!(
+        a.try_admit_service(&external, deadline).await.unwrap(),
+        Admission::Duplicate(_)
+    ));
+    let mut config = read_pool(&a, "prod").await;
+    config.policy.max_replicas = 2;
+    config.policy.reserved_replicas = 2;
+    let alias = apply_pool(&a, config, "replace").await;
+    let next = allocate(&a, &alias, "1").await.unwrap();
+    mark_ready(&a, &next, "new-runtime").await;
+    let new = reserve(&a, &r, deadline).await;
+    assert_eq!(new.attempt, 2);
+    assert_eq!(new.mapping.runtime_id, "new-runtime");
+    assert!(a
+        .complete_service_request(&external, &first.admission_id)
+        .await
+        .is_err());
+    assert_eq!(saved_session(&a, &r).await.in_flight, 1);
+}
+
+#[tokio::test]
+async fn retry_commit_outcome_unknown_does_not_report_old_receipt_as_duplicate() {
+    let store = Arc::new(MemoryRepository::default());
+    let repository = Arc::new(DeferCommitReply {
+        inner: store,
+        armed: Default::default(),
+        pending: Default::default(),
+    });
+    let state = AgentState::new(repository.clone());
+    ready_pool(&state, "tenant", "prod").await;
+    let deadline = state.service_time_ms().await.unwrap() + 120_000;
+    let original = request("tenant", "prod", "retry-unknown", "operation", None);
+    let first = reserve(&state, &original, deadline).await;
+    let old_member = member_for(&state, &first).await;
+    state.fence_service_member(&old_member).await.unwrap();
+    assert!(state
+        .settle_fenced_unforwarded_attempt(&first, deadline)
+        .await
+        .unwrap());
+    let mut pool = read_pool(&state, "prod").await;
+    pool.policy.max_replicas = 2;
+    pool.policy.reserved_replicas = 2;
+    let alias = apply_pool(&state, pool, "replace-fenced").await;
+    let replacement = allocate(&state, &alias, "1").await.unwrap();
+    mark_ready(&state, &replacement, "runtime-2").await;
+
+    let mut retry = original.clone();
+    retry.retry_of = Some(first.admission_id.clone());
+    repository.armed.store(true, Ordering::SeqCst);
+    let outcome = state
+        .admit_service(&retry, deadline, &Default::default())
+        .await;
+    assert!(matches!(
+        outcome,
+        Err(adx_agent_core::error::Error::OutcomeUnknown(_))
+    ));
+    assert!(repository.pending.lock().unwrap().is_some());
+    assert!(repository.commit_pending().await);
+    let Admission::Duplicate(saved) = state.try_admit_service(&original, deadline).await.unwrap()
+    else {
+        panic!("the late admission must leave a visible receipt");
+    };
+    assert_eq!(saved.attempt, 2);
+    assert_eq!(saved.phase, adx_agent_core::session::ReceiptPhase::Reserved);
+    assert_ne!(saved.admission_id, first.admission_id);
+    assert_eq!(saved_session(&state, &original).await.in_flight, 1);
+    assert_eq!(member_for(&state, &saved).await.running_requests, 1);
+}
+
+#[tokio::test]
+async fn retry_wait_timeout_ignores_settled_unsent_prior_receipt() {
+    for commit_new_attempt in [false, true] {
+        let start = 10_000;
+        let budget = 300;
+        let deadline = start + 60_000;
+        let clock = Arc::new(AtomicU64::new(start));
+        let paused = Arc::new(PauseRead {
+            prefix: "service-waiters:",
+            inner: Arc::new(MemoryRepository::with_clock(clock.clone())),
+            armed: Default::default(),
+            skip: Default::default(),
+            paused: Default::default(),
+            resume: Default::default(),
+        });
+        let state = AgentState::new(paused.clone());
+        ready_pool(&state, "tenant", "prod").await;
+        let mut pool = read_pool(&state, "prod").await;
+        pool.policy.target_concurrency = 1;
+        pool.policy.admission_wait_timeout_ms = std::num::NonZeroU32::new(budget);
+        apply_pool(&state, pool, "short-wait").await;
+
+        let first_request = request("tenant", "prod", "retry-timeout", "operation", None);
+        let first = reserve(&state, &first_request, deadline).await;
+        let member = member_for(&state, &first).await;
+        state.fence_service_member(&member).await.unwrap();
+        let member = state
+            .service_member_by_binding(&member.binding)
+            .await
+            .unwrap()
+            .unwrap();
+        state.sweep_service_activity(&member).await.unwrap();
+        let mut external = first_request.clone();
+        external.retry_of = None;
+        assert!(matches!(
+            state.try_admit_service(&external, deadline).await.unwrap(),
+            Admission::Duplicate(saved)
+                if saved.admission_id == first.admission_id
+                    && saved.attempt == 1
+                    && saved.unsent
+                    && saved.phase == adx_agent_core::session::ReceiptPhase::Completed
+        ));
+
+        let mut retry = first_request;
+        retry.retry_of = Some(first.admission_id.clone());
+        let Admission::Full { until } = state.try_admit_service(&retry, deadline).await.unwrap()
+        else {
+            panic!("the retry must wait for capacity")
+        };
+        assert_eq!(until, start + u64::from(budget));
+        clock.store(until, Ordering::SeqCst);
+
+        // Pause the retry's `cancel_wait` snapshot after admission observed the
+        // expired waiter, then let capacity planning prune it first.
+        paused.armed.store(true, Ordering::SeqCst);
+        paused.skip.store(1, Ordering::SeqCst);
+        let slow = state.clone();
+        let task_retry = retry.clone();
+        let retry_task = tokio::spawn(async move {
+            slow.admit_service(&task_retry, deadline, &Default::default())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), paused.paused.notified())
+            .await
+            .unwrap();
+        let current = read_pool(&state, "prod").await;
+        state.plan_service_capacity(&current).await.unwrap();
+        if commit_new_attempt {
+            let mut expanded = read_pool(&state, "prod").await;
+            expanded.policy.max_replicas = 2;
+            expanded.policy.reserved_replicas = 2;
+            let alias = apply_pool(&state, expanded, "expand").await;
+            let next_member = allocate(&state, &alias, "1").await.unwrap();
+            mark_ready(&state, &next_member, "runtime-2").await;
+            let next = reserve(&state, &retry, deadline).await;
+            assert_eq!(next.attempt, 2);
+            assert_ne!(next.admission_id, first.admission_id);
+        }
+        paused.resume.notify_one();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), retry_task)
+            .await
+            .unwrap()
+            .unwrap();
+        if commit_new_attempt {
+            assert!(matches!(
+                outcome,
+                Err(adx_agent_core::error::Error::OutcomeUnknown(_))
+            ));
+        } else {
+            assert!(matches!(
+                outcome,
+                Err(adx_agent_core::error::Error::AdmissionWaitTimeout)
+            ));
+            assert!(matches!(
+                state.try_admit_service(&external, deadline).await.unwrap(),
+                Admission::Duplicate(saved)
+                    if saved.admission_id == first.admission_id && saved.attempt == 1
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn fenced_unforwarded_retry_is_settled_only_with_remaining_budget() {
+    let (state, _) = timed_pool(10_000).await;
+    let deadline = 20_000;
+    let first_request = request("tenant", "prod", "guard", "guard-request", None);
+    let first = reserve(&state, &first_request, deadline).await;
+    assert!(!state
+        .settle_fenced_unforwarded_attempt(&first, deadline)
+        .await
+        .unwrap());
+    let mut wrong_owner = first.clone();
+    wrong_owner.request.owner = "other".into();
+    assert!(!state
+        .settle_fenced_unforwarded_attempt(&wrong_owner, deadline)
+        .await
+        .unwrap());
+    let mut wrong_attempt = first.clone();
+    wrong_attempt.admission_id = "other-attempt".into();
+    assert!(!state
+        .settle_fenced_unforwarded_attempt(&wrong_attempt, deadline)
+        .await
+        .unwrap());
+    let member = member_for(&state, &first).await;
+    state.fence_service_member(&member).await.unwrap();
+    let now = state.service_time_ms().await.unwrap();
+    assert!(!state
+        .settle_fenced_unforwarded_attempt(&first, now)
+        .await
+        .unwrap());
+    assert!(state
+        .settle_fenced_unforwarded_attempt(&first, deadline)
+        .await
+        .unwrap());
+    assert!(state
+        .settle_fenced_unforwarded_attempt(&first, deadline)
+        .await
+        .unwrap());
+    assert!(state.session(&first_request.scope).await.unwrap().is_none());
+    assert!(matches!(
+        state
+            .try_admit_service(&first_request, deadline)
+            .await
+            .unwrap(),
+        Admission::Duplicate(saved)
+            if saved.attempt == 1
+                && saved.phase == adx_agent_core::session::ReceiptPhase::Completed
+                && saved.unsent
+    ));
+
+    let (state, _) = timed_pool(10_000).await;
+    let second_request = request("tenant", "prod", "forwarding", "forwarding-request", None);
+    let first = reserve(&state, &second_request, deadline).await;
+    state
+        .transition_receipt(
+            &first,
+            adx_agent_core::session::ReceiptUpdateKind::Forwarding,
+            deadline,
+        )
+        .await
+        .unwrap();
+    let member = member_for(&state, &first).await;
+    state.fence_service_member(&member).await.unwrap();
+    assert!(!state
+        .settle_fenced_unforwarded_attempt(&first, deadline)
+        .await
+        .unwrap());
+    assert!(matches!(
+        state
+            .try_admit_service(&second_request, deadline)
+            .await
+            .unwrap(),
+        Admission::Duplicate(saved)
+            if saved.attempt == 1
+                && saved.phase == adx_agent_core::session::ReceiptPhase::Forwarding
+    ));
 }
 
 #[tokio::test]

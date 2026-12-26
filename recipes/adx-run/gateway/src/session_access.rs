@@ -95,6 +95,11 @@ pub(crate) struct PreparedSession {
     context: Arc<RequestContext>,
 }
 
+enum ForwardGate {
+    Start,
+    Settled,
+}
+
 impl AgentApi {
     pub(crate) async fn prepare_session<B>(
         &self,
@@ -179,6 +184,7 @@ impl AgentApi {
             },
             member_id: directed.cloned(),
             transient,
+            retry_of: None,
             metadata_digest: Some(AdmissionRequest::metadata_digest(
                 request.method().as_str(),
                 &uri.to_string(),
@@ -216,9 +222,8 @@ impl AgentApi {
         request: Request<Incoming>,
         prepared: PreparedSession,
     ) -> Response<ProxyBody> {
-        let receipt = prepared.receipt;
+        let mut receipt = prepared.receipt;
         let tenant = receipt.request.scope.tenant.clone();
-        let mut delay = Duration::from_millis(20);
         // Both timestamps come from Redis. Bound the local wait without assuming
         // synchronized clocks. The Forwarding CAS checks the actual lease again.
         let route_deadline = |receipt: &Receipt| {
@@ -230,88 +235,167 @@ impl AgentApi {
                 .deadline()
                 .min(tokio::time::Instant::now() + Duration::from_millis(lease))
         };
-        let deadline = route_deadline(&receipt);
-        let connection = loop {
-            use data_plane_gateway::ingress::IngressOpenError;
-            let retry_at = tokio::time::Instant::now() + delay;
-            let connect = async {
-                let route = tokio::time::timeout_at(
-                    deadline,
-                    ingress.resolve_pinned_route(
-                        &receipt.mapping.environment_id,
-                        &receipt.mapping.runtime_id,
-                        receipt.port,
-                        receipt.request.request_id.clone(),
-                    ),
-                )
-                .await
-                .map_err(|_| IngressOpenError::RouteChanged)??;
-                ingress.connect_pinned_http(route, &tenant).await
-            };
-            match tokio::time::timeout_at(deadline, connect).await {
-                Ok(Ok(connection)) => break connection,
-                Ok(Err(
-                    error @ (IngressOpenError::Forbidden
-                    | IngressOpenError::Auth(_)
-                    | IngressOpenError::Draining),
-                )) => {
-                    self.finish_session(receipt);
-                    return error_response(error);
+        loop {
+            let mut delay = Duration::from_millis(20);
+            let mut refreshed = false;
+            let mut deadline = route_deadline(&receipt);
+            let connection = loop {
+                use data_plane_gateway::ingress::IngressOpenError;
+                let retry_at = tokio::time::Instant::now() + delay;
+                let route_until = retry_at.min(deadline);
+                let connect = async {
+                    let route = tokio::time::timeout_at(
+                        route_until,
+                        ingress.resolve_pinned_route(
+                            &receipt.mapping.environment_id,
+                            &receipt.mapping.runtime_id,
+                            receipt.port,
+                            receipt.request.request_id.clone(),
+                        ),
+                    )
+                    .await
+                    .map_err(|_| IngressOpenError::RouteChanged)??;
+                    ingress.connect_pinned_http(route, &tenant).await
+                };
+                match tokio::time::timeout_at(deadline, connect).await {
+                    Ok(Ok(connection)) => break connection,
+                    Ok(Err(
+                        error @ (IngressOpenError::Forbidden
+                        | IngressOpenError::Auth(_)
+                        | IngressOpenError::Draining),
+                    )) => {
+                        self.finish_session(receipt);
+                        return error_response(error);
+                    }
+                    Err(_) => {
+                        self.finish_session(receipt);
+                        return agent_response::session_error_response(Error::Unavailable(
+                            "route deadline elapsed".into(),
+                        ));
+                    }
+                    Ok(Err(_)) => {}
                 }
-                Err(_) => {
+                tokio::time::sleep_until(retry_at.min(deadline)).await;
+                if tokio::time::Instant::now() >= deadline {
                     self.finish_session(receipt);
+                    return agent_response::session_error_response(Error::Unavailable(
+                        "no route to admitted runtime".into(),
+                    ));
+                }
+                delay = (delay * 2).min(Duration::from_millis(500));
+                if !refreshed {
+                    refreshed = true;
+                    continue;
+                }
+                // Only a fenced, never-forwarded receipt on a stopped runtime can
+                // advance to the next attempt. Keep request and deadline intact.
+                {
+                    let mut retry = receipt.request.clone();
+                    retry.retry_of = Some(receipt.admission_id.clone());
+                    match self.managed.admit_service(&prepared.context, &retry).await {
+                        Ok(next)
+                            if same_request(&next, &retry) && next.attempt > receipt.attempt =>
+                        {
+                            deadline = route_deadline(&next);
+                            receipt = next;
+                            refreshed = false;
+                        }
+                        Ok(_) => {
+                            return agent_response::session_error_response(Error::OutcomeUnknown(
+                                "attempt identity mismatch".into(),
+                            ))
+                        }
+                        Err(Error::NotReady(_)) => {}
+                        Err(error) => {
+                            self.finish_session(receipt);
+                            return agent_response::session_error_response(error);
+                        }
+                    }
+                }
+            };
+            let attempt = Arc::new(receipt.clone());
+            let scope = &attempt.request.scope;
+            let protocol = attempt.request.service.protocol;
+            let (forwarding, forwarded) = oneshot::channel();
+            // Own settlement before the Redis write. A dropped frontend can lose
+            // the Forwarding reply even though no upstream request was sent.
+            // Start the local deadline before the Store CAS, so reply latency never extends the lease.
+            let valid_until =
+                tokio::time::Instant::now() + Duration::from_millis(adx_agent_store::LEASE_MS);
+            let observer = self.observe_session(attempt.clone(), forwarded, valid_until);
+            if let Err(error) = self
+                .managed
+                .update_receipt(&prepared.context, &attempt, ReceiptUpdateKind::Forwarding)
+                .await
+            {
+                if matches!(error, Error::OutcomeUnknown(_)) {
+                    return agent_response::session_error_response(error);
+                }
+                let retry_confirmed = if tokio::time::Instant::now() >= prepared.context.deadline()
+                {
+                    false
+                } else {
+                    match self
+                        .managed
+                        .settle_fenced_unforwarded_attempt(&prepared.context, &attempt)
+                        .await
+                    {
+                        Ok(confirmed) => confirmed,
+                        Err(error @ Error::OutcomeUnknown(_)) => {
+                            return agent_response::session_error_response(error);
+                        }
+                        Err(_) => false,
+                    }
+                };
+                if !retry_confirmed {
+                    return agent_response::session_error_response(error);
+                }
+                let _ = forwarding.send(ForwardGate::Settled);
+                drop(observer);
+                drop(connection);
+                if tokio::time::Instant::now() >= prepared.context.deadline() {
                     return agent_response::session_error_response(Error::Unavailable(
                         "route deadline elapsed".into(),
                     ));
                 }
-                Ok(Err(_)) => {}
+                let mut retry = receipt.request.clone();
+                retry.retry_of = Some(receipt.admission_id.clone());
+                match self.managed.admit_service(&prepared.context, &retry).await {
+                    Ok(next) if same_request(&next, &retry) && next.attempt > receipt.attempt => {
+                        receipt = next;
+                        continue;
+                    }
+                    Ok(_) => {
+                        return agent_response::session_error_response(Error::OutcomeUnknown(
+                            "attempt identity mismatch".into(),
+                        ))
+                    }
+                    Err(error) => return agent_response::session_error_response(error),
+                }
             }
-            tokio::time::sleep_until(retry_at.min(deadline)).await;
-            if tokio::time::Instant::now() >= deadline {
-                self.finish_session(receipt);
-                return agent_response::session_error_response(Error::Unavailable(
-                    "no route to admitted runtime".into(),
+            if tokio::time::Instant::now() >= valid_until
+                || forwarding.send(ForwardGate::Start).is_err()
+            {
+                return agent_response::session_error_response(Error::NotReady(
+                    "forwarding lease elapsed".into(),
                 ));
             }
-            delay = (delay * 2).min(Duration::from_millis(500));
-        };
-        let receipt = Arc::new(receipt);
-        let scope = &receipt.request.scope;
-        let protocol = receipt.request.service.protocol;
-        let (forwarding, forwarded) = oneshot::channel();
-        // Own settlement before the Redis write. A dropped frontend can lose
-        // the Forwarding reply even though no upstream request was sent.
-        // Start the local deadline before the Store CAS, so reply latency never extends the lease.
-        let valid_until =
-            tokio::time::Instant::now() + Duration::from_millis(adx_agent_store::LEASE_MS);
-        let observer = self.observe_session(receipt.clone(), forwarded, valid_until);
-        if let Err(error) = self
-            .managed
-            .update_receipt(&prepared.context, &receipt, ReceiptUpdateKind::Forwarding)
-            .await
-        {
-            return agent_response::session_error_response(error);
+            let started = std::time::Instant::now();
+            let response = ingress
+                .proxy_pinned_http(request, connection, observer)
+                .await;
+            if response.extensions().get::<ForwardEnd>() == Some(&ForwardEnd::Uncertain) {
+                return agent_response::session_error_response(Error::OutcomeUnknown(
+                    "upstream disconnected before returning a response".into(),
+                ));
+            }
+            tracing::debug!(
+                target: "adx_service_metrics", event = "response_headers", tenant,
+                template = %scope.template, alias = %scope.alias, ?protocol,
+                status = response.status().as_u16(), duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+            );
+            return response;
         }
-        if tokio::time::Instant::now() >= valid_until || forwarding.send(()).is_err() {
-            return agent_response::session_error_response(Error::NotReady(
-                "forwarding lease elapsed".into(),
-            ));
-        }
-        let started = std::time::Instant::now();
-        let response = ingress
-            .proxy_pinned_http(request, connection, observer)
-            .await;
-        if response.extensions().get::<ForwardEnd>() == Some(&ForwardEnd::Uncertain) {
-            return agent_response::session_error_response(Error::OutcomeUnknown(
-                "upstream disconnected before returning a response".into(),
-            ));
-        }
-        tracing::debug!(
-            target: "adx_service_metrics", event = "response_headers", tenant,
-            template = %scope.template, alias = %scope.alias, ?protocol,
-            status = response.status().as_u16(), duration_ms = started.elapsed().as_secs_f64() * 1000.0,
-        );
-        response
     }
 
     fn finish_session(self: &Arc<Self>, receipt: Receipt) {
@@ -335,7 +419,7 @@ impl AgentApi {
     fn observe_session(
         self: &Arc<Self>,
         receipt: Arc<Receipt>,
-        forwarded: oneshot::Receiver<()>,
+        forwarded: oneshot::Receiver<ForwardGate>,
         mut valid_until: tokio::time::Instant,
     ) -> ForwardObserver {
         let (lease, expires) = watch::channel(valid_until);
@@ -343,8 +427,12 @@ impl AgentApi {
         let api = self.clone();
         let started = std::time::Instant::now();
         tokio::spawn(async move {
-            let end = if forwarded.await.is_ok() {
-                loop {
+            let end = match forwarded.await {
+                Ok(ForwardGate::Settled) => {
+                    lease.send_replace(tokio::time::Instant::now());
+                    return;
+                }
+                Ok(ForwardGate::Start) => loop {
                     tokio::select! {
                         biased;
                         result = &mut completion => break result.ok(),
@@ -363,9 +451,8 @@ impl AgentApi {
                             lease.send_replace(next);
                         }
                     }
-                }
-            } else {
-                Some(ForwardEnd::NotStarted)
+                },
+                Err(_) => Some(ForwardEnd::NotStarted),
             };
             let kind = match end {
                 Some(

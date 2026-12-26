@@ -22,6 +22,12 @@ enum Settlement {
     Expired,
 }
 
+#[derive(Clone, Copy)]
+enum CompletionGuard {
+    None,
+    FencedUnforwarded { deadline: u64 },
+}
+
 const CANDIDATE_PAGE: usize = 32;
 const ADMISSION_PAGES: usize = 3;
 
@@ -151,9 +157,29 @@ impl AgentState {
         let mut wait_started: Option<u64> = None;
         for _ in 0..limits::CAS_ATTEMPTS {
             scan.more = false;
-            if let Some(row) = self.store.get(&receipt_key).await? {
-                return Ok(Admission::Duplicate(checked_receipt(request, &row)?));
-            }
+            let (receipt_check, attempt) = match self.store.get(&receipt_key).await? {
+                Some(row) => {
+                    let prior = checked_receipt(request, &row)?;
+                    if request.retry_of.as_deref() != Some(&prior.admission_id)
+                        || prior.request.owner != request.owner
+                        || !prior.unsent
+                        || prior.phase != ReceiptPhase::Completed
+                    {
+                        return Ok(Admission::Duplicate(prior));
+                    }
+                    (
+                        check(&receipt_key, &row),
+                        prior
+                            .attempt
+                            .checked_add(1)
+                            .ok_or_else(|| Error::Conflict("attempt overflow".into()))?,
+                    )
+                }
+                None if request.retry_of.is_some() => {
+                    return Err(Error::Conflict("prior attempt missing".into()))
+                }
+                None => (missing(&receipt_key), 1),
+            };
             let (pool_record, pool) = self
                 .load::<PoolIntent>(&pool_key)
                 .await?
@@ -200,7 +226,7 @@ impl AgentState {
             let queue_key = queue_check.key.clone();
             let mut checks = vec![
                 check(&pool_key, &pool_record),
-                missing(&receipt_key),
+                receipt_check,
                 session_check,
                 queue_check,
             ];
@@ -366,6 +392,8 @@ impl AgentState {
             increment(&mut session.in_flight)?;
             increment(&mut member.running_requests)?;
             let receipt = Receipt {
+                attempt,
+                unsent: false,
                 admission_id: uuid::Uuid::new_v4().to_string(),
                 request: request.clone(),
                 mapping: session.mapping.clone(),
@@ -416,6 +444,11 @@ impl AgentState {
                         Ok(Some(saved)) if saved.admission_id == receipt.admission_id => {
                             Ok(Admission::Reserved(saved))
                         }
+                        Ok(Some(saved))
+                            if request.retry_of.as_deref() == Some(saved.admission_id.as_str()) =>
+                        {
+                            Err(error)
+                        }
                         Ok(Some(saved)) => Ok(Admission::Duplicate(saved)),
                         _ => Err(error),
                     };
@@ -424,6 +457,65 @@ impl AgentState {
             }
         }
         Err(Error::Conflict("service admission contention".into()))
+    }
+
+    /// The caller still owns the unconsumed HTTP request. Never infer that
+    /// Forwarding or Suspect receipts are safe to repeat from teardown alone.
+    pub async fn prepare_unsent_retry(&self, request: &AdmissionRequest) -> Result<()> {
+        let Some(previous) = self
+            .read_service_receipt(request, &receipt_key(&request.scope, &request.request_id)?)
+            .await?
+        else {
+            return Err(Error::Conflict("attempt missing".into()));
+        };
+        if previous.request.owner != request.owner
+            || request.retry_of.as_deref() != Some(&previous.admission_id)
+        {
+            return Err(Error::Conflict("attempt owner changed".into()));
+        }
+        if previous.phase == ReceiptPhase::Reserved {
+            let member = self
+                .service_member_by_environment(
+                    &request.scope.tenant,
+                    &previous.mapping.environment_id,
+                )
+                .await?;
+            if member.as_ref().is_some_and(|m| {
+                m.fenced
+                    && m.generation == previous.mapping.binding_generation
+                    && m.runtime_id.as_deref() == Some(&previous.mapping.runtime_id)
+            }) {
+                self.complete_service_request(request, &previous.admission_id)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A retry can time out after only its earlier attempt's settled receipt
+    /// remains. Only the same entrance's still-unforwarded completed attempt
+    /// proves this wait never committed a new reservation.
+    pub(crate) async fn timed_out_retry_is_settled_unsent(
+        &self,
+        request: &AdmissionRequest,
+    ) -> Result<bool> {
+        let Some(prior) = request.retry_of.as_deref() else {
+            return Ok(false);
+        };
+        let Some(row) = self
+            .store
+            .get(&receipt_key(&request.scope, &request.request_id)?)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let Ok(receipt) = checked_receipt(request, &row) else {
+            return Ok(false);
+        };
+        Ok(receipt.admission_id == prior
+            && receipt.request.owner == request.owner
+            && receipt.phase == ReceiptPhase::Completed
+            && receipt.unsent)
     }
 
     pub async fn has_service_receipt(&self, r: &AdmissionRequest) -> Result<bool> {
@@ -816,13 +908,46 @@ impl AgentState {
             .await
     }
 
+    /// Settle a still-reserved attempt lost before forwarding only when the
+    /// original runtime generation is fenced and the request still has budget.
+    /// `true` permits the same entrance to retry with this attempt's ID; `false`
+    /// leaves the receipt untouched for forwarding or unknown-outcome handling.
+    pub async fn settle_fenced_unforwarded_attempt(
+        &self,
+        admitted: &Receipt,
+        deadline: u64,
+    ) -> Result<bool> {
+        let request = &admitted.request;
+        request.validate().map_err(Error::Invalid)?;
+        self.complete_request_inner(
+            request,
+            &admitted.admission_id,
+            Settlement::Complete,
+            CompletionGuard::FencedUnforwarded { deadline },
+        )
+        .await
+    }
+
     async fn complete_request(
         &self,
         request: &AdmissionRequest,
         admission_id: &str,
         settlement: Settlement,
     ) -> Result<()> {
+        self.complete_request_inner(request, admission_id, settlement, CompletionGuard::None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn complete_request_inner(
+        &self,
+        request: &AdmissionRequest,
+        admission_id: &str,
+        settlement: Settlement,
+        guard: CompletionGuard,
+    ) -> Result<bool> {
         let expired = settlement == Settlement::Expired;
+        let guarded = matches!(guard, CompletionGuard::FencedUnforwarded { .. });
         let receipt_key = receipt_key(&request.scope, &request.request_id)?;
         let session_key = session_key(&request.scope)?;
         for _ in 0..limits::CAS_ATTEMPTS {
@@ -831,15 +956,30 @@ impl AgentState {
                 .await?
                 .ok_or_else(|| Error::Conflict("receipt missing".into()))?;
             if receipt.admission_id != admission_id || receipt.request.owner != request.owner {
-                return Err(Error::Conflict(
-                    "receipt owner or admission ID changed".into(),
-                ));
+                return if guarded {
+                    Ok(false)
+                } else {
+                    Err(Error::Conflict(
+                        "receipt owner or admission ID changed".into(),
+                    ))
+                };
             }
-            if expired && self.store.time_ms().await? < receipt.lease_until_unix_ms {
-                return Ok(());
+            let now = self.store.time_ms().await?;
+            if let CompletionGuard::FencedUnforwarded { deadline } = guard {
+                if now >= deadline {
+                    return Ok(false);
+                }
+                match receipt.phase {
+                    ReceiptPhase::Completed => return Ok(receipt.unsent),
+                    ReceiptPhase::Reserved => {}
+                    _ => return Ok(false),
+                }
+            }
+            if expired && now < receipt.lease_until_unix_ms {
+                return Ok(true);
             }
             if receipt.phase == ReceiptPhase::Completed {
-                return Ok(());
+                return Ok(true);
             }
             let session = self.load::<Session>(&session_key).await?;
             let member_key = mapped_member_key(&request.scope, &receipt.mapping)?;
@@ -849,7 +989,10 @@ impl AgentState {
             let Some(unsettled_record) = self.store.get(&unsettled).await? else {
                 // A settled unknown result stays Suspect for duplicate detection.
                 if receipt.phase == ReceiptPhase::Suspect {
-                    return Ok(());
+                    return Ok(true);
+                }
+                if guarded {
+                    return Ok(false);
                 }
                 continue;
             };
@@ -860,11 +1003,17 @@ impl AgentState {
             }
             let (member_record, mut member) =
                 member.ok_or_else(|| Error::Corrupt("receipt member missing".into()))?;
+            if guarded && !(member.fenced && member.matches_mapping(&receipt.mapping)) {
+                return Ok(false);
+            }
             let now = self.store.time_ms().await?;
             decrement(&mut member.running_requests)?;
             decrement(&mut session.in_flight)?;
             session.last_activity_unix_ms = now;
             receipt.updated_unix_ms = now;
+            receipt.unsent = receipt.phase == ReceiptPhase::Reserved
+                && member.fenced
+                && settlement != Settlement::Unknown;
             receipt.phase = if receipt.phase == ReceiptPhase::Suspect
                 || (settlement != Settlement::Complete && receipt.phase == ReceiptPhase::Forwarding)
             {
@@ -926,7 +1075,13 @@ impl AgentState {
             checks.push(qcheck);
             writes.push(put(&member_key, &member)?);
             let tx = Transaction::with_deletes(checks, writes, deletes)?
-                .with_time_bounds(expired.then_some(receipt.lease_until_unix_ms), None)
+                .with_time_bounds(
+                    expired.then_some(receipt.lease_until_unix_ms),
+                    match guard {
+                        CompletionGuard::FencedUnforwarded { deadline } => Some(deadline),
+                        CompletionGuard::None => None,
+                    },
+                )
                 .retain(&receipt_key, RECEIPT_RETENTION_MS)?;
             match self.store.commit(&tx).await {
                 Ok(true) => {
@@ -934,12 +1089,12 @@ impl AgentState {
                         let s = &request.scope;
                         self.notify_pool(&s.tenant, &s.template, &s.alias).await;
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 Ok(false) => {}
                 Err(error @ Error::OutcomeUnknown(_)) => {
                     return match self.store.get(&receipt_key).await {
-                        Ok(Some(record)) if record.revision == expected => Ok(()),
+                        Ok(Some(record)) if record.revision == expected => Ok(true),
                         _ => Err(error),
                     };
                 }

@@ -185,8 +185,8 @@ fn call(id: &str, session: &str, ttl: Option<u32>) -> AdmissionRequest {
         },
         ttl_seconds: ttl,
         member_id: None,
-
         transient: false,
+        retry_of: None,
         metadata_digest: None,
     }
 }
@@ -577,7 +577,7 @@ async fn missing_environment_recovers_service_after_idempotent_delete() {
     assert_eq!(status["in_flight"], 0);
     assert!(
         matches!(state.try_admit_service(&input,deadline).await.unwrap(),
-        Admission::Duplicate(saved) if saved.phase==ReceiptPhase::Suspect)
+        Admission::Duplicate(saved) if saved.phase==ReceiptPhase::Suspect && !saved.unsent)
     );
     let next = reserve(&state, &call("next", "one", None), deadline).await;
     assert_eq!(next.mapping.environment_id, new.environment_id);

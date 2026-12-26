@@ -204,6 +204,7 @@ fn session_request(tenant: &str, alias: &str, session: &str, request_id: &str) -
         ttl_seconds: Some(120),
         member_id: None,
         transient: false,
+        retry_of: None,
         metadata_digest: None,
     }
 }

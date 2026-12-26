@@ -207,6 +207,9 @@ impl AgentState {
         progress: &RequestProgress,
     ) -> adx_agent_core::error::Result<Receipt> {
         request.validate().map_err(AdmissionError::Invalid)?;
+        if request.retry_of.is_some() {
+            self.prepare_unsent_retry(request).await?;
+        }
         let mut deadline = request_deadline;
         let mut waiting = None;
         let mut scan = crate::session::AdmissionScan::default();
@@ -225,6 +228,13 @@ impl AgentState {
                 }
                 Admission::QueueFull => return Err(AdmissionError::AdmissionQueueFull),
                 Admission::Duplicate(receipt) => {
+                    if request.retry_of.as_deref() == Some(receipt.admission_id.as_str())
+                        && receipt.phase == adx_agent_core::session::ReceiptPhase::Reserved
+                    {
+                        return Err(AdmissionError::NotReady(
+                            "waiting for old runtime evidence".into(),
+                        ));
+                    }
                     return Err(AdmissionError::Conflict(format!(
                         "request already has an admission receipt in phase {:?}",
                         receipt.phase
@@ -238,10 +248,17 @@ impl AgentState {
                     }
                     let removed = self.cancel_wait(request).await?;
                     cancellation.request = None;
-                    if !removed && self.has_service_receipt(request).await? {
-                        return Err(AdmissionError::OutcomeUnknown(
-                            "admission raced timeout".into(),
-                        ));
+                    if !removed {
+                        let not_started = if request.retry_of.is_some() {
+                            self.timed_out_retry_is_settled_unsent(request).await?
+                        } else {
+                            !self.has_service_receipt(request).await?
+                        };
+                        if !not_started {
+                            return Err(AdmissionError::OutcomeUnknown(
+                                "admission raced timeout".into(),
+                            ));
+                        }
                     }
                     return Err(AdmissionError::AdmissionWaitTimeout);
                 }
