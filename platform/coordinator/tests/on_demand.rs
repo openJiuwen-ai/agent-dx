@@ -117,6 +117,7 @@ impl RuntimeDriver for Backend {
         &self,
         spec: &EnvironmentSpec,
         _: Option<&adxlet::execd_history::VerifiedTree>,
+        _: adx_core::checkpoint::CaptureMode,
     ) -> Result<BTreeMap<String, String>> {
         if self.missing_recovery_profile.load(Ordering::SeqCst) {
             return Ok(BTreeMap::new());
@@ -207,8 +208,7 @@ impl RuntimeDriver for Backend {
         runtime: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
-        path: &Path,
-        _: Option<&adx_core::runtime::RuntimeIdentity>,
+        source: adxlet::RestoreSource<'_>,
     ) -> Result<std::net::IpAddr> {
         if self.incompatible_restore.swap(false, Ordering::SeqCst) {
             return Err(adx_core::Error::Invalid(
@@ -217,7 +217,7 @@ impl RuntimeDriver for Backend {
         }
         let spec = launch.spec;
         assert_eq!(
-            std::fs::read(path.join("memory")).unwrap(),
+            std::fs::read(source.path.join("memory")).unwrap(),
             b"continued-state:42"
         );
         if self.forbid_overlapping_restore.load(Ordering::SeqCst) {
@@ -647,10 +647,12 @@ impl Rig {
                 node.runtime_profile.as_mut().unwrap().bootstrap.root =
                     format!("/runtime/execd/{}", version.repeat(64));
                 worker.report.runtime_classes = vec![node.runtime_class.clone()];
-                worker
-                    .report
-                    .labels
-                    .extend(worker.backend.recovery_profile(&node, None).unwrap());
+                worker.report.labels.extend(
+                    worker
+                        .backend
+                        .recovery_profile(&node, None, adx_core::checkpoint::CaptureMode::Full)
+                        .unwrap(),
+                );
             }
         }
         register(&address, &mut source).await;
@@ -675,6 +677,7 @@ impl Rig {
             channel(&source.report.node_address, Principal::ApiServer).await,
         );
         node.pause_environment(pb::PauseEnvironmentRequest {
+            mode: 0,
             disconnect_streams_after_seconds: None,
             assignment: record.assignment,
             caller: caller(),
@@ -761,6 +764,7 @@ impl Rig {
             channel(&self.address, role).await,
         )
         .ensure_running(pb::EnsureRunningRequest {
+            explicit_resume: false,
             run_timeout_seconds: None,
             expected_runtime_id: "sleep-1".into(),
             environment_id: "sleep".into(),
@@ -1424,6 +1428,7 @@ async fn multiple_ingress_and_manual_resume_restore_once_on_original_node() {
                 .await,
             )
             .ensure_running(pb::EnsureRunningRequest {
+                explicit_resume: false,
                 run_timeout_seconds: None,
                 expected_runtime_id: "sleep-1".into(),
                 environment_id: "sleep".into(),
@@ -1853,6 +1858,7 @@ async fn cached_background_sweep_retries_a_live_committed_wake_after_timeout() {
         .unwrap();
     let error = client
         .ensure_running(pb::EnsureRunningRequest {
+            explicit_resume: false,
             run_timeout_seconds: None,
             expected_runtime_id: "sleep-1".into(),
             environment_id: "sleep".into(),
@@ -2562,6 +2568,7 @@ async fn delete_serializes_with_restore_and_fences_its_late_result() {
                 channel(&address, Principal::Ingress).await,
             )
             .ensure_running(pb::EnsureRunningRequest {
+                explicit_resume: false,
                 run_timeout_seconds: None,
                 environment_id: "sleep".into(),
                 caller: caller(),
@@ -2742,6 +2749,7 @@ async fn quota_termination_retire_keeps_the_failed_record_and_blocks_recovery() 
     // EnsureRunning answers as a structured terminal rejection.
     let error = client
         .ensure_running(pb::EnsureRunningRequest {
+            explicit_resume: false,
             environment_id: "sleep".into(),
             caller: caller(),
             timeout_seconds: 1,
@@ -3164,6 +3172,7 @@ async fn resume_with_volume(lost_owner: bool) {
     );
     let paused = node
         .pause_environment(pb::PauseEnvironmentRequest {
+            mode: 0,
             disconnect_streams_after_seconds: None,
             node_session_id: String::new(),
             assignment: created.assignment,
@@ -3235,6 +3244,7 @@ async fn resume_with_volume(lost_owner: bool) {
     let mut waking = tokio::spawn(async move {
         waking_client
             .ensure_running(pb::EnsureRunningRequest {
+                explicit_resume: false,
                 run_timeout_seconds: None,
                 environment_id: "sleep".into(),
                 caller: caller(),
@@ -3330,6 +3340,7 @@ async fn resume_duration_survives_delayed_followup_on_original_and_replacement_o
             channel(&rig.address, Principal::ApiServer).await,
         );
         let request = pb::EnsureRunningRequest {
+            explicit_resume: false,
             environment_id: "sleep".into(),
             caller: caller(),
             timeout_seconds: 3,
@@ -3568,6 +3579,7 @@ async fn ensure_running_propagates_trace_and_external_correlation_to_adxlet() {
                 );
                 client
                     .ensure_running(pb::EnsureRunningRequest {
+                        explicit_resume: false,
                         run_timeout_seconds: None,
                         expected_runtime_id: "sleep-1".into(),
                         environment_id: "sleep".into(),

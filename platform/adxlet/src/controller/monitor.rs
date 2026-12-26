@@ -133,6 +133,7 @@ impl Controller {
                                             .unwrap_or_default();
                                         self.auto_pause(
                                             crate::checkpoint::PauseRequest {
+                                                mode: adx_core::checkpoint::CaptureMode::Full,
                                                 disconnect_streams_after_seconds: None,
                                                 // An aborted preparation does not advance the
                                                 // Environment revision. A later idle attempt
@@ -191,7 +192,7 @@ impl Controller {
     async fn monitor_activity(&self) -> Result<(u64, u64)> {
         if let (
             Some(super::snapshots::SnapshotRollback::Confirm(_)),
-            Some((op, _)),
+            Some((op, _, _)),
             Some(control),
         ) = (
             self.events.snapshot_rollback,

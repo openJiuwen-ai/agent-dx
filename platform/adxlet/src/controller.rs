@@ -1247,95 +1247,102 @@ impl Controller {
         if matches!(&command, Command::Delete(_) | Command::Terminate(_)) {
             self.operation_intent(adx_core::observation::OperationIntent::User);
         }
-        let result = match command {
-            Command::RunControl(_)
-            | Command::PreserveTimer(_)
-            | Command::RestoreTimer(_, _, _)
-            | Command::RunTimeout(_, _, _)
-            | Command::Snapshot(_, _)
-            | Command::PrepareRecovery(_, _)
-            | Command::Fence(_)
-            | Command::CheckAuthority(_, _)
-            | Command::ReapOrphan(_, _)
-            | Command::Expire(_, _)
-            | Command::Tick(_)
-            | Command::RuntimeEvent(_, _) => unreachable!(),
-            Command::Pause(request) => {
-                let result = self.pause(request).await;
-                if result.is_ok() && self.record.state == EnvironmentState::Paused {
-                    self.run_timer = None;
-                    self.next_run_timeout = None;
+        let result =
+            match command {
+                Command::RunControl(_)
+                | Command::PreserveTimer(_)
+                | Command::RestoreTimer(_, _, _)
+                | Command::RunTimeout(_, _, _)
+                | Command::Snapshot(_, _)
+                | Command::PrepareRecovery(_, _)
+                | Command::Fence(_)
+                | Command::CheckAuthority(_, _)
+                | Command::ReapOrphan(_, _)
+                | Command::Expire(_, _)
+                | Command::Tick(_)
+                | Command::RuntimeEvent(_, _) => unreachable!(),
+                Command::Pause(request) => {
+                    let result = self.pause(request).await;
+                    if result.is_ok() && self.record.state == EnvironmentState::Paused {
+                        self.run_timer = None;
+                        self.next_run_timeout = None;
+                    }
+                    result
                 }
-                result
-            }
-            Command::Resume(request) => self.resume(request).await,
-            Command::EnsureRunning(operation_id, run_timeout_seconds) => {
-                self.idle = None;
-                if self.record.state == EnvironmentState::Running {
-                    self.sync().await
-                } else {
-                    self.resume(ResumeRequest {
-                        run_timeout_seconds,
-                        operation_id,
-                        expected_revision: self
-                            .capture_preparation
-                            .as_ref()
-                            .filter(|(op, _)| op.kind == adx_core::LifecycleKind::Resume)
-                            .map_or(self.record.revision, |(op, _)| op.expected_revision),
-                    })
-                    .await
+                Command::Resume(request) => self.resume(request).await,
+                Command::EnsureRunning(operation_id, run_timeout_seconds) => {
+                    self.idle = None;
+                    if self.record.state == EnvironmentState::Running {
+                        self.sync().await
+                    } else if self.record.state == EnvironmentState::Paused
+                        && self.record.checkpoint.as_ref().is_some_and(|cp| {
+                            cp.mode == adx_core::checkpoint::CaptureMode::Filesystem
+                        })
+                    {
+                        Err(Error::Conflict)
+                    } else {
+                        self.resume(ResumeRequest {
+                            run_timeout_seconds,
+                            operation_id,
+                            expected_revision: self
+                                .capture_preparation
+                                .as_ref()
+                                .filter(|(op, _, _)| op.kind == adx_core::LifecycleKind::Resume)
+                                .map_or(self.record.revision, |(op, _, _)| op.expected_revision),
+                        })
+                        .await
+                    }
                 }
-            }
-            Command::Network {
-                policy,
-                operation_id,
-                expected_revision,
-            } => {
-                self.update_network_policy(policy, operation_id, expected_revision)
-                    .await
-            }
-            Command::Reload {
-                operation_id,
-                expected_revision,
-            } => self.reload(operation_id, expected_revision).await,
-            Command::Recover(request, restore_purpose) => {
-                self.recover(request, restore_purpose).await
-            }
-            Command::Create(deadline) => {
-                self.create_deadline = deadline;
-                let result = self.create().await;
-                self.create_deadline = None;
-                result
-            }
-            Command::Clone(snapshot, deadline) => {
-                self.create_deadline = deadline;
-                let result = self.clone_snapshot(*snapshot).await;
-                self.create_deadline = None;
-                result
-            }
-            Command::Delete(mode) => self.delete(mode).await,
-            Command::Terminate(failure) => self.delete(DeleteMode::Quota(failure)).await,
-            Command::DeleteAt(revision) => {
-                if self.record.revision != revision {
-                    Err(Error::Conflict)
-                } else {
-                    self.delete(DeleteMode::Cleanup).await
+                Command::Network {
+                    policy,
+                    operation_id,
+                    expected_revision,
+                } => {
+                    self.update_network_policy(policy, operation_id, expected_revision)
+                        .await
                 }
-            }
-            Command::CollectFailed(revision) => {
-                if self.record.state != EnvironmentState::Failed
-                    || self.record.restart_pending
-                    || self.record.revision != revision
-                {
-                    Err(Error::Conflict)
-                } else {
-                    // Rejected GC must not mutate a published record at the same revision.
-                    self.operation_intent(adx_core::observation::OperationIntent::Policy);
-                    self.delete(DeleteMode::Cleanup).await
+                Command::Reload {
+                    operation_id,
+                    expected_revision,
+                } => self.reload(operation_id, expected_revision).await,
+                Command::Recover(request, restore_purpose) => {
+                    self.recover(request, restore_purpose).await
                 }
-            }
-            Command::Sync => self.sync().await,
-        };
+                Command::Create(deadline) => {
+                    self.create_deadline = deadline;
+                    let result = self.create().await;
+                    self.create_deadline = None;
+                    result
+                }
+                Command::Clone(snapshot, deadline) => {
+                    self.create_deadline = deadline;
+                    let result = self.clone_snapshot(*snapshot).await;
+                    self.create_deadline = None;
+                    result
+                }
+                Command::Delete(mode) => self.delete(mode).await,
+                Command::Terminate(failure) => self.delete(DeleteMode::Quota(failure)).await,
+                Command::DeleteAt(revision) => {
+                    if self.record.revision != revision {
+                        Err(Error::Conflict)
+                    } else {
+                        self.delete(DeleteMode::Cleanup).await
+                    }
+                }
+                Command::CollectFailed(revision) => {
+                    if self.record.state != EnvironmentState::Failed
+                        || self.record.restart_pending
+                        || self.record.revision != revision
+                    {
+                        Err(Error::Conflict)
+                    } else {
+                        // Rejected GC must not mutate a published record at the same revision.
+                        self.operation_intent(adx_core::observation::OperationIntent::Policy);
+                        self.delete(DeleteMode::Cleanup).await
+                    }
+                }
+                Command::Sync => self.sync().await,
+            };
         if let Err(error) = &result {
             adx_observability::trace::error();
             // Direct stderr writes bypass the shared tracing writer; carry the
@@ -1397,7 +1404,11 @@ struct Controller {
     // One validated reload may retry after its intent-only state revisions.
     intent_retry: Option<adx_core::CompletedOperation>,
     stopped_runtime_ids: Vec<String>,
-    capture_preparation: Option<(adx_core::CompletedOperation, std::path::PathBuf)>,
+    capture_preparation: Option<(
+        adx_core::CompletedOperation,
+        std::path::PathBuf,
+        adx_core::checkpoint::CaptureMode,
+    )>,
     snapshot_publication: Option<snapshots::SnapshotPublication>,
     snapshot_rejection: Option<Box<snapshots::SnapshotRejection>>,
     create_deadline: Option<tokio::time::Instant>,
@@ -1474,10 +1485,11 @@ impl Controller {
     async fn recovery_profile(
         &self,
         tree: Option<crate::execd_history::VerifiedTree>,
+        mode: adx_core::checkpoint::CaptureMode,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         let runtime = self.services.runtime.clone();
         let spec = self.record.spec.clone();
-        tokio::task::spawn_blocking(move || runtime.recovery_profile(&spec, tree.as_ref()))
+        tokio::task::spawn_blocking(move || runtime.recovery_profile(&spec, tree.as_ref(), mode))
             .await
             .map_err(|e| Error::Unavailable(format!("measure checkpoint dependencies: {e}")))?
     }
@@ -1485,6 +1497,7 @@ impl Controller {
     async fn capture_profile(
         &self,
         policy: CheckpointStorage,
+        mode: adx_core::checkpoint::CaptureMode,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         let checkpoint = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
         let store = &checkpoint.store;
@@ -1493,15 +1506,36 @@ impl Controller {
             .execd_history()
             .filter(|_| policy != CheckpointStorage::Local && store.storage_alias() != "local")
         else {
-            return self.recovery_profile(None).await;
+            return self.recovery_profile(None, mode).await;
         };
         let tree = history.prepare(store, bind, false).await?;
-        let mut profile = self.recovery_profile(tree).await?;
+        let mut profile = self.recovery_profile(tree, mode).await?;
         profile.insert(
             RECOVERY_EXECD_HISTORY.into(),
             history.root.display().to_string(),
         );
         Ok(profile)
+    }
+
+    async fn confirm_filesystem_source(
+        &self,
+        preparing: bool,
+    ) -> Result<crate::checkpoint::PreparedCheckpoint> {
+        if !self
+            .services
+            .runtime
+            .is_running(&self.record.runtime.id)
+            .await?
+        {
+            return Err(Error::Unavailable(
+                "filesystem capture source is not running".into(),
+            ));
+        }
+        let checkpoint = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
+        checkpoint
+            .cooperation
+            .filesystem_status(&self.record, preparing)
+            .await
     }
 
     async fn verify_restore(&self, cp: &adx_core::RestorePoint) -> Result<()> {
@@ -1513,7 +1547,10 @@ impl Controller {
                 origin.environment_id == self.record.spec.id
                     && origin.ownership_generation != self.record.assignment.generation
             });
-            return if !transferred && bind.is_none() {
+            return if cp.mode == adx_core::checkpoint::CaptureMode::Full
+                && !transferred
+                && bind.is_none()
+            {
                 Ok(())
             } else {
                 Err(incompatible())
@@ -1534,7 +1571,7 @@ impl Controller {
                     .await?,
             );
         }
-        let mut measured = self.recovery_profile(tree).await?;
+        let mut measured = self.recovery_profile(tree, cp.mode).await?;
         if archived.is_some() {
             measured.insert(
                 RECOVERY_EXECD_HISTORY.into(),
@@ -2383,6 +2420,7 @@ impl Controller {
                                     self.record.assignment.generation,
                                     &self.record.assignment.devices,
                                     crate::RestoreSource {
+                                        mode: cp.mode,
                                         path: &self.recovery_files.as_ref().expect(
                                             "recovery file is stored immediately before restore",
                                         ).files,
@@ -2700,7 +2738,7 @@ impl Controller {
         // A health event can stop the guest before rollback observes Failed.
         // Snapshot dispatch clears this slot before a writer can start. Keep it
         // on discard errors so a cleanup retry still owns the path.
-        if let Some((op, staged)) = &self.capture_preparation {
+        if let Some((op, staged, _)) = &self.capture_preparation {
             if op.kind == LifecycleKind::Snapshot {
                 let services = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
                 services.store.discard_staged(staged).await?;

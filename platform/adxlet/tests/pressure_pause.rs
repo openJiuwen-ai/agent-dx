@@ -271,11 +271,13 @@ impl RuntimeDriver for Backend {
         id: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
-        path: &Path,
-        _: Option<&adx_core::runtime::RuntimeIdentity>,
+        source: adxlet::RestoreSource<'_>,
     ) -> Result<std::net::IpAddr> {
         self.event("restore");
-        assert_eq!(std::fs::read(path.join("memory")).unwrap(), b"saved memory");
+        assert_eq!(
+            std::fs::read(source.path.join("memory")).unwrap(),
+            b"saved memory"
+        );
         self.running.lock().unwrap().insert(id.into());
         Ok("10.0.0.3".parse().unwrap())
     }
@@ -867,6 +869,7 @@ async fn a_resumed_environment_wakes_on_pressure_without_a_tick() {
         fixture(immediate(300), adx_core::lifecycle::IdleAction::Pause).await;
     handle
         .pause(PauseRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             disconnect_streams_after_seconds: None,
             operation_id: "pause-user".into(),
             expected_revision: created.record.revision,
@@ -1519,6 +1522,7 @@ async fn user_pause_keeps_its_own_intent() {
         fixture(immediate(0), adx_core::lifecycle::IdleAction::Pause).await;
     handle
         .pause(PauseRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             disconnect_streams_after_seconds: None,
             operation_id: "pause-user".into(),
             expected_revision: created.record.revision,

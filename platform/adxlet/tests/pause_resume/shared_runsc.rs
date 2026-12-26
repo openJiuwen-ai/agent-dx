@@ -179,6 +179,7 @@ async fn failed_reservation_discards_the_stage_and_allows_another_operation() {
                 expected_revision: running.record.revision,
                 names: vec!["base".into()],
                 timeout_seconds: 60,
+                mode: CaptureMode::Full,
             };
             assert!(matches!(h.snapshot(request).await, Err(Error::Conflict)));
         }
@@ -271,6 +272,7 @@ async fn shared_declaration_failure_retries_publication_in_reserved_slot() {
         expected_revision: created.record.revision,
         names: vec!["base".into()],
         timeout_seconds: 60,
+        mode: CaptureMode::Full,
     };
     assert!(matches!(
         h.snapshot(request.clone()).await,
@@ -381,6 +383,7 @@ async fn rejected_preflight_releases_only_after_confirmed_abort() {
                 expected_revision: previous.revision,
                 names: vec!["base".into()],
                 timeout_seconds: 60,
+                mode: CaptureMode::Full,
             };
             assert!(h.snapshot(request).await.is_err());
         }
@@ -443,6 +446,7 @@ async fn snapshot_after_acknowledged_workload_does_not_query_execd_again() {
             expected_revision: current.revision,
             names: vec![],
             timeout_seconds: 60,
+            mode: CaptureMode::Full,
         })
         .await
         .unwrap();
@@ -491,6 +495,7 @@ async fn polling_reply_loss_does_not_arm_stream_disconnect() {
         expected_revision: h.sync().await.unwrap().record.revision,
         names: vec![],
         timeout_seconds: 60,
+        mode: CaptureMode::Full,
     })
     .await
     .unwrap();
@@ -570,6 +575,7 @@ async fn check_interleaved_snapshot(outcome: WorkloadOutcome, delivered: bool) {
         expected_revision: pending.revision,
         names: vec![],
         timeout_seconds: 60,
+        mode: CaptureMode::Full,
     };
     *backend.reject_running_capture.lock().unwrap() = false;
     backend
@@ -677,6 +683,7 @@ async fn uncertain_running_capture_preserves_the_reservation_without_a_second_ca
             expected_revision: running.record.revision,
             names: vec![],
             timeout_seconds: 60,
+            mode: CaptureMode::Full,
         };
         if workload {
             *backend.workload_request.lock().unwrap() = Some("ambiguous".into());
@@ -768,6 +775,7 @@ async fn lost_snapshot_reply_is_not_a_version_conflict_or_a_second_capture() {
     let h = node.environment(spec, assignment).unwrap();
     let running = h.create().await.unwrap();
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "unknown".into(),
         expected_revision: running.record.revision,
@@ -873,6 +881,7 @@ async fn check_network_change_after_publication(h: &adxlet::EnvironmentHandle) {
         .unwrap();
     let next = h
         .snapshot(SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind: adx_core::snapshots::SnapshotKind::Regular,
             operation_id: "next".into(),
             expected_revision: updated.record.revision,
@@ -897,6 +906,7 @@ async fn shared_snapshot_retries_the_missing_handoff_without_recapturing() {
     let h = node.environment(spec, assignment).unwrap();
     let running = h.create().await.unwrap();
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "missing-handoff".into(),
         expected_revision: running.record.revision,
@@ -952,6 +962,7 @@ async fn a_late_reply_must_match_the_original_reservation() {
         let h = node.environment(spec, assignment).unwrap();
         let running = h.create().await.unwrap();
         let request = SnapshotRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             kind: adx_core::snapshots::SnapshotKind::Regular,
             operation_id: "delayed".into(),
             expected_revision: running.record.revision,
@@ -1081,6 +1092,7 @@ async fn check_journaled_rejection(replay: bool) {
         .unwrap();
     let h = node.environment(spec, assignment).unwrap();
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "delayed".into(),
         expected_revision: h.create().await.unwrap().record.revision,
@@ -1163,6 +1175,7 @@ async fn reload_after_unknown_snapshot_uses_the_previous_point() {
     let previous = h.sync().await.unwrap().record;
     *backend.fail_workload_checkpoint.lock().unwrap() = true;
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "lost".into(),
         expected_revision: previous.revision,
@@ -1208,6 +1221,7 @@ async fn withdrawn_publication_replay_finishes_without_republishing() {
         expected_revision: running.revision,
         names: vec![],
         timeout_seconds: 60,
+        mode: CaptureMode::Full,
     };
     *backend.withdraw_before_reply.lock().unwrap() = true;
     assert!(matches!(

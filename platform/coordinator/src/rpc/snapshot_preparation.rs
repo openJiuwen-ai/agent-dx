@@ -434,6 +434,7 @@ impl CoordinatorRpc {
         }
         let captured = node
             .create_snapshot(trace::inject(pb::CreateSnapshotRequest {
+                mode: 0,
                 assignment: Some(stored.assignment.clone().try_into()?),
                 caller: Some(pb::CallerContext {
                     tenant_id: template.tenant_id.clone(),

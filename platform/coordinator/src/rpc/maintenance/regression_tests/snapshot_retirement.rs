@@ -190,6 +190,7 @@ async fn detached_clone_does_not_hold_a_reused_id() -> Result<()> {
     let mut record = running(&session, reserve_restore(&session, "input", "clone").await).await;
     record.revision += 1;
     record.checkpoint = Some(adx_core::RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         id: "copy".into(),
         origin: Some(snapshot(&session, "input").await.origin()?),
         supports_source_ip_control: false,
@@ -245,6 +246,7 @@ async fn legacy_deleted_cannot_authorize_new_copy() -> Result<()> {
     let _rpc = rpc(&session).await;
     record.revision += 1;
     record.checkpoint = Some(adx_core::RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         id: "copy".into(),
         origin: Some(old.origin()?),
         supports_source_ip_control: false,
@@ -266,6 +268,7 @@ async fn recovery_rejects_foreign_origin_without_snapshot_id() {
     let mut record = running(&session, reserve(&session, spec("clone")).await).await;
     record.revision += 1;
     record.checkpoint = Some(adx_core::RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         id: "copy".into(),
         origin: Some(golden(&session).await.origin().unwrap()),
         supports_source_ip_control: false,

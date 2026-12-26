@@ -207,7 +207,7 @@ impl Controller {
     }
 
     pub(super) fn record_capture(&mut self) -> Result<()> {
-        let (op, _) = self.capture_preparation.as_ref().ok_or(Error::Conflict)?;
+        let (op, _, _) = self.capture_preparation.as_ref().ok_or(Error::Conflict)?;
         self.record.observation.get_or_insert_default().capture =
             Some(Box::new(adx_core::observation::CaptureObservation {
                 runtime_id: self.record.runtime.id.clone(),

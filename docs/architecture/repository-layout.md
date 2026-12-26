@@ -199,7 +199,7 @@ Jiuwenbox 接入路径和验收边界见 [Jiuwenbox P0](../testing/jiuwenbox-run
 
 ## Checkpoint 存储边界
 
-`platform/crates/checkpoint-storage/` 共享 local、S3+缓存和 AFS 文件适配。
+`platform/crates/checkpoint-storage/` 共享 local、S3+缓存和 AFS 文件适配。公开 Snapshot 和显式 Pause 按次选择 `full` 或 `filesystem`。filesystem 制品只保存根写层，复用 Snapshot 目录、恢复点、引用和回收。ADX 在发布公开快照前确认原执行已续跑，暂停仍在确认停源和持久化后提交。Coordinator 仅为显式 Resume 创建 filesystem 暂停的唤醒意图，adxlet 基于暂停版本检查异步调用。冷启保留声明配置并重新启动 Execd 和业务进程。Firecracker 在原节点消费制品，runsc 共享制品按现有证据准入跨节点恢复。
 adxlet 使用 `CheckpointAccess` 捕获和取得恢复目录；Coordinator 使用
 `ArtifactReclaimer` 回收 S3/AFS。匿名恢复点属于 Environment，运行时文件使用独立保护；
 可复用 Snapshot 通过引用被恢复使用，使用中删除直接返回 Sandbox 列表。

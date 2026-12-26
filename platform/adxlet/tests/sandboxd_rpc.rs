@@ -1,7 +1,10 @@
 //! Local gRPC/UDS contract tests against the pinned protocol, not sandboxd E2E.
 #[path = "common/authority.rs"]
 mod authority;
-use adx_core::{Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Resources};
+use adx_core::{
+    checkpoint::CaptureMode, Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState,
+    Resources,
+};
 use adxlet::{
     sandboxd::{connect_when_ready, proto::*, start_request, Config, Sandboxd},
     Adxlet, Durability, Readiness, Routes, RuntimeDriver, StateSink,
@@ -316,6 +319,7 @@ impl sandbox_service_server::SandboxService for Server {
             runtime_class: "runsc".into(),
             supports_checkpoint_restore: true,
             checkpoint_input_policy: CheckpointInputPolicy::Independent as i32,
+            supports_filesystem_checkpoint: false,
             selective_egress_v1: false,
             supports_host_path_creation: self.host_path_creation,
             checkpoint_handoff_path: "/run/backend/checkpoint".into(),
@@ -1624,7 +1628,9 @@ async fn vm_local_default_is_used_only_for_new_execution_and_preserves_the_spec(
                 _ => {}
             }
             wanted.runtime_profile = Some(requested);
-            assert!(adapter.recovery_profile(&wanted, None).is_err());
+            assert!(adapter
+                .recovery_profile(&wanted, None, CaptureMode::Full)
+                .is_err());
             let router = adxlet::runtime_router::RuntimeRouter::new(Some(adapter), None).unwrap();
             let node = lifecycle_node(router, &Arc::new(LifecycleHooks::default()));
             let handle = node
@@ -2152,6 +2158,119 @@ async fn node_startup_waits_for_backend_capabilities_readiness() {
 }
 
 #[tokio::test]
+async fn filesystem_checkpoint_inventory_failure_does_not_submit_a_capture() {
+    let server = Server::default();
+    let (backend, _harness) = connect(server.clone()).await;
+    backend
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
+    let checkpoint = tempfile::tempdir().unwrap();
+    server
+        .list_unavailable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failure = backend
+        .checkpoint_filesystem("i-1", checkpoint.path(), Duration::from_secs(60), false)
+        .await
+        .unwrap_err();
+    assert!(failure.source_running);
+    assert!(failure.error.to_string().contains("inventory unavailable"));
+    assert!(*server.running.lock().unwrap());
+    assert!(!server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|request| request.starts_with("checkpoint:")));
+}
+
+#[tokio::test]
+async fn old_sandboxd_cannot_restore_filesystem_as_a_full_checkpoint() {
+    use adx_core::{Error, UnsupportedCapability};
+    let server = Server::default();
+    let (backend, _harness) = connect(server.clone()).await;
+    assert!(backend
+        .checkpoint_mode_supported("runsc", CaptureMode::Full)
+        .await
+        .is_ok());
+    let unsupported = Error::UnsupportedCapability(UnsupportedCapability::CheckpointRestore);
+    assert_eq!(
+        backend
+            .checkpoint_mode_supported("runsc", CaptureMode::Filesystem)
+            .await
+            .unwrap_err(),
+        unsupported
+    );
+    let checkpoint = tempfile::tempdir().unwrap();
+    assert_eq!(
+        backend
+            .restore_from(
+                (&spec()).into(),
+                "clone",
+                2,
+                &[],
+                adxlet::RestoreSource {
+                    mode: CaptureMode::Filesystem,
+                    path: checkpoint.path(),
+                    origin: None,
+                    purpose: adx_core::runtime::RestorePurpose::Other,
+                    operation_id: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        unsupported
+    );
+    assert!(server.starts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn firecracker_filesystem_rechecks_both_images_at_the_original_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("root.erofs");
+    let boot = directory.path().join("boot.erofs");
+    let mut erofs = vec![0; 4096];
+    erofs[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
+    std::fs::write(&root, &erofs).unwrap();
+    std::fs::write(&boot, &erofs).unwrap();
+    let profile: adx_core::runtime_profile::RuntimeProfile =
+        serde_json::from_value(serde_json::json!({
+            "rootfs": {"runtime_class": "firecracker", "type": "local", "path": root},
+            "bootstrap": {"type": "erofs", "root": boot, "target": "/__adx",
+                          "entrypoint": ["/__adx/usr/local/bin/adx-execd"]},
+        }))
+        .unwrap();
+    let (backend, _harness) = connect_config(
+        Server::default(),
+        Config {
+            runtime_profile: Some(profile.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut execution = spec();
+    execution.image.clear();
+    execution.runtime_class = "firecracker".into();
+    execution.runtime_profile = Some(profile);
+    let measure = || backend.recovery_profile(&execution, None, CaptureMode::Filesystem);
+    let captured = measure().unwrap();
+    assert!(captured.contains_key("ADX_RECOVERY_VM_BOOTSTRAP_SHA256"));
+    for (image, dependency) in [(&root, "rootfs"), (&boot, "bootstrap")] {
+        erofs[2048] = 1;
+        std::fs::write(image, &erofs).unwrap();
+        assert!(matches!(measure(), Err(adx_core::Error::Invalid(message))
+            if message.contains(dependency)));
+        erofs[2048] = 0;
+        std::fs::write(image, &erofs).unwrap();
+        assert_eq!(measure().unwrap(), captured);
+    }
+    assert!(backend
+        .recovery_profile(&execution, None, CaptureMode::Full)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn node_startup_waits_when_sandboxd_socket_appears_late() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("late.sock");
@@ -2600,8 +2719,13 @@ async fn blocked_restore_uses_target_node_control_endpoint_and_credential() {
             &target.runtime_id,
             target.ownership_generation,
             &[],
-            checkpoint.path(),
-            Some(&source),
+            adxlet::RestoreSource {
+                mode: CaptureMode::Full,
+                path: checkpoint.path(),
+                origin: Some(&source),
+                purpose: adx_core::runtime::RestorePurpose::Other,
+                operation_id: None,
+            },
         )
         .await
         .unwrap();
@@ -2690,6 +2814,7 @@ async fn pause_restore_purpose_budget_and_post_hook_override_user_environment() 
             2,
             &[],
             adxlet::RestoreSource {
+                mode: CaptureMode::Full,
                 path: checkpoint.path(),
                 origin: None,
                 purpose: adx_core::runtime::RestorePurpose::Pause,
@@ -3618,7 +3743,9 @@ async fn execd_bind_create_restore_and_session_measurements() {
     assert!(!labels.contains_key("ADX_RECOVERY_EXECD_HISTORY"));
     assert_eq!(labels["ADX_RECOVERY_EXECD_SHA256"], digest);
     assert!(labels.contains_key("ADX_RECOVERY_ROOTFS_SHA256"));
-    let profile = adapter.recovery_profile(&environment, None).unwrap();
+    let profile = adapter
+        .recovery_profile(&environment, None, CaptureMode::Full)
+        .unwrap();
     assert_eq!(profile["ADX_RECOVERY_OCI_ROOTFS"], environment.image);
     assert!(!profile.contains_key("ADX_RECOVERY_ROOTFS_PATH"));
     adapter
@@ -3651,23 +3778,43 @@ async fn execd_bind_create_restore_and_session_measurements() {
     }
     let mut default = environment.clone();
     default.image.clear();
-    let root = adapter.recovery_profile(&default, None).unwrap();
+    let root = adapter
+        .recovery_profile(&default, None, CaptureMode::Full)
+        .unwrap();
     assert_eq!(root["ADX_RECOVERY_EXECD_SHA256"], digest);
+    assert_eq!(
+        adapter
+            .recovery_profile(&default, None, CaptureMode::Filesystem)
+            .unwrap(),
+        root
+    );
     fs::write(&rootfs, b"different root").unwrap();
     assert_eq!(
-        adapter.recovery_profile(&environment, None).unwrap(),
+        adapter
+            .recovery_profile(&environment, None, CaptureMode::Full)
+            .unwrap(),
         profile
     );
-    assert!(adapter.recovery_profile(&default, None).is_err());
+    assert!(adapter
+        .recovery_profile(&default, None, CaptureMode::Full)
+        .is_err());
     fs::write(&rootfs, image).unwrap();
     fs::write(tree.join("extra"), b"").unwrap();
-    assert!(adapter.recovery_profile(&environment, None).is_err());
+    assert!(adapter
+        .recovery_profile(&environment, None, CaptureMode::Full)
+        .is_err());
     fs::remove_file(tree.join("extra")).unwrap();
     fs::write(&binary, [&elf[..], b"drift"].concat()).unwrap();
-    assert!(adapter.recovery_profile(&environment, None).is_err());
+    assert!(adapter
+        .recovery_profile(&environment, None, CaptureMode::Full)
+        .is_err());
     fs::remove_file(&binary).unwrap();
-    assert!(adapter.recovery_profile(&environment, None).is_err());
-    assert!(adapter.recovery_profile(&default, None).is_err());
+    assert!(adapter
+        .recovery_profile(&environment, None, CaptureMode::Full)
+        .is_err());
+    assert!(adapter
+        .recovery_profile(&default, None, CaptureMode::Full)
+        .is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -3759,14 +3906,18 @@ async fn historical_execd_restart(
         .restore(launch(&old), "i-2", 2, &[], &root)
         .await
         .unwrap();
-    let measured = adapter.recovery_profile(&old, None).unwrap();
+    let measured = adapter
+        .recovery_profile(&old, None, CaptureMode::Full)
+        .unwrap();
     assert_eq!(measured["ADX_RECOVERY_EXECD_SHA256"], a);
     assert_eq!(
         measured["ADX_RECOVERY_ROOTFS_PATH"],
         rootfs.to_str().unwrap()
     );
     assert_eq!(
-        adapter.recovery_profile(&current, None).unwrap()["ADX_RECOVERY_EXECD_SHA256"],
+        adapter
+            .recovery_profile(&current, None, CaptureMode::Full)
+            .unwrap()["ADX_RECOVERY_EXECD_SHA256"],
         b
     );
     // Lose the restored execution before reconciliation. The policy must

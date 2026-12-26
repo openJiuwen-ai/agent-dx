@@ -778,6 +778,7 @@ class EnvironmentInfo:
     memory: Optional[int]
     image: Optional[str]
     failure: Optional[EnvironmentFailure] = None
+    checkpoint_mode: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -786,6 +787,7 @@ class SnapshotInfo:
 
     snapshot_id: str
     names: Tuple[str, ...] = ()
+    mode: str = "full"
 
 
 @dataclass(frozen=True)
@@ -797,6 +799,7 @@ class PauseResult:
     size: int
     state: str
     expires_at: Optional[int]
+    mode: str = "full"
 
 
 @dataclass(frozen=True)

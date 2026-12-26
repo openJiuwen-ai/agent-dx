@@ -105,9 +105,10 @@ impl RuntimeDriver for RuntimeRouter {
         &self,
         spec: &EnvironmentSpec,
         verified: Option<&crate::execd_history::VerifiedTree>,
+        mode: adx_core::checkpoint::CaptureMode,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         self.class(&spec.runtime_class)?
-            .recovery_profile(spec, verified)
+            .recovery_profile(spec, verified, mode)
     }
 
     fn vm_artifacts(&self) -> Option<(&str, &str)> {
@@ -289,6 +290,27 @@ impl RuntimeDriver for RuntimeRouter {
     async fn stats(&self, id: &str) -> Result<crate::metrics::RuntimeUsage> {
         self.owner(id).await?.stats(id).await
     }
+    async fn checkpoint_mode_supported(
+        &self,
+        class: &str,
+        mode: adx_core::checkpoint::CaptureMode,
+    ) -> Result<()> {
+        self.class(class)?
+            .checkpoint_mode_supported(class, mode)
+            .await
+    }
+    async fn checkpoint_filesystem(
+        &self,
+        id: &str,
+        path: &Path,
+        timeout: Duration,
+        leave_running: bool,
+    ) -> std::result::Result<(), crate::CheckpointFailure> {
+        self.owner(id)
+            .await?
+            .checkpoint_filesystem(id, path, timeout, leave_running)
+            .await
+    }
     async fn checkpoint_supported(&self, class: &str) -> Result<()> {
         self.class(class)?.checkpoint_supported(class).await
     }
@@ -331,11 +353,10 @@ impl RuntimeDriver for RuntimeRouter {
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
-        path: &Path,
-        origin: Option<&adx_core::runtime::RuntimeIdentity>,
+        source: RestoreSource<'_>,
     ) -> Result<IpAddr> {
         self.class(&launch.spec.runtime_class)?
-            .restore_from(launch, id, generation, devices, path, origin)
+            .restore_from(launch, id, generation, devices, source)
             .await
     }
     async fn restore_from_with_deadline(

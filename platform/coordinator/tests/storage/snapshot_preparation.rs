@@ -700,6 +700,7 @@ async fn template_usage_counts_atomic_first_success_across_replay_rebuild_and_re
     paused.revision += 1;
     paused.checkpoint = Some(adx_core::RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         id: "pause".into(),
         origin: None,

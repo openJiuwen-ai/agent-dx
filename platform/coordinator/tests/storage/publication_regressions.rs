@@ -99,6 +99,7 @@ async fn receipt_recovery_scenario() {
     let mut first = running();
     first.checkpoint = Some(adx_core::RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: recovery_profile::qualify(&mut first.spec.clone()),
         id: "pause".into(),
         origin: None,

@@ -171,11 +171,27 @@ impl CheckpointCleanup {
         }
     }
 }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureMode {
+    #[default]
+    Full,
+    Filesystem,
+}
+
+impl CaptureMode {
+    pub fn is_full(&self) -> bool {
+        *self == Self::Full
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestorePoint {
     /// Captured Execd capability, never an authentication assertion.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_source_ip_control: bool,
+    #[serde(default, skip_serializing_if = "CaptureMode::is_full")]
+    pub mode: CaptureMode,
     #[serde(default)]
     pub origin: Option<crate::runtime::RuntimeIdentity>,
     /// Measured capture-time runtime and rootfs identity for cross-node recovery.

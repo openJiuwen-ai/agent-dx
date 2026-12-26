@@ -2,7 +2,7 @@ import base64
 import dataclasses
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import adx_environment
 from adx_environment import Environment
@@ -34,6 +34,27 @@ class ReusableSnapshotTests(unittest.TestCase):
         result = environment.create_snapshot(name="base")
         self.assertEqual(result, adx_environment.SnapshotInfo("snap-1", ("base",)))
         self.assertEqual(environment._client.request, ("default-source", "base", 300))
+
+    def test_filesystem_snapshot_round_trips_public_mode(self):
+        client = Mock(spec=EnvironmentClient)
+        client.create_info.return_value = {"environmentId": "default-source"}
+        client.create_snapshot.return_value = {
+            "snapshotId": "filesystem-ready",
+            "names": ["base"],
+            "mode": "filesystem",
+        }
+        with patch("adx_environment.environment_api.EnvironmentClient", return_value=client):
+            environment = Environment()
+        snapshot = environment.create_snapshot(name="base", mode="filesystem")
+        self.assertEqual(snapshot.mode, "filesystem")
+        client.create_snapshot.assert_called_once_with(
+            "default-source",
+            name="base",
+            timeout_seconds=300,
+            mode="filesystem",
+        )
+        with self.assertRaises(ValueError):
+            environment.create_snapshot(mode=None)
 
     def test_create_snapshot_marks_tunnel_checkpoint_inflight_without_reconnecting(self):
         class Scope:

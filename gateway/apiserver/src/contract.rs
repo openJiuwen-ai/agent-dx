@@ -222,6 +222,8 @@ impl From<Retention> for adx_core::lifecycle::RetentionPolicy {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct PauseRequest {
+    #[serde(rename = "mode")]
+    _mode: adx_core::checkpoint::CaptureMode,
     retention: Option<Retention>,
     timeout_seconds: Option<u64>,
 }

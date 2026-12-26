@@ -387,6 +387,7 @@ async fn invalidated_failed_collection_retains_an_expired_checkpoint_for_owner_c
     let mut record = running(spec("invalid-gc-checkpoint"), assignment);
     record.checkpoint = Some(RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         origin: None,
         id: "expired-checkpoint".into(),
@@ -630,6 +631,7 @@ async fn deleted_checkpoint_cleanup_survives_catalog_retirement_and_redis_crash(
     let mut record = running(spec("cleanup-crash"), assignment);
     record.checkpoint = Some(adx_core::RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         origin: None,
         id: "checkpoint".into(),
@@ -1186,6 +1188,7 @@ async fn pause_resume_persists_recovery_point_fences_old_results_and_restores_ca
     paused.runtime.ip = None;
     paused.checkpoint = Some(RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         origin: None,
         id: "pause".into(),
@@ -1281,6 +1284,7 @@ async fn sqlite_replays_pause_and_resume_after_redis_and_node_sink_restart() {
     paused.runtime.ip = None;
     paused.checkpoint = Some(RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         origin: None,
         id: "cp".into(),
@@ -1567,6 +1571,7 @@ async fn recovery_assignment_is_durable_and_old_generation_cannot_publish() {
     let mut r = running(definition, previous.clone());
     r.checkpoint = Some(adx_core::RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: profile,
         id: "pause".into(),
         origin: None,
@@ -1679,6 +1684,7 @@ async fn recovery_never_uses_missing_local_or_expired_checkpoint() {
         if kind != "missing" {
             r.checkpoint = Some(adx_core::RestorePoint {
                 supports_source_ip_control: false,
+                mode: adx_core::checkpoint::CaptureMode::Full,
                 recovery_profile: Default::default(),
                 id: "pause".into(),
                 origin: None,

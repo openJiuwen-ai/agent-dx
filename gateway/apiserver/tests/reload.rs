@@ -22,6 +22,7 @@ struct State {
     worker_holds_resources: bool,
     worker_reply: Option<pb::EnvironmentResult>,
     resumes: usize,
+    pause_modes: Vec<i32>,
     executions: usize,
     lookup_unavailable: bool,
     reload_unavailable: bool,
@@ -94,6 +95,10 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
 ]);
 
 service_impl!(pb::node_service_server::NodeService, {
+    async fn pause_environment(&self, request: Request<pb::PauseEnvironmentRequest>) -> Result<Response<pb::EnvironmentResult>, Status> {
+        self.0.lock().unwrap().pause_modes.push(request.into_inner().mode);
+        Err(Status::unavailable("pause result is uncertain"))
+    }
     async fn reload_environment(&self, request: Request<pb::ReloadEnvironmentRequest>) -> Result<Response<pb::EnvironmentResult>, Status> {
         let request = request.into_inner();
         let mut state = self.0.lock().unwrap();
@@ -164,7 +169,6 @@ service_impl!(pb::node_service_server::NodeService, {
     recover_environment(RecoverEnvironmentRequest) -> EnvironmentResult,
     get_session(GetNodeSessionRequest) -> GetNodeSessionResponse,
     create_environment(StartAssignedEnvironmentRequest) -> EnvironmentResult,
-    pause_environment(PauseEnvironmentRequest) -> EnvironmentResult,
     resume_environment(ResumeEnvironmentRequest) -> EnvironmentResult,
     ensure_environment_running(EnsureEnvironmentRunningRequest) -> EnvironmentResult,
     update_network_policy(UpdateNetworkPolicyRequest) -> EnvironmentResult,
@@ -224,6 +228,7 @@ impl Fixture {
             worker_holds_resources: false,
             worker_reply: None,
             resumes: 0,
+            pause_modes: Vec::new(),
             executions: 0,
             lookup_unavailable: false,
             reload_unavailable: false,
@@ -276,6 +281,39 @@ impl Fixture {
             )
             .await
     }
+}
+
+#[tokio::test]
+async fn pause_replay_equates_default_and_explicit_full_without_accepting_a_mode_change() {
+    let fixture = Fixture::new().await;
+    let caller = pb::CallerContext {
+        tenant_id: "tenant".into(),
+        administrator: false,
+    };
+    for input in [json!({}), json!({"mode": "full"})] {
+        let error = fixture
+            .operations
+            .execute(Kind::Pause, "environment", "pause-test", input, &caller)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+    }
+    let error = fixture
+        .operations
+        .execute(
+            Kind::Pause,
+            "environment",
+            "pause-test",
+            json!({"mode": "filesystem"}),
+            &caller,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        fixture.state.lock().unwrap().pause_modes,
+        [pb::CaptureMode::Full as i32; 4]
+    );
 }
 
 #[tokio::test]

@@ -360,6 +360,7 @@ async fn worker_incident_counts_only_running_executions_once() {
                 result.runtime.ip = None;
                 result.checkpoint = Some(adx_core::RestorePoint {
                     supports_source_ip_control: false,
+                    mode: adx_core::checkpoint::CaptureMode::Full,
                     recovery_profile: Default::default(),
                     origin: None,
                     id: "paused".into(),
