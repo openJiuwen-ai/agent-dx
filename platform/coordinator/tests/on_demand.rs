@@ -93,7 +93,6 @@ struct Backend {
     fail_inventory: AtomicBool,
     unsupported_checkpoint: AtomicBool,
     missing_recovery_profile: AtomicBool,
-    lose_profile_after_input: AtomicBool,
     incompatible_restore: AtomicBool,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     checkpoint_entered: tokio::sync::Notify,
@@ -360,11 +359,6 @@ impl StateSink for RestorePublicationFault {
             if let Some(commit_first) = lost_ack {
                 if commit_first {
                     self.coordinator.commit_releasing(record, stopped).await?;
-                }
-                if self.backend.lose_profile_after_input.load(Ordering::SeqCst) {
-                    self.backend
-                        .missing_recovery_profile
-                        .store(true, Ordering::SeqCst);
                 }
                 return Ok(Durability::Journaled);
             }
@@ -1455,22 +1449,13 @@ async fn multiple_ingress_and_manual_resume_restore_once_on_original_node() {
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn incompatible_resume_stays_paused_until_new_demand() {
-    for (lost_ack, backend_rejects) in [
-        (None, false),
-        (Some(false), false),
-        (Some(true), false),
-        (None, true),
-    ] {
+    for backend_rejects in [false, true] {
         let rig = Rig::new(Duration::from_secs(2)).await;
         let paused = rig.session.get("sleep").await.unwrap().result.unwrap();
         let backend = &rig.source.backend;
-        *backend.restore_input_publication.lock().unwrap() = lost_ack;
-        backend
-            .lose_profile_after_input
-            .store(lost_ack.is_some(), Ordering::SeqCst);
         backend
             .missing_recovery_profile
-            .store(lost_ack.is_none() && !backend_rejects, Ordering::SeqCst);
+            .store(!backend_rejects, Ordering::SeqCst);
         backend
             .incompatible_restore
             .store(backend_rejects, Ordering::SeqCst);
@@ -1491,7 +1476,7 @@ async fn incompatible_resume_stays_paused_until_new_demand() {
         let result = rejected.result.unwrap();
         assert_eq!(result.state, adx_core::EnvironmentState::Paused);
         assert_eq!(result.checkpoint, paused.checkpoint);
-        if lost_ack.is_none() && !backend_rejects {
+        if !backend_rejects {
             assert_eq!(result, paused);
         }
         assert_eq!(rig.rpc.resume_pending().await.unwrap(), 0);

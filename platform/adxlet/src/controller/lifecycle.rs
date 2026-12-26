@@ -1091,50 +1091,6 @@ impl Controller {
         }
         result
     }
-
-    async fn publish_restore_input(&mut self) -> Result<()> {
-        if self.capture_preparation.is_some()
-            && self.sync().await?.durability != Durability::Published
-        {
-            return Err(Error::Unavailable(
-                "restore input publication pending".into(),
-            ));
-        }
-        self.capture_preparation = None;
-        Ok(())
-    }
-
-    pub(super) async fn ensure_running(
-        &mut self,
-        operation_id: String,
-        run_timeout_seconds: Option<u64>,
-    ) -> Result<OperationResult> {
-        self.idle = None;
-        if self.record.state == EnvironmentState::Running {
-            return self.sync().await;
-        }
-        // A previous wake may have lost the input publication reply. Confirm
-        // the pin before revalidating or accepting a replacement wake. Leave
-        // revision-bound operations (including upgrades) to replay_operation.
-        let expected_revision = match &self.capture_preparation {
-            Some((op, _)) if op.kind == LifecycleKind::Resume => {
-                if op.id.starts_with("wake-") && operation_id.starts_with("wake-") {
-                    self.publish_restore_input().await?;
-                    self.record.revision
-                } else {
-                    op.expected_revision
-                }
-            }
-            _ => self.record.revision,
-        };
-        self.resume(ResumeRequest {
-            run_timeout_seconds,
-            operation_id,
-            expected_revision,
-        })
-        .await
-    }
-
     pub(super) async fn resume(&mut self, request: ResumeRequest) -> Result<OperationResult> {
         self.resume_attempt(request)
             .await
@@ -1242,7 +1198,12 @@ impl Controller {
             self.record.execution_artifacts.push(cp.artifact.clone());
             self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
         }
-        self.publish_restore_input().await?;
+        if self.capture_preparation.is_some()
+            && self.sync().await?.durability != Durability::Published
+        {
+            return Err(Error::Unavailable("restore input publication pending".into()).into());
+        }
+        self.capture_preparation = None;
         let input_commit_ms = input_started.elapsed().as_secs_f64() * 1_000.0;
         let execution_started = Instant::now();
         let restored = self.restore_execution(&path, &execution).await;
