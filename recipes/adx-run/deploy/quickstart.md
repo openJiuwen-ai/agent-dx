@@ -127,4 +127,4 @@ curl "${curl_args[@]}" --fail-with-body --silent --show-error -X DELETE \
 
 更多模板、别名和转发参数见 [接口与配置参考](../reference.md)。
 
-继续尝试业务网关或工具沙箱，见 [adx-run 快速开始](../quickstart.md)。
+继续尝试业务网关（DSH SDK）或工具沙箱，见 [adx-run 快速开始](../quickstart.md)。
