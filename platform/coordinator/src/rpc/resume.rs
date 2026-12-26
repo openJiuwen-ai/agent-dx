@@ -476,7 +476,7 @@ impl CoordinatorRpc {
         )
         .await
         .map_err(|_| {
-            Status::deadline_exceeded("resume remains pending; retry the same Environment")
+            Status::deadline_exceeded("resume outcome unknown; retry the same Environment")
         })?
     }
 

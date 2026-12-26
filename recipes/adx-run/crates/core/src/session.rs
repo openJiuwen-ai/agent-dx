@@ -42,7 +42,9 @@ pub struct AdmissionRequest {
     pub member_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transient: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Only the caller needs the prior admission ID. Older Activators read
+    // this request from both the receipt and the unsettled index.
+    #[serde(default, skip_serializing)]
     pub retry_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_digest: Option<String>,

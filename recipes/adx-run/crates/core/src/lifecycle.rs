@@ -76,14 +76,8 @@ impl<'de> Deserialize<'de> for RetentionPolicy {
         use serde::de::Error;
 
         #[derive(Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum Kind {
-            Ttl,
-            Forever,
-        }
-        #[derive(Deserialize)]
         struct Fields {
-            kind: Kind,
+            kind: String,
             #[serde(default, deserialize_with = "seconds")]
             ttl_seconds: Option<u64>,
         }
@@ -92,11 +86,12 @@ impl<'de> Deserialize<'de> for RetentionPolicy {
         }
 
         let fields = Fields::deserialize(input)?;
-        match (fields.kind, fields.ttl_seconds) {
-            (Kind::Ttl, Some(ttl_seconds)) => Ok(Self::Ttl { ttl_seconds }),
-            (Kind::Ttl, None) => Err(D::Error::missing_field("ttl_seconds")),
-            (Kind::Forever, None) => Ok(Self::Forever {}),
-            (Kind::Forever, Some(_)) => Err(D::Error::custom("forever cannot specify ttl_seconds")),
+        match (fields.kind.as_str(), fields.ttl_seconds) {
+            ("ttl", Some(ttl_seconds)) => Ok(Self::Ttl { ttl_seconds }),
+            ("ttl", None) => Err(D::Error::missing_field("ttl_seconds")),
+            ("forever", None) => Ok(Self::Forever {}),
+            ("forever", Some(_)) => Err(D::Error::custom("forever cannot specify ttl_seconds")),
+            (kind, _) => Err(D::Error::unknown_variant(kind, &["ttl", "forever"])),
         }
     }
 }

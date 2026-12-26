@@ -252,7 +252,7 @@ pub struct TemplateDraft {
     pub readiness_probe: Option<probes::ReadinessProbe>,
     #[serde(
         default,
-        deserialize_with = "crate::probes::healthcheck_input",
+        deserialize_with = "crate::reject_ignored_fields",
         skip_serializing_if = "Option::is_none"
     )]
     pub healthcheck: Option<probes::Healthcheck>,

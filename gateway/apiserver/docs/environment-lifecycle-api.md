@@ -262,7 +262,11 @@ For snapshot creation, the enabled oversubscription policy derives each new requ
 
 Public resume and authenticated Ingress demand call Coordinator EnsureRunning. It persists one intent and prefers original-node admission. After owner invalidation, a healthy compatible source remains preferred for a shared checkpoint under a fresh assignment generation. An unavailable source or a definitive rejection allows another compatible node to restore. An ambiguous RPC retains the assigned owner. Paused objects stay dormant on node loss. `failover=true` enables same-node recovery from the latest unexpired checkpoint after an unexpected backend exit; no checkpoint means Failed and no cold start. Reload explicitly replaces a Running backend from that same latest recovery point.
 
-If the Coordinator or the original worker rejects an admitted Resume as invalid and the Environment remains paused, the Coordinator clears the matching wake request before returning HTTP 400. Correcting the runtime deployment alone will not wake the Environment. A new Resume request or authorized traffic can wake it. An RPC timeout or lost response leaves the pending request available for recovery. Background retries keep that request even if the worker is temporarily incompatible. If a checkpoint expires while a restore may still be running, the caller receives a timeout. Configuration errors during failover return a temporary error while recovery is pending.
+If the Coordinator or the original worker rejects an admitted Resume as invalid and the Environment remains paused, the Coordinator clears the matching wake request before returning HTTP 400. Correcting the runtime deployment alone will not wake the Environment. A new Resume request or authorized traffic can wake it. If the caller times out or loses the response, check the Environment state and retry Resume on the same Environment if needed.
+
+When the worker's outcome is unknown, the Coordinator keeps the accepted wake for recovery. When the original worker has already rejected the request as invalid, the Coordinator can finish clearing that wake after the caller times out. A timeout alone does not guarantee an automatic retry.
+
+Background retries keep the wake even if the worker is temporarily incompatible. If a checkpoint expires while a restore may still be running, the caller receives a timeout. Configuration errors during failover return a temporary error while recovery is pending.
 
 ## Inline access
 

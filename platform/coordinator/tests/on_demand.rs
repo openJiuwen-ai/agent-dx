@@ -1488,6 +1488,50 @@ async fn incompatible_resume_stays_paused_until_new_demand() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn reject_cleanup_outlives_foreground_deadline() {
+    let redis = common::Redis::new().await;
+    let proxy = redis_proxy::Proxy::all_connections(&redis.url).await;
+    let store =
+        adx_coordinator::storage::RedisStore::connect(&proxy.url, "test", Duration::from_secs(10))
+            .await
+            .unwrap();
+    let session = store.begin(1).await.unwrap();
+    let rig = Rig::with_session(Duration::from_secs(2), 3600, spec(), redis, session).await;
+    let backend = &rig.source.backend;
+    backend
+        .missing_recovery_profile
+        .store(true, Ordering::SeqCst);
+    let pending = rig.session.request_resume("sleep", 1).await.unwrap();
+
+    // Joining an existing wake is read-only. Hold the rejection CAS before Redis.
+    proxy.hold_matching_command(b"wake-");
+    let request = rig.resume(false);
+    tokio::pin!(request);
+    tokio::select! {
+        _ = proxy.gate.reached.notified() => {}
+        result = &mut request => panic!("Resume finished before rejection CAS: {result:?}"),
+    }
+    let error = request.await.unwrap_err();
+    proxy.release();
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+    assert_eq!(
+        error.message(),
+        "resume outcome unknown; retry the same Environment"
+    );
+
+    // This read follows the held CAS on the same Redis connection.
+    let saved = rig.session.get("sleep").await.unwrap();
+    assert_eq!(saved.result, pending.result);
+    assert!(saved.resume.is_none());
+    backend
+        .missing_recovery_profile
+        .store(false, Ordering::SeqCst);
+    assert_eq!(rig.rpc.resume_pending().await.unwrap(), 0);
+    assert_eq!(backend.restored.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn background_resume_keeps_demand_while_profile_is_incompatible() {
     let mut rig = Rig::new(Duration::from_secs(2)).await;
     let pending = rig.session.request_resume("sleep", 1).await.unwrap();

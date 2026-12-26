@@ -118,7 +118,7 @@ impl ReadinessProbe {
 }
 
 /// Periodic workload health check evaluated by Platform, never by Activator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Healthcheck {
     #[serde(flatten)]
     pub probe: ReadinessProbe,
@@ -128,25 +128,51 @@ pub struct Healthcheck {
 const fn default_failure_threshold() -> u32 {
     3
 }
-// Flattening buffers the probe fields. Check unmatched top-level keys here
-// and check the action's fields when the buffered probe is deserialized.
-pub(crate) fn healthcheck_input<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<Healthcheck>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Input {
-        #[serde(flatten, deserialize_with = "crate::reject_ignored_fields")]
-        probe: ReadinessProbe,
-        #[serde(default = "default_failure_threshold")]
-        failure_threshold: u32,
+
+// Serde buffers flattened fields, hiding unknown keys from the request
+// deserializer. Read the wire fields directly so only requests reject them.
+impl<'de> Deserialize<'de> for Healthcheck {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            http_get: Option<HttpGetProbe>,
+            tcp_socket: Option<TcpSocketProbe>,
+            exec: Option<ExecProbe>,
+            #[serde(default)]
+            initial_delay_seconds: u64,
+            #[serde(default = "default_period_seconds")]
+            period_seconds: u64,
+            #[serde(default = "default_timeout_seconds")]
+            timeout_seconds: u64,
+            #[serde(default = "default_failure_threshold")]
+            failure_threshold: u32,
+        }
+        // A flattened probe has always required an object, never a positional array.
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = Fields;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a healthcheck object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Fields, M::Error> {
+                Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        let fields = input.deserialize_map(Object)?;
+        Ok(Self {
+            probe: ReadinessProbe {
+                http_get: fields.http_get,
+                tcp_socket: fields.tcp_socket,
+                exec: fields.exec,
+                initial_delay_seconds: fields.initial_delay_seconds,
+                period_seconds: fields.period_seconds,
+                timeout_seconds: fields.timeout_seconds,
+            },
+            failure_threshold: fields.failure_threshold,
+        })
     }
-    Ok(
-        Option::<Input>::deserialize(input)?.map(|value| Healthcheck {
-            probe: value.probe,
-            failure_threshold: value.failure_threshold,
-        }),
-    )
 }
 
 impl Healthcheck {

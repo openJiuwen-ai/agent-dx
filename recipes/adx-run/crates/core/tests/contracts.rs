@@ -72,7 +72,11 @@ fn template_extensions_are_ignored_only_on_read() {
             .execution,
         execution
     );
+    let mut malformed = input.clone();
+    malformed["healthcheck"] = json!([{"port":8080}, null, null, 0, 2, 1, 3]);
+    assert!(serde_json::from_value::<environment::CreateEnvironment>(create(malformed)).is_err());
     for pointer in [
+        "",
         "/service/0",
         "/resources",
         "/lifecycle",
@@ -102,14 +106,12 @@ fn template_extensions_are_ignored_only_on_read() {
                 .is_err(),
             "{pointer}"
         );
-        if matches!(pointer, "/resources" | "/lifecycle/pause/retention") {
-            let seed = json!({"execution":extended,"volume":{"id":"v","source":{
-                "type":"directory","storage_domain":"a","path":"test/v"
-            }}});
-            let stored: prewarm::SeedExecution = serde_json::from_value(seed).unwrap();
-            assert_eq!(stored.execution, execution);
-            assert_eq!(serde_json::to_value(stored.execution).unwrap(), input);
-        }
+        let seed = json!({"execution":extended,"volume":{"id":"v","source":{
+            "type":"directory","storage_domain":"a","path":"test/v"
+        }}});
+        let stored: prewarm::SeedExecution = serde_json::from_value(seed).unwrap();
+        assert_eq!(stored.execution, execution);
+        assert_eq!(serde_json::to_value(stored.execution).unwrap(), input);
     }
 }
 
@@ -189,7 +191,10 @@ fn internal_response_additions_are_allowed_but_write_specs_remain_strict() {
     assert!(serde_json::from_value::<adx_agent_core::activator::Target>(target).is_ok());
     let execution = serde_json::json!({"image":"app", "isolation_runtime":"runc", "entrypoint":[], "working_dir":"/", "user":null, "env":{}, "resources":{"cpu_millis":1,"memory_mib":1}, "service":[], "future_field":42});
     assert!(
-        serde_json::from_value::<adx_agent_core::environment::ExecutionSpec>(execution).is_err()
+        serde_json::from_value::<environment::CreateEnvironment>(json!({
+            "tenant": "t", "id": "e", "execution": execution
+        }))
+        .is_err()
     );
 }
 
