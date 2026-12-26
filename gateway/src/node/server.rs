@@ -393,7 +393,8 @@ impl Relay {
                 .headers()
                 .get("tracestate")
                 .and_then(|v| v.to_str().ok()),
-        );
+        )
+        .with_request_correlation_headers(request.headers());
         trace
             .run(self.handle_inner(request, respond, connection_closed))
             .await;
@@ -438,7 +439,7 @@ impl Relay {
                 return;
             }
         };
-        adx_observability::trace::attribute("instance.id", target.instance_id.clone());
+        adx_observability::trace::environment_identity(&target.instance_id);
         adx_observability::trace::attribute("target.port", target.target_port.to_string());
         let (trace_id, span_id) = adx_observability::trace::log_context();
         let passive = request
@@ -744,3 +745,6 @@ pub fn io_error(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(all(test, feature = "mock-e2e"))]
 mod tests;
+
+#[cfg(test)]
+mod trace_tests;

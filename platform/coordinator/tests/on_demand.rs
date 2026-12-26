@@ -3286,3 +3286,93 @@ async fn expired_dormant_pending_resume_after_node_failure() {
     assert_eq!(expired, 1);
     assert!(!remains);
 }
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn ensure_running_propagates_trace_and_external_correlation_to_adxlet() {
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    for (index, principal) in [Principal::ApiServer, Principal::Ingress]
+        .into_iter()
+        .enumerate()
+    {
+        let rig = Rig::new(Duration::from_secs(2)).await;
+        provider.force_flush().unwrap();
+        exporter.reset();
+        let correlation = format!("restore-entry-{index}");
+        let entry_trace_id = adx_observability::trace::derived_trace_id(&correlation);
+        adx_observability::trace::Trace::remote_derived("test.entry", &correlation)
+            .with_request_correlation_values(Some("gw-parent-restore"), Some("session-restore"))
+            .run(async {
+                let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+                    channel(&rig.address, principal).await,
+                );
+                let got = client
+                    .get_environment(pb::GetEnvironmentRequest {
+                        environment_id: "sleep".into(),
+                        caller: caller(),
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(
+                    got.record.unwrap().state,
+                    pb::EnvironmentState::Paused as i32
+                );
+                client
+                    .ensure_running(pb::EnsureRunningRequest {
+                        run_timeout_seconds: None,
+                        expected_runtime_id: "sleep-1".into(),
+                        environment_id: "sleep".into(),
+                        caller: caller(),
+                        timeout_seconds: 3,
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await;
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        for name in [
+            "environment.queue",
+            "environment.execute",
+            "environment.state.commit",
+        ] {
+            let matching: Vec<_> = spans.iter().filter(|span| span.name == name).collect();
+            assert!(
+                !matching.is_empty(),
+                "case {index}: missing {name} in {:?}",
+                spans
+                    .iter()
+                    .map(|span| span.name.clone())
+                    .collect::<Vec<_>>()
+            );
+            for span in matching {
+                assert_eq!(
+                    span.span_context.trace_id().to_string(),
+                    entry_trace_id,
+                    "case {index}: {name} trace"
+                );
+                let attribute = |key: &str| {
+                    span.attributes
+                        .iter()
+                        .find(|attribute| attribute.key.as_str() == key)
+                        .map(|attribute| attribute.value.to_string())
+                };
+                assert_eq!(
+                    attribute("adx.parent_request_id").as_deref(),
+                    Some("gw-parent-restore"),
+                    "case {index}: {name} parent request"
+                );
+                assert_eq!(
+                    attribute("gen_ai.conversation.id").as_deref(),
+                    Some("session-restore"),
+                    "case {index}: {name} session"
+                );
+            }
+        }
+    }
+}

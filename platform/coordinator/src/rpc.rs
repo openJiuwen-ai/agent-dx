@@ -2415,23 +2415,41 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::EnsureRunningRequest>,
     ) -> std::result::Result<Response<pb::GetEnvironmentResponse>, Status> {
-        self.admission()?;
-        let principal = self.0.peers.authenticate(&request)?;
+        let trace = adx_observability::trace::Trace::rpc("coordinator.ensure_running", &request);
+        if !request.get_ref().environment_id.is_empty() {
+            trace.attribute("environment.id", request.get_ref().environment_id.clone());
+        }
+        if let Err(status) = self.admission() {
+            trace.record_error("coordinator.ensure_running", status.message().to_owned());
+            return Err(status);
+        }
+        let principal = match self.0.peers.authenticate(&request) {
+            Ok(principal) => principal,
+            Err(status) => {
+                trace.record_error("coordinator.ensure_running", status.message().to_owned());
+                return Err(status);
+            }
+        };
         if !(principal.satisfies(&Principal::ApiServer) || principal.satisfies(&Principal::Ingress))
         {
-            return Err(Status::permission_denied("API Server or Ingress required"));
+            let status = Status::permission_denied("API Server or Ingress required");
+            trace.record_error("coordinator.ensure_running", status.message().to_owned());
+            return Err(status);
         }
         let service = self.clone();
         let request = request.into_inner();
-        let permit = self
-            .0
-            .resume_admission
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("resume wait queue is full"))?;
+        let permit = match self.0.resume_admission.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let status = Status::resource_exhausted("resume wait queue is full");
+                trace.record_error("coordinator.ensure_running", status.message().to_owned());
+                return Err(status);
+            }
+        };
+        let task = trace.run_result(async move { service.ensure_running(request).await });
         tokio::spawn(async move {
             let _permit = permit;
-            service.ensure_running(request).await.map(Response::new)
+            task.await.map(Response::new)
         })
         .await
         .map_err(|_| Status::internal("resume task failed"))?
