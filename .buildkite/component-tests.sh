@@ -86,4 +86,7 @@ if [[ $component == platform ]]; then
   export ADX_TEST_EVIDENCE="$PWD/out/buildkite/logs/node-retirement"
   cargo test --locked --package=adx-coordinator --lib --test storage --test rpc \
     -j "${JOBS:-4}" node_retirement -- --ignored
+  echo '--- :test_tube: Dormant Resume and checkpoint expiry'
+  cargo test --locked --package=adx-coordinator --test storage -j "${JOBS:-4}" \
+    dormancy:: -- --ignored --test-threads=1
 fi

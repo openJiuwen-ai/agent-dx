@@ -161,6 +161,27 @@ async fn concurrent_traffic_and_manual_resume_share_durable_intent() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn unavailable_local_checkpoint_rejects_without_wake_intent() {
+    let (_rig, session, mut record) = paused_fixture().await;
+    record.revision += 1;
+    record.checkpoint.as_mut().unwrap().artifact.storage = "local".into();
+    session.commit(record).await.unwrap();
+    session
+        .invalidate_node("source", "source-session")
+        .await
+        .unwrap();
+    let before = session.get("sleep").await.unwrap();
+    assert!(before.invalidated);
+    assert!(before.resume.is_none());
+    assert_eq!(
+        session.request_resume("sleep", 1).await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(session.get("sleep").await.unwrap(), before);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn shared_storage_alone_does_not_permit_transfer_before_local_rejection() {
     let (_rig, session, record) = paused_fixture().await;
     let demanded = session.request_resume("sleep", 1).await.unwrap();
