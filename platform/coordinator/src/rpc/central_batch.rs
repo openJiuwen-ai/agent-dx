@@ -95,6 +95,12 @@ pub(super) struct Pending {
 struct Ticket {
     spec: EnvironmentSpec,
     creation: CreationSummary,
+    // The create-time access authority, materialized at admission: the
+    // volume-less memory reservation carries it from the moment the
+    // scheduler hands out an assignment, so the dispatched start directive
+    // already carries the resolved attachment and the first publication
+    // persists it into the durable record.
+    access: Option<adx_core::access_control::EnvironmentAccess>,
     deadline: tokio::time::Instant,
     stats: Arc<ScheduleStats>,
     reply: oneshot::Sender<AdmissionResult>,
@@ -137,6 +143,11 @@ impl Inner {
             .ok_or_else(|| Status::invalid_argument("central scheduling deadline overflow"))?
             .min(admission.deadline.instant());
         let creation = CreationSummary::new(&admission.request_id).map_err(status)?;
+        let access = crate::storage::initial_access(
+            admission.spec.policy_access.as_ref(),
+            &admission.request_id,
+        )
+        .map_err(status)?;
         let mut wake = CancellationWake {
             changed: &self.changed,
             armed: true,
@@ -151,6 +162,7 @@ impl Inner {
             ticket: Ticket {
                 spec: admission.spec,
                 creation,
+                access,
                 deadline,
                 stats: admission.stats,
                 reply,
@@ -214,6 +226,12 @@ fn fresh_reservation(ticket: &Ticket, assignment: adx_core::Assignment) -> Store
         failed_since_unix_seconds: None,
         recovery: None,
         invalidated: false,
+        // The volume-less central reservation is memory-only, and it carries
+        // the admission-materialized access authority: the dispatched start
+        // directive reads it here before any publication exists, and the
+        // commit preflight routes the same authority into the first
+        // publication so the durable record keeps it.
+        access: ticket.access.clone(),
         spec: ticket.spec.clone(),
         assignment,
         result: None,

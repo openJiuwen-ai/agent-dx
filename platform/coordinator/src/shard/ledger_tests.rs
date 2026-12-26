@@ -107,6 +107,7 @@ fn fixture(nodes: usize, count: usize, gpu: bool) -> StoredSnapshot {
                 spec.id.clone(),
                 StoredEnvironment {
                     creation_generation: assignment.generation,
+                    access: None,
                     spec,
                     assignment,
                     result: None,

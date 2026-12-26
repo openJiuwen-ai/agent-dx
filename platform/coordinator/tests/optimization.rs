@@ -24,6 +24,7 @@ fn node(id: &str, cpu: u64) -> Node {
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
         access: None,
+        policy_access: None,
         envd: None,
         run_policy: None,
         compatibility: None,

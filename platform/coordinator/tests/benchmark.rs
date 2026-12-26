@@ -63,6 +63,7 @@ fn run(cache: usize, heterogeneous: bool) -> (Duration, SchedulingStats, Vec<Str
         }
         let r = EnvironmentSpec {
             access: None,
+            policy_access: None,
             envd: None,
             run_policy: None,
             compatibility: None,

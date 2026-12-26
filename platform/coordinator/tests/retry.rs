@@ -3,6 +3,7 @@ use adx_core::{EnvironmentSpec, Error, Resources};
 fn spec() -> EnvironmentSpec {
     EnvironmentSpec {
         access: None,
+        policy_access: None,
         envd: None,
         run_policy: None,
         compatibility: None,

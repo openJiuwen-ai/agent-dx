@@ -27,6 +27,9 @@ pub(crate) async fn pause_snapshot_read() {
 
 pub(crate) use artifacts::artifact_key;
 pub use artifacts::{ArtifactDeletionGuard, ArtifactReferenceStatus};
+mod access_control;
+pub(crate) use access_control::{initial_access, now_unix_ms};
+pub use access_control::{ArtifactVersion, PolicyRecord, PublishOutcome};
 mod business_summary;
 mod collection;
 mod create_receipts;
@@ -358,6 +361,11 @@ pub struct StoredEnvironment {
     pub recovery: Option<Recovery>,
     #[serde(default)]
     pub invalidated: bool,
+    /// Coordinator-owned egress access node. Materialized from the create-time
+    /// spec request; every accepted change appends a receipt and advances the
+    /// revision under compare-and-set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<adx_core::access_control::EnvironmentAccess>,
     pub spec: EnvironmentSpec,
     pub assignment: Assignment,
     pub result: Option<EnvironmentRecord>,
@@ -568,6 +576,9 @@ impl StoredEnvironment {
                 )
         }) {
             return Err(Error::Conflict);
+        }
+        if let Some(access) = &self.access {
+            access.validate()?;
         }
         Ok(())
     }
@@ -2550,6 +2561,7 @@ impl Session {
             failed_since_unix_seconds: None,
             recovery: None,
             invalidated: false,
+            access: access_control::initial_access(spec.policy_access.as_ref(), request_id)?,
             spec,
             assignment,
             result: None,
@@ -2612,6 +2624,14 @@ impl Session {
             ))
             .await?
             {
+                if let Some(access) = &record.access {
+                    self.ensure_create_access_receipt(
+                        &record.spec.tenant_id,
+                        &record.spec.id,
+                        access,
+                    )
+                    .await?;
+                }
                 return Ok(record);
             }
         }
