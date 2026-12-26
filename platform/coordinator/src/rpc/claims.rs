@@ -319,7 +319,7 @@ impl CoordinatorRpc {
             }
         }
         if let Some(existing) = state.specs.get(&spec.id) {
-            state.restore_pending_preference(&mut spec, &request_id);
+            let _ = state.normalize_create_retry(&mut spec, &request_id);
             if existing != &spec {
                 return Err(Status::already_exists("environment specification conflict"));
             }
@@ -453,9 +453,7 @@ impl CoordinatorRpc {
             };
             let record = StoredEnvironment {
                 creation_generation: generation,
-                creation: Some(
-                    crate::storage::CreationSummary::new(&candidate.request_id).map_err(status)?,
-                ),
+                creation: Some(CreationSummary::new(&candidate.request_id).map_err(status)?),
                 last_interruption: None,
                 volume_execution: None,
                 spec: spec.clone(),
@@ -600,40 +598,42 @@ impl CoordinatorRpc {
         }
         let record = outcome.record().clone();
         state.accept_stored_claim(record.clone()).map_err(status)?;
-        if let Some(deadline) = deadline.filter(|_| matches!(outcome, ClaimOutcome::Owned(_))) {
+        // A Worker may have tentatively reserved different resources before
+        // this durable pending owner was discovered. Route it through central
+        // dispatch so it starts with the admitted specification and reservation.
+        let owned = matches!(outcome, ClaimOutcome::Owned(_)) && record.spec == spec;
+        if let Some(deadline) = deadline.filter(|_| owned) {
             state.lifecycle.deadlines.insert_if_absent(
                 spec.id.clone(),
                 (record.assignment.clone(), deadline.instant()),
             );
         }
-        if matches!(outcome, ClaimOutcome::Owned(_)) {
+        if owned {
             adx_observability::info!(event="local_environment_claim", environment_id=%record.spec.id,
                 node_id=%record.assignment.node_id, generation=record.assignment.generation,
                 "local ownership persisted and scheduler ledger synchronized");
         }
-        let outcome = match outcome {
-            ClaimOutcome::Owned(_) => {
-                Outcome::Owned(Box::new(pb::StartAssignedEnvironmentRequest {
-                    creation_request_id: record
-                        .creation
-                        .as_ref()
-                        .map(|creation| creation.request_id.clone())
-                        .unwrap_or_default(),
-                    create_deadline_unix_millis: deadline
-                        .map_or(0, |deadline| deadline.unix_millis()),
-                    spec: Some(record.spec.into()),
-                    assignment: Some(record.assignment.try_into().map_err(status)?),
-                    node_session_id: candidate.node_session_id,
-                    coordinator_epoch: state.session.epoch(),
-                    snapshot: snapshot
-                        .map(TryInto::try_into)
-                        .transpose()
-                        .map_err(status)?,
-                }))
-            }
-            ClaimOutcome::Existing(_) => Outcome::Existing(Box::new(
+        let outcome = if owned {
+            Outcome::Owned(Box::new(pb::StartAssignedEnvironmentRequest {
+                creation_request_id: record
+                    .creation
+                    .as_ref()
+                    .map(|creation| creation.request_id.clone())
+                    .unwrap_or_default(),
+                create_deadline_unix_millis: deadline.map_or(0, |deadline| deadline.unix_millis()),
+                spec: Some(record.spec.into()),
+                assignment: Some(record.assignment.try_into().map_err(status)?),
+                node_session_id: candidate.node_session_id,
+                coordinator_epoch: state.session.epoch(),
+                snapshot: snapshot
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .map_err(status)?,
+            }))
+        } else {
+            Outcome::Existing(Box::new(
                 state.environment_response(&record).map_err(status)?,
-            )),
+            ))
         };
         self.0.changed.notify_waiters();
         Ok(pb::ClaimEnvironmentResponse {

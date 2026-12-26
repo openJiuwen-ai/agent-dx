@@ -132,6 +132,27 @@ impl CreationSummary {
             started_at_unix_millis: now_millis()?,
         })
     }
+
+    pub(crate) fn restore_admitted_resources(
+        &self,
+        admitted: &EnvironmentSpec,
+        retry: &mut EnvironmentSpec,
+        request_id: &str,
+    ) -> bool {
+        if !matches!(
+            self.result,
+            CreationResult::Unsettled | CreationResult::Success
+        ) || request_id.is_empty()
+            || request_id != self.request_id
+            || admitted.id != retry.id
+            || admitted.tenant_id != retry.tenant_id
+        {
+            return false;
+        }
+        retry.resources = admitted.resources;
+        retry.execution.limits = admitted.execution.limits.clone();
+        true
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

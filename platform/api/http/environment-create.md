@@ -129,7 +129,9 @@ effective limit; its new scheduling request is `ceil(limit / ratio)`. Without
 oversubscription, omitted/zero requests and limits inherit their respective
 saved values, and explicit values remain independent. All results must satisfy
 request/limit validation and runtime restore compatibility.
-Fresh creation uses the deployment-owned API Server `oversubscription` policy.
+Fresh creation uses one snapshot of the deployment-owned API Server
+`oversubscription` policy. See [API Server configuration](../../../gateway/apiserver/README.md#cluster-resource-oversubscription) for the
+ConfigMap file reload behavior.
 When this section is omitted or `null`, requests and execution limits remain
 independent. CPU/memory requests default to 1000 millicores / 2048 MiB, disk
 request defaults to zero, and omitted or zero limits follow their requests.
@@ -163,9 +165,17 @@ runtime and checkpoint compatibility constraints still apply.
 
 The API Server passes its deployment-owned ratios to Coordinator for snapshot
 creation. Coordinator resolves the source defaults and consumes the policy before
-scheduling or persisting the specification. Deploy these components together;
-older Coordinators do not implement this resource-policy field. No SDK argument
-or public HTTP field is required.
+scheduling or persisting the specification. Deploy API Server and Coordinator
+together to use this snapshot resource policy. No SDK argument or public HTTP
+field is required.
+
+For a queued or Pending Environment, a retry with the same tenant, Environment
+ID and nonempty request ID reuses the first admitted scheduling requests and
+execution limits. This also applies when an API Server has a different active
+ratio or the retry supplies different valid resource values. Input validation,
+authorization and comparison of other specification fields still apply.
+Published creations use the existing create replay rules. API Server metrics
+report each replica's active policy.
 
 `inheritEntrypoint=true` is a fresh-create option, not a snapshot override.
 Combining it with `snapshotId` is rejected with HTTP 400, matching the native

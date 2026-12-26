@@ -54,7 +54,10 @@ mod upgrade;
 mod volumes;
 mod worker_release;
 use crate::{
-    storage::{ClaimOutcome, LocalClaim, NodeSession, Session, StoredEnvironment, StoredNode},
+    storage::{
+        ClaimOutcome, CreationSummary, LocalClaim, NodeSession, Session, StoredEnvironment,
+        StoredNode,
+    },
     Coordinator, Node, Placement,
 };
 use adx_core::{EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Result};
@@ -335,10 +338,50 @@ fn confirmed_create_failure(status: &Status) -> bool {
         })
 }
 
+#[derive(Default)]
+struct Specs(BTreeMap<String, (EnvironmentSpec, Option<Box<CreationSummary>>)>);
+
+impl Specs {
+    fn get(&self, id: &str) -> Option<&EnvironmentSpec> {
+        self.0.get(id).map(|(spec, _)| spec)
+    }
+
+    fn insert(&mut self, id: String, spec: EnvironmentSpec) {
+        self.0.insert(id, (spec, None));
+    }
+
+    fn insert_queued(&mut self, spec: EnvironmentSpec, creation: CreationSummary) {
+        self.0
+            .insert(spec.id.clone(), (spec, Some(Box::new(creation))));
+    }
+
+    fn remove(&mut self, id: &str) -> Option<EnvironmentSpec> {
+        self.0.remove(id).map(|(spec, _)| spec)
+    }
+
+    fn contains_key(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn queued_creation(&self, id: &str) -> Option<&CreationSummary> {
+        self.0.get(id).and_then(|(_, creation)| creation.as_deref())
+    }
+
+    fn set_queued_creation(&mut self, id: &str, creation: Option<CreationSummary>) {
+        if let Some((_, pending)) = self.0.get_mut(id) {
+            *pending = creation.map(Box::new);
+        }
+    }
+}
+
 struct State {
     session: Session,
     scheduler: Coordinator,
-    specs: BTreeMap<String, EnvironmentSpec>,
+    specs: Specs,
     lifecycle: Arc<lifecycle::Lifecycle>,
     metrics: Arc<metrics::Published>,
     failed_environments: BTreeSet<String>,
@@ -523,6 +566,7 @@ impl State {
 
     fn remember_environment(&mut self, stored: StoredEnvironment) {
         let id = stored.spec.id.clone();
+        self.specs.set_queued_creation(&id, None);
         if stored
             .result
             .as_ref()
@@ -1011,11 +1055,13 @@ impl CoordinatorRpc {
         // the retention cap expires (see `expire_nodes`).
         let mut scheduler = Coordinator::restore(&saved, placement)?;
         scheduler.use_generation_source(session.clone());
-        let specs = saved
-            .environments
-            .iter()
-            .map(|(id, i)| (id.clone(), i.spec.clone()))
-            .collect();
+        let specs = Specs(
+            saved
+                .environments
+                .iter()
+                .map(|(id, stored)| (id.clone(), (stored.spec.clone(), None)))
+                .collect(),
+        );
         let now = tokio::time::Instant::now();
         let recovering: BTreeMap<String, RecoveryWatch> = saved
             .nodes
@@ -1863,7 +1909,7 @@ impl CoordinatorRpc {
                 });
             }
         };
-        let missing = match environment {
+        let pending = match environment {
             Some(stored) if stored.spec.tenant_id != raw.tenant_id => {
                 return Err(Status::not_found("environment not found"))
             }
@@ -1886,12 +1932,20 @@ impl CoordinatorRpc {
                     ..Default::default()
                 });
             }
-            None => true,
-            Some(_) => false,
+            pending => pending,
         };
+        let missing = pending.is_none();
         // Resolve replay before normalizing a snapshot request: the source
         // snapshot can already be gone when the same request is retried.
         let mut spec = cloning::normalize(&session, raw).await.map_err(status)?;
+        let mut creation = CreationSummary::new(&request_id).map_err(status)?;
+        if let Some(previous) = pending.as_ref().and_then(|record| {
+            record
+                .normalize_create_retry(&mut spec, &request_id)
+                .cloned()
+        }) {
+            creation = previous;
+        }
         spec.validate().map_err(status)?;
         if missing && spec.access.is_some() {
             let state = self.0.state.lock().await;
@@ -1907,15 +1961,16 @@ impl CoordinatorRpc {
                 ));
             }
         }
-        *prepared_spec = Some(spec.clone());
         let (inspection, mut schedule_deadline, prepared_dispatch) =
             if missing && spec.snapshot_id.is_none() && !crate::storage::has_volumes(&spec) {
+                // The actor can reserve before the caller receives its reply.
+                *prepared_spec = Some(spec.clone());
                 let (deadline, plan) = self
                     .0
                     .batch_admit(
                         central_batch::Admission {
                             spec: spec.clone(),
-                            request_id: request_id.clone(),
+                            creation: creation.clone(),
                             queue_timeout: schedule_timeout,
                             deadline: create_deadline,
                             stats: Arc::clone(&stats),
@@ -1945,7 +2000,9 @@ impl CoordinatorRpc {
                 state.lifecycle.requests.remove(&spec.id);
             }
             if let Some(old) = state.specs.get(&spec.id) {
-                state.restore_pending_preference(&mut spec, &request_id);
+                if let Some(previous) = state.normalize_create_retry(&mut spec, &request_id) {
+                    creation = previous;
+                }
                 if old != &spec {
                     return Err(Status::already_exists(
                         "environment ID has a different pending specification",
@@ -1957,6 +2014,7 @@ impl CoordinatorRpc {
                     ids.insert(request_id.clone());
                 });
             }
+            *prepared_spec = Some(spec.clone());
         }
         // Snapshot reference IO is serialized by this Environment's lock rather
         // than the scheduler mutex. The reference keeps the prepared descriptor
@@ -1991,10 +2049,13 @@ impl CoordinatorRpc {
                 .lifecycle
                 .requests
                 .upsert(&spec.id, |ids| {
-                    ids.insert(request_id);
+                    ids.insert(request_id.clone());
                 });
         }
-        drop(inspection);
+        // Keep the first inspection and admission under the same publication
+        // guard. A LocalFirst claim can otherwise install a different policy's
+        // reservation before we compare the spec during Volume preparation.
+        let mut first_publication = inspection;
         if let Some(plan) = prepared_dispatch {
             if let Some(result) = self
                 .dispatch_prepared(
@@ -2018,19 +2079,21 @@ impl CoordinatorRpc {
             let changed = self.0.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let volume_publication = if crate::storage::has_volumes(&spec) {
-                Some(self.create_guard(format!("publication:{}", spec.id)).await)
-            } else {
-                None
+            let has_volumes = crate::storage::has_volumes(&spec);
+            let publication = match first_publication.take() {
+                Some(guard) => Some(guard),
+                None if has_volumes => {
+                    Some(self.create_guard(format!("publication:{}", spec.id)).await)
+                }
+                None => None,
             };
-            let volume_evidence = if let Some(guard) = &volume_publication {
-                Some(
+            let volume_evidence = match &publication {
+                Some(guard) if has_volumes => Some(
                     self.prepare_volumes_locked(&spec, guard)
                         .await
                         .map_err(status)?,
-                )
-            } else {
-                None
+                ),
+                _ => None,
             };
             let mut state = self.0.state.lock().await;
             state.healthy().map_err(status)?;
@@ -2039,7 +2102,7 @@ impl CoordinatorRpc {
             }
             if state.claims_in_flight.contains_key(&spec.id) {
                 drop(state);
-                drop(volume_publication);
+                drop(publication);
                 tokio::time::timeout_at(create_deadline.instant(), changed)
                     .await
                     .map_err(|_| {
@@ -2056,9 +2119,20 @@ impl CoordinatorRpc {
             }
             if let Some(existing) = state.specs.get(&spec.id) {
                 if existing != &spec {
-                    return Err(Status::already_exists(
-                        "environment ID has a different specification",
-                    ));
+                    // Batch admission can hand back an existing owner after
+                    // releasing its publication guard. Compare against the
+                    // request resources frozen by that owner.
+                    if let Some(previous) = state.normalize_create_retry(&mut spec, &request_id) {
+                        creation = previous;
+                    }
+                    if existing != &spec {
+                        // This attempt does not own the differing reservation.
+                        *prepared_spec = None;
+                        return Err(Status::already_exists(
+                            "environment ID has a different specification",
+                        ));
+                    }
+                    *prepared_spec = Some(spec.clone());
                 }
                 schedule_deadline.get_or_insert_with(|| {
                     *state
@@ -2071,7 +2145,7 @@ impl CoordinatorRpc {
                 });
             } else {
                 state.scheduler.submit(spec.clone()).map_err(status)?;
-                state.specs.insert(spec.id.clone(), spec.clone());
+                state.specs.insert_queued(spec.clone(), creation.clone());
                 stats.submitted();
                 let deadline =
                     (tokio::time::Instant::now() + schedule_timeout).min(create_deadline.instant());
@@ -2083,7 +2157,7 @@ impl CoordinatorRpc {
                     entry.is_some_and(|entry| !entry.invalidated && entry.recovery.is_none())
                 });
             drop(state);
-            drop(volume_publication);
+            drop(publication);
             let drive = if skip {
                 Ok(false)
             } else {

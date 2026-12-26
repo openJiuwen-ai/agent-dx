@@ -87,7 +87,7 @@ data: {{ $data | toJson }}
 {{- range $e := $c.env }}{{ if eq $e.name "ADX_RUNTIME_PAYLOAD" }}{{ $_ := set $e "value" $v.runtime_payload_path }}{{ end }}{{ end -}}
 {{- $boot := "" -}}
 {{- range $vol := $pod.volumes -}}
-{{- if hasKey $vol "configMap" }}{{ $_ := set $vol.configMap "name" $cm }}{{ $boot = $vol.name }}{{ end -}}
+{{- if and (hasKey $vol "configMap") (not (hasKey $vol.configMap "name")) }}{{ $_ := set $vol.configMap "name" $cm }}{{ $boot = $vol.name }}{{ end -}}
 {{- if hasKey $vol "secret" -}}
 {{- if not (hasKey $vol.secret "secretName") -}}
 {{- $key := index (dict "credentials" "runtime" "registry" "registry") $vol.name -}}

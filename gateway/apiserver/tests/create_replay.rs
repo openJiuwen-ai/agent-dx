@@ -247,9 +247,9 @@ async fn native_and_e2b_snapshot_creates_forward_deployment_resource_policy() {
         }
         let policies = fixture.state.snapshot_resource_policies.lock().unwrap();
         assert_eq!(policies.len(), 2);
-        for policy in policies.iter() {
-            let policy = policy.as_ref().unwrap();
-            assert_eq!((policy.cpu, policy.memory, policy.disk), (4.0, 2.0, 8.0));
+        for applied in policies.iter() {
+            let applied = applied.as_ref().unwrap();
+            assert_eq!((applied.cpu, applied.memory, applied.disk), (4.0, 2.0, 8.0));
         }
     }
 }
@@ -392,16 +392,21 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         "volume": {"id":volume_id,"source":{"type":"directory","storage_domain":"sfs","path":"test/workspaces/golden-seeds/a"},
             "access_mode":"exclusive","create_if_missing":true,"create_options":{"uid":10001,"gid":10001,"mode":"0700"}}
     });
-    let send = |body: String| {
-        let api = fixture.api.clone();
+    let mut config = fixture.clients.config.clone();
+    config.oversubscription.as_mut().unwrap().cpu = 2.0;
+    let replica = Api::new(Clients::new(config).unwrap()).unwrap();
+    *fixture.state.native_initial_lookups.lock().unwrap() =
+        Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let send = |api, key: &str, body: String| {
         let path = path.clone();
+        let authorization = format!("Bearer {}", key.repeat(4));
         async move {
             http::request(
                 api,
                 "PUT",
                 &path,
                 &[
-                    ("authorization", format!("Bearer {}", "seed-test".repeat(4))),
+                    ("authorization", authorization),
                     ("content-type", "application/json".into()),
                 ],
                 &body,
@@ -413,8 +418,16 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         let value: Value = serde_json::from_slice(response.body()).unwrap();
         serde_json::from_slice(&STANDARD.decode(value["data"].as_str().unwrap()).unwrap()).unwrap()
     };
-    for _ in 0..2 {
-        let response = send(input.to_string()).await;
+    let responses = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            send(fixture.api.clone(), "seed-test", input.to_string()),
+            send(replica, "seed-test", input.to_string()),
+        )
+    })
+    .await
+    .unwrap();
+    *fixture.state.native_initial_lookups.lock().unwrap() = None;
+    for response in [responses.0, responses.1] {
         assert_eq!(
             response.status(),
             200,
@@ -429,7 +442,7 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         let request = &requests[0];
         assert_eq!(request.preparation_id, id);
         let spec: adx_core::EnvironmentSpec = request.spec.clone().unwrap().try_into().unwrap();
-        assert_eq!(spec.resources.cpu_millis, 500);
+        assert!([500, 1000].contains(&spec.resources.cpu_millis));
         assert_eq!(spec.resources.memory_bytes, 2048 << 20);
         assert_eq!(spec.execution.limits.cpu_millis, 2000);
         assert_eq!(spec.execution.limits.memory_bytes, 4096 << 20);
@@ -442,7 +455,7 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
                 .as_ref()
                 .unwrap()
                 .cpu_millis,
-            500
+            spec.resources.cpu_millis
         );
         let adx_core::execution::MountSource::Volume(target) = &spec.execution.mounts[0].source
         else {
@@ -462,15 +475,26 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         view.snapshot_available = true;
         view.snapshot_id = "snapshot-ready".into();
     }
-    let response = send(input.to_string()).await;
+    let response = send(fixture.api.clone(), "seed-test", input.to_string()).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
         decode(response),
         json!({"status":"ready","snapshot_id":"snapshot-ready"})
     );
-    let mut changed = input;
-    changed["environment"]["image"] = json!("repo/dm:2");
-    assert_eq!(send(changed.to_string()).await.status(), 409);
+    let mut changed = input.clone();
+    changed["environment"]["cpu"] = json!(4000);
+    assert_eq!(
+        send(fixture.api.clone(), "seed-test", changed.to_string())
+            .await
+            .status(),
+        409
+    );
+    assert_eq!(
+        send(fixture.api.clone(), "other-seed", input.to_string())
+            .await
+            .status(),
+        409
+    );
     assert_eq!(fixture.state.native_starts.lock().unwrap().len(), 1);
 }
 
@@ -3619,14 +3643,20 @@ async fn busy_template_delete_uses_e2b_bad_request_without_snapshot_fallback() {
 }
 
 #[tokio::test]
-async fn http_oversubscription_reaches_central_and_local_first_rpc_without_changing_limits() {
+async fn replica_with_new_ratio_replays_original_reservation() {
     for local_first in [false, true] {
         let fixture =
             Fixture::with_resources(600, local_first, None, json!({"cpu":4,"memory":2,"disk":8}))
                 .await;
+        let mut config = fixture.clients.config.clone();
+        config.oversubscription.as_mut().unwrap().cpu = 2.0;
+        let replica_clients = Clients::new(config).unwrap();
+        let replica = Api::new(replica_clients.clone()).unwrap();
         if local_first {
             tokio::time::timeout(Duration::from_secs(2), async {
-                while fixture.clients.nodes().await.is_err() {
+                while fixture.clients.nodes().await.is_err()
+                    || replica_clients.nodes().await.is_err()
+                {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
@@ -3638,15 +3668,21 @@ async fn http_oversubscription_reaches_central_and_local_first_rpc_without_chang
             json!({"cpu":9000,"memory":8192,"storageMb":800,
                    "cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80}),
             json!({"cpu":2000,"memory":1024,"storageMb":80}),
+            json!({"cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80}),
         ]
         .into_iter()
         .enumerate()
         {
             body["image"] = json!("tools:1");
             body["name"] = json!(format!("ratio-{i}"));
-            for _ in 0..2 {
+            let apis = match i {
+                0 => vec![fixture.api.clone(), fixture.api.clone(), replica.clone()],
+                3 => vec![replica.clone()],
+                _ => vec![fixture.api.clone(), fixture.api.clone()],
+            };
+            for (attempt, api) in apis.into_iter().enumerate() {
                 let response = http::request(
-                    fixture.api.clone(),
+                    api,
                     "POST",
                     "/api/environment/v1/environments",
                     &[
@@ -3658,11 +3694,17 @@ async fn http_oversubscription_reaches_central_and_local_first_rpc_without_chang
                 )
                 .await;
                 assert_eq!(response.status(), 200, "{:?}", response.body());
+                if attempt == 0 {
+                    let id = format!("ratio-{i}");
+                    let local_requests = fixture.state.local_requests.lock().unwrap();
+                    assert_eq!(local_requests.contains(&id), local_first, "{id}");
+                }
             }
         }
         let owners = fixture.state.owners.lock().unwrap();
-        assert_eq!(owners.len(), 3);
-        for owner in owners.values() {
+        assert_eq!(owners.len(), 4);
+        for (id, owner) in owners.iter() {
+            let cpu_request = if id == "default-ratio-3" { 1000 } else { 500 };
             let spec = owner.record.as_ref().unwrap().spec.as_ref().unwrap();
             let requests = spec.resources.as_ref().unwrap();
             let limits = spec.execution.as_ref().unwrap().limits.as_ref().unwrap();
@@ -3672,18 +3714,14 @@ async fn http_oversubscription_reaches_central_and_local_first_rpc_without_chang
                     requests.memory_bytes,
                     requests.disk_bytes
                 ),
-                (500, 512 << 20, 10 << 20)
+                (cpu_request, 512 << 20, 10 << 20)
             );
             assert_eq!(
                 (limits.cpu_millis, limits.memory_bytes, limits.disk_bytes),
                 (2000, 1024 << 20, 80 << 20)
             );
         }
-        assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            fixture.state.local_persistence.lock().unwrap().len(),
-            if local_first { 3 } else { 0 }
-        );
+        assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 4);
     }
 }
 

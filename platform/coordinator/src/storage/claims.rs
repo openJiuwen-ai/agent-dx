@@ -52,6 +52,21 @@ pub struct LocalClaim {
     pub devices: Vec<DeviceAllocation>,
 }
 
+impl LocalClaim {
+    fn matches(&self, existing: &StoredEnvironment, spec: &EnvironmentSpec) -> bool {
+        if &existing.spec == spec {
+            return true;
+        }
+        if existing.result.is_some() || existing.invalidated || existing.recovery.is_some() {
+            return false;
+        }
+        let mut retry = spec.clone();
+        existing.creation.as_ref().is_some_and(|creation| {
+            creation.restore_admitted_resources(&existing.spec, &mut retry, &self.request_id)
+        }) && existing.spec == retry
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimOutcome {
     /// This node owns a pending initial creation. Includes replay after a lost
@@ -99,7 +114,8 @@ impl Session {
 
     /// Register one globally unique owner for a normalized EnvironmentSpec.
     ///
-    /// The spec (including tenant) must match on every retry. The Environment ID is
+    /// The spec (including tenant) must match on every retry after restoring the
+    /// admitted resources for a matching pending creation. The Environment ID is
     /// the idempotency key; retries must not generate a new ID. Generation and
     /// ownership are committed in the same Redis CAS. On an unavailable result,
     /// retry this operation or query `get`; a timeout does not prove no write.
@@ -151,7 +167,7 @@ impl Session {
             if let Some(environment_value) = &environment_value {
                 let existing: StoredEnvironment = decode(environment_value)?;
                 existing.validate()?;
-                if existing.spec != spec {
+                if !candidate.matches(&existing, &spec) {
                     return Err(Error::Conflict);
                 }
                 if existing.assignment.node_id != candidate.node_id
@@ -366,7 +382,7 @@ impl Session {
                         return Err(Error::Conflict);
                     }
                     if let Some(existing) = environments.get(&spec.id) {
-                        if existing.spec != *spec {
+                        if !candidate.matches(existing, spec) {
                             return Err(Error::Conflict);
                         }
                         if existing.assignment.node_id != candidate.node_id

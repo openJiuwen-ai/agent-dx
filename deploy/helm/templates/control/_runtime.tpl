@@ -30,9 +30,7 @@
 {{- end -}}
 {{- $unauth := dig "auth" "unauthenticated_tenant" "" $v -}}
 {{- if ne $unauth "" }}{{ $_ := set $config "unauthenticated_tenant" $unauth }}{{ end -}}
-{{- if kindIs "map" $v.oversubscription -}}
-{{- $_ := set $config "oversubscription" $v.oversubscription -}}
-{{- end -}}
+{{- $_ := set $config "oversubscription_file" "/etc/adx-oversubscription/oversubscription.json" -}}
 {{- with $v.allowed_host_paths -}}
 {{- $_ := set $config "allowed_host_paths" . -}}
 {{- end -}}

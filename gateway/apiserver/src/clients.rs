@@ -1,10 +1,11 @@
 use crate::{
-    config::Config,
+    config::{Config, Oversubscription},
     environment_directory::{
         EnvironmentDirectory, EnvironmentPage, PreparedCreateSeed, PreparedDirectoryFrame,
         PreparedOwner,
     },
     host_path_policy::HostPathPolicy,
+    oversubscription_config::{self, PolicyState},
     ownership::Cache,
     workspace_affinity::WorkspaceAffinityResolver,
 };
@@ -28,7 +29,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tonic::{Code, Response, Status};
 
 mod auth_cache;
@@ -43,6 +44,7 @@ mod watch_lifecycle_tests;
 
 pub struct Clients {
     pub config: Config,
+    oversubscription: watch::Receiver<PolicyState>,
     pub workspace: Option<WorkspaceAffinityResolver>,
     directory: Mutex<crate::directory::Directory>,
     tls: RpcClient,
@@ -91,6 +93,7 @@ impl Clients {
             })
             .transpose()?;
         let limit = config.cache_entries;
+        let oversubscription = oversubscription_config::load(&config)?;
         let workspace = WorkspaceAffinityResolver::from_config(&config);
         if let Some(error) = workspace
             .as_ref()
@@ -107,6 +110,7 @@ impl Clients {
         );
         let clients = Arc::new(Self {
             config,
+            oversubscription,
             workspace,
             directory: Mutex::default(),
             tls,
@@ -205,6 +209,17 @@ impl Clients {
         });
         Ok(clients)
     }
+
+    /// The policy in effect when a create request is prepared.
+    pub fn oversubscription(&self) -> Option<Oversubscription> {
+        self.oversubscription.borrow().current
+    }
+
+    pub(crate) fn render_oversubscription_metrics(&self, output: &mut String) {
+        let state = *self.oversubscription.borrow();
+        crate::metrics::render_oversubscription(output, state);
+    }
+
     /// Readiness is latched after both initial directory snapshots.
     pub fn ready(&self) -> bool {
         self.environment_directory_metrics.initial_sync_complete()
@@ -1354,6 +1369,7 @@ mod tests {
                 "rpc_timeout_seconds": 1, "cache_entries": 8, "auth_cache_ttl_seconds": 1
             }))
             .unwrap(),
+            oversubscription: watch::channel(PolicyState::default()).1,
             workspace: None,
             directory: Mutex::default(),
             tls: RpcClient::network(adx_protocol::auth::Principal::ApiServer),

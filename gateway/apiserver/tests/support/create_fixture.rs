@@ -5,6 +5,7 @@ const BUILD_ID: &str = "550e8400-e29b-41d4-a716-446655440011";
 struct State {
     entry_node: Mutex<Option<pb::NodeEndpoint>>,
     local_persistence: Mutex<Vec<bool>>,
+    local_requests: Mutex<Vec<String>>,
     owners: Mutex<HashMap<String, pb::GetEnvironmentResponse>>,
     receipts: Mutex<HashMap<(String, String), String>>,
     starts: AtomicUsize,
@@ -45,6 +46,7 @@ struct State {
     preparation_requests: Mutex<Vec<(String, String, bool)>>,
     current_preparation: Mutex<Option<pb::SnapshotPreparationView>>,
     native_preparation: Mutex<Option<pb::SnapshotPreparationView>>,
+    native_initial_lookups: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     native_starts: Mutex<Vec<pb::StartSnapshotPreparationRequest>>,
     release: Notify,
 }
@@ -462,7 +464,9 @@ service_impl!(
                 .fixed_id
                 .ok_or_else(|| Status::unimplemented("fixture requires fixed identity"))?;
             assert!(r.name.starts_with(&format!("adx-agent-{id}-")));
-            assert_eq!(r.caller.unwrap().tenant_id, "tenant");
+            if r.caller.unwrap().tenant_id != "tenant" {
+                return Err(Status::failed_precondition("identity or version conflict"));
+            }
             let view = pb::SnapshotPreparationView {
                 name: r.name,
                 resources: r.resources,
@@ -471,7 +475,14 @@ service_impl!(
                 phase: pb::SnapshotPreparationPhase::Registered as i32,
                 ..Default::default()
             };
-            *self.0.native_preparation.lock().unwrap() = Some(view.clone());
+            let mut saved = self.0.native_preparation.lock().unwrap();
+            if let Some(existing) = saved.as_ref() {
+                if existing.name != view.name || existing.resources != view.resources {
+                    return Err(Status::failed_precondition("identity or version conflict"));
+                }
+                return Ok(Response::new(existing.clone()));
+            }
+            *saved = Some(view.clone());
             Ok(Response::new(view))
         }
         async fn get_snapshot_preparation(
@@ -479,7 +490,7 @@ service_impl!(
             request: Request<pb::GetSnapshotPreparationRequest>,
         ) -> Result<Response<pb::SnapshotPreparationView>, Status> {
             let r = request.into_inner();
-            self.0
+            let view = self.0
                 .native_preparation
                 .lock()
                 .unwrap()
@@ -490,7 +501,14 @@ service_impl!(
                         && r.caller.is_some_and(|c| c.tenant_id == "tenant")
                 })
                 .map(Response::new)
-                .ok_or_else(|| Status::not_found("no such preparation"))
+                .ok_or_else(|| Status::not_found("no such preparation"));
+            if view.is_err() {
+                let barrier = self.0.native_initial_lookups.lock().unwrap().clone();
+                if let Some(barrier) = barrier {
+                    barrier.wait().await;
+                }
+            }
+            view
         }
         async fn start_snapshot_preparation(
             &self,
@@ -498,12 +516,17 @@ service_impl!(
         ) -> Result<Response<pb::SnapshotPreparationView>, Status> {
             let mut saved = self.0.native_preparation.lock().unwrap();
             let view = saved.as_mut().unwrap();
+            if view.phase != pb::SnapshotPreparationPhase::Registered as i32 {
+                return Err(Status::invalid_argument("snapshot preparation has already started"));
+            }
             view.phase = pb::SnapshotPreparationPhase::Creating as i32;
+            let mut request = request.into_inner();
+            request.spec.as_mut().unwrap().resources.clone_from(&view.resources);
             self.0
                 .native_starts
                 .lock()
                 .unwrap()
-                .push(request.into_inner());
+                .push(request);
             Ok(Response::new(view.clone()))
         }
         async fn resolve_snapshot_template(
@@ -886,6 +909,7 @@ service_impl!(pb::node_service_server::NodeService, {
             let request = request.into_inner();
             self.0.local_persistence.lock().unwrap().push(request.persist_claim);
             let create = request.create.unwrap();
+            self.0.local_requests.lock().unwrap().push(create.request_id.clone());
             pb::coordinator_service_server::CoordinatorService::create_environment(self, adx_observability::trace::inject(create)).await
         }).await
     }

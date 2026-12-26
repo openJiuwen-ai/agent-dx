@@ -49,6 +49,47 @@ async fn competing_local_claims_return_one_owner_and_replay_without_mutation() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn pending_claim_replays_first_admitted_requests_and_limits() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    let claimant = LocalClaim {
+        request_id: "same-request".into(),
+        ..claimant(&session, "a").await
+    };
+    let mut original = spec("pending-resources");
+    original.execution.limits.cpu_millis = 200;
+    let owned = session.claim(original.clone(), &claimant).await.unwrap();
+    for limit in [200, 400] {
+        let mut retry = original.clone();
+        retry.resources.cpu_millis = 50;
+        retry.execution.limits.cpu_millis = limit;
+        assert_eq!(
+            session.claim(retry.clone(), &claimant).await.unwrap(),
+            owned
+        );
+        assert_eq!(
+            session
+                .claim_batch(vec![(retry.clone(), claimant.clone())])
+                .await
+                .unwrap(),
+            vec![Ok(owned.clone())]
+        );
+        let other = LocalClaim {
+            request_id: "different-request".into(),
+            ..claimant.clone()
+        };
+        assert_eq!(
+            session.claim(retry.clone(), &other).await,
+            Err(Error::Conflict)
+        );
+        retry.image = "other-image".into();
+        assert_eq!(session.claim(retry, &claimant).await, Err(Error::Conflict));
+    }
+    assert_eq!(&session.get(&original.id).await.unwrap(), owned.record());
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
 async fn same_node_concurrent_claims_share_assignment_but_changed_specs_conflict() {
     let rig = common::Redis::new().await;
     let db = rig.store().await;
