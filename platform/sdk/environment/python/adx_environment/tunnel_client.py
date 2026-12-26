@@ -2146,6 +2146,21 @@ class TunnelClient:
                         inflight.pop(request_id, None)
 
                 task.add_done_callback(done_callback)
+                if iwp and meta is not None and not meta.get("inference"):
+                    # A caller-gone error frame processed in the same receive
+                    # batch cancels this task before it ever runs.  Its finally
+                    # (the non-inference decrement) then never executes, so the
+                    # counter it incremented above would leak and hold the
+                    # purity gate for the rest of the session.  Release the
+                    # marker from the task's done hook instead: a done callback
+                    # fires even for a task cancelled before its first step,
+                    # and the marker pop is idempotent with the finally — only
+                    # one of them ever sees it.
+                    def release_marker(t, request_id=rid):
+                        if request_meta.pop(request_id, None) is not None:
+                            iwp_tracker.non_inflight_decrement()
+
+                    task.add_done_callback(release_marker)
             return task
 
         async def handle_http_req_begin(client, frame: dict):

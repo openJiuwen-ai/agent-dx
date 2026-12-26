@@ -742,6 +742,51 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client._iwp_inflight.non_inference_count, 0)
         _ControllableUpstream.release.set()  # let the abandoned upstream finish
 
+    async def test_non_inference_cancel_before_start_then_stream_pauses(self):
+        # A caller-gone error queued in the SAME batch as the http_req frame
+        # cancels the non-inference task before its first event-loop turn.
+        # Its finally never runs, so the counter it incremented synchronously
+        # leaks and holds the purity gate for the rest of the session.  The
+        # task's done hook must release the marker, and the next eligible
+        # stream must still pause exactly once.
+        await self._start_client(threshold=0.0)
+        started = threading.Event()
+
+        async def _hold():
+            started.set()
+            time.sleep(0.5)
+
+        fut = asyncio.run_coroutine_threadsafe(_hold(), self.client._loop)
+        ok = await self._wait(started.is_set, timeout=5)
+        self.assertTrue(ok, "the tunnel loop never entered the hold")
+        # The tunnel loop is now blocked inside _hold: both frames queue
+        # unread, so the SDK processes the http_req and its caller-gone
+        # error back to back — the cancellation lands before await_and_send
+        # ever runs.
+        body = json.dumps({"model": "test", "messages": []}).encode()
+        await self.execd.send_req("plain", body=body)
+        await self.execd.send_caller_gone("plain")
+        await asyncio.wrap_future(fut)
+        ok = await self._wait(
+            lambda: self.client._iwp_inflight.non_inference_count == 0, timeout=5
+        )
+        self.assertTrue(ok, "pre-start cancellation leaked the non-inference counter")
+        self.assertNotIn(
+            self.execd.rid_map["plain"],
+            self.client._request_meta,
+            "non-inference marker survived the pre-start cancellation",
+        )
+        # The purity gate is now clear: the next eligible stream pauses once.
+        _ControllableUpstream.release.clear()
+        await self.execd.send_req("inference")
+        ok = await self._wait(lambda: "pause" in self.platform.order)
+        self.assertTrue(ok, "the cleared gate still never let the next stream pause")
+        self.assertEqual(
+            self.platform.order.count("pause"),
+            1,
+            "the next stream did not pause exactly once",
+        )
+
     async def test_pause_solidify_resume_then_retry_re_executes(self):
         # Main loop under the retired fingerprint rescue: pause during the
         # inference wait, solidify while paused, delivery-driven resume,
