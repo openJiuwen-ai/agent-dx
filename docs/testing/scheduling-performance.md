@@ -49,7 +49,7 @@
 
 请求数、时间和日志容量须大于零。这些调优项当前只通过 Rust 配置接口设置；Coordinator 服务 JSON 暴露 `scheduler_shards` 与 `placement`，未暴露上述 SchedulerConfig 调优字段。
 
-可选的 `image_affinity` 默认关闭。打开后，自定义镜像的普通创建请求可跨镜像复用资源排名。Shard 在选址时按同租户、同镜像的当前预留加分。匹配节点较多时可在原候选缓存中按租户与镜像隔离增量排名，详见[镜像亲和规则](../../platform/crates/scheduling/README.md#custom-rootfs-image-affinity)。
+Pack 和 Spread 默认开启 `image_affinity`。升级后 Spread 可能将同镜像请求分配到更少的节点。设置 `image_affinity: false` 可关闭亲和，回滚到不识别该字段的版本前需删除该字段。开启时，自定义镜像的普通创建请求可跨镜像复用资源排名。Shard 在选址时按同租户、同镜像的当前预留加分。匹配节点较多时可在原候选缓存中按租户与镜像隔离增量排名，详见[镜像亲和规则](../../platform/crates/scheduling/README.md#custom-rootfs-image-affinity)。
 
 镜像使用按 Shard 隔离的内部标签，只查询本 Shard 的同镜像节点。用户标签保持原有的跨 Shard 匹配范围，无法写入或匹配内部标签。实例标签索引在每个租户和精确标签值下按节点组织实例 ID。普通同节点单标签匹配和镜像匹配均可直接读取节点集合。复合选择器继续按实例核对全部条件。镜像亲和只影响所选 Shard 的候选，关闭后跳过内部标签写入。
 

@@ -16,7 +16,7 @@ services:
       memory:
         reclaim_interval_seconds: 0
       placement: pack
-      # image_affinity: true  # Prefer same-tenant placements with the same custom rootfs image.
+      # image_affinity: false  # Disable the default same-tenant rootfs image preference.
       rpc_timeout_seconds: 30
       # Optional legacy_checkpoint_proofs entries require audited capture facts
       # for a single immutable shared artifact. Keep absent for new deployments.

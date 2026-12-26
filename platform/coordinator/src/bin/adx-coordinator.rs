@@ -95,13 +95,16 @@ struct Config {
     namespace: String,
     scheduler_shards: usize,
     placement: String,
-    #[serde(default)]
+    #[serde(default = "default_image_affinity")]
     image_affinity: bool,
     rpc_timeout_seconds: u64,
     tls: TlsFiles,
     #[serde(default)]
     unauthenticated_tenant: Option<String>,
     bootstrap_credentials: Vec<Bootstrap>,
+}
+fn default_image_affinity() -> bool {
+    adx_coordinator::SchedulerConfig::default().image_affinity
 }
 fn default_node_retention() -> u64 {
     1800
@@ -1071,13 +1074,12 @@ mod tests {
         .unwrap();
         assert!(example.get("metrics").is_none());
         let config: super::Config = serde_json::from_value(example.clone()).unwrap();
-        assert!(!config.image_affinity);
-        example["image_affinity"] = true.into();
-        assert!(
-            serde_json::from_value::<super::Config>(example.clone())
-                .unwrap()
-                .image_affinity
-        );
+        assert!(config.image_affinity);
+        for enabled in [false, true] {
+            example["image_affinity"] = enabled.into();
+            let explicit: super::Config = serde_json::from_value(example.clone()).unwrap();
+            assert_eq!(explicit.image_affinity, enabled);
+        }
         assert!(!config.metrics.export_environment_labels);
         assert_eq!(config.metrics.environment_labels_max_bytes, 512);
         example["metrics"] = serde_json::json!({"typo": true});

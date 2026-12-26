@@ -2,10 +2,11 @@
 
 `deployment.yaml` is the unified `adxctl` input; JSON deployment input is not supported. `adxctl config init` creates `/opt/adx/config/deployment.yaml` from the managed-Redis standalone template by default. Add `--compact` to write a versioned profile reference and use `service_overrides` for host-specific differences; `adxctl config dump` prints the fully resolved YAML. Use `--profile standalone-external-redis`, `coordinator`, `node`, or `ingress-api` for the other topologies. The individual JSON files describe generated service entrypoints rather than the operator-facing deployment format. Replace addresses and absolute certificate paths for your deployment. Coordinator, Adxlet and API Server use `--config /absolute/path/config.json`. In the default mode API Server embeds Ingress and receives its listener environment; explicit `ingress_mode: standalone` renders the Ingress control JSON and starts `adx-ingress` separately.
 
-For [custom rootfs image affinity](../../../platform/crates/scheduling/README.md#custom-rootfs-image-affinity),
-set `image_affinity: true` under the Coordinator service's `config` in the
-deployment YAML. Omit this optional field for the default behavior and before
-rolling back to an older Coordinator that rejects unknown fields.
+[Custom rootfs image affinity](../../../platform/crates/scheduling/README.md#custom-rootfs-image-affinity)
+is enabled when the Coordinator service's `config` omits `image_affinity`.
+Set `image_affinity: false` to disable it. Omit the field during a mixed-version
+upgrade and remove any explicit value before rolling back to a Coordinator
+that rejects unknown fields.
 
 Shipped deployment examples:
 

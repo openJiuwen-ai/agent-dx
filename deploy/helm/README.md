@@ -14,13 +14,22 @@ For Worker and registry preparation, installation, and the first Environment, se
 | `embedded` | `embedded` | Omits `Deployment/ingress` and `ServiceAccount/adx-ingress`; merges logical `ingress` service (`adxctl` writes `ingress_control`) into `adx-apiserver` and routes `Service/ingress` to `app: apiserver`. |
 | `disabled` | `standalone` | Renders API Server management entrypoint only; omits Core data-plane Ingress `Deployment` and `Service` (for example when pairing with [recipes/adx-run/deploy/helm/](../../recipes/adx-run/deploy/helm/Chart.yaml)). |
 
-## Optional rootfs image affinity
+## Rootfs image affinity
 
-Set `scheduling.image_affinity: true` in Helm values to prefer nodes in the
-selected Shard that already hold a same-tenant Environment with the same custom
-image URL. The default is off. The chart omits the Coordinator field when off.
-Upgrade Coordinator before enabling the option and disable it before rolling
-back to an older Coordinator. See [scheduling rules](../../platform/crates/scheduling/README.md#custom-rootfs-image-affinity).
+By default, Pack and Spread prefer nodes in the selected Shard with a same-tenant
+Environment using the same custom image URL. Spread may use fewer nodes for a
+burst of same-image requests. See [scheduling rules](../../platform/crates/scheduling/README.md#custom-rootfs-image-affinity).
+
+The chart omits the Coordinator field when enabled, including with
+`--set scheduling.image_affinity=true`. An older Coordinator can read the
+default configuration and keeps its previous placement behavior. The preference
+takes effect when an upgraded Coordinator becomes primary.
+
+To opt out, set `scheduling.image_affinity=false` after all Coordinators have
+been upgraded. Before rolling back the Coordinator image alone, remove the
+override and render the default configuration again. Older binaries reject the
+field even when it is false. A rollback to a chart revision predating the
+option restores its original configuration.
 
 ## Usage
 

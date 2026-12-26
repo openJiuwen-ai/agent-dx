@@ -38,8 +38,10 @@ Peer selectors default to the same tenant. An explicit tenant list targets those
 
 ### Custom rootfs image affinity
 
-Set the Coordinator service's `image_affinity` to `true` to opt in. It defaults to
-`false`. For a fresh create, the selected Shard gives a node with a same-tenant
+Both Pack and Spread enable this preference by default. Set `image_affinity`
+to `false` in the Coordinator config to disable it. On upgrade, Spread may
+concentrate same-image requests on fewer nodes. For a fresh create, the
+selected Shard gives a node with a same-tenant
 Environment using the exact same custom image reference a single 300,000 point
 placement-group bonus (10% of the resource score range). The number of matching
 peers does not increase it. Explicit user preferences take precedence and all

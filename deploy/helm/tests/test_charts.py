@@ -73,7 +73,7 @@ def _apiserver_configs(docs):
 class CoreHelmChartTests(unittest.TestCase):
     def test_environment_label_export_and_image_affinity_reach_coordinator(self):
         docs = _render_core(extra=[
-            "scheduling.image_affinity=true",
+            "scheduling.image_affinity=false",
             "coordinator.metrics.export_environment_labels=true",
             "coordinator.metrics.environment_labels_max_bytes=320",
         ])
@@ -81,7 +81,7 @@ class CoreHelmChartTests(unittest.TestCase):
             d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
         )
         service = json.loads(config_map["data"]["deployment.yaml"])["services"][0]
-        self.assertIs(service["config"]["image_affinity"], True)
+        self.assertIs(service["config"]["image_affinity"], False)
         self.assertEqual(service["config"]["metrics"], {
             "export_environment_labels": True,
             "environment_labels_max_bytes": 320,
@@ -104,6 +104,7 @@ class CoreHelmChartTests(unittest.TestCase):
         defaults = yaml.safe_load(result.stdout)
         self.assertEqual(defaults["components"]["apiserver"]["replicas"], 1)
         self.assertIn("cpu", defaults["components"]["apiserver"]["resources"]["requests"])
+        self.assertIs(defaults["scheduling"]["image_affinity"], True)
         self.assertNotIn("tenant", defaults)
         self.assertEqual(defaults["managed_dependencies"]["redis"]["image"], "redis:7.2.5-alpine")
 

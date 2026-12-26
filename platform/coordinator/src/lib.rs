@@ -53,7 +53,7 @@ impl Default for SchedulerConfig {
             max_duration: Duration::from_millis(10),
             candidate_cache_entries: 32,
             mutation_history: 65536,
-            image_affinity: false,
+            image_affinity: true,
         }
     }
 }

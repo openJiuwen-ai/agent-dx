@@ -7,7 +7,7 @@
 {{- $credentials := list (dict "key_file" "/secrets/admin-key" "tenant_id" "admin" "administrator" true "expires_at_unix_seconds" 0) -}}
 {{- if ne $unauth "" }}{{ $credentials = list }}{{ end -}}
 {{- $config := dict "listen" "0.0.0.0:17000" "readiness_listen" "0.0.0.0:17091" "advertised_address" "auto" "scheduler_shards" 1 "placement" $v.scheduling.placement "rpc_timeout_seconds" 60 "tls" $tls "bootstrap_credentials" $credentials "metrics_listen" "0.0.0.0:17090" -}}
-{{- if $v.scheduling.image_affinity }}{{ $_ := set $config "image_affinity" true }}{{ end -}}
+{{- if eq $v.scheduling.image_affinity false }}{{ $_ := set $config "image_affinity" false }}{{ end -}}
 {{- with $v.coordinator.metrics -}}
 {{- if .export_environment_labels }}{{ $_ := set $config "metrics" . }}{{ end -}}
 {{- end -}}
