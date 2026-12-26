@@ -63,8 +63,8 @@ class PublicSdkSurfaceTests(unittest.TestCase):
         self.assertEqual(
             surface.counts(),
             {
-                'public_operations': 74,
-                'standalone': 63,
+                'public_operations': 75,
+                'standalone': 64,
                 'firecracker': 11,
                 'unsupported': 0,
             },
