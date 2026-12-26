@@ -750,6 +750,38 @@ enum QuotaReconcile {
     Skipped,
 }
 
+// Only requests from the same entry session can share a Meta reservation.
+// Serialize joining and last-user abort per root, never across account lookup.
+type WorkspaceLock = Mutex<Weak<RootReservation>>;
+
+pub(crate) struct WorkspaceClaim {
+    reservation: Arc<RootReservation>,
+    lock: Arc<WorkspaceLock>,
+}
+
+impl std::ops::Deref for WorkspaceClaim {
+    type Target = RootReservation;
+
+    fn deref(&self) -> &RootReservation {
+        &self.reservation
+    }
+}
+
+impl WorkspaceClaim {
+    pub(crate) fn abort_if_last(self, meta: &dyn RootMeta) -> Result<()> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| invalid_grant("workspace lock poisoned"))?;
+        // Release this participant under the same lock as reserve. Two
+        // concurrent failures must not both leave cleanup to the other.
+        if let Some(reservation) = Arc::into_inner(self.reservation) {
+            meta.abort_root(&reservation)?;
+        }
+        Ok(())
+    }
+}
+
 /// OwnerFs 内部的根管理器。缓存只含已激活或正在删除的根；预留中的根不得进入。
 /// 本机目录存在本身不构成授权。Meta 不可达且无有效授权时须拒绝访问。
 pub struct RootManager {
@@ -770,7 +802,7 @@ pub struct RootManager {
     startup_locations: RwLock<HashMap<RootId, RootLocation>>,
     quarantined_legacy_roots: RwLock<HashSet<(RootId, u64)>>,
     pending_legacy_cleanup: Mutex<HashSet<(RootId, u64)>>,
-    workspace_locks: Mutex<HashMap<RootId, Weak<Mutex<()>>>>,
+    workspace_locks: Mutex<HashMap<RootId, Weak<WorkspaceLock>>>,
     /// Last cleanup error per trash entry, so a permanent failure warns once.
     trash_failures: Mutex<HashMap<(RootId, u64), String>>,
     /// Meta tombstones this process still has to finish.
@@ -1570,7 +1602,7 @@ impl RootManager {
             .is_some_and(|record| record.has_legacy_layout() && record.data_dir == *path))
     }
 
-    fn workspace_lock(&self, id: &RootId) -> Result<Arc<Mutex<()>>> {
+    fn workspace_lock(&self, id: &RootId) -> Result<Arc<WorkspaceLock>> {
         let mut locks = self
             .workspace_locks
             .lock()
@@ -1579,9 +1611,25 @@ impl RootManager {
         if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
             return Ok(lock);
         }
-        let lock = Arc::new(Mutex::new(()));
+        let lock = Arc::new(WorkspaceLock::default());
         locks.insert(id.clone(), Arc::downgrade(&lock));
         Ok(lock)
+    }
+
+    pub(crate) fn claim_workspace(&self, name: &OsStr) -> Result<WorkspaceClaim> {
+        let lock = self.workspace_lock(&root_id_from_name(name)?)?;
+        let mut pending = lock
+            .lock()
+            .map_err(|_| invalid_grant("workspace lock poisoned"))?;
+        // Always consult Meta: the previous generation may have been replaced.
+        let current = self.reserve_workspace(name)?;
+        let reservation = pending
+            .upgrade()
+            .filter(|shared| **shared == current)
+            .unwrap_or_else(|| Arc::new(current));
+        *pending = Arc::downgrade(&reservation);
+        drop(pending);
+        Ok(WorkspaceClaim { reservation, lock })
     }
 
     /// Reserve a first-level workspace for this entry session.
