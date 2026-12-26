@@ -27,11 +27,9 @@ pub struct ExecutionSpec {
     pub working_dir: String,
     pub user: Option<String>,
     pub env: BTreeMap<String, String>,
-    #[serde(deserialize_with = "crate::reject_ignored_fields")]
     pub resources: Resources,
     #[serde(
         default,
-        deserialize_with = "crate::reject_ignored_fields",
         skip_serializing_if = "crate::lifecycle::LifecyclePolicy::is_default"
     )]
     pub lifecycle: crate::lifecycle::LifecyclePolicy,
@@ -147,6 +145,8 @@ impl ExecutionSpec {
 pub struct CreateEnvironment {
     pub id: String,
     pub tenant: String,
+    // Preparation jobs also read ExecutionSpec. Keep resource and lifecycle inputs strict here.
+    #[serde(deserialize_with = "crate::reject_ignored_fields")]
     pub execution: ExecutionSpec,
     /// Request metadata, not part of environment identity or execution specification.
     #[serde(default, skip_serializing_if = "Option::is_none")]

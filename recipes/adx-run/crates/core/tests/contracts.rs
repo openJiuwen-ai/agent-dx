@@ -18,20 +18,23 @@ fn template_preserves_shared_http_ws_port() {
 #[test]
 fn template_extensions_are_ignored_only_on_read() {
     let mut wire = template();
-    wire["lifecycle"] = json!({"pause": {}});
+    wire["lifecycle"] = json!({"pause":{"retention":{"kind":"ttl","ttl_seconds":90}}});
     wire["readiness_probe"] = json!({"tcp_socket":{"port":8080}});
     wire["healthcheck"] = json!({"http_get":{"port":8080},"failure_threshold":5});
     let version: TemplateVersion = serde_json::from_value(wire.clone()).unwrap();
     let draft = TemplateDraft::from(&version);
     let execution = environment::ExecutionSpec::from(&version);
     let publish = serde_json::to_value(&draft).unwrap();
-    let create = serde_json::to_value(&execution).unwrap();
+    let create = |execution| json!({"tenant":"t","id":"e","execution":execution});
+    let input = serde_json::to_value(&execution).unwrap();
     assert_eq!(
         serde_json::from_value::<TemplateDraft>(publish.clone()).unwrap(),
         draft
     );
     assert_eq!(
-        serde_json::from_value::<environment::ExecutionSpec>(create.clone()).unwrap(),
+        serde_json::from_value::<environment::CreateEnvironment>(create(input.clone()))
+            .unwrap()
+            .execution,
         execution
     );
     for pointer in [
@@ -39,6 +42,7 @@ fn template_extensions_are_ignored_only_on_read() {
         "/resources",
         "/lifecycle",
         "/lifecycle/pause",
+        "/lifecycle/pause/retention",
         "/readiness_probe",
         "/readiness_probe/tcp_socket",
         "/healthcheck",
@@ -57,11 +61,20 @@ fn template_extensions_are_ignored_only_on_read() {
             serde_json::from_value::<TemplateDraft>(publish).is_err(),
             "{pointer}"
         );
-        let create = extend(create.clone());
+        let extended = extend(input.clone());
         assert!(
-            serde_json::from_value::<environment::ExecutionSpec>(create).is_err(),
+            serde_json::from_value::<environment::CreateEnvironment>(create(extended.clone()))
+                .is_err(),
             "{pointer}"
         );
+        if matches!(pointer, "/resources" | "/lifecycle/pause/retention") {
+            let seed = json!({"execution":extended,"volume":{"id":"v","source":{
+                "type":"directory","storage_domain":"a","path":"test/v"
+            }}});
+            let stored: prewarm::SeedExecution = serde_json::from_value(seed).unwrap();
+            assert_eq!(stored.execution, execution);
+            assert_eq!(serde_json::to_value(stored.execution).unwrap(), input);
+        }
     }
 }
 
