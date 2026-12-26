@@ -13,10 +13,16 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::egress_tls::{CaDistribution, EgressTls, EgressTlsConfig};
+
 use crate::egress_control::{bind_control, serve_control_until, EgressControlService};
 use crate::egress_manager::EgressManager;
 use crate::egress_proxy::{EgressProxy, OriginalDst, SocketOriginalDst};
 use crate::egress_source::{SourceRegistry, SourceResolver};
+
+fn default_lease_tick_seconds() -> u64 {
+    10
+}
 
 fn default_head_read_timeout_seconds() -> u64 {
     10
@@ -31,6 +37,15 @@ pub struct EgressServiceConfig {
     /// Node-local control socket of the `egress_control` contract.
     #[serde(default)]
     pub control_socket: String,
+    /// Seconds between local lease expiry checks. Zero fails the assembly.
+    #[serde(default = "default_lease_tick_seconds")]
+    pub lease_tick_seconds: u64,
+    /// Egress CA and upstream-root material for TLS termination and
+    /// re-encryption, plus the node directory that receives the public CA
+    /// certificate for sandboxes. Absent means diverted HTTPS connections
+    /// fail closed.
+    #[serde(default)]
+    pub tls: Option<EgressTlsConfig>,
     /// Upper bound, in seconds, of the managed first-packet wait.
     #[serde(default = "default_head_read_timeout_seconds")]
     pub head_read_timeout_seconds: u64,
@@ -107,6 +122,11 @@ pub struct EgressService {
 
 impl EgressService {
     pub async fn bind(config: EgressServiceConfig) -> Result<Self> {
+        if config.lease_tick_seconds == 0 {
+            return Err(Error::Invalid(
+                "egress lease_tick_seconds must be positive".into(),
+            ));
+        }
         if config.head_read_timeout_seconds == 0 {
             return Err(Error::Invalid(
                 "egress head_read_timeout_seconds must be positive".into(),
@@ -127,6 +147,10 @@ impl EgressService {
             .local_addr()
             .map_err(|error| unavailable("endpoint", error))?
             .port();
+        if let Some(tls_config) = &config.tls {
+            let tls = EgressTls::from_config(tls_config)?;
+            CaDistribution::publish(&tls, tls_config)?;
+        }
         let execution = Arc::new(EgressManager::new());
         let sources = Arc::new(SourceRegistry::new());
         let control_service = EgressControlService::new(execution.clone(), sources.clone(), port);
@@ -225,7 +249,9 @@ mod tests {
                 .join("egress-control.sock")
                 .to_string_lossy()
                 .into_owned(),
+            lease_tick_seconds: 10,
             head_read_timeout_seconds: 10,
+            tls: None,
             internal_endpoints: Vec::new(),
         }
     }

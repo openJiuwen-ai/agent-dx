@@ -37,6 +37,7 @@ fn record() -> EnvironmentRecord {
             compatibility: None,
             runtime_profile: None,
             access: None,
+            policy_access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),

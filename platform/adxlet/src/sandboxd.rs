@@ -26,6 +26,38 @@ pub mod proto {
 }
 use proto::sandbox_service_client::SandboxServiceClient;
 
+/// The node directory that received the public Egress CA material, which
+/// access-managed sandboxd sandboxes mount read-only. The Egress data plane
+/// (hosted by Relay) publishes the material; the node control plane only
+/// hands the mount to sandboxd.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EgressCaDistribution {
+    directory: PathBuf,
+    java_truststore: bool,
+}
+
+impl EgressCaDistribution {
+    /// Describe a published distribution directory. `java_truststore`
+    /// states whether the data plane also published the Java trust store
+    /// [`adx_core::egress_ca::JAVA_TRUSTSTORE_FILE`] in it.
+    pub fn new(directory: PathBuf, java_truststore: bool) -> Self {
+        Self {
+            directory,
+            java_truststore,
+        }
+    }
+
+    /// The node directory to mount.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Whether a Java trust store is published in the directory.
+    pub fn java_truststore(&self) -> bool {
+        self.java_truststore
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
@@ -43,25 +75,17 @@ pub struct Config {
     pub network_peer_aliases: BTreeMap<String, ipnet::Ipv4Net>,
     /// None keeps legacy exceptions; configured CIDRs constrain host-originated control traffic.
     pub platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
+    /// The node directory holding the public Egress CA material. On a node
+    /// with an Egress data plane every access-managed sandboxd sandbox start
+    /// mounts it read-only at [`adx_core::egress_ca::SANDBOX_CA_DIR`] and
+    /// receives the trust-guide environment variables, so sandbox clients can
+    /// verify the certificate the data plane presents. `None` mounts nothing.
+    pub egress_ca_distribution: Option<EgressCaDistribution>,
 }
 
 impl Config {
-    fn vm_artifacts(&self) -> Option<(&str, &str)> {
-        let profile = self.runtime_profile.as_ref()?;
-        let boot = &profile.bootstrap;
-        let drive = profile
-            .vm_bootstrap
-            .as_deref()
-            .or_else(|| (boot.r#type == "erofs").then_some(boot.root.as_str()))?;
-        Some((&profile.rootfs.path, drive))
-    }
-
     pub(crate) fn add_execd_labels(&self, labels: &mut BTreeMap<String, String>) {
-        if let Some(profile) = &self.runtime_profile {
-            let bootstrap = &profile.bootstrap;
-            if let Some((_, drive)) = self.vm_artifacts() {
-                labels.insert(adx_core::checkpoint::VM_BOOTSTRAP.into(), drive.into());
-            }
+        if let Some(bootstrap) = self.runtime_profile.as_ref().map(|p| &p.bootstrap) {
             if let Some(digest) = bootstrap.execd_digest() {
                 labels.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
                 labels.insert(RECOVERY_EXECD_SHA256.into(), digest.into());
@@ -84,6 +108,7 @@ impl Default for Config {
             network_baseline: None,
             network_peer_aliases: BTreeMap::new(),
             platform_ingress_sources: None,
+            egress_ca_distribution: None,
         }
     }
 }
@@ -109,6 +134,9 @@ pub struct Sandboxd {
     starts: Arc<Mutex<BTreeMap<String, Cell>>>,
     backend_ids: Arc<Mutex<BTreeMap<String, String>>>,
     overlaybd_connector: Option<Arc<OverlaybdConnector>>,
+    /// Current proxy targets of policy-managed environments, maintained by
+    /// the node from resolved access configurations.
+    access_targets: Arc<crate::egress_targets::AccessTargets>,
 }
 
 fn apply_prepared_rootfs(request: &mut proto::StartRequest, path: PathBuf) -> Result<()> {
@@ -303,10 +331,7 @@ impl Sandboxd {
                 let bootstrap = &e.bootstrap;
                 let separate = (bootstrap.r#type == "erofs" && bootstrap.root != e.rootfs.path)
                     .then_some(&bootstrap.root);
-                for path in std::iter::once(&e.rootfs.path)
-                    .chain(separate)
-                    .chain(&e.vm_bootstrap)
-                {
+                for path in std::iter::once(&e.rootfs.path).chain(separate) {
                     let metadata = std::fs::metadata(path).map_err(|error| {
                         Error::Invalid(format!("runtime artifact {path}: {error}"))
                     })?;
@@ -372,7 +397,17 @@ impl Sandboxd {
             starts: Arc::default(),
             backend_ids: Arc::default(),
             overlaybd_connector,
+            access_targets: Arc::new(crate::egress_targets::AccessTargets::new()),
         })
+    }
+
+    /// Share the node's policy-target registry with this runtime driver.
+    pub fn with_access_targets(
+        mut self,
+        access_targets: Arc<crate::egress_targets::AccessTargets>,
+    ) -> Self {
+        self.access_targets = access_targets;
+        self
     }
 
     /// Do not publish node admission before sandboxd's own housekeeping and
@@ -496,7 +531,7 @@ impl Sandboxd {
             .insert("ADX_CHECKPOINT_HANDOFF_FILE".into(), String::new());
         config.env.insert("ADX_ENV_FILE".into(), String::new());
         let capabilities = self.capabilities(&spec.runtime_class).await?;
-        if spec.access.is_some()
+        if spec.access_managed()
             && !capabilities
                 .as_ref()
                 .is_some_and(|info| info.selective_egress_v1)
@@ -525,7 +560,9 @@ impl Sandboxd {
                     .insert("ADX_ENV_FILE".into(), info.restore_env_path);
             }
         }
-        let mut request = start_request(launch, runtime_id, generation, devices, &config)?;
+        let targets = self.access_targets.for_environment(&spec.id);
+        let mut request =
+            start_request_with_targets(launch, runtime_id, generation, devices, &config, &targets)?;
         let delegated = if delegate_creation {
             align_delegated_host_paths(&mut request.mounts)
         } else {
@@ -887,6 +924,24 @@ pub fn start_request(
     devices: &[adx_core::scheduling::DeviceAllocation],
     config: &Config,
 ) -> Result<proto::StartRequest> {
+    start_request_with_targets(
+        launch,
+        runtime_id,
+        ownership_generation,
+        devices,
+        config,
+        &[],
+    )
+}
+
+fn start_request_with_targets(
+    launch: crate::RuntimeLaunch<'_>,
+    runtime_id: &str,
+    ownership_generation: u64,
+    devices: &[adx_core::scheduling::DeviceAllocation],
+    config: &Config,
+    policy_targets: &[crate::egress_targets::ProxyTarget],
+) -> Result<proto::StartRequest> {
     let spec = launch.spec;
     let mut request = build_start_request(
         launch,
@@ -895,6 +950,7 @@ pub fn start_request(
         devices,
         config,
         true,
+        policy_targets,
     )?;
     request.process_user = spec
         .execution
@@ -903,7 +959,108 @@ pub fn start_request(
             uid: user.uid,
             gid: user.gid,
         });
+    if spec.access_managed() {
+        inject_egress_ca(&mut request, config)?;
+    }
     Ok(request)
+}
+
+/// Make an access-managed sandbox trust the Egress CA. The data plane
+/// presents certificates signed by that CA to selectively delivered TLS
+/// connections, so the sandbox needs its certificate before the first
+/// handshake:
+///
+/// * the node's CA distribution directory is mounted read-only at
+///   [`adx_core::egress_ca::SANDBOX_CA_DIR`], after every environment mount
+///   so nothing can shadow it;
+/// * trust-guide environment variables point sandbox runtimes at the
+///   published certificate.
+///
+/// Only access-managed sandboxes are selectively delivered to the data
+/// plane, so only their starts receive the material. A node whose data
+/// plane publishes no CA material has nothing to mount.
+fn inject_egress_ca(request: &mut proto::StartRequest, config: &Config) -> Result<()> {
+    use adx_core::egress_ca::{CA_CERT_FILE, JAVA_TRUSTSTORE_FILE, JAVA_TRUSTSTORE_PASSWORD};
+    const JVM_OPTIONS_KEYS: [&str; 3] = ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"];
+    let Some(distribution) = &config.egress_ca_distribution else {
+        return Ok(());
+    };
+    for mount in &request.mounts {
+        if paths_overlap(&mount.target, adx_core::egress_ca::SANDBOX_CA_DIR) {
+            return Err(Error::Invalid(format!(
+                "Egress CA mount point {} conflicts with the mount at {}",
+                adx_core::egress_ca::SANDBOX_CA_DIR,
+                mount.target
+            )));
+        }
+    }
+    request.mounts.push(proto::Mount {
+        r#type: "bind".into(),
+        target: adx_core::egress_ca::SANDBOX_CA_DIR.into(),
+        options: vec!["ro".into(), "rbind".into()],
+        source: Some(proto::mount::Source::HostPath(
+            distribution.directory().to_string_lossy().into_owned(),
+        )),
+        ..Default::default()
+    });
+    let certificate = format!("{}/{CA_CERT_FILE}", adx_core::egress_ca::SANDBOX_CA_DIR);
+    for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
+        request.envs.insert(key.into(), certificate.clone());
+    }
+    if distribution.java_truststore() {
+        let truststore = format!(
+            "{}/{JAVA_TRUSTSTORE_FILE}",
+            adx_core::egress_ca::SANDBOX_CA_DIR
+        );
+        let guide = format!(
+            "-Djavax.net.ssl.trustStore={truststore} -Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword={JAVA_TRUSTSTORE_PASSWORD}"
+        );
+        for key in JVM_OPTIONS_KEYS {
+            let options = request
+                .envs
+                .get(key)
+                .map(String::as_str)
+                .unwrap_or_default()
+                .trim();
+            // The first variable is the platform's own channel and is always
+            // set; the other two are extended only when the environment (or
+            // the deployment environment) already uses them.
+            if key != JVM_OPTIONS_KEYS[0] && options.is_empty() {
+                continue;
+            }
+            let options = if options.is_empty() {
+                guide.clone()
+            } else {
+                format!("{options} {guide}")
+            };
+            request.envs.insert(key.into(), options);
+        }
+    }
+    Ok(())
+}
+
+/// Whether two mount targets are the same path or one contains the other,
+/// compared component by component so that an equivalent spelling cannot
+/// hide a conflict. A target with a parent reference is treated as
+/// conflicting.
+fn paths_overlap(left: &str, right: &str) -> bool {
+    fn components(path: &str) -> Option<Vec<&str>> {
+        let parts: Vec<&str> = path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        if parts.contains(&"..") {
+            return None;
+        }
+        Some(parts)
+    }
+    fn contains(ancestor: &[&str], descendant: &[&str]) -> bool {
+        descendant.len() >= ancestor.len() && descendant[..ancestor.len()] == *ancestor
+    }
+    match (components(left), components(right)) {
+        (Some(left), Some(right)) => contains(&left, &right) || contains(&right, &left),
+        (None, _) | (_, None) => true,
+    }
 }
 
 pub(crate) fn build_start_request(
@@ -913,6 +1070,7 @@ pub(crate) fn build_start_request(
     devices: &[adx_core::scheduling::DeviceAllocation],
     config: &Config,
     omit_profile_path_for_custom_rootfs: bool,
+    policy_targets: &[crate::egress_targets::ProxyTarget],
 ) -> Result<proto::StartRequest> {
     let spec = launch.spec;
     spec.validate()?;
@@ -1221,7 +1379,7 @@ pub(crate) fn build_start_request(
         ]),
         writable_layer_limit_bytes: disk_limit,
         extra_config: options.extra_config.clone(),
-        network_policy: effective_network(spec, config)?,
+        network_policy: effective_network(spec, config, policy_targets)?,
         inject_entrypoint: if options.inherit_entrypoint {
             image_process_config.into()
         } else {
@@ -1381,11 +1539,34 @@ fn environment_mount(value: &adx_core::execution::Mount) -> Result<proto::Mount>
 fn effective_network(
     spec: &EnvironmentSpec,
     config: &Config,
+    policy_targets: &[crate::egress_targets::ProxyTarget],
 ) -> Result<Option<proto::NetworkPolicy>> {
     use adx_core::execution::{NetworkAction, TrafficMode, TrafficPolicy};
     use proto::{NetworkDirection, NetworkPolicyAction, NetworkProtocol, TrafficDelivery};
     let options = &spec.execution;
-    let Some(access) = &spec.access else {
+    let (targets, access_denied): (Vec<(String, u16)>, bool) = if let Some(access) = &spec.access {
+        if access.rules().is_empty() {
+            return Err(Error::Invalid(
+                "selective egress requires nonempty access rules".into(),
+            ));
+        }
+        access.validate()?;
+        (
+            access
+                .rules()
+                .iter()
+                .map(|rule| (rule.r#match.host.clone(), rule.r#match.port))
+                .collect(),
+            false,
+        )
+    } else if spec.policy_access.is_some() {
+        let targets = policy_targets
+            .iter()
+            .map(|target| (target.host.clone(), target.port))
+            .collect::<Vec<_>>();
+        let access_denied = targets.is_empty();
+        (targets, access_denied)
+    } else {
         return optional_network_policy(
             options.network.as_ref(),
             &options.ports,
@@ -1393,20 +1574,25 @@ fn effective_network(
             config,
         );
     };
-    if access.rules().is_empty() {
-        return Err(Error::Invalid(
-            "selective egress requires nonempty access rules".into(),
-        ));
-    }
-    access.validate()?;
     let mut value = options.network.clone().unwrap_or_default();
     if config.network_baseline.is_none() {
         value.traffic.get_or_insert_with(|| TrafficPolicy {
             ingress_default_action: NetworkAction::Allow,
-            egress_default_action: NetworkAction::Allow,
+            egress_default_action: if access_denied {
+                NetworkAction::Deny
+            } else {
+                NetworkAction::Allow
+            },
             mode: TrafficMode::Stateful,
             rules: vec![],
         });
+    }
+    if access_denied {
+        if let Some(traffic) = value.traffic.as_mut() {
+            if traffic.mode == TrafficMode::Stateful {
+                traffic.egress_default_action = NetworkAction::Deny;
+            }
+        }
     }
     let mut policy =
         environment_network_policy(&value, &options.ports, options.tunnel_http_port, config)?;
@@ -1431,9 +1617,8 @@ fn effective_network(
         }
     }
     let open = traffic.egress_default_action == NetworkPolicyAction::Allow as i32;
-    for rule in access.rules() {
-        let target = &rule.r#match;
-        let port = u32::from(target.port);
+    for (host, port) in targets {
+        let port = u32::from(port);
         if port == 53 {
             return Err(Error::Invalid("access conflicts with managed DNS".into()));
         }
@@ -1458,14 +1643,14 @@ fn effective_network(
                 .as_ref()
                 .is_some_and(|range| port < range.first || port > range.last)
                 || (!peer.domain.is_empty()
-                    && !crate::network_baseline::domain_subset(&target.host, &peer.domain))
+                    && !crate::network_baseline::domain_subset(&host, &peer.domain))
             {
                 continue;
             }
             if peer
                 .domain
                 .trim_end_matches('.')
-                .eq_ignore_ascii_case(&target.host)
+                .eq_ignore_ascii_case(&host)
                 && peer
                     .port_range
                     .as_ref()
@@ -1499,7 +1684,7 @@ fn effective_network(
             direction: NetworkDirection::Egress as i32,
             protocol: NetworkProtocol::Tcp as i32,
             peer: Some(proto::NetworkEndpoint {
-                domain: target.host.to_ascii_lowercase(),
+                domain: host.to_ascii_lowercase(),
                 port_range: Some(proto::PortRange {
                     first: port,
                     last: port,
@@ -1863,10 +2048,6 @@ impl RuntimeDriver for Sandboxd {
     async fn sandbox_id(&self, runtime_id: &str) -> Option<String> {
         self.physical_id(runtime_id).await.ok().flatten()
     }
-    fn vm_artifacts(&self) -> Option<(&str, &str)> {
-        self.config.vm_artifacts()
-    }
-
     fn runtime_rootfs_identity(&self) -> Option<crate::RuntimeRootfsIdentity> {
         self.rootfs_identity.clone()
     }
@@ -2017,7 +2198,7 @@ impl RuntimeDriver for Sandboxd {
         Sandboxd::observe(self, runtime_id).await
     }
     async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
-        if spec.access.is_some()
+        if spec.access_managed()
             && !self
                 .capabilities(&spec.runtime_class)
                 .await?
@@ -2027,7 +2208,8 @@ impl RuntimeDriver for Sandboxd {
                 "sandboxd selective egress is unavailable".into(),
             ));
         }
-        self.replace_network(id, effective_network(spec, &self.config)?)
+        let targets = self.access_targets.for_environment(&spec.id);
+        self.replace_network(id, effective_network(spec, &self.config, &targets)?)
             .await
     }
     async fn set_network_policy(
@@ -2250,32 +2432,6 @@ mod tests {
     use prost::Message;
 
     #[test]
-    fn vm_bootstrap_advertises_the_selected_drive_alongside_bind() {
-        let tree = format!("/opt/runtime/execd/{}", "a".repeat(64));
-        let mut config = Config {
-            runtime_profile: Some(serde_json::from_value(serde_json::json!({
-                "rootfs":{"runtime_class":"runsc","type":"local","path":"/root.img"},
-                "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx_init/adx-init"]},
-                "vm_bootstrap":"/boot.img"
-            })).unwrap()),
-            ..Default::default()
-        };
-        let mut labels = BTreeMap::new();
-        config.add_execd_labels(&mut labels);
-        assert_eq!(labels[RECOVERY_EXECD_BIND], tree);
-        assert_eq!(labels[adx_core::checkpoint::VM_BOOTSTRAP], "/boot.img");
-        config
-            .runtime_profile
-            .as_mut()
-            .unwrap()
-            .select_runtime("kata");
-        labels.clear();
-        config.add_execd_labels(&mut labels);
-        assert!(!labels.contains_key(RECOVERY_EXECD_BIND));
-        assert_eq!(labels[adx_core::checkpoint::VM_BOOTSTRAP], "/boot.img");
-    }
-
-    #[test]
     fn only_consumers_of_the_delegated_directory_drop_trailing_slashes() {
         let bind = |path: &str| proto::Mount {
             r#type: "bind".into(),
@@ -2358,19 +2514,22 @@ mod tests {
         let mut expected = environment_network_policy(&policy, &[], None, &config).unwrap();
         expected.traffic.as_mut().unwrap().rules[0].delivery =
             Some(proto::TrafficDelivery::Proxy as i32);
-        assert_eq!(effective_network(&spec, &config).unwrap(), Some(expected));
+        assert_eq!(
+            effective_network(&spec, &config, &[]).unwrap(),
+            Some(expected)
+        );
         assert_eq!(spec.execution.network.as_ref(), Some(&policy));
 
         // Only an unrelated host is allowed: Access must not add a permit.
         policy.traffic.as_mut().unwrap().rules.remove(0);
         spec.execution.network = Some(policy.clone());
         assert_eq!(
-            effective_network(&spec, &config).unwrap(),
+            effective_network(&spec, &config, &[]).unwrap(),
             Some(environment_network_policy(&policy, &[], None, &config).unwrap())
         );
         policy.traffic.as_mut().unwrap().rules[0].peer.domain = "*.test".into();
         spec.execution.network = Some(policy);
-        assert!(effective_network(&spec, &config).is_err());
+        assert!(effective_network(&spec, &config, &[]).is_err());
     }
 
     #[test]
@@ -2380,7 +2539,9 @@ mod tests {
         let mut config = Config::default();
         let mut ordinary = spec.clone();
         ordinary.access = None;
-        assert!(effective_network(&ordinary, &config).unwrap().is_none());
+        assert!(effective_network(&ordinary, &config, &[])
+            .unwrap()
+            .is_none());
         config.env.insert(
             "ADX_RUNTIME_CONTROL_ADDRESS".into(),
             "http://10.88.0.1:19003".into(),
@@ -2388,7 +2549,7 @@ mod tests {
         config
             .env
             .insert("ADX_RUNTIME_CONTROL_SECRET".into(), "test".into());
-        let original = effective_network(&spec, &config).unwrap().unwrap();
+        let original = effective_network(&spec, &config, &[]).unwrap().unwrap();
         let traffic = original.traffic.as_ref().unwrap();
         assert_eq!(
             traffic.egress_default_action,
@@ -2411,7 +2572,7 @@ mod tests {
             .network_peer_aliases
             .insert("model.test".into(), "192.0.2.9/32".parse().unwrap());
         assert_eq!(
-            effective_network(&spec, &config).unwrap().unwrap(),
+            effective_network(&spec, &config, &[]).unwrap().unwrap(),
             original
         );
         let control = traffic
@@ -2434,7 +2595,7 @@ mod tests {
             },
             peer_aliases: Default::default(),
         });
-        let restricted = effective_network(&spec, &config)
+        let restricted = effective_network(&spec, &config, &[])
             .unwrap()
             .unwrap()
             .traffic
@@ -2447,7 +2608,7 @@ mod tests {
         assert!(restricted.rules.iter().all(|r| r.delivery.is_none()));
         spec.runtime_class = "runc".into();
         assert_eq!(
-            effective_network(&spec, &config)
+            effective_network(&spec, &config, &[])
                 .unwrap()
                 .unwrap()
                 .traffic
@@ -2491,6 +2652,7 @@ mod tests {
             runtime_class: "runsc".into(),
             runtime_profile: Some(profile.clone()),
             access: None,
+            policy_access: None,
             run_policy: None,
             envd: None,
             compatibility: None,
@@ -2551,6 +2713,7 @@ mod tests {
             compatibility: None,
             runtime_profile: Some(profile.clone()),
             access: None,
+            policy_access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: [
@@ -2674,6 +2837,7 @@ mod tests {
             compatibility: None,
             runtime_profile: None,
             access: None,
+            policy_access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: [
@@ -2922,6 +3086,7 @@ mod tests {
             },
             runtime_profile: None,
             access: None,
+            policy_access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),
@@ -2995,6 +3160,7 @@ mod tests {
             },
             runtime_profile: None,
             access: None,
+            policy_access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),
@@ -3016,5 +3182,399 @@ mod tests {
         assert!(!without_probes
             .envs
             .contains_key(adx_core::probes::CONFIG_ENV));
+    }
+
+    // --- Egress CA provisioning on access-managed sandboxd starts ---
+
+    fn spec_for_start_request() -> adx_core::EnvironmentSpec {
+        serde_json::from_value(serde_json::json!({
+            "id":"env-eg","tenant_id":"tenant","runtime_class":"runsc","image":"image",
+            "priority":0,
+            "resources":{"cpu_millis":1000,"memory_bytes":1024,"disk_bytes":0}
+        }))
+        .unwrap()
+    }
+
+    fn managed_spec() -> adx_core::EnvironmentSpec {
+        let mut spec = spec_for_start_request();
+        spec.policy_access = Some(Default::default());
+        spec
+    }
+
+    fn tls_node_config(java_truststore: bool) -> Config {
+        Config {
+            egress_ca_distribution: Some(EgressCaDistribution::new(
+                PathBuf::from("/work/egress-ca"),
+                java_truststore,
+            )),
+            ..Config::default()
+        }
+    }
+
+    fn environment_bind(target: &str) -> adx_core::execution::Mount {
+        adx_core::execution::Mount {
+            kind: "bind".into(),
+            target: target.into(),
+            options: vec!["ro".into()],
+            source: adx_core::execution::StorageSource::Local("/srv/workspace".into()).into(),
+            create_if_missing: false,
+            create_options: None,
+        }
+    }
+
+    const TRUST_GUIDE_KEYS: [&str; 6] = [
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "_JAVA_OPTIONS",
+    ];
+    const JAVA_GUIDE: &str = "-Djavax.net.ssl.trustStore=/etc/adx/egress-truststore.p12 \
+                              -Djavax.net.ssl.trustStoreType=PKCS12 \
+                              -Djavax.net.ssl.trustStorePassword=changeit";
+
+    fn assert_no_ca_material(request: &proto::StartRequest) {
+        assert!(
+            !request
+                .mounts
+                .iter()
+                .any(|mount| mount.target == adx_core::egress_ca::SANDBOX_CA_DIR),
+            "no CA mount: {:?}",
+            request.mounts
+        );
+        for key in TRUST_GUIDE_KEYS {
+            assert!(
+                !request.envs.contains_key(key),
+                "{key} must not be injected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_mounts_the_ca_distribution_and_sets_the_guide_variables() {
+        let request = start_request(
+            (&managed_spec()).into(),
+            "rt-ca",
+            1,
+            &[],
+            &tls_node_config(false),
+        )
+        .unwrap();
+        let mount = request
+            .mounts
+            .iter()
+            .find(|mount| mount.target == adx_core::egress_ca::SANDBOX_CA_DIR)
+            .expect("an access-managed start on the node mounts the CA distribution");
+        assert_eq!(mount.r#type, "bind");
+        assert_eq!(mount.options, vec!["ro".to_string(), "rbind".to_string()]);
+        assert!(matches!(
+            &mount.source,
+            Some(proto::mount::Source::HostPath(path)) if path == "/work/egress-ca"
+        ));
+        let certificate = "/etc/adx/egress-ca.crt";
+        for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
+            assert_eq!(
+                request.envs.get(key).map(String::as_str),
+                Some(certificate),
+                "{key}"
+            );
+        }
+        assert!(
+            !request.envs.contains_key("JAVA_TOOL_OPTIONS"),
+            "no Java guide without a published trust store"
+        );
+    }
+
+    #[test]
+    fn java_guide_is_injected_only_with_a_published_truststore() {
+        let request = start_request(
+            (&managed_spec()).into(),
+            "rt-java",
+            1,
+            &[],
+            &tls_node_config(true),
+        )
+        .unwrap();
+        assert_eq!(
+            request.envs.get("JAVA_TOOL_OPTIONS").map(String::as_str),
+            Some(JAVA_GUIDE)
+        );
+        for key in ["JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+            assert!(
+                !request.envs.contains_key(key),
+                "{key} is not created for an environment that does not use it"
+            );
+        }
+    }
+
+    #[test]
+    fn java_guide_is_appended_to_the_other_jvm_options_variables_the_environment_sets() {
+        let business = "-Xmx128m -Djavax.net.ssl.trustStore=/workspace/team.p12";
+        let mut spec = managed_spec();
+        for key in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+            spec.env.insert(key.into(), business.into());
+        }
+        let request = start_request(
+            (&spec).into(),
+            "rt-java-multi",
+            1,
+            &[],
+            &tls_node_config(true),
+        )
+        .unwrap();
+        let expected = format!("{business} {JAVA_GUIDE}");
+        for key in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+            assert_eq!(
+                request.envs.get(key).map(String::as_str),
+                Some(expected.as_str()),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_is_provisioned_for_inline_and_policy_access_managed_environments() {
+        let request = start_request(
+            (&managed_spec()).into(),
+            "rt-inline",
+            1,
+            &[],
+            &tls_node_config(true),
+        )
+        .unwrap();
+        assert!(
+            request
+                .mounts
+                .iter()
+                .any(|mount| mount.target == adx_core::egress_ca::SANDBOX_CA_DIR),
+            "the CA distribution is mounted"
+        );
+        assert_eq!(
+            request.envs.get("JAVA_TOOL_OPTIONS").map(String::as_str),
+            Some(JAVA_GUIDE)
+        );
+        assert_eq!(
+            request.envs.get("SSL_CERT_FILE").map(String::as_str),
+            Some("/etc/adx/egress-ca.crt")
+        );
+        let inline = selective_spec();
+        let request = start_request(
+            (&inline).into(),
+            "rt-inline-only",
+            1,
+            &[],
+            &tls_node_config(false),
+        )
+        .unwrap();
+        assert!(
+            request
+                .mounts
+                .iter()
+                .any(|mount| mount.target == adx_core::egress_ca::SANDBOX_CA_DIR),
+            "the CA distribution is mounted"
+        );
+    }
+
+    #[test]
+    fn a_start_without_access_is_not_provisioned() {
+        let request = start_request(
+            (&spec_for_start_request()).into(),
+            "rt-unmanaged",
+            1,
+            &[],
+            &tls_node_config(true),
+        )
+        .unwrap();
+        assert_no_ca_material(&request);
+    }
+
+    #[test]
+    fn a_node_whose_data_plane_publishes_no_ca_material_injects_nothing() {
+        let request = start_request(
+            (&managed_spec()).into(),
+            "rt-no-tls",
+            1,
+            &[],
+            &Config::default(),
+        )
+        .unwrap();
+        assert_no_ca_material(&request);
+    }
+
+    #[test]
+    fn guide_variables_replace_values_from_the_environment_and_the_deployment() {
+        let mut spec = managed_spec();
+        for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
+            spec.env.insert(key.into(), "/workspace/team-ca.pem".into());
+        }
+        spec.env.insert("TEAM_SETTING".into(), "kept".into());
+        let mut config = tls_node_config(false);
+        config
+            .env
+            .insert("REQUESTS_CA_BUNDLE".into(), "/etc/node-bundle.pem".into());
+        let request = start_request((&spec).into(), "rt-user", 1, &[], &config).unwrap();
+        for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
+            assert_eq!(
+                request.envs.get(key).map(String::as_str),
+                Some("/etc/adx/egress-ca.crt"),
+                "{key} carries the platform value whatever the environment or the deployment set"
+            );
+        }
+        assert_eq!(
+            request.envs.get("TEAM_SETTING").map(String::as_str),
+            Some("kept"),
+            "variables unrelated to trust are not touched"
+        );
+    }
+
+    #[test]
+    fn java_guide_appends_the_truststore_options_to_the_environment_value() {
+        let business = "-Xmx256m -Djavax.net.ssl.trustStore=/workspace/team.p12";
+        let mut spec = managed_spec();
+        spec.env.insert("JAVA_TOOL_OPTIONS".into(), business.into());
+        let request = start_request(
+            (&spec).into(),
+            "rt-java-user",
+            1,
+            &[],
+            &tls_node_config(true),
+        )
+        .unwrap();
+        let expected = format!("{business} {JAVA_GUIDE}");
+        assert_eq!(
+            request.envs.get("JAVA_TOOL_OPTIONS").map(String::as_str),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn java_guide_stands_alone_for_an_empty_environment_value() {
+        for blank in ["", "   "] {
+            let mut spec = managed_spec();
+            spec.env.insert("JAVA_TOOL_OPTIONS".into(), blank.into());
+            let request = start_request(
+                (&spec).into(),
+                "rt-java-blank",
+                1,
+                &[],
+                &tls_node_config(true),
+            )
+            .unwrap();
+            assert_eq!(
+                request.envs.get("JAVA_TOOL_OPTIONS").map(String::as_str),
+                Some(JAVA_GUIDE),
+                "{blank:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ca_mount_follows_environment_mounts_and_rejects_overlapping_targets() {
+        let mut spec = managed_spec();
+        spec.execution.mounts = vec![environment_bind("/srv/workspace")];
+        let request =
+            start_request((&spec).into(), "rt-mounts", 1, &[], &tls_node_config(false)).unwrap();
+        let targets: Vec<&str> = request
+            .mounts
+            .iter()
+            .map(|mount| mount.target.as_str())
+            .collect();
+        assert_eq!(
+            targets,
+            vec!["/srv/workspace", "/etc/adx"],
+            "the CA mount comes last, so no environment mount can shadow it"
+        );
+
+        for target in ["/etc/adx", "/etc/adx/workspace", "/etc"] {
+            let mut spec = managed_spec();
+            spec.execution.mounts = vec![environment_bind(target)];
+            let error = start_request(
+                (&spec).into(),
+                "rt-overlap",
+                1,
+                &[],
+                &tls_node_config(false),
+            )
+            .expect_err("a mount overlapping the CA mount point is rejected");
+            assert!(error.to_string().contains("Egress CA"), "{target}: {error}");
+        }
+    }
+
+    #[test]
+    fn ca_injection_is_confined_to_sandboxd_starts() {
+        let request = build_start_request(
+            (&managed_spec()).into(),
+            "rt-jx",
+            1,
+            &[],
+            &tls_node_config(false),
+            false,
+            &[],
+        )
+        .unwrap();
+        assert_no_ca_material(&request);
+    }
+
+    #[test]
+    fn empty_policy_targets_fail_closed_with_an_egress_default_deny() {
+        use adx_core::execution::{NetworkAction, NetworkPolicy, TrafficMode, TrafficPolicy};
+        let mut spec = spec_for_start_request();
+        spec.policy_access = Some(Default::default());
+        let baseline = crate::network_baseline::NetworkBaseline {
+            policy: NetworkPolicy {
+                traffic: Some(TrafficPolicy {
+                    ingress_default_action: NetworkAction::Deny,
+                    egress_default_action: NetworkAction::Deny,
+                    rules: Vec::new(),
+                    mode: TrafficMode::Stateful,
+                }),
+                dns: None,
+            },
+            peer_aliases: Default::default(),
+        };
+        for network_baseline in [None, Some(baseline)] {
+            let config = Config {
+                network_baseline,
+                ..Config::default()
+            };
+            let policy = effective_network(&spec, &config, &[])
+                .unwrap()
+                .expect("managed policy is materialized");
+            assert_eq!(
+                policy.traffic.unwrap().egress_default_action,
+                proto::NetworkPolicyAction::Deny as i32
+            );
+        }
+    }
+
+    #[test]
+    fn ca_mount_conflict_survives_equivalent_path_spellings() {
+        for target in ["/etc/adx/", "/etc//adx", "/etc/./adx"] {
+            let mut spec = managed_spec();
+            spec.execution.mounts = vec![environment_bind(target)];
+            assert!(
+                start_request(
+                    (&spec).into(),
+                    "rt-spelling",
+                    1,
+                    &[],
+                    &tls_node_config(false)
+                )
+                .is_err(),
+                "{target} is the CA mount point"
+            );
+        }
+        let mut spec = managed_spec();
+        spec.execution.mounts = vec![environment_bind("/etc/adx-workspace")];
+        let request = start_request(
+            (&spec).into(),
+            "rt-sibling",
+            1,
+            &[],
+            &tls_node_config(false),
+        )
+        .unwrap();
+        assert_eq!(request.mounts.len(), 2);
     }
 }

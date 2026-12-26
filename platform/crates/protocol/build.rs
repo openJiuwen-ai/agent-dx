@@ -41,12 +41,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ],
             std::slice::from_ref(&proto),
         )?;
+    // The egress contract imports `adx.control.v1` messages; compile it into
+    // a separate directory so the generated control module from the first
+    // pass is not overwritten by the import-only generation, then copy only
+    // the egress module into OUT_DIR.
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
+    let egress_out = out_dir.join("egress_control");
+    std::fs::create_dir_all(&egress_out)?;
     tonic_build::configure()
         .extern_path(".adx.control.v1", "crate::control")
+        .out_dir(&egress_out)
         .compile_protos(
             &[proto.join("egress_control.proto")],
             std::slice::from_ref(&proto),
         )?;
+    std::fs::copy(
+        egress_out.join("adx.egress.control.v1.rs"),
+        out_dir.join("adx.egress.control.v1.rs"),
+    )?;
     println!(
         "cargo:rerun-if-changed={}",
         proto.join("node.proto").display()
@@ -57,6 +69,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "cargo:rerun-if-changed={}",
         proto.join("runtime_control.proto").display()
     );
-    tonic_build::configure().compile_protos(&[proto.join("runtime_control.proto")], &[proto])?;
+    tonic_build::configure().compile_protos(
+        &[proto.join("runtime_control.proto")],
+        std::slice::from_ref(&proto),
+    )?;
     Ok(())
 }

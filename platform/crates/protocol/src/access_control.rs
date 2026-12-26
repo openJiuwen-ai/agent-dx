@@ -7,9 +7,9 @@
 //! are metadata only.
 use crate::{control, Error, Result};
 use adx_core::access_control::{
-    AccessConfigEnvironment, AccessUpdateState, CredentialBindingDefinition,
+    AccessConfigEnvironment, AccessPolicyRequest, AccessUpdateState, CredentialBindingDefinition,
     CredentialBindingRef as CoreCredentialBindingRef, CredentialInject as CoreCredentialInject,
-    CredentialRef as CoreCredentialRef, EgressTarget as CoreEgressTarget,
+    CredentialRef as CoreCredentialRef, EgressTarget as CoreEgressTarget, EnvironmentAccessRequest,
     HttpMatch as CoreHttpMatch, MonitorBinding as CoreMonitorBinding,
     PolicyDefinition as CorePolicyDefinition, PolicyRule as CorePolicyRule,
     ResolvedAccessPolicy as CoreResolvedAccessPolicy,
@@ -225,6 +225,50 @@ impl From<CorePolicyDefinition> for control::PolicyDefinition {
         Self {
             id: value.id,
             rules: value.rules.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl TryFrom<control::AccessPolicyRequest> for AccessPolicyRequest {
+    type Error = Error;
+    fn try_from(value: control::AccessPolicyRequest) -> Result<Self> {
+        Ok(Self {
+            id: value.id,
+            version: value.version,
+            ttl_seconds: value.ttl_seconds,
+        })
+    }
+}
+
+impl From<AccessPolicyRequest> for control::AccessPolicyRequest {
+    fn from(value: AccessPolicyRequest) -> Self {
+        Self {
+            id: value.id,
+            version: value.version,
+            ttl_seconds: value.ttl_seconds,
+        }
+    }
+}
+
+impl TryFrom<control::EnvironmentAccessRequest> for EnvironmentAccessRequest {
+    type Error = Error;
+    fn try_from(value: control::EnvironmentAccessRequest) -> Result<Self> {
+        let request = Self {
+            policy_refs: value
+                .policy_refs
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<Result<Vec<_>>>()?,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+impl From<EnvironmentAccessRequest> for control::EnvironmentAccessRequest {
+    fn from(value: EnvironmentAccessRequest) -> Self {
+        Self {
+            policy_refs: value.policy_refs.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -584,7 +628,6 @@ mod tests {
     #[test]
     fn frames_convert_live_entries_and_pass_tombstones_through() {
         let frame = control::AccessConfigFrame {
-            cursor: 3,
             session_valid_until_unix_ms: 4_102_444_800_000,
             environments: vec![
                 live_entry("env-live", 2),
@@ -621,7 +664,6 @@ mod tests {
     #[test]
     fn empty_frames_convert_to_nothing() {
         let frame = control::AccessConfigFrame {
-            cursor: 0,
             session_valid_until_unix_ms: 1,
             environments: vec![],
         };
