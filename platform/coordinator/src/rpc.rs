@@ -361,6 +361,13 @@ struct State {
     volume_waiters: BTreeMap<String, BTreeSet<String>>,
 }
 
+fn initial_runtime_stopped(record: &EnvironmentRecord, stopped: &[String]) -> bool {
+    !record.resources_held
+        && !record.restart_pending
+        && (record.state == EnvironmentState::Deleted
+            || (record.state == EnvironmentState::Failed && stopped.contains(&record.runtime.id)))
+}
+
 fn requires_node_reconciliation(environment: &StoredEnvironment) -> bool {
     environment.result.as_ref().is_none_or(|record| {
         // Failed records need a local controller for cleanup and explicit deletion,
@@ -2310,6 +2317,19 @@ impl CoordinatorRpc {
             lifecycle_version,
             transport,
         } = self.prepare_commit(&record, &session_id).await?;
+        let stopped_initial_runtime = initial_runtime_stopped(&record, &stopped_runtime_ids);
+        if !initial
+            && stopped_initial_runtime
+            && cleanup_artifacts.is_empty()
+            && (record.state != EnvironmentState::Deleted
+                || !self.0.lifecycle.environments.contains_key(&record.spec.id))
+            && session
+                .finish_initial_runtime_cleanup(&record, &session_id)
+                .await?
+        {
+            return Ok(record);
+        }
+
         let mut authoritative = None;
         let accepted = if initial && record.state == EnvironmentState::Running {
             let transport_generation = session.transport_generation();
@@ -2332,9 +2352,19 @@ impl CoordinatorRpc {
             }
             winner
         } else if initial && !crate::storage::has_volumes(&record.spec) {
-            // Retire an optional pending Claim as well as the memory reservation;
-            // unsuccessful initial attempts have no durable creation result.
-            session.abandon_initial(&record.assignment).await?;
+            if record.state == EnvironmentState::Failed && !record.restart_pending {
+                let original = self
+                    .0
+                    .lifecycle
+                    .environments
+                    .get(&record.spec.id)
+                    .ok_or(Error::Conflict)?;
+                session
+                    .retire_failed_initial(&record, &original, &session_id, stopped_initial_runtime)
+                    .await?;
+            } else {
+                session.abandon_initial(&record.assignment).await?;
+            }
             let mut state = self.0.recovered_state().await?;
             if state
                 .lifecycle
@@ -3406,6 +3436,101 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     record: Some(stored.as_ref().try_into().map_err(status)?),
                     node_address: node.address.clone(),
                     relay_address: node.proxy_address.clone(),
+                }))
+            })
+            .await
+    }
+    async fn confirm_runtime_deletion(
+        &self,
+        request: Request<pb::ConfirmRuntimeDeletionRequest>,
+    ) -> std::result::Result<Response<pb::ConfirmRuntimeDeletionResponse>, Status> {
+        let trace =
+            adx_observability::trace::Trace::rpc("coordinator.confirm_runtime_deletion", &request);
+        trace
+            .run_result(async {
+                let principal = self.0.peers.authenticate(&request)?;
+                if !matches!(principal, Principal::ApiServer | Principal::Node(_)) {
+                    return Err(Status::permission_denied("API Server peer required"));
+                }
+                let r = request.into_inner();
+                let caller = r
+                    .caller
+                    .ok_or_else(|| Status::unauthenticated("validated caller context required"))?;
+                if !adx_core::is_valid_tenant_id(&caller.tenant_id) {
+                    return Err(Status::unauthenticated("valid tenant context required"));
+                }
+                let action = pb::RuntimeDeletionAction::try_from(r.action)
+                    .map_err(|_| Status::invalid_argument("invalid runtime deletion action"))?;
+                let by_creation = action == pb::RuntimeDeletionAction::Query
+                    && r.runtime_id.is_empty()
+                    && !r.creation_request_id.trim().is_empty()
+                    && r.creation_request_id.len() <= 256;
+                let by_runtime = r.creation_request_id.is_empty()
+                    && !r.runtime_id.trim().is_empty()
+                    && r.runtime_id.len() <= adx_core::MAX_RUNTIME_ID_BYTES;
+                if r.environment_id.trim().is_empty() || !(by_runtime || by_creation) {
+                    return Err(Status::invalid_argument(
+                        "Environment ID and one runtime or creation request ID required",
+                    ));
+                }
+                let session = self.0.state.lock().await.session.clone();
+                let confirmed = match action {
+                    pb::RuntimeDeletionAction::Query if by_creation => {
+                        let _guard = self
+                            .create_guard(format!("publication:{}", r.environment_id))
+                            .await;
+                        let catalog_has_owner = self
+                            .0
+                            .lifecycle
+                            .environments
+                            .contains_key(&r.environment_id);
+                        !catalog_has_owner
+                            && session
+                                .confirm_failed_creation_cleanup(
+                                    &caller.tenant_id,
+                                    &r.environment_id,
+                                    &r.creation_request_id,
+                                )
+                                .await
+                                .map_err(status)?
+                    }
+                    pb::RuntimeDeletionAction::Query => session
+                        .confirm_runtime_deletion(
+                            &caller.tenant_id,
+                            &r.environment_id,
+                            &r.runtime_id,
+                        )
+                        .await
+                        .map_err(status)?,
+                    pb::RuntimeDeletionAction::Retain => {
+                        let _guard = self
+                            .create_guard(format!("publication:{}", r.environment_id))
+                            .await;
+                        session
+                            .retain_runtime_deletion(
+                                &caller.tenant_id,
+                                &r.environment_id,
+                                &r.runtime_id,
+                            )
+                            .await
+                            .map_err(status)?;
+                        false
+                    }
+                    pb::RuntimeDeletionAction::Release => {
+                        session
+                            .release_runtime_deletion(
+                                &caller.tenant_id,
+                                &r.environment_id,
+                                &r.runtime_id,
+                            )
+                            .await
+                            .map_err(status)?;
+                        false
+                    }
+                };
+                Ok(Response::new(pb::ConfirmRuntimeDeletionResponse {
+                    confirmed,
+                    mutation_applied: action != pb::RuntimeDeletionAction::Query,
                 }))
             })
             .await
