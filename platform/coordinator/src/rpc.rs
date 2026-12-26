@@ -3,6 +3,8 @@ use adx_transport::rpc::RpcClient;
 
 type RpcFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
 
+mod access_control;
+pub use access_control::AccessControlRpc;
 mod artifacts;
 mod authoritative_recovery;
 #[cfg(test)]
@@ -727,6 +729,10 @@ struct Inner {
     heartbeat_timeout: Duration,
     unconfirmed_probe_failures: u32,
     unconfirmed_retention: Duration,
+    /// Cluster-level egress switch: when set at process startup, every create
+    /// without an explicit access request defaults to policy access so the
+    /// runtime denies all egress until the admin grants policies.
+    egress_default_managed: std::sync::atomic::AtomicBool,
 }
 
 async fn current_registration_control(
@@ -838,6 +844,79 @@ fn create_deadline(
     }
 }
 
+/// Apply the cluster-level egress switch to a create spec: when enabled, an
+/// unmanaged create defaults to policy access so the runtime denies all egress
+/// until the admin grants policies. Presence of an access request (inline or
+/// policy) marks the environment managed, so an empty request is the safe
+/// fail-closed default.
+fn apply_egress_default(spec: &mut EnvironmentSpec, enabled: bool) {
+    if enabled && !spec.access_managed() {
+        spec.policy_access = Some(adx_core::access_control::EnvironmentAccessRequest::default());
+    }
+}
+
+#[cfg(test)]
+mod egress_default_tests {
+    use super::apply_egress_default;
+    use adx_core::access_control::{AccessPolicyRequest, EnvironmentAccessRequest};
+    use adx_core::EnvironmentSpec;
+
+    fn spec() -> EnvironmentSpec {
+        serde_json::from_value(serde_json::json!({
+            "id": "environment",
+            "tenant_id": "tenant",
+            "runtime_class": "runsc",
+            "image": "",
+            "priority": 0,
+            "resources": {"cpu_millis": 1000, "memory_bytes": 1024, "disk_bytes": 0}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn switch_on_defaults_an_unmanaged_create_to_egress_managed() {
+        let mut spec = spec();
+        apply_egress_default(&mut spec, true);
+        let injected = spec
+            .policy_access
+            .expect("switch on injects managed access");
+        assert!(
+            injected.policy_refs.is_empty(),
+            "the default denies all egress until policies are granted"
+        );
+    }
+
+    #[test]
+    fn switch_off_leaves_an_unmanaged_create_direct() {
+        let mut spec = spec();
+        apply_egress_default(&mut spec, false);
+        assert!(
+            spec.policy_access.is_none(),
+            "switch off leaves the sandbox direct"
+        );
+        assert!(!spec.access_managed());
+    }
+
+    #[test]
+    fn switch_on_preserves_an_explicit_access_request() {
+        let explicit = EnvironmentAccessRequest {
+            policy_refs: vec![AccessPolicyRequest {
+                id: "code-pr".into(),
+                version: 1,
+                ttl_seconds: None,
+            }],
+        };
+        let mut spec = spec();
+        spec.policy_access = Some(explicit.clone());
+        apply_egress_default(&mut spec, true);
+        assert_eq!(
+            spec.policy_access.as_ref().unwrap().policy_refs,
+            explicit.policy_refs,
+            "an explicit access request is never overwritten"
+        );
+    }
+}
+
 #[derive(Clone)]
 pub struct CoordinatorRpc(Arc<Inner>);
 /// Scalar ownership counts, not heap byte estimates. State maps are sampled
@@ -946,6 +1025,16 @@ impl CoordinatorRpc {
             unconfirmed_retention,
         ))
         .await
+    }
+
+    /// Set the cluster-level egress switch. When enabled, a create without an
+    /// explicit access request defaults to policy access: the runtime denies
+    /// all egress until the admin grants policies. Configured once at process
+    /// startup, before the service accepts creates.
+    pub fn set_egress_default_managed(&self, enabled: bool) {
+        self.0
+            .egress_default_managed
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[allow(clippy::too_many_arguments)] // Shared constructor receives the same runtime and recovery settings.
@@ -1164,6 +1253,7 @@ impl CoordinatorRpc {
             heartbeat_timeout,
             unconfirmed_probe_failures,
             unconfirmed_retention,
+            egress_default_managed: Default::default(),
         }));
         service
             .0
@@ -1892,18 +1982,40 @@ impl CoordinatorRpc {
         // Resolve replay before normalizing a snapshot request: the source
         // snapshot can already be gone when the same request is retried.
         let mut spec = cloning::normalize(&session, raw).await.map_err(status)?;
+        // Default an unmanaged create to policy access so the runtime denies
+        // all egress until the admin grants policies.
+        apply_egress_default(
+            &mut spec,
+            self.0
+                .egress_default_managed
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         spec.validate().map_err(status)?;
-        if missing && spec.access.is_some() {
+        // Create-time access admission: every requested policy version must
+        // exist among the tenant's own published artifacts before the request
+        // can occupy the scheduling queue.
+        if let Some(access) = &spec.policy_access {
+            access_control::validate_create_access(&session, &spec.tenant_id, access).await?;
+        }
+        if missing && spec.access_managed() {
             let state = self.0.state.lock().await;
-            if !state.nodes.values().any(|node| {
-                node.node.runtime_classes.contains(&spec.runtime_class)
-                    && adx_core::scheduling::supports_inline_access(
-                        &node.node.labels,
-                        &spec.runtime_class,
-                    )
-            }) {
+            let supports =
+                |check: fn(&std::collections::BTreeMap<String, String>, &str) -> bool| {
+                    state.nodes.values().any(|node| {
+                        node.node.runtime_classes.contains(&spec.runtime_class)
+                            && check(&node.node.labels, &spec.runtime_class)
+                    })
+                };
+            if spec.access.is_some() && !supports(adx_core::scheduling::supports_inline_access) {
                 return Err(Status::failed_precondition(
-                    "no registered node supports inline access configuration",
+                    "no registered node supports access-managed egress",
+                ));
+            }
+            if spec.policy_access.is_some()
+                && !supports(adx_core::scheduling::supports_egress_access)
+            {
+                return Err(Status::failed_precondition(
+                    "no registered node supports policy access egress",
                 ));
             }
         }
@@ -2309,6 +2421,7 @@ impl CoordinatorRpc {
             first_create,
             lifecycle_version,
             transport,
+            reserved_access,
         } = self.prepare_commit(&record, &session_id).await?;
         let mut authoritative = None;
         let accepted = if initial && record.state == EnvironmentState::Running {
@@ -2319,6 +2432,7 @@ impl CoordinatorRpc {
                     &request_ids.into_iter().collect::<Vec<_>>(),
                     &session_id,
                     creation,
+                    reserved_access,
                 )
                 .await?;
             let winner = stored.effective_record();
@@ -2453,7 +2567,10 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         {
             return Err(Status::permission_denied("API Server required"));
         }
-        let capabilities = vec![adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1.into()];
+        let capabilities = vec![
+            adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1.into(),
+            adx_core::access_control::EGRESS_POLICY_ACCESS_CAPABILITY_V1.into(),
+        ];
         Ok(Response::new(pb::GetCapabilitiesResponse { capabilities }))
     }
     async fn retire_dormant(
@@ -3542,6 +3659,7 @@ mod reconciliation_tests {
             failed_since_unix_seconds: None,
             recovery: None,
             invalidated: false,
+            access: None,
             spec: spec.clone(),
             assignment: assignment.clone(),
             result: Some(EnvironmentRecord {

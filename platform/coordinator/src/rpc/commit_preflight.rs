@@ -14,6 +14,9 @@ pub(super) struct Prepared {
     pub(super) first_create: bool,
     pub(super) lifecycle_version: u64,
     pub(super) transport: u64,
+    // The volume-less central reservation never reached Redis; its access
+    // authority must ride the first publication into the durable record.
+    pub(super) reserved_access: Option<adx_core::access_control::EnvironmentAccess>,
 }
 
 pub(super) struct Pending {
@@ -44,6 +47,7 @@ impl CoordinatorRpc {
                     initial: prepared.initial,
                     first_create: prepared.first_create,
                     lifecycle_version: prepared.version,
+                    reserved_access: prepared.reserved_access,
                 });
             }
         }
@@ -128,25 +132,28 @@ async fn prepare(
     {
         return Err(Error::Conflict);
     }
-    let (initial, first_create, matching, creation) =
-        state
-            .lifecycle
-            .environments
-            .inspect(&record.spec.id, |stored| {
-                let Some(stored) = stored else {
-                    return (false, false, true, None);
-                };
-                let initial = stored.result.is_none() && stored.recovery.is_none();
-                (
-                    initial,
-                    initial
-                        && !stored.invalidated
-                        && record.state == EnvironmentState::Running
-                        && record.restart_attempts == 0,
-                    stored.assignment == record.assignment,
-                    stored.creation.clone(),
-                )
-            });
+    let (initial, first_create, matching, creation, reserved_access) = state
+        .lifecycle
+        .environments
+        .inspect(&record.spec.id, |stored| {
+            let Some(stored) = stored else {
+                return (false, false, true, None, None);
+            };
+            let initial = stored.result.is_none() && stored.recovery.is_none();
+            (
+                initial,
+                initial
+                    && !stored.invalidated
+                    && record.state == EnvironmentState::Running
+                    && record.restart_attempts == 0,
+                stored.assignment == record.assignment,
+                stored.creation.clone(),
+                // The volume-less central reservation never reached Redis;
+                // its access authority must ride the first publication into
+                // the durable record.
+                stored.access.clone(),
+            )
+        });
     if initial && !matching {
         return Err(Error::Conflict);
     }
@@ -161,6 +168,7 @@ async fn prepare(
         initial,
         first_create,
         lifecycle_version: state.lifecycle.version(),
+        reserved_access,
     })
 }
 

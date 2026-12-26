@@ -13,7 +13,7 @@ storeDir = "/work/sandboxd/store"
 ip_range = {{ .node.sandbox_gateway_cidr | toJson }}
 enable_local_dnat = true
 {{- if hasKey .node "egress" }}
-nat_backend = "bpfnat"
+nat_backend = "iptables"
 enable_network_acl = true
 selective_egress_port = {{ last (splitList ":" (include "adx.runtime.egressEndpoint" .node.egress)) }}
 {{- if hasKey .node "runtime_control_port" }}

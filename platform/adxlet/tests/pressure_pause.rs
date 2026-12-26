@@ -382,6 +382,7 @@ fn spec(id: &str, action: adx_core::lifecycle::IdleAction) -> EnvironmentSpec {
         compatibility: None,
         runtime_profile: None,
         access: None,
+        policy_access: None,
         snapshot_id: None,
         lifecycle: adx_core::lifecycle::LifecyclePolicy {
             idle_timeout_seconds: 3600,

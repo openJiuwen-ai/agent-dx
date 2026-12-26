@@ -9,6 +9,7 @@ use std::sync::{
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
         access: None,
+        policy_access: None,
         envd: None,
         run_policy: None,
         compatibility: None,

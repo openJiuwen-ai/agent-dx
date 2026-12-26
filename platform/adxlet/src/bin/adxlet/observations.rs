@@ -23,7 +23,9 @@ impl Snapshot {
         }
     }
     pub fn apply(&self, report: &mut pb::RegisterNodeRequest) {
-        use adx_core::scheduling::{NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1};
+        use adx_core::scheduling::{
+            NODE_EGRESS_ACCESS_LABEL, NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1,
+        };
         let classes: Vec<_> = self
             .runtime_classes
             .iter()
@@ -32,13 +34,15 @@ impl Snapshot {
             })
             .map(String::as_str)
             .collect();
-        if !classes.is_empty() {
-            report.labels.insert(
-                NODE_INLINE_ACCESS_LABEL.into(),
-                format!("{NODE_INLINE_ACCESS_V1}:{}", classes.join(",")),
-            );
-        } else {
-            report.labels.remove(NODE_INLINE_ACCESS_LABEL);
+        for label in [NODE_INLINE_ACCESS_LABEL, NODE_EGRESS_ACCESS_LABEL] {
+            if !classes.is_empty() {
+                report.labels.insert(
+                    label.into(),
+                    format!("{NODE_INLINE_ACCESS_V1}:{}", classes.join(",")),
+                );
+            } else {
+                report.labels.remove(label);
+            }
         }
         report.capacity = Some(self.capacity.capacity.into());
         report.devices = self
@@ -145,5 +149,35 @@ pub async fn serve<E>(
     tokio::select! {
         result = services => result,
         result = observations => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adx_core::scheduling::{NODE_EGRESS_ACCESS_LABEL, NODE_INLINE_ACCESS_LABEL};
+
+    #[test]
+    fn selective_egress_reports_both_inline_and_policy_capabilities() {
+        let mut snapshot = Snapshot::new(Observation {
+            capacity: Default::default(),
+            devices: vec![],
+        });
+        snapshot.runtime_classes = vec!["runc".into(), "runsc".into(), "kata".into()];
+        snapshot.selective_egress = vec!["runc".into(), "kata".into()];
+        let mut report = pb::RegisterNodeRequest::default();
+        snapshot.apply(&mut report);
+        for label in [NODE_INLINE_ACCESS_LABEL, NODE_EGRESS_ACCESS_LABEL] {
+            assert_eq!(
+                report.labels.get(label).map(String::as_str),
+                Some("v1:runc,kata")
+            );
+        }
+        snapshot.selective_egress.clear();
+        let mut report = pb::RegisterNodeRequest::default();
+        snapshot.apply(&mut report);
+        for label in [NODE_INLINE_ACCESS_LABEL, NODE_EGRESS_ACCESS_LABEL] {
+            assert!(!report.labels.contains_key(label));
+        }
     }
 }

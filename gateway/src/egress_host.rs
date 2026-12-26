@@ -29,6 +29,8 @@ pub const ENDPOINT_ENV: &str = "ADX_EGRESS_ENDPOINT";
 /// Control socket of the contract; defaults to [`DEFAULT_CONTROL_SOCKET`]
 /// in the relay's control socket directory.
 pub const CONTROL_SOCKET_ENV: &str = "ADX_EGRESS_CONTROL_SOCKET";
+/// Seconds between checks of the watch-frame lease; defaults to 10.
+pub const LEASE_TICK_SECONDS_ENV: &str = "ADX_EGRESS_LEASE_TICK_SECONDS";
 /// Upper bound, in seconds, of the managed first-packet wait. Defaults to 10.
 pub const HEAD_READ_TIMEOUT_SECONDS_ENV: &str = "ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS";
 /// Comma-separated node-internal endpoints exempt from egress
@@ -93,6 +95,7 @@ impl EgressHost {
         Ok(Some(EgressServiceConfig {
             endpoint,
             control_socket,
+            lease_tick_seconds: seconds(&lookup, LEASE_TICK_SECONDS_ENV, 10)?,
             head_read_timeout_seconds: seconds(&lookup, HEAD_READ_TIMEOUT_SECONDS_ENV, 10)?,
             internal_endpoints: match setting(&lookup, INTERNAL_ENDPOINTS_ENV) {
                 Some(value) => value
@@ -147,6 +150,8 @@ impl EgressHost {
         })
     }
 
+    /// Host an already assembled service. Test helper for callers that
+    /// bind their own listener before starting the relay.
     pub fn from_service(service: EgressService) -> Self {
         Self { service }
     }
@@ -216,6 +221,7 @@ mod tests {
             Some("/run/relay"),
             lookup(&[
                 (ENDPOINT_ENV, "0.0.0.0:18080"),
+                (LEASE_TICK_SECONDS_ENV, "30"),
                 (
                     INTERNAL_ENDPOINTS_ENV,
                     "10.0.0.1:9000, 10.0.0.2:9000,,10.0.0.1:9000",
@@ -226,6 +232,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.endpoint, "0.0.0.0:18080");
         assert_eq!(config.control_socket, "/run/relay/egress-control.sock");
+        assert_eq!(config.lease_tick_seconds, 30);
         assert_eq!(
             config.internal_endpoints,
             vec!["10.0.0.1:9000", "10.0.0.2:9000", "10.0.0.1:9000"]
@@ -256,6 +263,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains(HEAD_READ_TIMEOUT_SECONDS_ENV), "{error}");
+        let error = EgressHost::standalone_from(
+            Some("/run/relay"),
+            lookup(&[
+                (ENDPOINT_ENV, "0.0.0.0:18080"),
+                (LEASE_TICK_SECONDS_ENV, "often"),
+            ]),
+        )
+        .unwrap_err();
+        assert!(error.contains(LEASE_TICK_SECONDS_ENV), "{error}");
     }
 
     #[test]
@@ -303,7 +319,7 @@ mod tests {
                 "sandbox_cidr": "10.233.16.0/20",
                 "diversion_address": "0.0.0.0:18080"
             }),
-            serde_json::json!({"endpoint": "0.0.0.0:18080", "tls": null}),
+            serde_json::json!({"endpoint": "0.0.0.0:18080", "tls": {"unknown": 1}}),
             serde_json::json!({"sandbox_cidr": "10.233.16.0/20", "providers": []}),
             serde_json::json!({"providers": []}),
         ] {

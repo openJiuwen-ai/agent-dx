@@ -16,6 +16,7 @@ adx-observability = { path = "../../crates/observability" }
 adx-protocol = { path = "../../platform/crates/protocol" }
 adx-transport = { path = "../../crates/transport" }
 async-trait = "0.1"
+prost = "0.13"
 socket2 = { version = "0.6", features = ["all"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "process"] }

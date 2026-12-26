@@ -309,6 +309,7 @@ mod tests {
         }))
         .unwrap();
         StoredEnvironment {
+            access: None,
             assignment: Assignment {
                 environment_id: spec.id.clone(),
                 node_id: "peer".into(),

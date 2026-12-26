@@ -8,8 +8,20 @@ use adx_core::inline_access::{EgressMatch, EgressRule, EnvironmentAccessConfig, 
 use adx_core::runtime::RuntimeIdentity;
 use adx_core::Error;
 use adxlet::egress_config::EgressSection;
-use adxlet::egress_control::EgressControl;
+use adxlet::egress_control::{ConfirmationReporter, EgressControl};
 use data_plane_gateway::egress_host::{EgressHost, EgressService};
+
+struct IgnoreConfirmations;
+
+#[async_trait::async_trait]
+impl ConfirmationReporter for IgnoreConfirmations {
+    async fn report_access_applied(
+        &self,
+        _report: adx_protocol::egress_control::EgressConfirmation,
+    ) -> adx_core::Result<()> {
+        Ok(())
+    }
+}
 async fn start(directory: &Path) -> (EgressControl, tempfile::TempDir) {
     let section: EgressSection = serde_json::from_value(serde_json::json!({
         "endpoint": "0.0.0.0:0",
@@ -29,7 +41,12 @@ async fn start(directory: &Path) -> (EgressControl, tempfile::TempDir) {
     tokio::spawn(async move {
         let _ = host.run(std::future::pending::<()>()).await;
     });
-    let control = EgressControl::new(socket, Duration::from_secs(2)).unwrap();
+    let control = EgressControl::new(
+        socket,
+        Duration::from_secs(2),
+        std::sync::Arc::new(IgnoreConfirmations),
+    )
+    .unwrap();
     (control, tempfile::tempdir().unwrap())
 }
 
@@ -75,12 +92,12 @@ async fn static_configuration_is_installed_and_released_over_the_contract() {
     let (control, _guard) = start(directory.path()).await;
     let sandbox_ip = Some("10.233.16.10".parse().unwrap());
     control
-        .install(&identity("env-1"), sandbox_ip, config())
+        .install_inline(&identity("env-1"), sandbox_ip, config())
         .await
         .unwrap();
     // Replacing with a fresh static configuration succeeds.
     control
-        .install(
+        .install_inline(
             &identity("env-1"),
             sandbox_ip,
             EnvironmentAccessConfig::default(),
@@ -91,6 +108,7 @@ async fn static_configuration_is_installed_and_released_over_the_contract() {
     let offline = EgressControl::new(
         directory.path().join("missing.sock"),
         Duration::from_secs(2),
+        std::sync::Arc::new(IgnoreConfirmations),
     )
     .unwrap();
     assert!(offline.drop_environment("env-1").await.is_err());
@@ -98,7 +116,7 @@ async fn static_configuration_is_installed_and_released_over_the_contract() {
     control.drop_runtime("env-1-1-r1").await;
 
     let missing_ip = control
-        .install(&identity("env-2"), None, config())
+        .install_inline(&identity("env-2"), None, config())
         .await
         .unwrap_err();
     assert!(
@@ -126,7 +144,7 @@ async fn invalid_configuration_categories_are_preserved() {
         }),
     };
     let error = control
-        .install(
+        .install_inline(
             &identity("env-2"),
             Some("10.233.16.12".parse().unwrap()),
             invalid,

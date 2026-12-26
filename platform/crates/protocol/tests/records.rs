@@ -182,6 +182,7 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
             "env": {"PATH": "/bin:/usr/bin"}
         })).unwrap()),
         access: None,
+        policy_access: None,
         snapshot_id: None,
         lifecycle: Default::default(),
         env: Default::default(),
@@ -350,6 +351,7 @@ fn workspace_quota_failure_roundtrips_with_its_evidence() {
         scheduling: Default::default(),
         execution: Default::default(),
         access: None,
+        policy_access: None,
     };
     let record = EnvironmentRecord {
         observation: None,

@@ -52,9 +52,11 @@ runtime_control:
 
 也可以将 Relay 的 `endpoint` 和 adxlet 的 `runtime_control.listen` 分别设为本机网桥地址上的 `10.88.0.1:19004` 和 `10.88.0.1:19003`。使用实际网桥 IPv4，启动前确认地址已就绪，通告地址和可信端点同步使用该地址。此时 sandboxd 必须支持并配置向该 IPv4 和端口投递的 TPROXY 规则及直连防护。旧节点保留通配监听配置。
 
-分进程的 adxlet 只配置 `egress: {}` 或指定 `control_socket`。Relay 配置
-`ADX_EGRESS_ENDPOINT=0.0.0.0:19004`；
-`ADX_EGRESS_CONTROL_SOCKET` 默认是 Relay 控制目录下的 `egress-control.sock`。
+分进程的 adxlet 的 `egress` 节只保留节点进程使用的键 `control_socket`（省略时默认是
+`proxy_socket` 同目录的 `egress-control.sock`）；不带数据面键。Relay 从环境变量读取
+数据面配置：`ADX_EGRESS_ENDPOINT`、`ADX_EGRESS_LEASE_TICK_SECONDS`、
+`ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS`、`ADX_EGRESS_INTERNAL_ENDPOINTS`；
+`ADX_EGRESS_CONTROL_SOCKET` 省略时默认是 Relay 控制目录下的 `egress-control.sock`。
 两种部署都在 sandboxd 的 `[plugin.network]` 配置
 `trusted_local_endpoints = ["10.88.0.1:19003"]`，与 Execd 看到的节点 IPv4 和端口完全一致。
 先排空节点，升级为支持该配置的 sandboxd，再更新 ADX；仅上报 `selective_egress_v1` 的旧实验版本不保证支持。
@@ -173,7 +175,7 @@ python build/e2e/egress_dns.py verify "$CASE_DIR" --endpoint 127.0.0.1:8443 \
 部署验收：需要提供 Access 的部署在 `build/e2e/sdk_smoke.py` 后加 `--require-access`。
 也可单独执行下方的 `ready`，不创建沙箱。Relay 的 `/readyz` 先成功时，节点可能还未上报。
 通过公开 SDK `resources()` 等待同一节点满足 `status == 0`（接收调度）和
-`ADX_INLINE_ACCESS` 包含目标 runtime（例 `v1:runc,runsc`）。旧值 `v1` 仅适用于 runsc。每秒检查，等待注册 60 秒；查询错误直接失败。
+`ADX_INLINE_ACCESS`（内联访问）或 `ADX_EGRESS_ACCESS`（策略托管访问）包含目标 runtime（例 `v1:runc,runsc`）。旧值 `v1` 仅适用于 runsc。每秒检查，等待注册 60 秒；查询错误直接失败。
 不传该开关的普通部署验收不查 Access。就绪只证明调度能力，业务路径需另测。
 
 测试使用上节隔离网络与已安装的 SDK，不从源码导入。客户端设置

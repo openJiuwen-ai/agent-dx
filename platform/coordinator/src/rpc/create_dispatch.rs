@@ -96,6 +96,17 @@ impl CoordinatorRpc {
                 return Ok(None);
             }
         };
+        // Central assignments carry the same resolved access attachment as
+        // local claims; assembly runs before dispatch because it reads
+        // published artifacts. Boxed to keep the resolution future off the
+        // create chain's stack budget.
+        let start_access = Box::pin(access_control::assemble_start_access(
+            &self.0.session,
+            &stored.spec.id,
+            &stored.spec.tenant_id,
+            stored.access.as_ref(),
+        ))
+        .await?;
         let request = pb::StartAssignedEnvironmentRequest {
             creation_request_id: stored
                 .creation
@@ -108,6 +119,7 @@ impl CoordinatorRpc {
             spec: Some(spec.clone().into()),
             assignment: Some(stored.assignment.clone().try_into().map_err(status)?),
             coordinator_epoch,
+            access_config: start_access,
         };
         let mut request = adx_observability::trace::inject(request);
         let response_timeout =
