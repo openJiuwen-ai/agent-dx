@@ -22,10 +22,10 @@
 //! Construction probes the collector (mirroring `FileJournal::open`
 //! refusing an unwritable path): a managed node does not start service
 //! with an unreachable audit collector. After a failed export the worker
-//! rebuilds the channel, so a collector that restarts is reached again
-//! by the next append; an export that times out still fails its append
-//! even if the collector lands the record afterwards — the acknowledgment
-//! is the contract, not the write.
+//! marks the channel for rebuild and reconnects while handling the next
+//! append, within that append's timeout budget; an export that times out
+//! still fails its append even if the collector lands the record
+//! afterwards — the acknowledgment is the contract, not the write.
 //!
 //! Endpoints are node-local and mirror the monitor adapter's shapes: a
 //! Unix-domain socket path (optionally `unix://`-prefixed) or a
@@ -51,8 +51,7 @@ pub const MIN_EXPORT_TIMEOUT_MS: u64 = 10;
 /// Upper bound for one export's acknowledgment wait, in milliseconds.
 pub const MAX_EXPORT_TIMEOUT_MS: u64 = 30_000;
 
-/// How long the startup probe and post-failure reconnect waits for the
-/// collector's TCP/UDS connect.
+/// How long the startup probe waits for the collector's TCP/UDS connect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One queued export: the wire record and the channel the worker answers
@@ -159,34 +158,38 @@ fn export_thread(
     // The collector answered the probe; service exports from here.
     let _ = ready.send(Ok(()));
     let mut client = EgressAuditClient::new(channel);
+    let mut need_reconnect = false;
     while let Ok(request) = inbox.recv() {
         let ExportRequest { wire, reply } = request;
         let outcome = runtime.block_on(async {
-            match tokio::time::timeout(timeout, client.export(tonic::Request::new(wire))).await {
-                Err(_) => Err(io::Error::other("audit export timed out")),
-                Ok(Err(status)) => Err(io::Error::other(format!(
-                    "audit export failed: {}",
-                    status.message()
-                ))),
-                Ok(Ok(response)) => {
-                    let ExportReceipt { event_id } = response.into_inner();
-                    Ok(Receipt { event_id })
+            let result = tokio::time::timeout(timeout, async {
+                if need_reconnect {
+                    let channel = endpoint.connect(timeout).await.map_err(|message| {
+                        io::Error::other(format!("audit collector reconnect failed: {message}"))
+                    })?;
+                    client = EgressAuditClient::new(channel);
                 }
+                let response =
+                    client
+                        .export(tonic::Request::new(wire))
+                        .await
+                        .map_err(|status| {
+                            io::Error::other(format!("audit export failed: {}", status.message()))
+                        })?;
+                let ExportReceipt { event_id } = response.into_inner();
+                Ok(Receipt { event_id })
+            })
+            .await;
+            match result {
+                Err(_) => Err(io::Error::other("audit export timed out")),
+                Ok(outcome) => outcome,
             }
         });
-        let acknowledged = outcome.is_ok();
+        need_reconnect = outcome.is_err();
         // The caller may have given up first (its own wait is bounded);
         // a dropped reply just abandons the answer.
         if reply.send(outcome).is_err() {
             continue;
-        }
-        // A failed export may have killed the channel (collector restart,
-        // dropped socket). Rebuild it so a recovered collector is reached
-        // again; a still-dead one stays fail-closed on the next append.
-        if !acknowledged {
-            if let Ok(channel) = runtime.block_on(endpoint.connect(CONNECT_TIMEOUT)) {
-                client = EgressAuditClient::new(channel);
-            }
         }
     }
 }
@@ -230,10 +233,10 @@ pub fn record_to_wire(record: &AuditRecord) -> EgressAuditRecord {
 /// reconstruct, rather than silently defaulting.
 pub fn record_from_wire(wire: &EgressAuditRecord) -> Option<AuditRecord> {
     let outcome = match &wire.outcome {
-        Some(outcome) => Some(Outcome {
-            state: OperationState::parse(&outcome.state)?,
-            detail: outcome.detail.clone(),
-        }),
+        Some(outcome) => Some(Outcome::new(
+            OperationState::parse(&outcome.state)?,
+            outcome.detail.clone(),
+        )),
         None => None,
     };
     let termination =
@@ -311,6 +314,11 @@ mod tests {
         Fail,
         /// Receive but never answer: the sink must time out.
         Silent,
+        /// Refuse the first export, then land subsequent ones.
+        FailOnce {
+            failed: std::sync::atomic::AtomicBool,
+            journal: Arc<crate::egress_audit::FileJournal>,
+        },
     }
 
     struct TestCollector {
@@ -334,6 +342,18 @@ mod tests {
                     }))
                 }
                 Behavior::Fail => Err(Status::unavailable("collector refuses exports")),
+                Behavior::FailOnce { failed, journal } => {
+                    if !failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return Err(Status::unavailable("first export refused"));
+                    }
+                    let record = record_from_wire(&request.into_inner())
+                        .ok_or_else(|| Status::invalid_argument("unparsable audit record"))?;
+                    let receipt = AuditSink::append(journal.as_ref(), record)
+                        .map_err(|error| Status::unavailable(error.to_string()))?;
+                    Ok(Response::new(ExportReceipt {
+                        event_id: receipt.event_id,
+                    }))
+                }
                 Behavior::Silent => {
                     std::future::pending::<std::result::Result<Response<ExportReceipt>, Status>>()
                         .await
@@ -463,6 +483,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_export_reconnects_on_the_next_append() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Arc::new(
+            crate::egress_audit::FileJournal::open(directory.path().join("collector.jsonl"))
+                .unwrap(),
+        );
+        let address = spawn_collector(Behavior::FailOnce {
+            failed: std::sync::atomic::AtomicBool::new(false),
+            journal,
+        })
+        .await;
+        let sink = assemble_sink(&[grpc_config(&address, 2_000)])
+            .unwrap()
+            .expect("configured sink");
+        let record = allow_record();
+        let error = sink.append(record.clone()).unwrap_err();
+        assert!(
+            error.to_string().contains("first export refused"),
+            "{error}"
+        );
+        let receipt = sink.append(record.clone()).unwrap();
+        assert_eq!(receipt.event_id, record.event_id);
+        let contents = std::fs::read_to_string(directory.path().join("collector.jsonl")).unwrap();
+        assert_eq!(contents.lines().count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn silent_collector_times_out() {
         let address = spawn_collector(Behavior::Silent).await;
         let sink = assemble_sink(&[grpc_config(&address, 50)])
@@ -532,6 +579,17 @@ mod tests {
         assert!(!receipt.event_id.is_empty());
         let contents = std::fs::read_to_string(directory.path().join("collector.jsonl")).unwrap();
         assert_eq!(contents.lines().count(), 1);
+    }
+
+    #[test]
+    fn wire_outcome_details_are_sanitized_and_bounded() {
+        let mut wire = record_to_wire(&outcome_record());
+        wire.outcome.as_mut().unwrap().detail = format!("line1\nline2\t{}", "x".repeat(10_000));
+        let record = record_from_wire(&wire).expect("valid state");
+        let detail = record.outcome.expect("outcome").detail;
+        assert!(!detail.contains('\n'));
+        assert!(detail.len() <= 256);
+        assert!(detail.starts_with("line1line2"));
     }
 
     #[test]

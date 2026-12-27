@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::BufWriter;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -216,14 +216,16 @@ impl Dedup {
     }
 }
 
-/// JSONL file journal with per-record flush and in-process event dedup.
-/// Open failure is an assembly-time refusal: a managed node does not
-/// start service with an unwritable audit journal. A missing parent
-/// directory is created, as the CA distribution does for its own
+/// JSONL file journal with per-record direct write and in-process event
+/// dedup. Each line is written in one call and rolled back to the prior
+/// file length on failure, so a retry never duplicates or splices a
+/// partial line. Open failure is an assembly-time refusal: a managed
+/// node does not start service with an unwritable audit journal. A missing
+/// parent directory is created, as the CA distribution does for its own
 /// directory.
 pub struct FileJournal {
     path: PathBuf,
-    inner: Mutex<(BufWriter<File>, Dedup)>,
+    inner: Mutex<(File, Dedup)>,
 }
 
 impl FileJournal {
@@ -238,7 +240,7 @@ impl FileJournal {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
             path: path.to_path_buf(),
-            inner: Mutex::new((BufWriter::new(file), Dedup::default())),
+            inner: Mutex::new((file, Dedup::default())),
         })
     }
 
@@ -248,24 +250,54 @@ impl FileJournal {
     }
 }
 
-fn append_journal_record<W: std::io::Write>(
+trait JournalFile {
+    fn length(&self) -> io::Result<u64>;
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
+    fn truncate(&mut self, length: u64) -> io::Result<()>;
+}
+
+impl JournalFile for File {
+    fn length(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        io::Write::write_all(self, bytes)
+    }
+
+    fn truncate(&mut self, length: u64) -> io::Result<()> {
+        self.set_len(length)
+    }
+}
+
+fn append_journal_record<W: JournalFile>(
     writer: &mut W,
     dedup: &mut Dedup,
     record: AuditRecord,
-) -> std::io::Result<Receipt> {
+) -> io::Result<Receipt> {
     if dedup.contains(&record.event_id) {
         return Ok(Receipt {
             event_id: record.event_id,
         });
     }
-    let line = serde_json::to_string(&record)
-        .map_err(|error| std::io::Error::other(format!("audit record encode: {error}")))?;
-    writer.write_all(line.as_bytes())?;
-    writer.write_all(b"\n")?;
-    // Per-record flush: a refused operation must find its decision
-    // line on disk, not in a lost buffer. Only an acknowledged record
-    // enters dedup so a retry after a failed write is not swallowed.
-    writer.flush()?;
+    let mut line = serde_json::to_string(&record)
+        .map_err(|error| io::Error::other(format!("audit record encode: {error}")))?;
+    line.push('\n');
+    let previous_len = writer.length()?;
+    // Per-record direct write: a refused operation must find its decision
+    // line on disk, not in a lost buffer. A failed write is truncated back
+    // to the pre-write length so a retry cannot duplicate or splice a
+    // partial line; only an acknowledged record enters dedup so a retry
+    // after a failed write is not swallowed.
+    if let Err(error) = writer.write_all(line.as_bytes()) {
+        return Err(match writer.truncate(previous_len) {
+            Ok(()) => error,
+            Err(rollback) => io::Error::new(
+                error.kind(),
+                format!("{error}; audit journal rollback failed: {rollback}"),
+            ),
+        });
+    }
     dedup.mark(&record.event_id);
     Ok(Receipt {
         event_id: record.event_id,
@@ -579,12 +611,15 @@ mod tests {
         struct FailingWriter {
             attempts: usize,
         }
-        impl std::io::Write for FailingWriter {
-            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        impl JournalFile for FailingWriter {
+            fn length(&self) -> std::io::Result<u64> {
+                Ok(0)
+            }
+            fn write_all(&mut self, _bytes: &[u8]) -> std::io::Result<()> {
                 self.attempts += 1;
                 Err(std::io::Error::other("disk full"))
             }
-            fn flush(&mut self) -> std::io::Result<()> {
+            fn truncate(&mut self, _length: u64) -> std::io::Result<()> {
                 Ok(())
             }
         }
@@ -596,5 +631,53 @@ mod tests {
         assert!(append_journal_record(&mut writer, &mut dedup, record.clone()).is_err());
         assert_eq!(writer.attempts, 2, "a retry reaches the writer again");
         assert!(!dedup.contains(&record.event_id));
+    }
+
+    #[test]
+    fn partial_journal_write_is_rolled_back_before_retry() {
+        struct PartialWriter {
+            bytes: Vec<u8>,
+            fail_next: bool,
+        }
+        impl JournalFile for PartialWriter {
+            fn length(&self) -> std::io::Result<u64> {
+                Ok(self.bytes.len() as u64)
+            }
+            fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    let half = bytes.len() / 2;
+                    self.bytes.extend_from_slice(&bytes[..half]);
+                    return Err(std::io::Error::other("disk full"));
+                }
+                self.bytes.extend_from_slice(bytes);
+                Ok(())
+            }
+            fn truncate(&mut self, length: u64) -> std::io::Result<()> {
+                self.bytes.truncate(usize::try_from(length).unwrap());
+                Ok(())
+            }
+        }
+        let mut writer = PartialWriter {
+            bytes: b"existing\n".to_vec(),
+            fail_next: true,
+        };
+        let mut dedup = Dedup::default();
+        let record = AuditRecord::allow("env-1", Some("op-1"), 1_000, 2, None, None, None);
+        assert!(append_journal_record(&mut writer, &mut dedup, record.clone()).is_err());
+        assert_eq!(
+            writer.bytes, b"existing\n",
+            "a partial write is truncated back to the prior line"
+        );
+        assert!(!dedup.contains(&record.event_id));
+        let receipt = append_journal_record(&mut writer, &mut dedup, record.clone()).unwrap();
+        assert_eq!(receipt.event_id, record.event_id);
+        assert!(dedup.contains(&record.event_id));
+        let contents = String::from_utf8(writer.bytes).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2, "retry must not duplicate or splice lines");
+        assert_eq!(lines[0], "existing");
+        let decoded: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(decoded["event_id"], record.event_id);
     }
 }
