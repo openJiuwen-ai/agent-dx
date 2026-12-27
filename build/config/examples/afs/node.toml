@@ -173,6 +173,10 @@ dfs_write_buffer_idle_bytes = 134217728
 # directory = "/opt/adx/cache/afs/peer"
 # capacity_bytes = 268435456
 
+# Initialize new workspaces from JiuwenSwarm user templates and agent/workspace on the Home node.
+# [ownerfs_workspace_init]
+# enabled = false
+
 [hixl]
 # Auto skips HIXL when no devices are configured. Explicit hixl mode requires
 # at least one device entry. HIXL requires a native HIXL build, encrypted mTLS,

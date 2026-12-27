@@ -5,6 +5,19 @@ use afs_error::Result;
 use std::path::Component;
 
 pub(super) fn validate(role: Role, cfg: &Config) -> Result<()> {
+    if cfg.ownerfs_workspace_init.enabled {
+        if role != Role::Node || !cfg.ownerfs {
+            return Err(invalid("ownerfs_workspace_init requires Node OwnerFs"));
+        }
+        let source = std::path::Path::new(super::JIUWENSWARM_HOME);
+        let overlaps =
+            |path: &std::path::Path| source.starts_with(path) || path.starts_with(source);
+        if overlaps(&cfg.ownerfs_data_dir) || cfg.ownerfs_mount.as_deref().is_some_and(overlaps) {
+            return Err(invalid(
+                "OwnerFs data and mount paths must not overlap the JiuwenSwarm directory",
+            ));
+        }
+    }
     if let Some(api) = &cfg.ownerfs_workspace_api {
         if role != Role::Node || !cfg.ownerfs || cfg.ownerfs_mount.is_none() || cfg.outlet.is_none()
         {

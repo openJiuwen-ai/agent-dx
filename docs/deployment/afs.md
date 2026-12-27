@@ -352,6 +352,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |
 | `ownerfs_peer_forward_o_direct` | 产品差异 | Home Node | `false` | 在 Home 节点的 `node.toml` 设置。默认只读远端句柄在 Home 以缓冲方式打开；设为 `true`（或启动时传 `--ownerfs-peer-forward-o-direct true`）恢复透传。可写句柄不受影响 |
 | `ownerfs_mkdir_load_balance` | 产品差异 | Meta | `false` | 新 OwnerFs workspace 由 Meta 按 HRW 放置；写在 Node 配置里会启动失败 |
+| `[ownerfs_workspace_init]` | 产品差异 | Node | 默认关闭 | 在 Home 本机为新 workspace 初始化九问用户配置和工作区资源，见下文 |
 | `ownerfs_adopt_on_startup` | 产品差异 | Node | `false` | 启动时把 OwnerFs 数据根下已存在的一级目录纳管为 workspace；隐藏项、`lost+found`、非 ASCII/非 UTF-8 名、挂载点与超长名跳过并告警；Meta tombstone 记录为已删除的 workspace 不纳管，其目录移入 trash 回收；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |
 | `dfs_mount` | 产品差异 | Node | 无 | DFS FUSE 挂载点；不设则不挂载 |
 | `dfs_external_backend` | 产品差异 | 两者 | 无 | 外部 S3 持久化；不设则用原生副本，子键见[DFS 外部 S3 连接](#dfs-外部-s3-连接)。仅 TOML |
@@ -443,6 +444,28 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 OwnerFs workspace bind 的 3 个键目前没有启动 WARN。
 
 **Meta 专用键写在 Node 配置里**。`meta_*` 13 个调优键、`dfs_desired_copies`、`dfs_sync_required_copies`、`dfs_min_distinct_nodes`、`dfs_min_distinct_failure_domains`、`dfs_local_copy`、`dfs_replica_failure_policy`、`dfs_min_degraded_copies`、`dfs_gc_grace_ms` 写在 Node 配置里不会报错：Node 只解析和校验，不使用这些值，修改它们不会改变 Meta 的行为，副本策略以 Meta 配置为准。配置了 `dfs_external_backend` 时，Node 还会校验那 4 个副本计数都是 `1`、`dfs_local_copy` 是 `required`，否则启动失败。`meta_store` 写成 `local-file` 或 `memory` 时在 Node 配置里同样不生效，Node 通过注册结果判断 Meta 的持久能力；写成 `redis` 或 `etcd` 时 Node 一定启动失败（这两个取值要求的 `meta_redis_url`／`meta_etcd_endpoints` 在 Node 上被拒绝）。例外共 5 个键，写在 Node 配置里（TOML 或 CLI）会启动失败（`CONFIG_INVALID`）：`ownerfs_mkdir_load_balance`、`meta_redis_url`、`meta_etcd_endpoints`、`meta_etcd_max_request_bytes`、`meta_store_prefix`（`afs/src/config/common.rs`）。Node 专用键写在 Meta 配置里也只解析和校验，例外是 `experimental_ownerfs_workspace_bind = true` 与 `dfs_peer_cache`，在 Meta 上会启动失败（`afs/src/config/dfs.rs`）。
+
+## OwnerFs 新建 workspace 初始化
+
+升级所有候选 Home 的 `afs-node` 后，在各节点的 `node.toml` 中添加以下配置段。省略配置段或 `enabled` 默认为关闭。回退旧版本前先移除整个配置段。
+
+```toml
+[ownerfs_workspace_init]
+enabled = true
+```
+
+首次通过 Workspace API 或 FUSE 一级 `mkdir` 创建 workspace 时，Home 在设置配额后从本机 `/root/.jiuwenswarm/` 读取以下内容，写入新 workspace 的 `.jiuwenswarm/`。已有目录、重复请求、纳管和重启恢复不重复复制。
+
+| 本机来源 | 新工作区 |
+| --- | --- |
+| `config/agentos-user-template.yaml` | `config/config.yaml` |
+| `config/agentos-user-template.env` | `config/.env` |
+| `agent/workspace/` | 递归复制到 `agent/workspace/`，含隐藏文件 |
+
+- 仅创建空目录 `agent/sessions/`、`agent/.checkpoint/`、`agent/.logs/`、`.agent_teams/agent_groups/built_in/` 和 `.agent_teams/agent_groups/local/`。源目录的其他内容不复制。
+- 初始化的文件和目录归 workspace 的 UID/GID 所有。两份配置权限为 `0600`，新建的目录为 `0700`，递归复制的文件和目录仅保留普通权限位。
+- OwnerFs 数据目录和挂载点不得与 `/root/.jiuwenswarm/` 重叠。确保复制范围内的内容适合分发给所有用户。创建时才读取源文件，缺少所需文件或目录、复制范围内含符号链接或特殊文件、复制失败时中止创建。
+- 复制在数据卷的私有目录 `.ownerfs-init/` 中完成，成功后才原子改名并激活。不要向此目录写入业务数据。
 
 ## OwnerFs workspace bind ON
 
