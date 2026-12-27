@@ -202,109 +202,90 @@ async fn full_response_queues_shared_reads_but_not_light_probe_or_lease() {
 #[tokio::test]
 #[ignore = "requires real Redis; build/ci/run.py storage"]
 async fn slow_full_reply_does_not_delay_stop_or_lease_observation() {
+    for promote in [false, true] {
+        super::with_redis_clock(|redis| slow_full_reply(redis, promote)).await;
+    }
+}
+
+async fn slow_full_reply(redis: Redis, promote: bool) {
     use super::redis_proxy::Proxy;
     use adx_coordinator::{readiness::Readiness, storage::RedisStore};
-    use std::time::Instant;
-    use tokio::time::timeout;
+    use tokio::time::{advance, Instant};
 
-    for promote in [false, true] {
-        let redis = Redis::new().await;
-        redis.store().await.begin(1).await.unwrap();
-        let proxy = Proxy::new(&redis.url).await;
-        let lease_proxy = Proxy::new(&redis.url).await;
-        let store = RedisStore::connect(&proxy.url, "test", Duration::from_secs(10))
-            .await
-            .unwrap();
-        let lease =
-            CoordinatorLease::new(&lease_proxy.url, "test", Duration::from_secs(1)).unwrap();
-        assert!(lease
-            .acquire("primary", Duration::from_secs(10))
-            .await
-            .unwrap());
-        let full_reply = proxy.gate.reached.notified();
-        proxy.stall(1);
-        let standby = Standby::new(store);
-        let readiness = Readiness::new();
-        let start_stop_timer = tokio::sync::Notify::new();
-        let run = standby.run_until_promotion(
-            &lease,
-            "standby",
-            Duration::from_millis(150),
-            Duration::from_secs(2),
-            &readiness,
-            async {
-                start_stop_timer.notified().await;
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            },
-        );
-        tokio::pin!(run);
-        let control = async {
-            timeout(Duration::from_secs(1), full_reply)
-                .await
-                .expect("proxy must hold the full reply");
-            if promote {
-                // Redis release and acquisition can each take a full lease RPC
-                // budget. Time the loop's reaction once the acquire reply exists.
-                let acquire_reply = lease_proxy.gate.reached.notified();
-                lease_proxy.hold_matching_response(b"\r\nstandby\r\n");
-                assert!(lease.release("primary").await.unwrap());
-                timeout(Redis::COMMAND_TIMEOUT, acquire_reply)
-                    .await
-                    .expect("standby must acquire while the full reply is held");
-                lease_proxy.release();
-            } else {
-                // Count only observations made while the full reply is held.
-                lease_proxy.gate.eval_times.lock().unwrap().clear();
-                start_stop_timer.notify_one();
+    let ttl = Duration::from_millis(150);
+    let tick = ttl / 3;
+    redis.store().await.begin(1).await.unwrap();
+    let proxy = Proxy::new(&redis.url).await;
+    let lease_proxy = Proxy::new(&redis.url).await;
+    let store = RedisStore::connect(&proxy.url, "test", Duration::from_secs(10))
+        .await
+        .unwrap();
+    let lease = CoordinatorLease::new(&lease_proxy.url, "test", Duration::from_secs(1)).unwrap();
+    // Redis TIME keeps running. Only an explicit release should free the lease
+    // within the shared clock fixture's 30 s wall-clock watchdog.
+    assert!(lease
+        .acquire("primary", Duration::from_secs(60))
+        .await
+        .unwrap());
+
+    let full_reply = proxy.gate.reached.notified();
+    let first_observation = lease_proxy.gate.reached.notified();
+    proxy.stall(1);
+    lease_proxy.notify_eval_replies();
+    let standby = Standby::new(store);
+    let readiness = Readiness::new();
+    let stop = tokio::sync::Notify::new();
+    let run = standby.run_until_promotion(
+        &lease,
+        "standby",
+        ttl,
+        Duration::from_secs(2),
+        &readiness,
+        stop.notified(),
+    );
+    tokio::pin!(run);
+    let control = async {
+        full_reply.await;
+        // Cross Tokio's timer-wheel rounding boundary for the immediate tick.
+        advance(Duration::from_millis(1)).await;
+        first_observation.await;
+        if promote {
+            lease_proxy.release();
+            assert!(lease.release("primary").await.unwrap());
+            let acquired = lease_proxy.gate.reached.notified();
+            lease_proxy.hold_matching_response(b"\r\nstandby\r\n");
+            advance(tick).await;
+            acquired.await;
+        } else {
+            // Require one real Redis reply per tick over the entire 300 ms window.
+            // No socket or scheduler delay advances the test clock.
+            let until = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < until {
+                let observed = lease_proxy.gate.reached.notified();
+                advance(tick).await;
+                observed.await;
             }
-        };
-        let start = Instant::now();
-        tokio::select! {
-            biased;
-            result = &mut run => panic!("standby exited before the signal: {result:?}"),
-            () = control => {}
         }
-        let triggered = Instant::now();
-        assert_eq!(
-            timeout(Duration::from_millis(750), run)
-                .await
-                .expect("slow Redis reply must not hold the standby loop")
-                .unwrap(),
-            promote
-        );
-        eprintln!(
-            "standby_slow_reply promote={promote} elapsed_us={} trigger_to_exit_us={}",
-            start.elapsed().as_micros(),
-            triggered.elapsed().as_micros()
-        );
-        if !promote {
-            let times = lease_proxy.gate.eval_times.lock().unwrap();
-            assert!(
-                times.len() >= 4,
-                "lease observations continue while the full reply is held"
-            );
-            let max_gap = times
-                .windows(2)
-                .map(|pair| pair[1].duration_since(pair[0]))
-                .max()
-                .unwrap();
-            assert!(max_gap < Duration::from_millis(250));
-            eprintln!(
-                "standby_slow_reply observations={} max_gap_us={} signal_to_exit_us={}",
-                times.len(),
-                max_gap.as_micros(),
-                triggered
-                    .elapsed()
-                    .saturating_sub(Duration::from_millis(300))
-                    .as_micros()
-            );
-        }
-        assert!(
-            !readiness.get().ready(),
-            "a blocked full check cannot latch readiness"
-        );
-        proxy.release();
+    };
+    tokio::select! {
+        biased;
+        result = &mut run => panic!("standby exited before the signal: {result:?}"),
+        () = control => {}
     }
+    if promote {
+        lease_proxy.release();
+        // Let the proxy's release loop wake up, then require promotion
+        // without advancing time again.
+        advance(tick).await;
+    } else {
+        stop.notify_one();
+    }
+    assert_eq!(run.await.unwrap(), promote);
+    assert!(
+        !readiness.get().ready(),
+        "a blocked full check cannot latch readiness"
+    );
+    proxy.release();
 }
 
 #[tokio::test]

@@ -97,25 +97,6 @@ type Fixture = (
     RoutePublisher,
 );
 
-async fn with_redis_clock<T>(run: impl AsyncFnOnce(common::Redis) -> T) -> T {
-    // Redis startup polls for readiness on real time. Once ready, keep Tokio
-    // from auto-advancing to a command deadline while waiting for socket I/O.
-    // The blocking waiter also bounds a missing event on the wall clock.
-    let redis = common::Redis::new().await;
-    let (done, wait) = std::sync::mpsc::channel();
-    let mut watchdog =
-        tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(30)));
-    tokio::time::pause();
-    let result = tokio::select! {
-        _ = &mut watchdog => panic!("Redis test stalled with the clock paused"),
-        value = run(redis) => value,
-    };
-    tokio::time::resume();
-    done.send(()).unwrap();
-    watchdog.await.unwrap().unwrap();
-    result
-}
-
 async fn fixture(timeout: Duration) -> Fixture {
     with_redis_clock(|redis| setup(redis, timeout)).await
 }
