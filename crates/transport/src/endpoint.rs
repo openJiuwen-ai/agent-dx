@@ -33,16 +33,53 @@ impl NodeEndpoint {
             return Ok(Self::Unix(Arc::new(PathBuf::from(endpoint))));
         }
         let authority = endpoint.strip_prefix("http://").unwrap_or(endpoint);
-        // A TCP authority needs an explicit port; anything else (bare name,
-        // another scheme) is not a node-local endpoint.
+        // A TCP authority needs an explicit host and port; anything else
+        // (bare name, another scheme) is not a node-local endpoint.
         if authority.contains("://") {
             return Err("unsupported endpoint scheme");
         }
-        let Some((_, port)) = authority.rsplit_once(':') else {
-            return Err("tcp endpoint requires host:port");
+        let port = if let Some(rest) = authority.strip_prefix('[') {
+            let Some((host, tail)) = rest.split_once(']') else {
+                return Err("ipv6 endpoint requires a closing bracket");
+            };
+            if host.is_empty() {
+                return Err("tcp endpoint host is empty");
+            }
+            if !host
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'))
+            {
+                return Err("ipv6 endpoint host is invalid");
+            }
+            let Some(port) = tail.strip_prefix(':') else {
+                return Err("tcp endpoint requires host:port");
+            };
+            port
+        } else {
+            let Some((host, port)) = authority.split_once(':') else {
+                return Err("tcp endpoint requires host:port");
+            };
+            if host.is_empty() {
+                return Err("tcp endpoint host is empty");
+            }
+            if port.contains(':') {
+                return Err("tcp endpoint authority has extra colons");
+            }
+            if host.bytes().any(|byte| {
+                byte.is_ascii_whitespace() || matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'@')
+            }) {
+                return Err("tcp endpoint host is invalid");
+            }
+            port
         };
         if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err("tcp endpoint port must be numeric");
+        }
+        let port_number: u16 = port
+            .parse()
+            .map_err(|_| "tcp endpoint port is out of range")?;
+        if port_number == 0 {
+            return Err("tcp endpoint port must be non-zero");
         }
         Ok(Self::Tcp(authority.into()))
     }
@@ -103,14 +140,33 @@ mod tests {
             NodeEndpoint::parse("http://127.0.0.1:19004"),
             Ok(NodeEndpoint::Tcp("127.0.0.1:19004".into()))
         );
+        assert_eq!(
+            NodeEndpoint::parse("localhost:65535"),
+            Ok(NodeEndpoint::Tcp("localhost:65535".into()))
+        );
+        assert_eq!(
+            NodeEndpoint::parse("[::1]:8080"),
+            Ok(NodeEndpoint::Tcp("[::1]:8080".into()))
+        );
         for bad in [
             "",
             "unix://",
             "https://127.0.0.1:19004",
             "localhost",
             "127.0.0.1:",
+            "127.0.0.1:0",
             "127.0.0.1:port",
             "127.0.0.1:80/path",
+            ":19004",
+            "http://:19004",
+            "127.0.0.1:65536",
+            "127.0.0.1:999999999999999999999",
+            "127.0.0.1:80:90",
+            "a:b:80",
+            "bad host:19004",
+            "[::1:8080",
+            "[]:8080",
+            "[::1]8080",
         ] {
             assert!(NodeEndpoint::parse(bad).is_err(), "{bad:?}");
         }

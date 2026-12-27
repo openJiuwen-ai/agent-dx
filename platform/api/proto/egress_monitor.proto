@@ -14,7 +14,10 @@ package adx.egress.monitor.v1;
 service EgressMonitor {
   // Judge one connection's traffic. The stream opens with the Start
   // event, ends with the End event; every event carries the stream's
-  // sequence number and the plugin answers one verdict per event.
+  // sequence number and the plugin answers one verdict per event. A
+  // verdict may attach a next deadline; adxlet then sends a Tick event
+  // when the connection stays silent until that wall-clock deadline, so
+  // time-driven conditions are judged on silent connections too.
   rpc Watch(stream MonitorEvent) returns (stream MonitorVerdict);
 }
 
@@ -31,7 +34,17 @@ message MonitorEvent {
     // Response body bytes after framing removal.
     bytes response_chunk = 5;
     EndEvent end = 6;
+    // Time advanced without traffic while the connection stayed silent.
+    TickEvent tick = 7;
   }
+}
+
+// Time advanced without new traffic. adxlet sends this event when the
+// next deadline from a previous verdict is reached; the plugin judges
+// time-based conditions and answers one verdict like any other event.
+message TickEvent {
+  // Wall-clock time of this tick in Unix milliseconds.
+  uint64 now_unix_ms = 1;
 }
 
 // The connection summary opening every monitored stream. The request
@@ -70,4 +83,8 @@ message MonitorVerdict {
   // and underscores. Malformed verdicts are treated as monitor errors.
   string reason_code = 3;
   string detail = 4;
+  // Earliest wall-clock time (Unix milliseconds) at which adxlet should
+  // send a Tick event if the connection stays silent; 0 means no deadline.
+  // Updated by every verdict.
+  uint64 deadline_unix_ms = 5;
 }

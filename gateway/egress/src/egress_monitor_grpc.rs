@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use adx_protocol::egress_monitor::egress_monitor_client::EgressMonitorClient;
 use adx_protocol::egress_monitor::{
-    monitor_event, EndEvent, MonitorEvent, MonitorVerdict, StartEvent,
+    monitor_event, EndEvent, MonitorEvent, MonitorVerdict, StartEvent, TickEvent,
 };
 use adx_transport::endpoint::NodeEndpoint;
 use async_trait::async_trait;
@@ -77,6 +77,7 @@ pub struct RemoteMonitorSession {
     config_json: Vec<u8>,
     stream: Option<WatchStream>,
     seq: u64,
+    deadline_unix_ms: Option<u64>,
 }
 
 impl std::fmt::Debug for RemoteMonitorSession {
@@ -130,6 +131,7 @@ impl RemoteMonitorSession {
             config_json: config_json.into_bytes(),
             stream: None,
             seq: 0,
+            deadline_unix_ms: None,
         })
     }
 
@@ -143,8 +145,9 @@ impl RemoteMonitorSession {
 
     /// Map one plugin verdict to the chain verdict, enforcing the
     /// sequence answer and the reason-code shape.
-    fn verdict_from(&self, verdict: MonitorVerdict) -> Verdict {
+    fn verdict_from(&mut self, verdict: MonitorVerdict) -> Verdict {
         if verdict.seq != self.seq {
+            self.deadline_unix_ms = None;
             return self.failure(
                 MONITOR_VERDICT_INVALID,
                 &format!(
@@ -153,23 +156,25 @@ impl RemoteMonitorSession {
                 ),
             );
         }
-        if !verdict.terminate {
-            return Verdict::Continue;
+        if verdict.terminate {
+            self.deadline_unix_ms = None;
+            if !reason_code_is_valid(&verdict.reason_code) {
+                return self.failure(
+                    MONITOR_VERDICT_INVALID,
+                    &format!(
+                        "verdict reason code {:?} violates the reason-code shape",
+                        verdict.reason_code
+                    ),
+                );
+            }
+            return Verdict::Terminate {
+                monitor: self.name.clone(),
+                reason_code: verdict.reason_code,
+                detail: verdict.detail,
+            };
         }
-        if !reason_code_is_valid(&verdict.reason_code) {
-            return self.failure(
-                MONITOR_VERDICT_INVALID,
-                &format!(
-                    "verdict reason code {:?} violates the reason-code shape",
-                    verdict.reason_code
-                ),
-            );
-        }
-        Verdict::Terminate {
-            monitor: self.name.clone(),
-            reason_code: verdict.reason_code,
-            detail: verdict.detail,
-        }
+        self.deadline_unix_ms = (verdict.deadline_unix_ms > 0).then_some(verdict.deadline_unix_ms);
+        Verdict::Continue
     }
 
     /// Connect and open the Watch stream. Errors carry the message for
@@ -179,10 +184,17 @@ impl RemoteMonitorSession {
     async fn open(
         endpoint: &NodeEndpoint,
         timeout: Duration,
+        first_event: MonitorEvent,
     ) -> std::result::Result<WatchStream, String> {
         let channel = endpoint.connect(timeout).await?;
         let mut client = EgressMonitorClient::new(channel);
         let (events, inbox) = mpsc::channel::<MonitorEvent>(16);
+        // Queue the first event before awaiting the response head: a plugin
+        // implementation may read the first message before returning its
+        // response, and waiting for headers first would deadlock both sides.
+        events
+            .try_send(first_event)
+            .map_err(|_| "monitor stream inbox closed".to_string())?;
         let response = tokio::time::timeout(timeout, client.watch(ReceiverStream::new(inbox)))
             .await
             .map_err(|_| "monitor watch open timed out".to_string())?
@@ -196,9 +208,17 @@ impl RemoteMonitorSession {
     /// Send one event and wait for its verdict, fail-closed on every
     /// transport or contract error.
     async fn exchange(&mut self, event: monitor_event::Event) -> Verdict {
+        let seq = self.seq + 1;
+        let message = MonitorEvent {
+            seq,
+            event: Some(event),
+        };
         if self.stream.is_none() {
-            match Self::open(&self.endpoint, self.timeout).await {
-                Ok(stream) => self.stream = Some(stream),
+            match Self::open(&self.endpoint, self.timeout, message).await {
+                Ok(stream) => {
+                    self.seq = seq;
+                    self.stream = Some(stream);
+                }
                 Err(message) => {
                     return self.failure(
                         MONITOR_UNAVAILABLE,
@@ -206,20 +226,21 @@ impl RemoteMonitorSession {
                     )
                 }
             }
+        } else {
+            let Some(stream) = self.stream.as_mut() else {
+                return self.failure(MONITOR_UNAVAILABLE, "monitor stream is gone");
+            };
+            self.seq = seq;
+            if stream.events.send(message).await.is_err() {
+                return self.failure(MONITOR_UNAVAILABLE, "monitor stream closed");
+            }
         }
         let Some(stream) = self.stream.as_mut() else {
             return self.failure(MONITOR_UNAVAILABLE, "monitor stream is gone");
         };
-        self.seq += 1;
-        let message = MonitorEvent {
-            seq: self.seq,
-            event: Some(event),
-        };
-        if stream.events.send(message).await.is_err() {
-            return self.failure(MONITOR_UNAVAILABLE, "monitor stream closed");
-        }
         let verdict = stream.verdicts.message();
-        match tokio::time::timeout(self.timeout, verdict).await {
+        let result = tokio::time::timeout(self.timeout, verdict).await;
+        match result {
             Err(_) => self.failure(MONITOR_UNAVAILABLE, "monitor verdict wait timed out"),
             Ok(Err(status)) => self.failure(
                 MONITOR_UNAVAILABLE,
@@ -270,9 +291,12 @@ impl MonitorSession for RemoteMonitorSession {
             .await
     }
 
-    async fn poll(&mut self, _now_unix_ms: u64) -> Verdict {
-        // Verdicts answer events; there is no event to send here.
-        Verdict::Continue
+    async fn poll(&mut self, now_unix_ms: u64) -> Verdict {
+        if self.stream.is_none() {
+            return Verdict::Continue;
+        }
+        self.exchange(monitor_event::Event::Tick(TickEvent { now_unix_ms }))
+            .await
     }
 
     async fn end(&mut self, cause: EndCause) {
@@ -291,6 +315,10 @@ impl MonitorSession for RemoteMonitorSession {
 
     fn requires_plain_body(&self) -> bool {
         self.plain_body
+    }
+
+    fn deadline_unix_ms(&self) -> Option<u64> {
+        self.deadline_unix_ms
     }
 }
 
@@ -325,6 +353,14 @@ pub(crate) mod tests {
         Silent,
         /// Terminate the Start event with a malformed reason code.
         BadCode,
+        /// Return response headers only after reading the first request event;
+        /// continue every event.
+        WaitForFirstEvent,
+        /// Continue Start with a deadline, then terminate the first Tick event.
+        Timed {
+            deadline_unix_ms: u64,
+            observed_tick: tokio::sync::mpsc::UnboundedSender<u64>,
+        },
     }
 
     pub(crate) struct TestPlugin {
@@ -337,6 +373,7 @@ pub(crate) mod tests {
             terminate,
             reason_code: reason_code.into(),
             detail: "test".into(),
+            deadline_unix_ms: 0,
         }
     }
 
@@ -349,11 +386,27 @@ pub(crate) mod tests {
             request: Request<Streaming<MonitorEvent>>,
         ) -> std::result::Result<Response<Self::WatchStream>, Status> {
             let mut events = request.into_inner();
-            let (verdicts, inbox) = mpsc::channel::<std::result::Result<MonitorVerdict, Status>>(8);
             let behavior = self.behavior.clone();
+            let first = if matches!(behavior, Behavior::WaitForFirstEvent) {
+                match events.next().await {
+                    Some(Ok(message)) => Some(message),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let (verdicts, inbox) = mpsc::channel::<std::result::Result<MonitorVerdict, Status>>(8);
             tokio::spawn(async move {
                 let mut seq = 0u64;
-                while let Some(Ok(message)) = events.next().await {
+                let mut pending = first;
+                loop {
+                    let message = match pending.take() {
+                        Some(message) => message,
+                        None => match events.next().await {
+                            Some(Ok(message)) => message,
+                            _ => break,
+                        },
+                    };
                     seq += 1;
                     match &behavior {
                         Behavior::TerminateChunk { code, observed } => {
@@ -379,6 +432,34 @@ pub(crate) mod tests {
                                 let _ = verdicts.send(Ok(verdict(seq, true, "BAD-CODE"))).await;
                             }
                         }
+                        Behavior::WaitForFirstEvent => {
+                            let _ = verdicts.send(Ok(verdict(seq, false, ""))).await;
+                        }
+                        Behavior::Timed {
+                            deadline_unix_ms,
+                            observed_tick,
+                        } => match message.event.as_ref() {
+                            Some(monitor_event::Event::Start(_)) => {
+                                let _ = verdicts
+                                    .send(Ok(MonitorVerdict {
+                                        seq,
+                                        terminate: false,
+                                        reason_code: String::new(),
+                                        detail: "test".into(),
+                                        deadline_unix_ms: *deadline_unix_ms,
+                                    }))
+                                    .await;
+                            }
+                            Some(monitor_event::Event::Tick(tick)) => {
+                                let _ = observed_tick.send(tick.now_unix_ms);
+                                let _ = verdicts
+                                    .send(Ok(verdict(seq, true, "duration_exceeded")))
+                                    .await;
+                            }
+                            _ => {
+                                let _ = verdicts.send(Ok(verdict(seq, false, ""))).await;
+                            }
+                        },
                     }
                 }
             });
@@ -458,6 +539,37 @@ pub(crate) mod tests {
         assert_eq!(start.path, "/pulls");
         assert_eq!(start.request_head, summary().request_head);
         assert_eq!(start.config_json, br#"{"window":1}"#);
+    }
+
+    #[tokio::test]
+    async fn plugin_may_read_first_event_before_returning_headers() {
+        let address = spawn_tcp_plugin(Behavior::WaitForFirstEvent).await;
+        let mut session =
+            RemoteMonitorSession::new("metrics-sidecar", address, 500, false, "{}".into()).unwrap();
+        let verdict = tokio::time::timeout(Duration::from_secs(2), session.start(&summary()))
+            .await
+            .expect("watch must send the first event before awaiting response headers");
+        assert_eq!(verdict, Verdict::Continue);
+        session.end(EndCause::Completed).await;
+    }
+
+    #[tokio::test]
+    async fn verdict_deadline_makes_silent_connection_judgeable() {
+        let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let address = spawn_tcp_plugin(Behavior::Timed {
+            deadline_unix_ms: 2_000,
+            observed_tick: observed_tx,
+        })
+        .await;
+        let mut session =
+            RemoteMonitorSession::new("metrics-sidecar", address, 500, false, "{}".into()).unwrap();
+        assert_eq!(session.deadline_unix_ms(), None);
+        assert_eq!(session.start(&summary()).await, Verdict::Continue);
+        assert_eq!(session.deadline_unix_ms(), Some(2_000));
+        let verdict = session.poll(2_000).await;
+        assert!(terminated(&verdict, "metrics-sidecar", "duration_exceeded"));
+        assert_eq!(observed_rx.recv().await, Some(2_000));
+        session.end(EndCause::Terminated).await;
     }
 
     #[tokio::test]
@@ -588,6 +700,9 @@ pub(crate) mod tests {
             "http://safety",
             "tcp://safety:1",
             "",
+            ":50051",
+            "127.0.0.1:65536",
+            "127.0.0.1:80:90",
         ] {
             assert!(NodeEndpoint::parse(bad).is_err(), "{bad}");
         }
