@@ -5,6 +5,7 @@ use crate::{storage::StoredSnapshot, VolumePlacement};
 use tokio::sync::MutexGuard;
 
 struct Inputs {
+    scheduler_config: crate::SchedulerConfig,
     scheduler_only: bool,
     specs: BTreeMap<String, EnvironmentSpec>,
     nodes: BTreeMap<String, StoredNode>,
@@ -17,6 +18,7 @@ struct Inputs {
 impl Inputs {
     fn take(state: &mut State) -> Self {
         Self {
+            scheduler_config: state.scheduler.config.clone(),
             scheduler_only: state.scheduler_only,
             specs: std::mem::take(&mut state.specs),
             nodes: std::mem::take(&mut state.nodes),
@@ -91,7 +93,8 @@ impl Prepared {
                     .insert(id.clone(), record.as_ref().clone());
             }
         }
-        let mut scheduler = Coordinator::restore(&saved, placement)?;
+        let mut scheduler =
+            Coordinator::restore_with_config(&saved, placement, inputs.scheduler_config.clone())?;
         scheduler.use_generation_source(session.clone());
         for (id, node) in &mut saved.nodes {
             // A maintenance receipt can predate a heartbeat that closed admission.

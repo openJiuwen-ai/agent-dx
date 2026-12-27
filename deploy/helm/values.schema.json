@@ -282,7 +282,10 @@
       }
     },
     "scheduling": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "image_affinity": { "type": "boolean" }
+      }
     },
     "namespace": {
       "type": "string",

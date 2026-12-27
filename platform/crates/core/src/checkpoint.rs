@@ -69,11 +69,7 @@ pub fn is_oci_digest(value: &str) -> bool {
 /// Effective OCI image supplied to the runtime, if content-addressed.
 /// Explicit execution rootfs takes precedence over the top-level image.
 pub fn immutable_oci_rootfs(spec: &crate::EnvironmentSpec) -> Option<&str> {
-    let image = match spec.execution.rootfs.as_ref().map(|root| &root.source) {
-        Some(crate::execution::StorageSource::Image(image)) => image,
-        None => &spec.image,
-        Some(_) => return None,
-    };
+    let image = spec.rootfs_image()?;
     let (repository, digest) = image.split_once('@')?;
     (!repository.is_empty() && is_oci_digest(digest)).then_some(image)
 }

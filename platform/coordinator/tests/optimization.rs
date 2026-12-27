@@ -154,11 +154,17 @@ fn journal_overflow_rebuilds_candidates_instead_of_using_stale_capacity() {
 }
 #[test]
 fn optimization_matches_uncached_selection_under_mixed_mutations() {
-    for policy in [Placement::Pack, Placement::Spread] {
+    for (policy, image_affinity) in [
+        (Placement::Pack, false),
+        (Placement::Spread, false),
+        (Placement::Pack, true),
+        (Placement::Spread, true),
+    ] {
         // Compare selection semantics under identical attempt budgets. Wall-clock
         // yields can advance the two queues differently when the host is busy;
         // time-budget behavior is covered separately in optimization_safety.rs.
         let config = SchedulerConfig {
+            image_affinity,
             max_duration: Duration::MAX,
             ..Default::default()
         };
@@ -186,6 +192,9 @@ fn optimization_matches_uncached_selection_under_mixed_mutations() {
             let mut r = spec(&format!("i{i}"));
             r.resources.cpu_millis = 1 + i % 3;
             r.tenant_id = format!("t{}", i % 3);
+            if image_affinity {
+                r.image = format!("image:{}", i % 5);
+            }
             let d = fast.submit(r.clone()).unwrap();
             assert_eq!(slow.submit(r).unwrap(), d);
             let a = fast.schedule(d).unwrap();
