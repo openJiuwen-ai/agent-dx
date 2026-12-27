@@ -143,6 +143,53 @@ fn runtime_filter_rejects_unsupported_or_unreported_backend() {
     assert!(select(&node));
 }
 #[test]
+fn policy_access_shares_rankings_but_requires_policy_capability() {
+    let framework = Framework::builtin(Placement::Pack);
+    let snapshot = Default::default();
+    let mut request = request();
+    request.resources.disk_bytes = 0;
+    assert!(framework.supports_aggregation(&request, &snapshot));
+    request.policy_access = Some(Default::default());
+    assert!(
+        framework.supports_aggregation(&request, &snapshot),
+        "policy access shares the base ranking and is checked at selection time"
+    );
+    let mut node = Node {
+        id: "n".into(),
+        capacity: request.resources,
+        available: true,
+        labels: [(
+            adx_core::scheduling::NODE_INLINE_ACCESS_LABEL.into(),
+            "v1:runsc".into(),
+        )]
+        .into_iter()
+        .collect(),
+        devices: vec![],
+        runtime_classes: vec!["runsc".into()],
+    };
+    let allows = |node: &Node| {
+        framework
+            .allows(
+                &request,
+                &Candidate {
+                    node,
+                    available: node.capacity,
+                    devices: &[],
+                    snapshot: &snapshot,
+                    prepared: None,
+                },
+            )
+            .unwrap()
+    };
+    assert!(!allows(&node));
+    node.labels.insert(
+        adx_core::scheduling::NODE_EGRESS_ACCESS_LABEL.into(),
+        "v1:runsc".into(),
+    );
+    assert!(allows(&node));
+}
+
+#[test]
 fn inline_access_fit_requires_the_policy_capability_for_policy_environments() {
     let mut request = request();
     request.policy_access = Some(Default::default());

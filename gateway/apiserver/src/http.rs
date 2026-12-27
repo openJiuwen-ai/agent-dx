@@ -430,7 +430,12 @@ impl Api {
                     false,
                 );
             }
-            let value = match body(request.into_body(), 65_536).await {
+            let value = match body(
+                request.into_body(),
+                adx_core::access_control::MAX_POLICY_BODY_BYTES,
+            )
+            .await
+            {
                 Ok(value) => value,
                 Err(error) => return error_response(error, &request_id, None, None, false),
             };

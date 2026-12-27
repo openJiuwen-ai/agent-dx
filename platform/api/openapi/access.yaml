@@ -28,8 +28,11 @@ info:
     own tenant namespace.
 
     The API Server is a thin boundary: it shape-checks the payload, then the
-    Coordinator repeats every validation before adjudication. Artifacts never
-    touch an Environment; runtime enforcement is a separate read path.
+    Coordinator repeats every validation before adjudication. Its request body
+    budget is derived from the core policy validation limits (100 rules and the
+    per-rule monitor, path and host bounds), so every shape-valid policy reaches
+    validation and feature checks instead of being cut off as 413. Artifacts
+    never touch an Environment; runtime enforcement is a separate read path.
 servers:
   - url: https://{address}
     variables:

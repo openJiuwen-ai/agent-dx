@@ -71,6 +71,19 @@ pub fn validate_monitor_name(name: &str) -> Result<()> {
 pub const MAX_MONITORS_PER_RULE: usize = 8;
 /// Upper bound on one monitor binding's serialized configuration (module M13).
 pub const MAX_MONITOR_CONFIG_BYTES: usize = 64 * 1024;
+const MAX_POLICY_MONITOR_ENVELOPE_BYTES: usize = 128;
+const MAX_POLICY_RULE_ENVELOPE_BYTES: usize = 4 * 1024;
+const MAX_POLICY_DEFINITION_ENVELOPE_BYTES: usize = 4 * 1024;
+/// Upper bound on one JSON policy-definition body, derived from the policy
+/// validation limits above. The public HTTP boundary and the internal publish
+/// RPC share this budget so every shape-valid policy reaches validation and
+/// feature checks instead of being cut off by a smaller transport limit.
+pub const MAX_POLICY_BODY_BYTES: usize = MAX_RULES
+    * (MAX_MONITORS_PER_RULE * (MAX_MONITOR_CONFIG_BYTES + MAX_POLICY_MONITOR_ENVELOPE_BYTES)
+        + MAX_PATH_BYTES
+        + MAX_HOST_BYTES
+        + MAX_POLICY_RULE_ENVELOPE_BYTES)
+    + MAX_POLICY_DEFINITION_ENVELOPE_BYTES;
 
 /// One runtime traffic monitor bound to a rule (module M13): the monitor
 /// name — a compile-time built-in or a cluster-registered remote monitor —
@@ -1492,5 +1505,40 @@ mod tests {
         assert_eq!(frame.policies.len(), 1);
         assert_eq!(frame.bindings.len(), 1);
         assert!(frame.validate().is_ok());
+    }
+    #[test]
+    fn policy_body_budget_covers_the_maximum_valid_rule() {
+        let padding = MAX_MONITOR_CONFIG_BYTES - r#"{"x":""}"#.len();
+        let config = serde_json::json!({"x": "a".repeat(padding)});
+        assert_eq!(
+            serde_json::to_vec(&config).unwrap().len(),
+            MAX_MONITOR_CONFIG_BYTES
+        );
+        let rule = PolicyRule {
+            id: "r".repeat(64),
+            match_: HttpMatch {
+                scheme: "https".into(),
+                host: "h".repeat(MAX_HOST_BYTES),
+                port: 65_535,
+                method: Some("OPTIONS".into()),
+                path_exact: Some(format!("/{}", "p".repeat(MAX_PATH_BYTES - 1))),
+            },
+            credential_binding_ref: Some(CredentialBindingRef {
+                id: "c".repeat(64),
+                version: u64::MAX,
+            }),
+            monitors: vec![monitor_binding(&"m".repeat(64), config); MAX_MONITORS_PER_RULE],
+        };
+        assert!(definition("policy", vec![rule.clone()]).validate().is_ok());
+        let rule_bytes = serde_json::to_vec(&rule).unwrap().len();
+        let per_rule = MAX_MONITORS_PER_RULE
+            * (MAX_MONITOR_CONFIG_BYTES + MAX_POLICY_MONITOR_ENVELOPE_BYTES)
+            + MAX_PATH_BYTES
+            + MAX_HOST_BYTES
+            + MAX_POLICY_RULE_ENVELOPE_BYTES;
+        assert!(rule_bytes <= per_rule, "{rule_bytes} > {per_rule}");
+        assert!(
+            MAX_POLICY_BODY_BYTES >= MAX_RULES * rule_bytes + MAX_POLICY_DEFINITION_ENVELOPE_BYTES
+        );
     }
 }

@@ -298,6 +298,120 @@ async fn policy_publication_distinguishes_precheck_and_unknown_outcomes() {
 }
 
 #[tokio::test]
+async fn policy_managed_create_rejects_reuse_of_unmanaged_environment() {
+    let fixture = Fixture::new().await;
+    let admin = "admin-detail-key-00000000000000000000";
+    let mut headers = auth(admin);
+    headers.push(("X-Request-Id", "create-plain".into()));
+    let first = http::request(
+        fixture.api.clone(),
+        "POST",
+        "/api/environment/v1/environments",
+        &headers,
+        &json!({"image":"tools:1","name":"policy-reuse"}).to_string(),
+    )
+    .await;
+    assert_eq!(
+        first.status().as_u16(),
+        200,
+        "{:?}",
+        String::from_utf8_lossy(first.body())
+    );
+
+    let mut headers = auth(admin);
+    headers.push(("X-Request-Id", "create-policy".into()));
+    let response = http::request(
+        fixture.api.clone(),
+        "POST",
+        "/api/environment/v1/environments",
+        &headers,
+        &json!({
+            "image":"tools:1",
+            "name":"policy-reuse",
+            "policyAccess":{"policyRefs":[]}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        response.status().as_u16(),
+        409,
+        "{:?}",
+        String::from_utf8_lossy(response.body())
+    );
+    assert_eq!(body_json(&response)["error"]["code"], "CONFLICT");
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn policy_publication_accepts_a_body_near_the_core_budget() {
+    let fixture = Fixture::new().await;
+    let key = "k".repeat(32);
+    let padding = adx_core::access_control::MAX_MONITOR_CONFIG_BYTES - r#"{"x":""}"#.len();
+    let config = format!(r#"{{"x":"{}"}}"#, "a".repeat(padding));
+    let path = format!(
+        "/{}",
+        "p".repeat(adx_core::access_control::MAX_PATH_BYTES - 1)
+    );
+    let mut body = String::from(r#"{"id":"near-limit","rules":["#);
+    for index in 0..adx_core::access_control::MAX_RULES {
+        if index > 0 {
+            body.push(',');
+        }
+        body.push_str(&format!(
+            r#"{{"id":"rule-{index}","match":{{"scheme":"http","host":"example.com","port":80,"pathExact":"{path}"}},"monitors":["#
+        ));
+        for monitor in 0..adx_core::access_control::MAX_MONITORS_PER_RULE {
+            if monitor > 0 {
+                body.push(',');
+            }
+            body.push_str(r#"{"name":"byte_budget","config":"#);
+            body.push_str(&config);
+            body.push('}');
+        }
+        body.push_str("]}");
+    }
+    body.push_str("]}");
+    let limit = adx_core::access_control::MAX_POLICY_BODY_BYTES;
+    assert!(
+        body.len() <= limit,
+        "fixture {} > budget {}",
+        body.len(),
+        limit
+    );
+    assert!(
+        body.len() > limit * 9 / 10,
+        "fixture should be near the budget: {} / {}",
+        body.len(),
+        limit
+    );
+    let response = http::request(
+        fixture.api.clone(),
+        "POST",
+        "/api/access/v1/policies",
+        &auth(&key),
+        &body,
+    )
+    .await;
+    assert_eq!(
+        response.status().as_u16(),
+        201,
+        "{:?}",
+        String::from_utf8_lossy(response.body())
+    );
+    let published = fixture.state.access_publishes.lock().unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(
+        published[0].rules.len(),
+        adx_core::access_control::MAX_RULES
+    );
+    assert_eq!(
+        published[0].rules[0].monitors[0].config_json.len(),
+        adx_core::access_control::MAX_MONITOR_CONFIG_BYTES
+    );
+}
+
+#[tokio::test]
 async fn removed_access_update_receipt_route_is_not_served() {
     let fixture = Fixture::new().await;
     let response = http::request(

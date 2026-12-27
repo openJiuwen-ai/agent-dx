@@ -841,6 +841,14 @@ fn existing_running_response(
             "environment runtime does not support inline access configuration",
         ));
     }
+    let requested_policy_access = input
+        .get("policyAccess")
+        .is_some_and(|value| !value.is_null());
+    if requested_policy_access && confirmed_spec.policy_access.is_none() {
+        return Err(Status::failed_precondition(
+            "environment runtime does not support policy access configuration",
+        ));
+    }
     if record.state == pb::EnvironmentState::Failed as i32 {
         if let Some(failure) = &record.failure {
             let failure: adx_core::RuntimeFailure =
@@ -1330,6 +1338,24 @@ mod tests {
         assert!(unmanaged.get("access").is_none());
         let error =
             existing_running_response(&json!({"access": {}}), &unmanaged_record).unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn existing_running_rejects_requested_policy_access_on_unmanaged_record() {
+        let record = pb::EnvironmentRecord {
+            spec: Some(pb::EnvironmentSpec {
+                id: "tenant-worker".into(),
+                tenant_id: "tenant".into(),
+                ..Default::default()
+            }),
+            creation_request_id: "create-plain".into(),
+            state: pb::EnvironmentState::Running as i32,
+            ..Default::default()
+        };
+        let error =
+            existing_running_response(&json!({"policyAccess": {"policyRefs": []}}), &record)
+                .unwrap_err();
         assert_eq!(error.code(), Code::FailedPrecondition);
     }
 

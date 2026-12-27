@@ -9,10 +9,11 @@ pub const NODE_HOST_UUID_LABEL: &str = "ADX_NODE_HOST_UUID";
 /// has confirmed node-level diversion and can enforce inline access rules.
 pub const NODE_INLINE_ACCESS_LABEL: &str = "ADX_INLINE_ACCESS";
 /// Reserved registration label reported by an adxlet that understands the
-/// policy-based access protocol (`policy_access` environments, watch frames
-/// and confirmations) and can execute it. Distinct from the inline label so
-/// a mixed-version cluster never schedules a policy-managed environment onto
-/// an older node that would ignore the field and fail open.
+/// policy-based access protocol (`policy_access` environments, access
+/// configuration application and applied reports) and can execute it.
+/// Distinct from the inline label so a mixed-version cluster never schedules
+/// a policy-managed environment onto an older node that would ignore the
+/// field and fail open.
 pub const NODE_EGRESS_ACCESS_LABEL: &str = "ADX_EGRESS_ACCESS";
 pub const NODE_INLINE_ACCESS_V1: &str = "v1";
 

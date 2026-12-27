@@ -844,7 +844,8 @@ async fn run_primary(
             ))
             .add_service(pb::auth_service_server::AuthServiceServer::new(auth))
             .add_service(
-                pb::access_control_service_server::AccessControlServiceServer::new(access_control),
+                pb::access_control_service_server::AccessControlServiceServer::new(access_control)
+                    .max_decoding_message_size(adx_core::access_control::MAX_POLICY_BODY_BYTES),
             )
             .add_service(
                 pb::route_service_server::RouteServiceServer::new(routes.clone())

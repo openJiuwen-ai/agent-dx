@@ -735,7 +735,10 @@ impl Fixture {
                 .add_service(pb::node_service_server::NodeServiceServer::new(endpoint.clone()))
                 .add_service(pb::coordinator_service_server::CoordinatorServiceServer::new(endpoint.clone()))
                 .add_service(pb::volume_service_server::VolumeServiceServer::new(endpoint.clone()))
-                .add_service(pb::access_control_service_server::AccessControlServiceServer::new(endpoint.clone()))
+                .add_service(
+                    pb::access_control_service_server::AccessControlServiceServer::new(endpoint.clone())
+                        .max_decoding_message_size(adx_core::access_control::MAX_POLICY_BODY_BYTES),
+                )
                 .add_service(pb::environment_directory_service_server::EnvironmentDirectoryServiceServer::new(endpoint))
                 .add_service(pb::snapshot_service_server::SnapshotServiceServer::new(snapshots.clone()))
                 .add_service(pb::snapshot_preparation_service_server::SnapshotPreparationServiceServer::new(snapshots))

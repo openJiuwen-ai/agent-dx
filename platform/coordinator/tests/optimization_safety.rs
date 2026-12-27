@@ -438,6 +438,57 @@ fn peer_policies_and_custom_profiles_never_enter_semantic_cache() {
     assert_eq!(m.stats(0).unwrap().cache_builds, 0);
 }
 #[test]
+fn policy_access_shares_rankings_but_rechecks_policy_capability() {
+    for cache in [0, 32] {
+        let config = SchedulerConfig {
+            image_affinity: false,
+            candidate_cache_entries: cache,
+            max_duration: Duration::MAX,
+            ..Default::default()
+        };
+        let mut coordinator = Coordinator::with_config(1, Placement::Pack, config.clone()).unwrap();
+        let mut inline_only = node("a");
+        inline_only
+            .labels
+            .insert(NODE_INLINE_ACCESS_LABEL.into(), "v1:r".into());
+        let mut policy_capable = node("b");
+        policy_capable
+            .labels
+            .insert(NODE_EGRESS_ACCESS_LABEL.into(), "v1:r".into());
+        coordinator.register(inline_only.clone()).unwrap();
+        coordinator.register(policy_capable.clone()).unwrap();
+        let ordinary = place(&mut coordinator, spec("ordinary"), "a");
+        let mut policy = spec("policy");
+        policy.policy_access = Some(Default::default());
+        let assigned = place(&mut coordinator, policy, "b");
+        if cache != 0 {
+            let stats = coordinator.stats(0).unwrap();
+            assert_eq!(stats.cache_builds, 1);
+            assert_eq!(stats.cache_hits, 1);
+        }
+        coordinator.release(&ordinary).unwrap();
+        coordinator.release(&assigned).unwrap();
+
+        // Reverse order: a policy request must not restrict later ordinary
+        // requests to policy-capable nodes.
+        let mut reverse = Coordinator::with_config(1, Placement::Pack, config).unwrap();
+        reverse.register(inline_only).unwrap();
+        reverse.register(policy_capable).unwrap();
+        let mut policy = spec("policy-first");
+        policy.policy_access = Some(Default::default());
+        let assigned = place(&mut reverse, policy, "b");
+        reverse.release(&assigned).unwrap();
+        let ordinary = place(&mut reverse, spec("ordinary-after"), "a");
+        reverse.release(&ordinary).unwrap();
+        if cache != 0 {
+            let stats = reverse.stats(0).unwrap();
+            assert_eq!(stats.cache_builds, 1);
+            assert_eq!(stats.cache_hits, 1);
+        }
+    }
+}
+
+#[test]
 fn cached_scalar_request_respects_new_cross_shard_reverse_anti_affinity() {
     let mut m = Coordinator::new(2, Placement::Pack).unwrap();
     let mut a = node("a");

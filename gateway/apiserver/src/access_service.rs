@@ -229,7 +229,8 @@ impl AccessService {
         let definition = policy_definition(body)?;
         let mut client = pb::access_control_service_client::AccessControlServiceClient::new(
             self.clients.coordinator().await?,
-        );
+        )
+        .max_encoding_message_size(adx_core::access_control::MAX_POLICY_BODY_BYTES);
         let response = self
             .clients
             .rpc(
