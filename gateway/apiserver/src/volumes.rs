@@ -7,6 +7,19 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use tonic::Status;
 
+pub(crate) fn parse_volume_spec(input: Value) -> Result<VolumeSpec, Status> {
+    // VolumeSource is internally tagged. Its variant is decoded from a buffer.
+    if input["source"].as_object().is_some_and(|source| {
+        source
+            .keys()
+            .any(|key| !matches!(key.as_str(), "type" | "storage_domain" | "path"))
+    }) {
+        return Err(Status::invalid_argument("invalid Volume definition"));
+    }
+    adx_core::reject_ignored_fields(input)
+        .map_err(|_| Status::invalid_argument("invalid Volume definition"))
+}
+
 fn encode(value: impl serde::Serialize) -> Result<Value, Status> {
     serde_json::to_value(value).map_err(|_| Status::internal("Volume response encoding failed"))
 }
@@ -74,8 +87,7 @@ impl EnvironmentService {
                     _ => return Err(Status::invalid_argument("invalid Volume owner ID")),
                 };
                 object.insert("tenant_id".into(), json!(caller.tenant_id));
-                let spec: VolumeSpec = serde_json::from_value(input)
-                    .map_err(|_| Status::invalid_argument("invalid Volume definition"))?;
+                let spec = parse_volume_spec(input)?;
                 spec.validate().map_err(adx_protocol::status)?;
                 let value = self
                     .clients
@@ -157,5 +169,26 @@ impl EnvironmentService {
             )
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_stored_volumes_accept_extensions() {
+        let input = json!({"tenant_id":"t","id":"v",
+            "source":{"type":"directory","storage_domain":"s","path":"p"}});
+        let expected = parse_volume_spec(input.clone()).unwrap();
+        for pointer in ["", "/source"] {
+            let mut wire = input.clone();
+            wire.pointer_mut(pointer).unwrap()["future"] = true.into();
+            assert_eq!(
+                serde_json::from_value::<VolumeSpec>(wire.clone()).unwrap(),
+                expected
+            );
+            assert!(parse_volume_spec(wire).is_err());
+        }
     }
 }

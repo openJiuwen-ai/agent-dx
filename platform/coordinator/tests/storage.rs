@@ -1545,7 +1545,7 @@ async fn recovery_assignment_is_durable_and_old_generation_cannot_publish() {
         recovery_profile: profile,
         id: "pause".into(),
         origin: None,
-        expires_at_unix_seconds: None,
+        expires_at_unix_seconds: Some(2),
         source_runtime_id: "held-1".into(),
         artifact: adx_core::CheckpointArtifact {
             storage: "shared".into(),
@@ -1583,6 +1583,12 @@ async fn recovery_assignment_is_durable_and_old_generation_cannot_publish() {
             .unwrap()
     );
     let restarted = db.begin(1).await.unwrap();
+    // The target started recovery before expiry, without an explicit wake.
+    assert!(saved.resume.is_none());
+    assert!(matches!(
+        restarted.request_resume("held", 2).await,
+        Err(Error::ResponseTimeout(_))
+    ));
     assert_eq!(restarted.get("held").await.unwrap(), saved);
     let scheduler =
         Coordinator::restore(&restarted.snapshot().await.unwrap(), Placement::Pack).unwrap();

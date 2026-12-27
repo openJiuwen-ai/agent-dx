@@ -178,7 +178,7 @@ impl EnvironmentService {
             return Err(Status::invalid_argument("invalid seed Volume definition"));
         }
         volume_obj.insert("tenant_id".into(), Value::String(caller.tenant_id.clone()));
-        let seed_volume: adx_core::volumes::VolumeSpec = serde_json::from_value(input.volume)
+        let seed_volume = crate::volumes::parse_volume_spec(input.volume)
             .map_err(|_| Status::invalid_argument("invalid seed Volume definition"))?;
         if seed_volume.id != volume_id
             || seed_volume.access_mode != adx_core::volumes::AccessMode::Exclusive

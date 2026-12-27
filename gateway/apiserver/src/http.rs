@@ -1353,9 +1353,9 @@ struct InstancePageCursor {
     administrator: bool,
     // Absent in cursors minted before host path lookup existed; both sides
     // compare as `None` for an unfiltered list.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     host_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     match_mode: Option<String>,
 }
 
@@ -2222,6 +2222,12 @@ mod error_contract_tests {
             ..Default::default()
         };
         let token = instance_page_token("environment-00100", &tenant, None).unwrap();
+        // A pre-filter API Server rejects even null-valued filter keys.
+        let bytes = URL_SAFE_NO_PAD.decode(&token).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"after":"environment-00100","tenant_id":"tenant-a","administrator":false})
+        );
         assert_eq!(
             instance_page_after(Some(&token), &tenant, None)
                 .unwrap()

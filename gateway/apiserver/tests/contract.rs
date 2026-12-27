@@ -1174,3 +1174,10 @@ fn vm_bootstrap_selects_the_deployment_drive_before_rpc() {
         }
     }
 }
+
+#[test]
+fn process_extensions_are_internal_only() {
+    let body = json!({"image":"image", "process":{"commands":[["true"]], "future":true}});
+    assert!(create_spec(body.clone(), &caller()).is_err());
+    assert!(adx_apiserver::contract::create_timeouts(&body).is_err());
+}

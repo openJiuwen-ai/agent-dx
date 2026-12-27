@@ -26,7 +26,6 @@ use tokio::{
 use tower::service_fn;
 
 #[derive(Clone, Debug, PartialEq, Eq, clap::Args, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Apply {
     #[arg(long)]
     pub task_id: String,
@@ -67,7 +66,7 @@ pub enum Command {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "op", deny_unknown_fields)]
+#[serde(tag = "op")]
 pub(super) enum Request {
     #[serde(rename = "upgrade_adxlet_apply")]
     Apply(Apply),

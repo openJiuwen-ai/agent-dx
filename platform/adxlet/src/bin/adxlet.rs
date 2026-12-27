@@ -90,7 +90,7 @@ struct Config {
     execd_port: u16,
     #[serde(default)]
     runtime_control: Option<adxlet::control_stream::StreamConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "adx_core::reject_ignored_fields")]
     runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
     #[serde(default)]
     checkpoint_runtime_binaries: BTreeMap<String, PathBuf>,

@@ -8,7 +8,6 @@ fn default_scale_in_window_seconds() -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ServicePoolPolicy {
     pub reserved_replicas: u32,
     pub max_replicas: u32,
@@ -87,7 +86,7 @@ pub struct ScaleControl {
     pub last_scale_in_ms: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PoolQueryKind {
     Status,
     Members {
@@ -104,7 +103,6 @@ pub enum PoolQueryKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PoolQuery {
     pub scope: crate::activator::AliasRequest,
     pub query: PoolQueryKind,

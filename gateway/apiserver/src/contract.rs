@@ -12,6 +12,7 @@ struct Create {
     prefer_image_path: Option<bool>,
     #[serde(rename = "processUser")]
     process_user: Option<adx_core::execution::ProcessUser>,
+    #[serde(deserialize_with = "adx_core::reject_ignored_fields")]
     process: Option<adx_core::execution::WorkloadProcess>,
     name: String,
     namespace: String,

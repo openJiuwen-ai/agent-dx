@@ -20,7 +20,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MANIFEST_LIMIT: usize = 4 * 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Manifest {
     version: u32,
     size: u64,
@@ -28,7 +27,6 @@ struct Manifest {
     directories: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct FileEntry {
     path: String,
     size: u64,

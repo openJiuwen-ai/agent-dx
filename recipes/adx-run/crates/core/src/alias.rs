@@ -15,7 +15,6 @@ pub struct VersionWeight {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AliasConfig {
     pub tenant: String,
     pub template: String,

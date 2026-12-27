@@ -5,7 +5,6 @@ use std::time::Duration;
 use tokio::time::Instant as Deadline;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct TimerHandoff {
     pub(crate) version: u32,
     pub(crate) saved_at_unix_ms: u64,
@@ -13,7 +12,6 @@ pub(crate) struct TimerHandoff {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct TimerEntry {
     pub(crate) environment_id: String,
     pub(crate) generation: u64,
@@ -430,7 +428,15 @@ mod tests {
             entries: vec![entry()],
         })
         .unwrap();
+        json["unknown"] = true.into();
         json["entries"][0]["unknown"] = true.into();
+        let restored: TimerHandoff = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            restored.entries[0].remaining_at(restored.saved_at_unix_ms, 1499),
+            1
+        );
+        assert_eq!(restored.entries[0].next_run_timeout_seconds, Some(17));
+        json["entries"][0]["timer_sequence"] = "invalid".into();
         assert!(serde_json::from_value::<TimerHandoff>(json).is_err());
     }
 

@@ -31,6 +31,9 @@ Read the skill for the task at hand. Follow the applicable `AGENTS.md` and use t
 - Preserve existing behavior when a feature is disabled. Document intentional changes and the versions that must interoperate. Check affected contracts during upgrades, mixed-version operation and rollback.
   - Check Redis metadata reads and writes, Coordinator–adxlet RPCs and protocols between Ingress, Relay and Execd.
   - Check SDK–API Server requests and responses and the SDK–Execd Tunnel protocol.
+  - For persisted records and internal messages shared across versions, accept additive optional fields, including in nested types. Give new fields a compatible default when absent and omit them on write when older readers require it. Older writers may drop unknown fields on rewrite. Do not add generic unknown-field storage or forwarding.
+  - Keep public requests and deployment configuration strict where required, even when they share a type with stored data. Check every deserialization site before changing `deny_unknown_fields`. Preserve identity, authorization, isolation, version checks and mutually exclusive inputs. Gate changes that require new behavior until all readers support them.
+  - Test both directions of version skew. Cover takeover or restart with added fields, a rewrite followed by another read, and rejection of malformed known fields. Verify that existing strict inputs still reject typos.
   - Avoid aliases and migrations for unpublished prototypes.
 - Keep locks local to the state they protect and release them before I/O or expensive work. Check retry and recovery behavior, authorization boundaries and sensitive data in diagnostics.
 - Reuse test fixtures and parameterize cases that differ only in inputs and expected results. Explain changes to existing test conditions or assertions against the intended contract.

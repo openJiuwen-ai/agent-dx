@@ -559,6 +559,7 @@ async fn hot_replace_reaps_old_and_replay_spawns_only_once() {
     // same identifiers while the supervisor continues independently.
     let mut payload = serde_json::to_value(&fixture.args).unwrap();
     payload["op"] = json!("upgrade_adxlet_apply");
+    payload["future"] = json!(true);
     let mut connection = UnixStream::connect(fixture.state().join("supervisor.sock"))
         .await
         .unwrap();
