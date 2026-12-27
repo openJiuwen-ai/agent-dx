@@ -2007,6 +2007,25 @@ async fn p3_retention_runtime_idle_expiry_is_a_durable_management_change() {
         "outside retention is not permanent exactly-once"
     );
 }
+
+fn txn_requiring_missing_node_session() -> MetaTxn {
+    let request = RequestKey::new("condition", "false");
+    let mut txn = MetaTxn::new(request.clone(), StoreOperation::ActivateRoot);
+    txn.conditions
+        .push(TxnCondition::RequestAbsent(request.clone()));
+    txn.conditions
+        .push(TxnCondition::Missing(MetaKey::CurrentNodeSession {
+            node_id: "node-a".into(),
+        }));
+    txn.mutations
+        .push(TxnMutation::RecordRequestOutcome(RequestOutcome {
+            request,
+            operation: StoreOperation::ActivateRoot,
+            result: OperationResult::Empty,
+        }));
+    txn
+}
+
 #[tokio::test]
 async fn p3_retention_runtime_busy_requests_do_not_reset_cleanup_deadline() {
     use journal::MetaLog;
@@ -2022,31 +2041,39 @@ async fn p3_retention_runtime_busy_requests_do_not_reset_cleanup_deadline() {
         .register_node_session(key.clone(), lease("session"))
         .await
         .unwrap();
-    // Keep the writer active without generating new decisions. A timer
-    // created anew by every recv iteration would never reach its deadline.
+    // Retrying the expiring key itself can protect it on every cleanup tick.
+    // A separate failed condition keeps the writer busy without appending decisions.
+    let retry = txn_requiring_missing_node_session();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     let mut attempts = 0usize;
-    let mut recommitted = false;
-    while tokio::time::Instant::now() < deadline {
+    while store.committed().await.unwrap().requests.contains_key(&key) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ready retries starved the durable expiry record after {attempts} attempts"
+        );
+        assert!(matches!(
+            store.compare_and_commit(retry.clone()).await.unwrap(),
+            TxnOutcome::ConditionFailed {
+                existing_outcome: None,
+                ..
+            }
+        ));
         attempts += 1;
-        let outcome = store
-            .register_node_session(key.clone(), lease("session"))
-            .await
-            .unwrap();
-        if matches!(outcome, TxnOutcome::Committed { .. }) {
-            recommitted = true;
-            break;
-        }
     }
-    println!("P3 busy expiry attempts={attempts} recommitted={recommitted}");
     assert!(
         attempts >= 32,
         "test did not exercise a sustained ready writer"
     );
-    assert!(
-        recommitted,
-        "ready retries starved the durable expiry record"
-    );
+    assert!(matches!(
+        store
+            .register_node_session(key, lease("session"))
+            .await
+            .unwrap(),
+        TxnOutcome::Committed {
+            revision: StoreRevision(2),
+            ..
+        }
+    ));
     let recovered = log.recover().await.unwrap();
     assert!(
         recovered
@@ -3668,20 +3695,7 @@ async fn p3_log_failed_condition_and_oversize_do_not_append_or_publish() {
         .await
         .unwrap();
     let tip = log.recover().await.unwrap().tip;
-    let request = RequestKey::new("condition", "false");
-    let mut txn = MetaTxn::new(request.clone(), StoreOperation::ActivateRoot);
-    txn.conditions
-        .push(TxnCondition::RequestAbsent(request.clone()));
-    txn.conditions
-        .push(TxnCondition::Missing(MetaKey::CurrentNodeSession {
-            node_id: "node-a".into(),
-        }));
-    txn.mutations
-        .push(TxnMutation::RecordRequestOutcome(RequestOutcome {
-            request,
-            operation: StoreOperation::ActivateRoot,
-            result: OperationResult::Empty,
-        }));
+    let txn = txn_requiring_missing_node_session();
     assert!(matches!(
         store.compare_and_commit(txn).await.unwrap(),
         TxnOutcome::ConditionFailed {
