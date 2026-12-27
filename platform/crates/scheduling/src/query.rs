@@ -16,6 +16,8 @@ pub struct Prepared {
     pub preferred_anti: Vec<PeerMatches>,
     pub reverse: BTreeSet<(String, Option<String>)>,
     pub reverse_missing_node: bool,
+    /// Same-node match for the implicit, low-weight Environment preference.
+    pub preferred_peers: Option<crate::snapshot::LabelPeers>,
     pub groups: Vec<Vec<BTreeSet<String>>>,
     pub reverse_group_nodes: BTreeSet<String>,
     pub spread: Vec<BTreeMap<String, u64>>,
@@ -75,10 +77,7 @@ impl Prepared {
                         if g.target == PlacementTarget::Node {
                             BTreeSet::new()
                         } else {
-                            snapshot
-                                .matching(&r.tenant_id, &term.selector)
-                                .map(|p| p.node_id.clone())
-                                .collect()
+                            snapshot.matching_nodes(&r.tenant_id, &term.selector)
                         }
                     })
                     .collect()

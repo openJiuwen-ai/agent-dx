@@ -75,6 +75,7 @@ fn peer_groups_preserve_or_tenants_pending_placements_and_reverse_exclusion() {
     let mut peer = request("peer");
     peer.scheduling.labels.insert("app".into(), "db".into());
     s.place(PlacedEnvironment {
+        shard_id: 0,
         spec: peer,
         node_id: "b".into(),
     });
@@ -93,6 +94,7 @@ fn peer_groups_preserve_or_tenants_pending_placements_and_reverse_exclusion() {
     r.scheduling.placement_groups[0].anti = true;
     assert_eq!(selected(&r, &s).as_deref(), Some("a"));
     s.place(PlacedEnvironment {
+        shard_id: 0,
         spec: r,
         node_id: "a".into(),
     });

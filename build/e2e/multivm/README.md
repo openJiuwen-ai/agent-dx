@@ -144,7 +144,10 @@ python3 build/e2e/multivm/capacity_queue.py \
 `placement_policy.py` checks the Pack/Spread part of `MV-03` through two
 unpinned public SDK creates and persisted/physical placement. Run it twice,
 once against a deployment with Coordinator `placement: pack` and once after
-deploying `placement: spread`. API Server must use central create mode; a
+deploying `placement: spread`. Explicitly set Coordinator `image_affinity: false`
+in both deployments. The two requests use the same image, so the default image
+preference can place both on one worker even under Spread. The preflight checks
+this setting before creating either Environment. API Server must use central create mode; a
 local-first entry bypasses global scoring. The case checks the resolved
 deployment configuration and rejects nodes whose initial free-resource
 fractions differ enough to make the two-request expectation ambiguous. Each
