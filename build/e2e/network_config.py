@@ -4,7 +4,6 @@ import json
 
 EGRESS_PORT = 19004
 DATA_PLANE_ENV = {
-    "lease_tick_seconds": "ADX_EGRESS_LEASE_TICK_SECONDS",
     "head_read_timeout_seconds": "ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS",
     "control_socket": "ADX_EGRESS_CONTROL_SOCKET",
 }

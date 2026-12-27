@@ -14,6 +14,7 @@ pub struct Assembly {
 pub struct Complete {
     pub records: Vec<pb::EnvironmentRecord>,
     pub snapshots: Vec<pb::ReusableSnapshot>,
+    pub access: Vec<pb::NodeAccessInspection>,
     pub delta: pb::ArtifactReferenceDelta,
     pub coordinator_epoch: u64,
     pub references_version: String,
@@ -71,6 +72,7 @@ impl Assembly {
         Ok(Some(Complete {
             records: catalog.records,
             snapshots: catalog.snapshots,
+            access: catalog.access,
             delta,
             coordinator_epoch: page.coordinator_epoch,
             references_version: page.references_version,
@@ -164,6 +166,7 @@ mod skew_tests {
                 })
                 .collect(),
             snapshots: vec![],
+            access: vec![],
         };
         let encoded = catalog.encode_to_vec();
         assert!(encoded.len() > 64 * 1024 * 1024);

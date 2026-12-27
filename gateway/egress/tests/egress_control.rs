@@ -19,7 +19,6 @@ fn config(directory: &Path) -> EgressServiceConfig {
             .join("egress-control.sock")
             .to_string_lossy()
             .into_owned(),
-        lease_tick_seconds: 10,
         head_read_timeout_seconds: 10,
         internal_endpoints: Vec::new(),
     }
@@ -172,33 +171,24 @@ async fn install_and_teardown_are_idempotent_best_effort_operations() {
 }
 
 #[tokio::test]
-async fn malformed_access_frame_is_rejected_whole() {
+async fn invalid_install_and_stage_requests_keep_their_error_category() {
     let mut running = run().await;
-    let rejected = running
+    let invalid_stage = running
         .client
-        .push_access_frame(pb::PushAccessFrameRequest {
-            session_valid_until_unix_ms: u64::MAX,
-            full_snapshot: false,
-            entries: vec![
-                control::AccessConfigEnvironment {
-                    environment_id: "env-good".into(),
-                    access_revision: 1,
-                    removed: false,
-                    policies: Vec::new(),
-                    bindings: Vec::new(),
-                },
-                control::AccessConfigEnvironment {
-                    environment_id: "env-bad".into(),
-                    access_revision: 0,
-                    removed: false,
-                    policies: Vec::new(),
-                    bindings: Vec::new(),
-                },
-            ],
+        .stage_access(pb::StageAccessRequest {
+            environment_id: "env-good".into(),
+            config: Some(control::AccessConfigEnvironment {
+                environment_id: "env-good".into(),
+                access_revision: 0,
+                policies: Vec::new(),
+                bindings: Vec::new(),
+                creation_generation: 1,
+                creation_request_id: "create-1".into(),
+            }),
         })
         .await
         .unwrap_err();
-    assert_eq!(rejected.code(), Code::InvalidArgument);
+    assert_eq!(invalid_stage.code(), Code::InvalidArgument);
     let missing = running
         .client
         .install_egress(pb::InstallEgressRequest {

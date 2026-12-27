@@ -42,9 +42,6 @@
 {{- if hasKey $eg "control_socket" -}}
 {{- $_ := set $egressEnv "ADX_EGRESS_CONTROL_SOCKET" $eg.control_socket -}}
 {{- end -}}
-{{- if hasKey $eg "lease_tick_seconds" -}}
-{{- $_ := set $egressEnv "ADX_EGRESS_LEASE_TICK_SECONDS" (printf "%v" $eg.lease_tick_seconds) -}}
-{{- end -}}
 {{- if hasKey $eg "head_read_timeout_seconds" -}}
 {{- $_ := set $egressEnv "ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS" (printf "%v" $eg.head_read_timeout_seconds) -}}
 {{- end -}}

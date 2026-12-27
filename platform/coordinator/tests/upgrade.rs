@@ -237,6 +237,12 @@ impl pb::node_service_server::NodeService for SourceNode {
     ) -> Result<Response<pb::GetNodeSessionResponse>, Status> {
         Err(Status::unimplemented("unused upgrade fixture RPC"))
     }
+    async fn apply_access_config(
+        &self,
+        _: Request<pb::ApplyAccessConfigRequest>,
+    ) -> Result<Response<pb::ApplyAccessConfigResponse>, Status> {
+        Err(Status::unimplemented("unused upgrade fixture RPC"))
+    }
     async fn create_environment(
         &self,
         _: Request<pb::StartAssignedEnvironmentRequest>,
@@ -556,6 +562,7 @@ async fn migrate_forwards_persisted_disconnect_policy_to_source_pause_rpc() {
 fn running_record() -> EnvironmentRecord {
     let spec = EnvironmentSpec {
         access: None,
+        policy_access: None,
         id: "environment".into(),
         tenant_id: "tenant".into(),
         image: String::new(),

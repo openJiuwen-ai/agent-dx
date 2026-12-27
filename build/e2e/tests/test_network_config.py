@@ -69,7 +69,6 @@ class SandboxdNetworkConfigTests(unittest.TestCase):
         collector = "10.0.0.2:14317"
         data_plane = {
             "head_read_timeout_seconds": 2,
-            "lease_tick_seconds": 30,
         }
         embedded = {"proxy_mode": "embedded", "runtime_control": {"advertised_address": f"http://{runtime}"}}
         embedded_env = {}
@@ -86,7 +85,6 @@ class SandboxdNetworkConfigTests(unittest.TestCase):
             "ADX_EGRESS_ENDPOINT": endpoint,
             "ADX_EGRESS_INTERNAL_ENDPOINTS": collector,
             "ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS": "2",
-            "ADX_EGRESS_LEASE_TICK_SECONDS": "30",
         })
         with self.assertRaises(ValueError):
             self.network.configure_egress(embedded, {}, collector, data_plane={"unknown": True})

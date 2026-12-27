@@ -184,12 +184,6 @@ For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_bi
 
 ## Egress access control
 
-The optional `coordinator.access_control` object passes deployment-wide access
-control configuration to Coordinator unchanged: `egress_default_managed`
-(cluster default that makes new Environments without an explicit access
-declaration deny all egress until policies are granted). The chart renders
-this block into Coordinator's service configuration.
-
 The opt-in `node.egress` section configures Relay's Linux TPROXY listener
 (default `0.0.0.0:19004`). The chart selects iptables, enables the sandboxd ACL
 even when `sandbox_network.enabled` is false and sets `selective_egress_port`
@@ -199,8 +193,7 @@ Headers are plain configuration. Do not put secrets in these rules.
 
 With `node.mode: standalone`, the node service receives only `control_socket`;
 the chart passes the data-plane settings to the `relay` service environment
-via `ADX_EGRESS_ENDPOINT`, `ADX_EGRESS_LEASE_TICK_SECONDS`,
-`ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS`,
+via `ADX_EGRESS_ENDPOINT`, `ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS`,
 `ADX_EGRESS_INTERNAL_ENDPOINTS`, and `ADX_EGRESS_CONTROL_SOCKET` when
 configured. With the default `node.mode: embedded`, the node process hosts
 the data plane and reads the complete `egress` section.

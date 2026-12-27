@@ -483,6 +483,7 @@ impl CoordinatorRpc {
                         assignment: Some(assignment.try_into().map_err(status)?),
                         node_session_id: candidate.node_session_id,
                         coordinator_epoch,
+                        access_config: None,
                         snapshot: snapshot
                             .map(TryInto::try_into)
                             .transpose()
@@ -625,6 +626,7 @@ impl CoordinatorRpc {
                 assignment: Some(record.assignment.try_into().map_err(status)?),
                 node_session_id: candidate.node_session_id,
                 coordinator_epoch: state.session.epoch(),
+                access_config: None,
                 snapshot: snapshot
                     .map(TryInto::try_into)
                     .transpose()

@@ -15,7 +15,11 @@ pub struct Snapshot {
     pub capacity: Observation,
     pub storage_mounts: BTreeMap<String, StorageMount>,
     pub runtime_classes: Vec<String>,
-    pub selective_egress: Vec<String>,
+    /// Classes ready for inline access through the selective data plane.
+    pub inline_access: Vec<String>,
+    /// Classes ready for policy access; non-empty only when Relay confirms
+    /// the directed policy configuration protocol.
+    pub policy_access: Vec<String>,
 }
 impl Snapshot {
     pub fn new(capacity: Observation) -> Self {
@@ -23,22 +27,26 @@ impl Snapshot {
             capacity,
             storage_mounts: BTreeMap::new(),
             runtime_classes: vec![],
-            selective_egress: vec![],
+            inline_access: vec![],
+            policy_access: vec![],
         }
     }
     pub fn apply(&self, report: &mut pb::RegisterNodeRequest) {
         use adx_core::scheduling::{
             NODE_EGRESS_ACCESS_LABEL, NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1,
         };
-        let classes: Vec<_> = self
-            .runtime_classes
-            .iter()
-            .filter(|class| {
-                !class.is_empty() && !class.contains(',') && self.selective_egress.contains(class)
-            })
-            .map(String::as_str)
-            .collect();
-        for label in [NODE_INLINE_ACCESS_LABEL, NODE_EGRESS_ACCESS_LABEL] {
+        let classes = |ready: &[String]| -> Vec<String> {
+            self.runtime_classes
+                .iter()
+                .filter(|class| !class.is_empty() && !class.contains(',') && ready.contains(class))
+                .cloned()
+                .collect()
+        };
+        for (label, ready) in [
+            (NODE_INLINE_ACCESS_LABEL, &self.inline_access),
+            (NODE_EGRESS_ACCESS_LABEL, &self.policy_access),
+        ] {
+            let classes = classes(ready);
             if !classes.is_empty() {
                 report.labels.insert(
                     label.into(),
@@ -63,6 +71,25 @@ impl Snapshot {
             .collect();
         report.runtime_classes.clone_from(&self.runtime_classes);
     }
+}
+
+/// Derive inline and policy capability class lists from Relay readiness and
+/// its reported policy protocol. A legacy Relay reporting no protocol still
+/// serves inline access but never advertises policy access.
+pub fn egress_capabilities(
+    ready: bool,
+    policy_protocol: &str,
+    classes: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    if !ready {
+        return (Vec::new(), Vec::new());
+    }
+    let policy = if policy_protocol == adx_protocol::egress_control::ACCESS_CONTROL_PROTOCOL_V1 {
+        classes.clone()
+    } else {
+        Vec::new()
+    };
+    (classes, policy)
 }
 
 /// Publish the runtime inventory and verified storage roots used by admission.
@@ -211,13 +238,41 @@ mod tests {
     use adx_core::scheduling::{NODE_EGRESS_ACCESS_LABEL, NODE_INLINE_ACCESS_LABEL};
 
     #[test]
-    fn selective_egress_reports_both_inline_and_policy_capabilities() {
+    fn policy_capability_requires_relay_protocol_confirmation() {
+        let classes = vec!["runc".to_string()];
+        let (inline, policy) = egress_capabilities(true, "", classes.clone());
+        assert_eq!(inline, classes);
+        assert!(policy.is_empty());
+        let (inline, policy) = egress_capabilities(
+            true,
+            adx_protocol::egress_control::ACCESS_CONTROL_PROTOCOL_V1,
+            classes.clone(),
+        );
+        assert_eq!(inline, classes);
+        assert_eq!(policy, classes);
+        assert_eq!(
+            egress_capabilities(false, "", classes.clone()),
+            (vec![], vec![])
+        );
+        assert_eq!(
+            egress_capabilities(
+                false,
+                adx_protocol::egress_control::ACCESS_CONTROL_PROTOCOL_V1,
+                classes
+            ),
+            (vec![], vec![])
+        );
+    }
+
+    #[test]
+    fn selective_egress_reports_inline_and_policy_capabilities_independently() {
         let mut snapshot = Snapshot::new(Observation {
             capacity: Default::default(),
             devices: vec![],
         });
         snapshot.runtime_classes = vec!["runc".into(), "runsc".into(), "kata".into()];
-        snapshot.selective_egress = vec!["runc".into(), "kata".into()];
+        snapshot.inline_access = vec!["runc".into(), "kata".into()];
+        snapshot.policy_access = vec!["runc".into(), "kata".into()];
         let mut report = pb::RegisterNodeRequest::default();
         snapshot.apply(&mut report);
         for label in [NODE_INLINE_ACCESS_LABEL, NODE_EGRESS_ACCESS_LABEL] {
@@ -226,7 +281,18 @@ mod tests {
                 Some("v1:runc,kata")
             );
         }
-        snapshot.selective_egress.clear();
+        snapshot.policy_access.clear();
+        let mut report = pb::RegisterNodeRequest::default();
+        snapshot.apply(&mut report);
+        assert_eq!(
+            report
+                .labels
+                .get(NODE_INLINE_ACCESS_LABEL)
+                .map(String::as_str),
+            Some("v1:runc,kata")
+        );
+        assert!(!report.labels.contains_key(NODE_EGRESS_ACCESS_LABEL));
+        snapshot.inline_access.clear();
         let mut report = pb::RegisterNodeRequest::default();
         snapshot.apply(&mut report);
         for label in [NODE_INLINE_ACCESS_LABEL, NODE_EGRESS_ACCESS_LABEL] {

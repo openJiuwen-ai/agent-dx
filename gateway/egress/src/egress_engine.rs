@@ -382,9 +382,28 @@ impl CompiledAccess {
 }
 
 impl CompiledRule {
+    fn host_matches(&self, host: &str) -> bool {
+        if let Some(suffix) = self.host.strip_prefix("*.") {
+            let suffix = suffix.to_ascii_lowercase();
+            let Some(index) = host.len().checked_sub(suffix.len()) else {
+                return false;
+            };
+            if index == 0 || !host[index..].eq_ignore_ascii_case(&suffix) {
+                return false;
+            }
+            let prefix = &host[..index];
+            let Some(label) = prefix.strip_suffix('.') else {
+                return false;
+            };
+            !label.is_empty() && label.split('.').all(|part| !part.is_empty())
+        } else {
+            self.host.eq_ignore_ascii_case(host)
+        }
+    }
+
     fn matches(&self, scheme: &str, request: &EgressRequest) -> bool {
         scheme.eq_ignore_ascii_case(&self.scheme)
-            && self.host.eq_ignore_ascii_case(&request.host)
+            && self.host_matches(&request.host)
             && self.port == request.port
             && self
                 .method
@@ -583,9 +602,10 @@ mod tests {
         let access = CompiledAccess::from_policy(&AccessConfigEnvironment {
             environment_id: "env-1".into(),
             access_revision: 2,
-            removed: false,
             policies: vec![policy("live", None, "m1"), policy("stale", Some(10), "m2")],
             bindings: Vec::new(),
+            creation_generation: 1,
+            creation_request_id: "create-1".into(),
         })
         .unwrap();
         let Decision::Allow(authorization) =
@@ -600,13 +620,93 @@ mod tests {
         let expired_only = CompiledAccess::from_policy(&AccessConfigEnvironment {
             environment_id: "env-1".into(),
             access_revision: 2,
-            removed: false,
             policies: vec![policy("stale", Some(10), "m2")],
             bindings: Vec::new(),
+            creation_generation: 1,
+            creation_request_id: "create-1".into(),
         })
         .unwrap();
         assert!(matches!(
             expired_only.adjudicate("https", &request("api.example.test", 443, "GET", "/"), 20),
+            Decision::Deny(Denial { reason, .. }) if reason == "policy expired"
+        ));
+    }
+
+    #[test]
+    fn policy_wildcard_matches_only_proper_subdomains_case_insensitively() {
+        use adx_core::access_control::{
+            HttpMatch, PolicyDefinition, PolicyRule, ResolvedAccessPolicy,
+        };
+        let policy = ResolvedAccessPolicy {
+            id: "wild".into(),
+            version: 1,
+            expires_at_unix_ms: Some(10),
+            definition: PolicyDefinition {
+                id: "wild".into(),
+                rules: vec![PolicyRule {
+                    id: "sub".into(),
+                    match_: HttpMatch {
+                        scheme: "https".into(),
+                        host: "*.example.com".into(),
+                        port: 443,
+                        method: Some("GET".into()),
+                        path_exact: Some("/v1".into()),
+                    },
+                    credential_binding_ref: None,
+                    monitors: Vec::new(),
+                }],
+            },
+        };
+        let access = CompiledAccess::from_policy(&AccessConfigEnvironment {
+            environment_id: "env-1".into(),
+            access_revision: 2,
+            policies: vec![policy.clone()],
+            bindings: Vec::new(),
+            creation_generation: 1,
+            creation_request_id: "create-1".into(),
+        })
+        .unwrap();
+        for host in ["api.example.com", "A.B.Example.com"] {
+            assert!(matches!(
+                access.adjudicate("https", &request(host, 443, "GET", "/v1"), 5),
+                Decision::Allow(_)
+            ));
+        }
+        for host in [
+            "example.com",
+            ".example.com",
+            "badexample.com",
+            "example.com.attacker.net",
+            "api.example.com.attacker.net",
+        ] {
+            assert!(matches!(
+                access.adjudicate("https", &request(host, 443, "GET", "/v1"), 5),
+                Decision::Deny(Denial {
+                    code: AccessErrorCode::PermissionDenied,
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            access.adjudicate("https", &request("api.example.com", 443, "POST", "/v1"), 5),
+            Decision::Deny(Denial {
+                code: AccessErrorCode::PermissionDenied,
+                ..
+            })
+        ));
+        assert!(matches!(
+            access.adjudicate(
+                "https",
+                &request("api.example.com", 443, "GET", "/other"),
+                5
+            ),
+            Decision::Deny(Denial {
+                code: AccessErrorCode::PermissionDenied,
+                ..
+            })
+        ));
+        assert!(matches!(
+            access.adjudicate("https", &request("api.example.com", 443, "GET", "/v1"), 10),
             Decision::Deny(Denial { reason, .. }) if reason == "policy expired"
         ));
     }

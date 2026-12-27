@@ -7,49 +7,33 @@
 //! call over the control socket, so both forms share one code path and
 //! one failure behaviour.
 //!
-//! The data plane runs actions one at a time, so the response of an
-//! action carries exactly the confirmations that action produced
-//! ([`pb::EgressConfirmation`]). The client hands them to its
-//! [`ConfirmationReporter`] in order, which reports them to the
-//! Coordinator; a delivery problem is logged and never changes the
-//! outcome of the action. A refused action answers with a status whose
-//! code is the platform error category; the confirmations produced before
-//! the failure travel in its details and are reported the same way.
+//! Responses carry the revision the data plane actually adopted or
+//! installed. The node reconciles applied results with the Coordinator
+//! through `ReportAccessApplied`; this client never reports per-operation
+//! receipts itself.
 //!
 //! The release actions are best effort: a data plane that cannot be
 //! reached enforces nothing, and the next start of the same environment
 //! installs afresh.
-//!
-//! The handle also identifies the data plane serving the socket
-//! ([`EgressControl::instance`]) and carries the node's own rebuild
-//! requests ([`EgressControl::request_resync`]); the access watch uses
-//! both to keep the data plane's entries in step with the node.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use adx_core::access_control::AccessConfigEnvironment;
 use adx_core::runtime::RuntimeIdentity;
 use adx_core::{Error, Result};
-use adx_protocol::control::AccessConfigEnvironment as WireAccessConfig;
 use adx_protocol::egress_control as pb;
 use adx_protocol::egress_control::egress_control_service_client::EgressControlServiceClient;
 use hyper_util::rt::TokioIo;
-use prost::Message;
 use tokio::net::UnixStream;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 use tower::service_fn;
 
-/// Largest encoded control message: a frame carries the whole resolved
-/// access configuration of every environment on the node.
+/// Largest encoded control message: a configuration carries the whole
+/// resolved access configuration of one environment.
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
-/// Finite retry budget for confirmation delivery: the Coordinator treats the
-/// report as idempotent, so repeating an uncertain send is safe.
-const REPORT_ATTEMPTS: usize = 3;
-const REPORT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Identity of the process serving the control socket. The data plane binds
 /// a new socket file each time it starts, so a changed identity means a
@@ -62,43 +46,22 @@ pub struct DataPlaneInstance {
     changed_nanoseconds: i64,
 }
 
-/// Reports the confirmations of the data plane's actions to the
-/// Coordinator. A delivery failure is logged and never changes the
-/// outcome of the action that produced the confirmation.
-#[async_trait::async_trait]
-pub trait ConfirmationReporter: Send + Sync {
-    async fn report_access_applied(&self, report: pb::EgressConfirmation) -> Result<()>;
-}
-
 /// The node control plane's handle on the Egress data plane of its node.
 pub struct EgressControl {
     path: PathBuf,
     timeout: Duration,
-    reporter: Arc<dyn ConfirmationReporter>,
-    /// Rebuild requests between the node's own parts: see
-    /// [`Self::request_resync`].
-    resync: tokio::sync::watch::Sender<u64>,
 }
 
 impl EgressControl {
     /// A client of the data plane serving `path`. `timeout` bounds the
     /// connection and every action.
-    pub fn new(
-        path: PathBuf,
-        timeout: Duration,
-        reporter: Arc<dyn ConfirmationReporter>,
-    ) -> Result<Self> {
+    pub fn new(path: PathBuf, timeout: Duration) -> Result<Self> {
         if path.as_os_str().is_empty() || timeout.is_zero() {
             return Err(Error::Invalid(
                 "egress control socket and positive timeout required".into(),
             ));
         }
-        Ok(Self {
-            path,
-            timeout,
-            reporter,
-            resync: tokio::sync::watch::channel(0).0,
-        })
+        Ok(Self { path, timeout })
     }
 
     /// The control socket this client connects to.
@@ -119,22 +82,8 @@ impl EgressControl {
         })
     }
 
-    /// Ask the access watch to rebuild the data plane's state. An adopted
-    /// entry is completed only by a frame that carries its configuration,
-    /// and the first frame of a watch session is the Coordinator's full
-    /// frame, so the watch ends its session and starts the next one with
-    /// a replay.
-    pub fn request_resync(&self) {
-        self.resync.send_modify(|requests| *requests += 1);
-    }
-
-    /// Counts rebuild requests; [`tokio::sync::watch::Receiver::changed`]
-    /// resolves on each one made after the last read.
-    pub fn resync_requests(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.resync.subscribe()
-    }
-
-    /// Listener address and lifetime, not global node admission.
+    /// Listener address and policy protocol capability, not global node
+    /// admission.
     pub async fn listener(&self) -> Result<pb::GetDiversionStateResponse> {
         let mut client = self.connect().await?;
         let state = self
@@ -174,71 +123,30 @@ impl EgressControl {
         request
     }
 
-    /// Answer of one action: a refusal is mapped to the platform error it
-    /// carries after the confirmations in its details were reported.
+    /// Answer of one action, mapping a refusal to the platform error.
     async fn answered<T>(
         &self,
         call: impl std::future::Future<Output = std::result::Result<tonic::Response<T>, Status>>,
     ) -> Result<T> {
         match tokio::time::timeout(self.timeout, call).await {
             Ok(Ok(response)) => Ok(response.into_inner()),
-            Ok(Err(status)) => Err(self.refused(status).await),
+            Ok(Err(status)) => Err(platform_error(status)),
             Err(_) => Err(unavailable("action deadline")),
-        }
-    }
-
-    /// The platform error of a refused action; the confirmations that
-    /// travelled in the status details are reported first.
-    async fn refused(&self, status: Status) -> Error {
-        if let Ok(failure) = pb::EgressControlFailure::decode(status.details()) {
-            self.report(failure.confirmations).await;
-        }
-        platform_error(status)
-    }
-
-    async fn report(&self, confirmations: Vec<pb::EgressConfirmation>) {
-        for confirmation in confirmations {
-            let mut attempt = 0;
-            loop {
-                attempt += 1;
-                match self
-                    .reporter
-                    .report_access_applied(confirmation.clone())
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(error) if attempt < REPORT_ATTEMPTS => {
-                        adx_observability::warn!(
-                            %error,
-                            attempt,
-                            "access applied report undelivered; retrying"
-                        );
-                        tokio::time::sleep(REPORT_RETRY_DELAY * attempt as u32).await;
-                    }
-                    Err(error) => {
-                        adx_observability::warn!(
-                            %error,
-                            attempt,
-                            "access applied report undelivered"
-                        );
-                        break;
-                    }
-                }
-            }
         }
     }
 
     /// Register the access configuration carried by a start-class
     /// directive (create, claim, local create, resume, recover) as the
-    /// environment's truth on this node.
-    pub async fn stage_access(&self, access: AccessConfigEnvironment) -> Result<()> {
+    /// environment's truth on this node. Returns the truth revision adopted
+    /// by the data plane.
+    pub async fn stage_access(&self, access: AccessConfigEnvironment) -> Result<u64> {
         let mut client = self.connect().await?;
         self.answered(client.stage_access(self.request(pb::StageAccessRequest {
             environment_id: access.environment_id.clone(),
             config: Some(access.into()),
         })))
         .await
-        .map(|_| ())
+        .map(|response| response.adopted_revision)
     }
 
     /// Start gate of an inline access-managed runtime: install its static
@@ -248,7 +156,7 @@ impl EgressControl {
         identity: &RuntimeIdentity,
         sandbox_ip: Option<IpAddr>,
         config: adx_core::inline_access::EnvironmentAccessConfig,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let mut client = self.connect().await?;
         self.answered(
             client.install_egress(self.request(pb::InstallEgressRequest {
@@ -260,35 +168,64 @@ impl EgressControl {
             })),
         )
         .await
-        .map(|_| ())
+        .map(|response| response.applied_revision)
     }
 
     /// Start gate of a policy access-managed runtime: install the effective
     /// access snapshot already staged on this node before the runtime may
-    /// become ready.
+    /// become ready. Returns the installed revision.
     pub async fn install_policy(
         &self,
         identity: &RuntimeIdentity,
         sandbox_ip: Option<IpAddr>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let mut client = self.connect().await?;
-        let response = self
-            .answered(
-                client.install_egress(self.request(pb::InstallEgressRequest {
-                    environment_id: identity.environment_id.clone(),
-                    runtime_id: identity.runtime_id.clone(),
-                    ownership_generation: identity.ownership_generation,
-                    sandbox_ip: sandbox_ip.map(|address| address.to_string()),
-                    config: None,
-                })),
-            )
-            .await?;
-        self.report(response.confirmations).await;
-        Ok(())
+        self.answered(
+            client.install_egress(self.request(pb::InstallEgressRequest {
+                environment_id: identity.environment_id.clone(),
+                runtime_id: identity.runtime_id.clone(),
+                ownership_generation: identity.ownership_generation,
+                sandbox_ip: sandbox_ip.map(|address| address.to_string()),
+                config: None,
+            })),
+        )
+        .await
+        .map(|response| response.applied_revision)
+    }
+
+    /// Apply one resolved configuration to the current running execution.
+    /// Returns the revision actually installed, which may be newer than the
+    /// requested revision when a stale request raced a newer update.
+    pub async fn apply_policy(
+        &self,
+        identity: &RuntimeIdentity,
+        config: AccessConfigEnvironment,
+    ) -> Result<u64> {
+        let mut client = self.connect().await?;
+        self.answered(client.apply_access(self.request(pb::ApplyAccessRequest {
+            environment_id: identity.environment_id.clone(),
+            runtime_id: identity.runtime_id.clone(),
+            ownership_generation: identity.ownership_generation,
+            config: Some(config.into()),
+        })))
+        .await
+        .map(|response| response.applied_revision)
+    }
+
+    /// Read the data plane's current policy state for one environment.
+    pub async fn access_state(&self, environment_id: &str) -> Result<Option<pb::AccessState>> {
+        let mut client = self.connect().await?;
+        self.answered(
+            client.get_access_state(self.request(pb::GetAccessStateRequest {
+                environment_id: environment_id.to_string(),
+            })),
+        )
+        .await
+        .map(|response| response.state)
     }
 
     /// Node recovery: register an execution still running on this node as
-    /// a binding-only entry; the first live frame completes it.
+    /// a binding-only entry; a later application or start gate completes it.
     pub async fn note_adopted(
         &self,
         identity: &RuntimeIdentity,
@@ -361,7 +298,7 @@ impl EgressControl {
                 match tokio::time::timeout(self.timeout, action).await {
                     Err(_) => Err(unavailable("action deadline")),
                     Ok(Ok(_)) => Ok(()),
-                    Ok(Err(status)) => Err(self.refused(status).await),
+                    Ok(Err(status)) => Err(platform_error(status)),
                 }
             }
         };
@@ -369,32 +306,6 @@ impl EgressControl {
             adx_observability::warn!(%error, "egress entry release was not delivered");
         }
         delivered
-    }
-
-    /// Forward one Coordinator watch frame. The answer carries every
-    /// confirmation the frame produced and the environment ids the data
-    /// plane released; the delivered entries are returned in node-side form
-    /// after the data plane accepted them.
-    pub async fn push_access_frame(
-        &self,
-        session_valid_until_unix_ms: u64,
-        entries: Vec<WireAccessConfig>,
-        full_snapshot: bool,
-    ) -> Result<(Vec<AccessConfigEnvironment>, Vec<String>)> {
-        let delivered = entries.clone();
-        let mut client = self.connect().await?;
-        let response = self
-            .answered(
-                client.push_access_frame(self.request(pb::PushAccessFrameRequest {
-                    session_valid_until_unix_ms,
-                    entries,
-                    full_snapshot,
-                })),
-            )
-            .await?;
-        self.report(response.confirmations).await;
-        let entries = adx_protocol::access_control::frame_entries(delivered)?;
-        Ok((entries, response.released_environments))
     }
 }
 
@@ -448,41 +359,16 @@ fn volume_busy(details: &[u8]) -> Option<Error> {
 mod tests {
     use super::*;
 
-    struct NoReports;
-
-    #[async_trait::async_trait]
-    impl ConfirmationReporter for NoReports {
-        async fn report_access_applied(&self, report: pb::EgressConfirmation) -> Result<()> {
-            let _ = report;
-            Ok(())
-        }
-    }
-
     fn control(path: PathBuf) -> EgressControl {
-        EgressControl::new(path, Duration::from_secs(1), Arc::new(NoReports)).unwrap()
-    }
-
-    fn confirmation(environment_id: &str, revision: u64) -> pb::EgressConfirmation {
-        pb::EgressConfirmation {
-            environment_id: environment_id.into(),
-            runtime_id: format!("{environment_id}-1-r1"),
-            ownership_generation: 1,
-            revision,
-            applied: true,
-            reason: None,
-        }
+        EgressControl::new(path, Duration::from_secs(1)).unwrap()
     }
 
     #[test]
     fn a_client_needs_a_socket_and_a_positive_timeout() {
-        let reporter: Arc<dyn ConfirmationReporter> = Arc::new(NoReports);
-        assert!(
-            EgressControl::new(PathBuf::new(), Duration::from_secs(1), reporter.clone()).is_err()
-        );
+        assert!(EgressControl::new(PathBuf::new(), Duration::from_secs(1)).is_err());
         assert!(EgressControl::new(
             PathBuf::from("/run/adx/egress-control.sock"),
             Duration::ZERO,
-            reporter
         )
         .is_err());
     }
@@ -501,20 +387,6 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let _second = std::os::unix::net::UnixListener::bind(&path).unwrap();
         assert_ne!(control.instance(), Some(instance));
-    }
-
-    /// A rebuild request reaches a watch session started before it, and
-    /// only once.
-    #[test]
-    fn a_resync_request_reaches_the_watch_once() {
-        let control = control(PathBuf::from("/run/adx/egress-control.sock"));
-        let mut requests = control.resync_requests();
-        let _ = requests.borrow_and_update();
-        assert!(!requests.has_changed().unwrap());
-        control.request_resync();
-        assert!(requests.has_changed().unwrap());
-        let _ = requests.borrow_and_update();
-        assert!(!requests.has_changed().unwrap());
     }
 
     #[test]
@@ -547,72 +419,5 @@ mod tests {
         let status =
             Status::with_details(Code::ResourceExhausted, "waiting", details.to_vec().into());
         assert!(matches!(platform_error(status), Error::VolumeBusy(uid) if uid == "vol-1"));
-    }
-
-    struct FlakyReporter {
-        failures: usize,
-        calls: std::sync::atomic::AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl ConfirmationReporter for FlakyReporter {
-        async fn report_access_applied(&self, _report: pb::EgressConfirmation) -> Result<()> {
-            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            if call <= self.failures {
-                Err(Error::Unavailable("coordinator report failed".into()))
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn report_retries_bounded_and_stops_after_success() {
-        let recovering = Arc::new(FlakyReporter {
-            failures: 1,
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let control = EgressControl::new(
-            PathBuf::from("/run/adx/egress-control.sock"),
-            Duration::from_secs(1),
-            recovering.clone(),
-        )
-        .unwrap();
-        control.report(vec![confirmation("env-1", 3)]).await;
-        assert_eq!(
-            recovering.calls.load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
-
-        let failing = Arc::new(FlakyReporter {
-            failures: usize::MAX,
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let control = EgressControl::new(
-            PathBuf::from("/run/adx/egress-control.sock"),
-            Duration::from_secs(1),
-            failing.clone(),
-        )
-        .unwrap();
-        control.report(vec![confirmation("env-1", 3)]).await;
-        assert_eq!(
-            failing.calls.load(std::sync::atomic::Ordering::SeqCst),
-            REPORT_ATTEMPTS
-        );
-    }
-
-    #[test]
-    fn failure_details_carry_the_confirmations_of_the_failed_action() {
-        let status = Status::with_details(
-            Code::Unavailable,
-            "access configuration is not synced yet",
-            pb::EgressControlFailure {
-                confirmations: vec![confirmation("env-1", 3)],
-            }
-            .encode_to_vec()
-            .into(),
-        );
-        let failure = pb::EgressControlFailure::decode(status.details()).unwrap();
-        assert_eq!(failure.confirmations, vec![confirmation("env-1", 3)]);
     }
 }

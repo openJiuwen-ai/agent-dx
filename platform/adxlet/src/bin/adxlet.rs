@@ -499,7 +499,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(egress) => Some(Arc::new(adxlet::egress_control::EgressControl::new(
             egress.control_socket().to_path_buf(),
             timeout,
-            sink.clone(),
         )?)),
         None => None,
     };
@@ -703,9 +702,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder = builder.tls_config(tls)?;
     }
     let server = builder
-        .add_service(pb::node_service_server::NodeServiceServer::new(
-            node_rpc.clone(),
-        ))
+        .add_service(
+            pb::node_service_server::NodeServiceServer::new(node_rpc.clone())
+                .max_decoding_message_size(64 * 1024 * 1024)
+                .max_encoding_message_size(64 * 1024 * 1024),
+        )
         .serve_with_incoming(adx_transport::rpc::server_tcp_incoming(listener)?);
     tokio::pin!(server);
     let admin = async {
@@ -786,8 +787,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // sandboxd periodically probes Relay, so readiness may arrive after
             // the first node report. Only advertise Access after both agree.
             let classes = runtime.selective_egress_classes().await;
+            let mut protocol = String::new();
             let ready = match control.listener().await {
                 Ok(state) if !classes.is_empty() => {
+                    protocol = state.access_control_protocol;
                     if previous == Some(state.instance) {
                         true
                     } else if let Err(error) = manager.replay_egress_adoption().await {
@@ -800,8 +803,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => false,
             };
+            let (inline_access, policy_access) =
+                observations::egress_capabilities(ready, &protocol, classes);
             observed.send_modify(|snapshot| {
-                snapshot.selective_egress = if ready { classes } else { vec![] }
+                snapshot.inline_access = inline_access;
+                snapshot.policy_access = policy_access;
             });
             tokio::time::sleep(period).await;
         }
@@ -962,21 +968,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     adx_observability::info!("adxlet RPC listener ready");
-    // Access watch: the Coordinator's resolved access configuration streams
-    // into the Egress data plane over the control socket. The data plane
-    // keeps its own frame lease, so no lease timer runs here; the node's
-    // adoption replay rebuilds the data plane's entries when a watch
-    // session starts.
-    let watch_control = egress_control.clone();
-    let watch_node = manager.clone();
-    let watch_sink = sink.clone();
-    let access_watch = async move {
-        if let Some(control) = watch_control {
-            adxlet::egress_watch::AccessWatch::new(control, watch_node, watch_sink, period)
-                .run()
-                .await;
-        }
-    };
     let control_server = async {
         if let (Some(listener), Some((_, hub))) = (stream_listener, &stream_setup) {
             hub.clone().serve(listener).await?;
@@ -997,7 +988,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = claim_retries => {}
             _ = monitoring => {}
             _ = log_gc => {}
-            _ = access_watch => {}
             result = admin => result.map_err(|error| -> Box<dyn std::error::Error> { error })?,
         }
         Ok::<(), Box<dyn std::error::Error>>(())

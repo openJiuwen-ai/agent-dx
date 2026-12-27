@@ -149,6 +149,7 @@ async fn channel(address: std::net::SocketAddr, name: &str) -> Channel {
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
         access: None,
+        policy_access: None,
         envd: None,
         run_policy: None,
         compatibility: None,
@@ -683,6 +684,7 @@ async fn lifecycle_rpc_scenario() {
                 assignment: first_record.assignment.clone(),
                 node_session_id: "old-boot".into(),
                 coordinator_epoch: 0,
+                access_config: None,
             })
             .await
             .unwrap_err()
@@ -741,6 +743,7 @@ async fn lifecycle_rpc_scenario() {
                 spec: Some(spec("first").into()),
                 assignment: Some(assignment.clone()),
                 coordinator_epoch: 0,
+                access_config: None,
             })
             .await
             .unwrap_err()
@@ -4523,6 +4526,7 @@ async fn shared_checkpoint_recovery(
             record: Some(duplicate.try_into().unwrap()),
             node_session_id: "target-boot".into(),
             coordinator_epoch: 0,
+            access_config: None,
         })
         .await
         .unwrap();

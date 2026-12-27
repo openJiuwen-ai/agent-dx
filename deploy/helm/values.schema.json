@@ -108,13 +108,6 @@
               "minimum": 0
             }
           }
-        },
-        "access_control": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "egress_default_managed": {"type": "boolean"}
-          }
         }
       }
     },

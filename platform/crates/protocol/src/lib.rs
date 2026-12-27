@@ -826,6 +826,11 @@ pub mod runtime_stream;
 /// server is the Egress data plane hosted by Relay.
 pub mod egress_control {
     tonic::include_proto!("adx.egress.control.v1");
+
+    /// Policy configuration protocol implemented by this node data-plane
+    /// contract. Relay reports it in `GetDiversionStateResponse`; a Relay
+    /// that does not report it is a legacy data plane without policy support.
+    pub const ACCESS_CONTROL_PROTOCOL_V1: &str = "v1";
 }
 
 impl TryFrom<control::RetentionPolicy> for adx_core::lifecycle::RetentionPolicy {

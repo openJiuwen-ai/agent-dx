@@ -2948,7 +2948,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     references_version,
                     reset,
                     references,
-                    catalog: pb::NodeInspectionRecords { records, snapshots }.encode_to_vec(),
+                    catalog: pb::NodeInspectionRecords {
+                        records,
+                        snapshots,
+                        access: Vec::new(),
+                    }
+                    .encode_to_vec(),
                 }))
             })
             .await

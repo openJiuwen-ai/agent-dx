@@ -12,7 +12,8 @@ import "access_control.proto";
 service EgressControlService {
   // Register the access configuration carried by a start-class directive
   // as the environment's policy truth on this node. The configuration is
-  // required.
+  // required. The response reports the truth revision adopted by the data
+  // plane; a stale request never replaces a newer revision.
   rpc StageAccess(StageAccessRequest) returns (StageAccessResponse);
 
   // Start gate of an access-managed runtime: install the effective access
@@ -20,6 +21,11 @@ service EgressControlService {
   // field installs the static inline model directly; without it the
   // runtime installs from staged policy truth.
   rpc InstallEgress(InstallEgressRequest) returns (InstallEgressResponse);
+
+  // Apply one resolved access configuration to the currently bound runtime.
+  // The response reports the revision actually installed; a stale request
+  // leaves the newer snapshot in place.
+  rpc ApplyAccess(ApplyAccessRequest) returns (ApplyAccessResponse);
 
   // Terminal teardown (pause, destroy, reassignment): release the whole
   // entry and forget the runtime's source mapping. Best effort.
@@ -33,17 +39,18 @@ service EgressControlService {
   rpc DropRuntime(DropRuntimeRequest) returns (DropRuntimeResponse);
 
   // Node recovery: register an execution still running on this node as a
-  // binding-only entry; the first live frame completes it.
+  // binding-only entry; a later application completes it.
   rpc NoteEgressAdopted(NoteEgressAdoptedRequest) returns (NoteEgressAdoptedResponse);
 
-  // Forward one Coordinator watch frame: refresh the session lease,
-  // maintain the truth of existing entries, delete tombstoned entries,
-  // adopt the frame as a full snapshot when `full_snapshot` is set (pruning
-  // watch-managed entries the snapshot does not carry), and advance every
-  // snapshot lagging its truth.
-  rpc PushAccessFrame(PushAccessFrameRequest) returns (PushAccessFrameResponse);
+  // Current policy data-plane state of one environment, used by node
+  // reconciliation to detect missing or stale state after a Relay restart
+  // and to report the installed revision.
+  rpc GetAccessState(GetAccessStateRequest) returns (GetAccessStateResponse);
 
   // Listener identity lets adxlet replay bindings only after Relay restarts.
+  // `access_control_protocol` reports the policy configuration protocol the
+  // Relay data plane implements; absent/empty means a legacy Relay without
+  // policy application support.
   rpc GetDiversionState(GetDiversionStateRequest)
       returns (GetDiversionStateResponse);
 }
@@ -54,6 +61,7 @@ message GetDiversionStateResponse {
   reserved 1, 3;
   uint32 port = 2;
   uint64 instance = 4;
+  string access_control_protocol = 5;
 }
 
 message InstallEgressRequest {
@@ -69,25 +77,28 @@ message StageAccessRequest {
   adx.control.v1.AccessConfigEnvironment config = 2;
 }
 
-message StageAccessResponse {}
-
-message InstallEgressResponse {
-  // One entry for an install that took effect; empty for a repeat install
-  // already running the current revision.
-  repeated EgressConfirmation confirmations = 1;
+message StageAccessResponse {
+  // Truth revision currently adopted on this node; equal to the requested
+  // revision when accepted, or the newer revision already staged when the
+  // request was stale.
+  uint64 adopted_revision = 1;
 }
 
-message EgressConfirmation {
+message InstallEgressResponse {
+  // Installed revision of the start gate: 1 for inline configuration, the
+  // effective policy snapshot revision for policy configuration.
+  uint64 applied_revision = 1;
+}
+
+message ApplyAccessRequest {
   string environment_id = 1;
   string runtime_id = 2;
   uint64 ownership_generation = 3;
-  uint64 revision = 4;
-  bool applied = 5;
-  optional string reason = 6;
+  adx.control.v1.AccessConfigEnvironment config = 4;
 }
 
-message EgressControlFailure {
-  repeated EgressConfirmation confirmations = 1;
+message ApplyAccessResponse {
+  uint64 applied_revision = 1;
 }
 
 message NoteEgressAdoptedRequest {
@@ -99,15 +110,23 @@ message NoteEgressAdoptedRequest {
 
 message NoteEgressAdoptedResponse {}
 
-message PushAccessFrameRequest {
-  uint64 session_valid_until_unix_ms = 1;
-  repeated adx.control.v1.AccessConfigEnvironment entries = 2;
-  bool full_snapshot = 3;
+message GetAccessStateRequest {
+  string environment_id = 1;
 }
 
-message PushAccessFrameResponse {
-  repeated EgressConfirmation confirmations = 1;
-  repeated string released_environments = 2;
+message AccessState {
+  string environment_id = 1;
+  uint64 access_revision = 2;
+  uint64 applied_revision = 3;
+  uint64 creation_generation = 4;
+  string creation_request_id = 5;
+  optional string runtime_id = 6;
+  uint64 ownership_generation = 7;
+  bool active = 8;
+}
+
+message GetAccessStateResponse {
+  optional AccessState state = 1;
 }
 
 message DropEnvironmentRequest {

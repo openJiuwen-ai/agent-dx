@@ -978,7 +978,12 @@ impl Controller {
             // or transferred recovery) carried the configuration and staged
             // it as the entry's truth before dispatch; the prior install
             // was released with the paused runtime.
-            self.services.ensure_egress_ready(&self.record).await?;
+            let access_revision = self.services.ensure_egress_ready(&self.record).await?;
+            self.apply_access_network().await?;
+            if self.record.spec.policy_access.is_some() {
+                self.services
+                    .mark_access_applied(&self.record, access_revision);
+            }
             let ready_started = Instant::now();
             self.services.readiness.wait_ready(&self.record).await?;
             let readiness_ms = ready_started.elapsed().as_secs_f64() * 1_000.0;

@@ -54,8 +54,7 @@ runtime_control:
 
 分进程的 adxlet 的 `egress` 节只保留节点进程使用的键 `control_socket`（省略时默认是
 `proxy_socket` 同目录的 `egress-control.sock`）；不带数据面键。Relay 从环境变量读取
-数据面配置：`ADX_EGRESS_ENDPOINT`、`ADX_EGRESS_LEASE_TICK_SECONDS`、
-`ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS`、`ADX_EGRESS_INTERNAL_ENDPOINTS`；
+数据面配置：`ADX_EGRESS_ENDPOINT`、`ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS`、`ADX_EGRESS_INTERNAL_ENDPOINTS`；
 `ADX_EGRESS_CONTROL_SOCKET` 省略时默认是 Relay 控制目录下的 `egress-control.sock`。
 两种部署都在 sandboxd 的 `[plugin.network]` 配置
 `trusted_local_endpoints = ["10.88.0.1:19003"]`，与 Execd 看到的节点 IPv4 和端口完全一致。

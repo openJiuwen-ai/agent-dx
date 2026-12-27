@@ -99,6 +99,23 @@ pub(super) fn terminal_can_release_before_stop(record: &EnvironmentRecord) -> bo
             .any(|mount| matches!(mount.source, adx_core::execution::MountSource::Volume(_)))
 }
 
+#[derive(Clone)]
+pub(crate) struct AccessApplyRequest {
+    pub assignment: Assignment,
+    pub creation_generation: u64,
+    pub creation_request_id: String,
+    pub runtime_id: String,
+    pub ownership_generation: u64,
+    pub config: adx_core::access_control::AccessConfigEnvironment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AccessApplyResult {
+    pub applied_revision: u64,
+    pub runtime_id: String,
+    pub ownership_generation: u64,
+}
+
 enum Command {
     PreserveTimer(oneshot::Sender<Result<Option<run_timer::TimerEntry>>>),
     RestoreTimer(run_timer::TimerEntry, u64, oneshot::Sender<Result<()>>),
@@ -152,6 +169,10 @@ enum Command {
         oneshot::Sender<Result<()>>,
     ),
     RefreshAccess(oneshot::Sender<Result<()>>),
+    ApplyAccess(
+        AccessApplyRequest,
+        oneshot::Sender<Result<AccessApplyResult>>,
+    ),
 }
 
 impl Command {
@@ -184,6 +205,7 @@ impl Envelope {
                 | Command::Expire(_, _)
                 | Command::CheckAuthority(_, _)
                 | Command::ReapOrphan(_, _)
+                | Command::ApplyAccess(_, _)
         ))
         .then(|| adx_observability::trace::Trace::child("environment.queue"));
         Self {
@@ -332,6 +354,17 @@ impl EnvironmentHandle {
         let (tx, rx) = oneshot::channel();
         let (unused, _) = oneshot::channel();
         self.enqueue(Command::RefreshAccess(tx), unused).await?;
+        rx.await
+            .map_err(|_| Error::Unavailable("environment controller stopped".into()))?
+    }
+    pub(crate) async fn apply_access_config(
+        &self,
+        request: AccessApplyRequest,
+    ) -> Result<AccessApplyResult> {
+        let (tx, rx) = oneshot::channel();
+        let (unused, _) = oneshot::channel();
+        self.enqueue(Command::ApplyAccess(request, tx), unused)
+            .await?;
         rx.await
             .map_err(|_| Error::Unavailable("environment controller stopped".into()))?
     }
@@ -932,7 +965,7 @@ impl Controller {
                 self.authority_fenced = true;
                 let previous_fence = self.events.runtime_fence;
                 let mut deferral = None;
-                let result = self.check_authority(*check, &mut deferral).await;
+                let mut result = self.check_authority(*check, &mut deferral).await;
                 let stale = matches!(&result, Ok(AuthorityResult::Stale));
                 let poll_runtime = match deferral {
                     Some(RecoveryDeferral::FencedRuntimeCheck) => true,
@@ -1028,6 +1061,21 @@ impl Controller {
                 };
                 self.authority_fenced = self.events.runtime_fence != RuntimeFence::None
                     || (result.is_err() && deferral.is_none());
+                if was_unclean
+                    && !self.authority_fenced
+                    && self.record.state == EnvironmentState::Running
+                    && self.record.spec.policy_access.is_some()
+                {
+                    if let Err(error) = self.apply_access_network().await {
+                        self.events.runtime_fence = RuntimeFence::Held;
+                        self.authority_fenced = true;
+                        self.recovery_pending = true;
+                        self.authority_recovery_due = Some(("access_network", None));
+                        if result.is_ok() {
+                            result = Err(error);
+                        }
+                    }
+                }
                 // Retry suspended Running bindings and preserve takeover recovery.
                 // A live Pending claim must remain available to its first Create.
                 self.recovery_pending = (recovering && (result.is_err() || stale))
@@ -1145,26 +1193,22 @@ impl Controller {
                 let _ = ack.send(result);
                 return;
             }
+            Command::ApplyAccess(request, ack) => {
+                let result = self.apply_access_config(request).await;
+                let _ = ack.send(result);
+                return;
+            }
             Command::RefreshAccess(ack) => {
-                let result = if self.retired
-                    || self.authority_fenced
-                    || self.record.state != EnvironmentState::Running
-                    || self.record.spec.policy_access.is_none()
-                {
+                let result = if self.retired || self.record.spec.policy_access.is_none() {
                     Ok(())
+                } else if self.authority_fenced {
+                    Err(Error::Unavailable(
+                        "environment authority reconciliation pending".into(),
+                    ))
+                } else if self.record.state != EnvironmentState::Running {
+                    Err(Error::Unavailable("environment is not running".into()))
                 } else {
-                    let services = self.services.clone();
-                    let runtime_id = self.record.runtime.id.clone();
-                    let spec = self.record.spec.clone();
-                    tokio::time::timeout(
-                        services.operation_timeout,
-                        services.runtime.apply_network(&runtime_id, &spec),
-                    )
-                    .await
-                    .map_err(|_| {
-                        Error::Unavailable("policy access network refresh timed out".into())
-                    })
-                    .and_then(|result| result)
+                    self.apply_access_network().await
                 };
                 if let Err(error) = &result {
                     adx_observability::warn!(
@@ -1263,7 +1307,8 @@ impl Controller {
             | Command::Expire(_, _)
             | Command::Tick(_)
             | Command::RuntimeEvent(_, _)
-            | Command::RefreshAccess(_) => unreachable!(),
+            | Command::RefreshAccess(_)
+            | Command::ApplyAccess(_, _) => unreachable!(),
             Command::Pause(request) => {
                 let result = self.pause(request).await;
                 if result.is_ok() && self.record.state == EnvironmentState::Paused {
@@ -1824,7 +1869,12 @@ impl Controller {
         if observation.as_ref().is_some_and(|status| status.running) {
             // A failed install leaves only this controller fenced. Its next
             // authority check retries recovery before reopening the route.
-            self.services.ensure_egress_ready(&self.record).await?;
+            let access_revision = self.services.ensure_egress_ready(&self.record).await?;
+            self.apply_access_network().await?;
+            if self.record.spec.policy_access.is_some() {
+                self.services
+                    .mark_access_applied(&self.record, access_revision);
+            }
             self.services.readiness.expect_runtime(&self.record)?;
             if let Some(control) = &self.services.runtime_control {
                 control.expect_runtime(&self.record)?;
@@ -1989,6 +2039,104 @@ impl Controller {
             Some(adx_protocol::runtime_stream::token_hash(&token));
         self.services.readiness.expect_runtime(&self.record)?;
         Ok(token)
+    }
+
+    async fn apply_access_network(&self) -> Result<()> {
+        if self.record.spec.policy_access.is_none() {
+            return Ok(());
+        }
+        let services = self.services.clone();
+        let runtime_id = self.record.runtime.id.clone();
+        let spec = self.record.spec.clone();
+        tokio::time::timeout(
+            services.operation_timeout,
+            services.runtime.apply_network(&runtime_id, &spec),
+        )
+        .await
+        .map_err(|_| Error::Unavailable("policy access network refresh timed out".into()))?
+    }
+
+    async fn apply_access_config(
+        &mut self,
+        request: AccessApplyRequest,
+    ) -> Result<AccessApplyResult> {
+        if self.retired {
+            return Err(Error::Conflict);
+        }
+        if self.authority_fenced {
+            return Err(Error::Unavailable(
+                "environment authority reconciliation pending".into(),
+            ));
+        }
+        if self.record.state != EnvironmentState::Running {
+            return Err(Error::Unavailable("environment is not running".into()));
+        }
+        if self.record.assignment != request.assignment
+            || self.record.runtime.id != request.runtime_id
+            || self.record.assignment.generation != request.ownership_generation
+        {
+            return Err(Error::Conflict);
+        }
+        if self.record.spec.policy_access.is_none() {
+            return Err(Error::Invalid(
+                "environment is not policy access-managed".into(),
+            ));
+        }
+        let config = request.config;
+        if config.environment_id != self.record.spec.id
+            || config.creation_generation != request.creation_generation
+            || config.creation_request_id != request.creation_request_id
+        {
+            return Err(Error::Invalid(
+                "access configuration identity mismatch".into(),
+            ));
+        }
+        config.validate()?;
+        self.services.check_access_anchor(&config)?;
+        let control = self.services.egress.as_ref().ok_or_else(|| {
+            Error::Invalid(
+                "access-managed environment requires the egress data plane; configure egress"
+                    .into(),
+            )
+        })?;
+        let adopted = control.stage_access(config.clone()).await?;
+        if adopted != config.access_revision {
+            self.services.set_access_anchor(&config)?;
+            let state = control.access_state(&self.record.spec.id).await?;
+            let applied_revision = state.map_or(0, |state| state.applied_revision);
+            return Ok(AccessApplyResult {
+                applied_revision,
+                runtime_id: self.record.runtime.id.clone(),
+                ownership_generation: self.record.assignment.generation,
+            });
+        }
+        self.services.set_access_anchor(&config)?;
+        let identity = crate::execution_identity(&self.record);
+        let applied_revision = match control.apply_policy(&identity, config.clone()).await {
+            Ok(revision) => revision,
+            Err(Error::Unavailable(_)) => {
+                // The data plane lost its binding (for example after a Relay
+                // restart); the staged truth is installed by the start gate.
+                self.services.ensure_egress_ready(&self.record).await?
+            }
+            Err(error) => return Err(error),
+        };
+        if applied_revision != config.access_revision {
+            return Ok(AccessApplyResult {
+                applied_revision,
+                runtime_id: self.record.runtime.id.clone(),
+                ownership_generation: self.record.assignment.generation,
+            });
+        }
+        self.services.access_targets.set_config(&config);
+        self.apply_access_network().await?;
+        self.services
+            .mark_access_applied(&self.record, applied_revision);
+        Ok(AccessApplyResult {
+            applied_revision,
+            runtime_id: self.record.runtime.id.clone(),
+            ownership_generation: self.record.assignment.generation,
+        })
     }
 
     fn transition(&mut self, event: Event) -> Result<()> {
@@ -2340,7 +2488,12 @@ impl Controller {
             // Fence, configure and open egress access before readiness is
             // observable: an access-managed runtime never reports Ready
             // while unfenced. Unmanaged environments are untouched.
-            self.services.ensure_egress_ready(&self.record).await?;
+            let access_revision = self.services.ensure_egress_ready(&self.record).await?;
+            self.apply_access_network().await?;
+            if self.record.spec.policy_access.is_some() {
+                self.services
+                    .mark_access_applied(&self.record, access_revision);
+            }
             awaiting_readiness = true;
             self.create_stage(adx_core::observation::CreateStage::Readiness);
             stage = "Execd readiness";

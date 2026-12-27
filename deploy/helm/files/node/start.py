@@ -71,6 +71,24 @@ def checkpoint_environment(directory):
     return result
 
 
+def relax_node_rp_filter(conf_root=Path('/proc/sys/net/ipv4/conf')):
+    if 'egress' not in N:
+        return
+    for name in ('all', 'default'):
+        (conf_root / name / 'rp_filter').write_text('0\n')
+
+
+def relax_sandbox_rp_filter(conf_root=Path('/proc/sys/net/ipv4/conf')):
+    if 'egress' not in N:
+        return
+    for conf in conf_root.iterdir():
+        if conf.name.startswith(('sandbox', 'tap.')):
+            try:
+                (conf / 'rp_filter').write_text('0\n')
+            except FileNotFoundError:
+                pass
+
+
 def prepare_sandboxd_config():
     R.mkdir(exist_ok=True)
     config = (BOOTSTRAP / 'config.toml').read_text()
@@ -173,8 +191,7 @@ def main():
         raise RuntimeError('bridge netfilter is not enabled; no sysctl changes performed')
     # Selective egress returns sandbox traffic through the node interface; strict
     # reverse-path filtering on the node or new sandbox links drops those replies.
-    for name in ('all', 'default'):
-        Path(f'/proc/sys/net/ipv4/conf/{name}/rp_filter').write_text('0\n')
+    relax_node_rp_filter()
     (W / 'proxy').mkdir(exist_ok=True)
     prepare_sandboxd_config()
     supervisor_env = supervisor_environment()
@@ -214,12 +231,7 @@ def main():
             time.sleep(1)
         else:
             raise RuntimeError('sandboxd startup timeout')
-        for conf in Path('/proc/sys/net/ipv4/conf').iterdir():
-            if conf.name.startswith(('sandbox', 'tap.')):
-                try:
-                    (conf / 'rp_filter').write_text('0\n')
-                except FileNotFoundError:
-                    pass
+        relax_sandbox_rp_filter()
         supervisor = subprocess.Popen(
             ['/opt/adx/bin/adxctl', 'run', '--config', str(deployment_path)],
             env=supervisor_env,

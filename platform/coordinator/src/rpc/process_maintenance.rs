@@ -420,6 +420,12 @@ mod tests {
         ) -> std::result::Result<Response<pb::EnvironmentResult>, Status> {
             Err(Status::unimplemented("fixture"))
         }
+        async fn apply_access_config(
+            &self,
+            _: Request<pb::ApplyAccessConfigRequest>,
+        ) -> std::result::Result<Response<pb::ApplyAccessConfigResponse>, Status> {
+            Err(Status::unimplemented("fixture"))
+        }
         async fn update_network_policy(
             &self,
             _: Request<pb::UpdateNetworkPolicyRequest>,

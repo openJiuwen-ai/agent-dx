@@ -88,16 +88,7 @@ class CoreHelmChartTests(unittest.TestCase):
             "environment_labels_max_bytes": 320,
         })
 
-    def test_coordinator_access_control_reaches_config(self):
-        access_control = {"egress_default_managed": True}
-        docs = _render_core(
-            extra_json=[f"coordinator.access_control={json.dumps(access_control)}"]
-        )
-        config_map = next(
-            d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
-        )
-        service = json.loads(config_map["data"]["deployment.yaml"])["services"][0]
-        self.assertEqual(service["config"]["access_control"], access_control)
+    def test_coordinator_access_control_is_not_supported_by_this_chart_slice(self):
         default_docs = _render_core()
         default_config = next(
             d for d in default_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
@@ -105,7 +96,7 @@ class CoreHelmChartTests(unittest.TestCase):
         default_service = json.loads(default_config["data"]["deployment.yaml"])["services"][0]
         self.assertNotIn("access_control", default_service["config"])
         with self.assertRaisesRegex(AssertionError, "access_control"):
-            _render_core(extra_json=['coordinator.access_control={"unknown":true}'])
+            _render_core(extra_json=['coordinator.access_control={"egress_default_managed":true}'])
 
     def test_coordinator_mounts_configured_ingress_peer_key(self):
         objects = _render_core(
@@ -785,10 +776,38 @@ class CoreHelmChartTests(unittest.TestCase):
             network = tomllib.loads((root / "sandboxd/config.toml").read_text())["plugin"]["network"]
             self.assertEqual(network["trusted_local_endpoints"], ["10.1.2.3:17002"])
 
+    def _node_start_namespace(self, node_config):
+        namespace = {"__name__": "node_start"}
+        source = (CORE_CHART / "files/node/start.py").read_text()
+        with patch.object(Path, "read_text", return_value=json.dumps({"node": node_config})):
+            exec(compile(source, "node-start.py", "exec"), namespace)
+        return namespace
+
+    def test_rp_filter_is_relaxed_only_when_node_egress_is_enabled(self):
+        for node_config, enabled in (({}, False), ({"egress": {}}, True)):
+            with self.subTest(enabled=enabled):
+                namespace = self._node_start_namespace(node_config)
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    for name in ("all", "default", "sandbox1", "tap.1", "eth0"):
+                        path = root / name
+                        path.mkdir()
+                        (path / "rp_filter").write_text("1\n")
+                    namespace["relax_node_rp_filter"](root)
+                    namespace["relax_sandbox_rp_filter"](root)
+                    expected = "0\n" if enabled else "1\n"
+                    for name in ("all", "default", "sandbox1", "tap.1"):
+                        self.assertEqual((root / name / "rp_filter").read_text(), expected)
+                    self.assertEqual((root / "eth0" / "rp_filter").read_text(), "1\n")
+                    if not enabled:
+                        (root / "default" / "rp_filter").chmod(0o444)
+                        namespace["relax_node_rp_filter"](root)
+                        namespace["relax_sandbox_rp_filter"](root)
+
     def test_node_egress_standalone_splits_node_and_relay_configuration(self):
         egress = (
             '{"control_socket":"/work/proxy/custom-egress.sock",'
-            '"lease_tick_seconds":30,"head_read_timeout_seconds":20,'
+            '"head_read_timeout_seconds":20,'
             '"internal_endpoints":["10.0.0.5:9000","10.0.0.6:9000"]}'
         )
         core, pod, deployment = self._node_deployment(
@@ -808,7 +827,6 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertEqual(
             relay_env["ADX_EGRESS_CONTROL_SOCKET"], "/work/proxy/custom-egress.sock"
         )
-        self.assertEqual(relay_env["ADX_EGRESS_LEASE_TICK_SECONDS"], "30")
         self.assertEqual(relay_env["ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS"], "20")
         self.assertEqual(
             relay_env["ADX_EGRESS_INTERNAL_ENDPOINTS"], "10.0.0.5:9000,10.0.0.6:9000"
@@ -825,3 +843,27 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertNotIn("trusted_local_endpoints", network)
         self.assertNotIn("egress", deployment["services"][0]["config"])
         self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))
+
+    def test_host_modules_mount_exists_only_when_node_egress_is_enabled(self):
+        for mode in ("embedded", "standalone"):
+            with self.subTest(mode=mode, egress=False):
+                _, pod, _ = self._node_deployment(_render_core(extra=[f"node.mode={mode}"]))
+                self.assertFalse(any(v["name"] == "host-modules" for v in pod["volumes"]))
+                container = pod["containers"][0]
+                self.assertFalse(
+                    any(m["name"] == "host-modules" for m in container["volumeMounts"])
+                )
+            with self.subTest(mode=mode, egress=True):
+                _, pod, _ = self._node_deployment(
+                    _render_core(
+                        extra=[f"node.mode={mode}", "node.egress.endpoint=0.0.0.0:19004"]
+                    )
+                )
+                volume = next(v for v in pod["volumes"] if v["name"] == "host-modules")
+                self.assertEqual(volume["hostPath"], {"path": "/lib/modules", "type": "Directory"})
+                container = pod["containers"][0]
+                mount = next(
+                    m for m in container["volumeMounts"] if m["name"] == "host-modules"
+                )
+                self.assertEqual(mount["mountPath"], "/lib/modules")
+                self.assertTrue(mount["readOnly"])

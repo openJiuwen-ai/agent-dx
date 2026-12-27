@@ -213,6 +213,7 @@ service_impl!(pb::node_service_server::NodeService, {
     delete_environment(DeleteEnvironmentRequest) -> EnvironmentResult,
     resume_environment(ResumeEnvironmentRequest) -> EnvironmentResult,
     ensure_environment_running(EnsureEnvironmentRunningRequest) -> EnvironmentResult,
+    apply_access_config(ApplyAccessConfigRequest) -> ApplyAccessConfigResponse,
     reload_environment(ReloadEnvironmentRequest) -> EnvironmentResult,
     collect_snapshot(CollectSnapshotRequest) -> CollectSnapshotResponse,
     collect_checkpoint_cleanup(CollectCheckpointCleanupRequest) -> CollectCheckpointCleanupResponse,

@@ -389,6 +389,7 @@ impl CoordinatorRpc {
                         record: Some(record.try_into()?),
                         node_session_id: session.clone(),
                         coordinator_epoch,
+                        access_config: None,
                     })
                     .await
                     .map_err(adx_protocol::dependency_status)?

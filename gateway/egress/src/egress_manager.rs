@@ -1,10 +1,9 @@
 //! Node-side egress execution face: installed access configurations and
 //! adjudication.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use adx_core::access_control::{AccessConfigEnvironment, AccessErrorCode};
 use adx_core::inline_access::EnvironmentAccessConfig;
@@ -16,8 +15,6 @@ use crate::egress_engine::{normalize, CompiledAccess, Decision, Denial, EgressRe
 use crate::egress_pool::Pool;
 use crate::egress_source::{SourceMapping, SourceRegistry};
 use tokio::sync::watch;
-
-const PROVISIONAL_LEASE: Duration = Duration::from_secs(60);
 
 /// Complete answer of one managed outbound operation.
 #[derive(Debug)]
@@ -41,6 +38,8 @@ struct Transports {
 #[derive(Clone)]
 struct AccessSnapshot {
     revision: u64,
+    creation_generation: u64,
+    creation_request_id: String,
     access: Arc<CompiledAccess>,
 }
 
@@ -57,17 +56,25 @@ struct EntryBinding {
 struct EgressEntry {
     truth: Option<AccessSnapshot>,
     binding: Option<EntryBinding>,
-    deactivated: bool,
-    /// True once a watch frame maintained this entry. Entries installed
-    /// inline or staged by start directives are not watch-managed and are
-    /// never pruned by a full watch snapshot.
-    watch_managed: bool,
 }
 
 #[derive(Default)]
 struct EgressState {
-    lease_valid_until_unix_ms: u64,
     entries: BTreeMap<String, EgressEntry>,
+}
+
+/// Policy data-plane state of one environment, reported to node
+/// reconciliation through the local control contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyAccessState {
+    pub environment_id: String,
+    pub access_revision: u64,
+    pub applied_revision: u64,
+    pub creation_generation: u64,
+    pub creation_request_id: String,
+    pub runtime_id: Option<String>,
+    pub ownership_generation: u64,
+    pub active: bool,
 }
 
 /// One entry that needs a newer truth snapshot installed.
@@ -84,41 +91,48 @@ fn not_synced() -> Error {
     Error::Unavailable("access configuration is not synced yet; retry the operation".into())
 }
 
+fn binding_identity_conflict(
+    binding: &EntryBinding,
+    runtime_id: &str,
+    ownership_generation: u64,
+    runtime_revision: Option<u64>,
+) -> bool {
+    if binding.ownership_generation > ownership_generation {
+        return true;
+    }
+    binding.ownership_generation == ownership_generation
+        && binding.runtime_id != runtime_id
+        && binding
+            .runtime_revision
+            .zip(runtime_revision)
+            .is_some_and(|(current, incoming)| current > incoming)
+}
+
 fn stage_truth_locked(
     entries: &mut BTreeMap<String, EgressEntry>,
     config: AccessConfigEnvironment,
-    watch_managed: bool,
-) -> Result<()> {
+) -> Result<u64> {
     let environment_id = config.environment_id.clone();
     let revision = config.access_revision;
     let pinned = AccessSnapshot {
         revision,
+        creation_generation: config.creation_generation,
+        creation_request_id: config.creation_request_id.clone(),
         access: Arc::new(CompiledAccess::from_policy(&config)?),
     };
-    match entries.get_mut(&environment_id) {
-        Some(entry) => {
-            let accept = entry
-                .truth
-                .as_ref()
-                .is_none_or(|truth| revision >= truth.revision);
-            if accept {
-                entry.truth = Some(pinned);
-                entry.watch_managed = watch_managed;
-            }
+    let entry = entries.entry(environment_id).or_default();
+    if let Some(existing) = entry.truth.as_ref() {
+        if existing.creation_generation != pinned.creation_generation
+            || existing.creation_request_id != pinned.creation_request_id
+        {
+            return Err(Error::Conflict);
         }
-        None => {
-            entries.insert(
-                environment_id,
-                EgressEntry {
-                    truth: Some(pinned),
-                    binding: None,
-                    deactivated: false,
-                    watch_managed,
-                },
-            );
+        if pinned.revision <= existing.revision {
+            return Ok(existing.revision);
         }
     }
-    Ok(())
+    entry.truth = Some(pinned);
+    Ok(revision)
 }
 
 /// Holds installed access configuration per managed environment and
@@ -189,9 +203,6 @@ impl EgressManager {
             }
         }
         if idempotent {
-            if let Some(entry) = state.entries.get_mut(&identity.environment_id) {
-                entry.deactivated = false;
-            }
             return Ok(());
         }
         let displaced =
@@ -218,11 +229,11 @@ impl EgressManager {
                     sandbox_ip,
                     snapshot: AccessSnapshot {
                         revision: 1,
+                        creation_generation: 0,
+                        creation_request_id: String::new(),
                         access: compiled,
                     },
                 }),
-                deactivated: false,
-                watch_managed: false,
             },
         );
         drop(state);
@@ -230,53 +241,57 @@ impl EgressManager {
         Ok(())
     }
 
-    /// Stage the truth carried by a start-class directive.
-    pub async fn stage_truth(&self, config: AccessConfigEnvironment) -> Result<()> {
-        if config.removed {
-            return Err(Error::Invalid(
-                "staged configuration must not be a tombstone".into(),
-            ));
-        }
+    /// Stage the truth carried by a start-class directive or directed
+    /// application. Returns the truth revision adopted by this node: a stale
+    /// revision never replaces a newer one, and a different creation lifetime
+    /// is rejected outright.
+    pub async fn stage_truth(&self, config: AccessConfigEnvironment) -> Result<u64> {
         let mut state = self.state.lock().await;
-        stage_truth_locked(&mut state.entries, config, false)
+        stage_truth_locked(&mut state.entries, config)
     }
 
-    /// Maintain the truth carried by a watch frame: existing entries only.
-    /// A maintained entry becomes watch-managed so a later session's full
-    /// snapshot may prune it when it is no longer present.
-    pub async fn maintain_truth(&self, config: AccessConfigEnvironment) -> Result<()> {
-        if config.removed {
-            return Err(Error::Invalid(
-                "watch frames must not carry tombstones".into(),
-            ));
-        }
-        let mut state = self.state.lock().await;
-        if state.entries.contains_key(&config.environment_id) {
-            stage_truth_locked(&mut state.entries, config, true)?;
-        }
-        Ok(())
-    }
-
-    /// On an authoritative full snapshot, remove watch-managed entries
-    /// absent from `present` and forget their source mappings. Inline,
-    /// start-staged and not-yet-watch-managed entries are untouched.
-    pub async fn prune_unseen_watch_managed(
+    /// Apply one resolved configuration to the currently bound runtime and
+    /// return the revision actually installed. A stale request leaves the
+    /// binding untouched and returns its current installed revision.
+    pub async fn apply_policy(
         &self,
-        present: &HashSet<String>,
-        sources: &SourceRegistry,
-    ) -> Vec<String> {
+        identity: &RuntimeIdentity,
+        config: AccessConfigEnvironment,
+    ) -> Result<u64> {
+        if config.environment_id != identity.environment_id {
+            return Err(Error::Invalid(
+                "access configuration identity mismatch".into(),
+            ));
+        }
         let mut state = self.state.lock().await;
-        let mut released = Vec::new();
-        state.entries.retain(|environment_id, entry| {
-            let remove = entry.watch_managed && !present.contains(environment_id);
-            if remove {
-                sources.forget_environment(environment_id);
-                released.push(environment_id.clone());
+        let adopted = stage_truth_locked(&mut state.entries, config.clone())?;
+        let Some(entry) = state.entries.get_mut(&identity.environment_id) else {
+            return Err(not_synced());
+        };
+        let Some(binding) = entry.binding.as_mut() else {
+            return Err(not_synced());
+        };
+        if binding.runtime_id != identity.runtime_id
+            || binding.ownership_generation != identity.ownership_generation
+        {
+            return Err(Error::Conflict);
+        }
+        if adopted != config.access_revision {
+            return Ok(binding.snapshot.revision);
+        }
+        let Some(truth) = entry.truth.clone() else {
+            return Err(not_synced());
+        };
+        if binding.snapshot.revision != truth.revision
+            || binding.snapshot.creation_generation != truth.creation_generation
+            || binding.snapshot.creation_request_id != truth.creation_request_id
+        {
+            binding.snapshot = truth;
+            if let Some(transports) = binding.transports.as_ref() {
+                let _ = transports.lifetime.send(());
             }
-            !remove
-        });
-        drop(state);
-        released
+        }
+        Ok(binding.snapshot.revision)
     }
 
     pub async fn truth_revision(&self, environment_id: &str) -> Option<u64> {
@@ -288,6 +303,28 @@ impl EgressManager {
             .and_then(|entry| entry.truth.as_ref().map(|truth| truth.revision))
     }
 
+    pub async fn access_state(&self, environment_id: &str) -> Option<PolicyAccessState> {
+        let state = self.state.lock().await;
+        let entry = state.entries.get(environment_id)?;
+        let truth = entry.truth.as_ref()?;
+        let binding = entry.binding.as_ref();
+        let applied_revision = binding.map_or(0, |binding| binding.snapshot.revision);
+        Some(PolicyAccessState {
+            environment_id: environment_id.to_string(),
+            access_revision: truth.revision,
+            applied_revision,
+            creation_generation: truth.creation_generation,
+            creation_request_id: truth.creation_request_id.clone(),
+            runtime_id: binding.map(|binding| binding.runtime_id.clone()),
+            ownership_generation: binding.map_or(0, |binding| binding.ownership_generation),
+            active: binding.is_some_and(|binding| {
+                binding.transports.is_some()
+                    && binding.snapshot.revision > 0
+                    && binding.snapshot.revision == truth.revision
+            }),
+        })
+    }
+
     /// Bind one runtime and install its effective policy snapshot from truth.
     pub async fn bind_and_install(
         &self,
@@ -295,15 +332,10 @@ impl EgressManager {
         runtime_id: &str,
         ownership_generation: u64,
         sandbox_ip: IpAddr,
-    ) -> Result<(u64, u64)> {
+    ) -> Result<u64> {
+        let runtime_revision =
+            adx_core::runtime_revision(environment_id, ownership_generation, runtime_id);
         let mut state = self.state.lock().await;
-        if state.lease_valid_until_unix_ms == 0 {
-            if let Ok(now) = now_millis() {
-                state.lease_valid_until_unix_ms =
-                    now.saturating_add(PROVISIONAL_LEASE.as_millis() as u64);
-            }
-        }
-        let lease = state.lease_valid_until_unix_ms;
         let entry = state
             .entries
             .get_mut(environment_id)
@@ -312,22 +344,31 @@ impl EgressManager {
             return Err(not_synced());
         };
         if let Some(binding) = &entry.binding {
-            let already_installed = binding.snapshot.revision == truth.revision;
-            if binding.runtime_id == runtime_id && already_installed && !entry.deactivated {
-                return Ok((truth.revision, lease));
+            if binding_identity_conflict(
+                binding,
+                runtime_id,
+                ownership_generation,
+                runtime_revision,
+            ) {
+                return Err(Error::Conflict);
+            }
+            if binding.runtime_id == runtime_id
+                && binding.ownership_generation == ownership_generation
+                && binding.snapshot.revision == truth.revision
+            {
+                return Ok(truth.revision);
             }
         }
         let previous = entry.binding.replace(EntryBinding {
             transports: Some(Self::new_transports()),
             ownership_generation,
-            runtime_revision: None,
+            runtime_revision,
             runtime_id: runtime_id.to_string(),
             sandbox_ip,
             snapshot: truth.clone(),
         });
-        entry.deactivated = false;
         drop((state, previous));
-        Ok((truth.revision, lease))
+        Ok(truth.revision)
     }
 
     pub async fn record_binding(
@@ -337,8 +378,20 @@ impl EgressManager {
         ownership_generation: u64,
         sandbox_ip: IpAddr,
     ) -> Result<()> {
+        let runtime_revision =
+            adx_core::runtime_revision(environment_id, ownership_generation, runtime_id);
         let mut state = self.state.lock().await;
         let entry = state.entries.entry(environment_id.to_string()).or_default();
+        if let Some(binding) = &entry.binding {
+            if binding_identity_conflict(
+                binding,
+                runtime_id,
+                ownership_generation,
+                runtime_revision,
+            ) {
+                return Err(Error::Conflict);
+            }
+        }
         match &mut entry.binding {
             Some(binding) if binding.runtime_id == runtime_id => {
                 binding.ownership_generation = ownership_generation;
@@ -351,11 +404,13 @@ impl EgressManager {
                 entry.binding = Some(EntryBinding {
                     transports: Some(Self::new_transports()),
                     ownership_generation,
-                    runtime_revision: None,
+                    runtime_revision,
                     runtime_id: runtime_id.to_string(),
                     sandbox_ip,
                     snapshot: AccessSnapshot {
                         revision: 0,
+                        creation_generation: 0,
+                        creation_request_id: String::new(),
                         access: Arc::new(CompiledAccess::empty_policy()),
                     },
                 });
@@ -372,9 +427,7 @@ impl EgressManager {
             .filter_map(|(environment_id, entry)| {
                 let binding = entry.binding.as_ref()?;
                 let truth = entry.truth.as_ref()?;
-                let needs_advance = binding.snapshot.revision < truth.revision
-                    || (binding.snapshot.revision == truth.revision && entry.deactivated);
-                needs_advance.then(|| AdvanceCandidate {
+                (binding.snapshot.revision < truth.revision).then(|| AdvanceCandidate {
                     environment_id: environment_id.clone(),
                     runtime_id: binding.runtime_id.clone(),
                     ownership_generation: binding.ownership_generation,
@@ -396,47 +449,15 @@ impl EgressManager {
         let Some(binding) = entry.binding.as_mut() else {
             return Ok(());
         };
-        let needs = binding.snapshot.revision != truth.revision || entry.deactivated;
-        if !needs {
+        if binding.snapshot.revision == truth.revision {
             return Ok(());
         }
         binding.snapshot = truth;
-        entry.deactivated = false;
         if let Some(transports) = binding.transports.as_ref() {
             let _ = transports.lifetime.send(());
         }
         drop(state);
         Ok(())
-    }
-
-    pub async fn session_lease_valid(&self) -> bool {
-        let state = self.state.lock().await;
-        state.lease_valid_until_unix_ms != 0
-            && now_millis().is_ok_and(|now| now < state.lease_valid_until_unix_ms)
-    }
-
-    pub async fn lease_tick(&self) {
-        let now = match now_millis() {
-            Ok(now) => now,
-            Err(error) => {
-                adx_observability::warn!(%error, "access lease clock unavailable");
-                return;
-            }
-        };
-        let mut state = self.state.lock().await;
-        if now < state.lease_valid_until_unix_ms {
-            return;
-        }
-        for entry in state.entries.values_mut() {
-            if entry.truth.is_some() {
-                entry.deactivated = true;
-            }
-        }
-        drop(state);
-    }
-
-    pub async fn refresh_session_lease(&self, session_lease_valid_until_unix_ms: u64) {
-        self.state.lock().await.lease_valid_until_unix_ms = session_lease_valid_until_unix_ms;
     }
 
     #[cfg(test)]
@@ -456,12 +477,11 @@ impl EgressManager {
         let pool = transports.pool.clone();
         let revoked = transports.lifetime.subscribe();
         let snapshot = binding.snapshot.clone();
-        let deactivated = entry.deactivated;
         drop(state);
-        let decision = if deactivated {
+        let decision = if snapshot.revision == 0 {
             Decision::Deny(Denial::new(
                 AccessErrorCode::NotReady,
-                "deactivated lease or tombstone",
+                "access configuration is not installed",
             ))
         } else {
             let scheme = default_scheme(&snapshot.access, request);
@@ -554,7 +574,6 @@ impl EgressManager {
             .await
             .entries
             .get(environment_id)
-            .filter(|entry| !entry.deactivated)
             .and_then(|entry| entry.binding.as_ref())
             .filter(|binding| binding.runtime_id == runtime_id)
             .and_then(|binding| {
@@ -594,9 +613,6 @@ impl EgressManager {
     pub async fn active_applied(&self, environment_id: &str) -> Option<(String, u64, u64)> {
         let state = self.state.lock().await;
         let entry = state.entries.get(environment_id)?;
-        if entry.deactivated {
-            return None;
-        }
         let binding = entry.binding.as_ref()?;
         let truth = entry.truth.as_ref()?;
         (binding.snapshot.revision > 0 && binding.snapshot.revision == truth.revision).then(|| {
@@ -617,7 +633,7 @@ impl EgressManager {
         request: &EgressRequest,
         scheme: &str,
     ) -> Option<ConnectionOutcome> {
-        let (pool, revoked, snapshot, deactivated) = {
+        let (pool, revoked, snapshot) = {
             let state = self.state.lock().await;
             let entry = state.entries.get(&mapping.environment_id)?;
             let binding = entry.binding.as_ref()?;
@@ -625,12 +641,10 @@ impl EgressManager {
                 return None;
             }
             let transports = binding.transports.as_ref()?;
-            let snapshot = binding.snapshot.clone();
             (
                 transports.pool.clone(),
                 transports.lifetime.subscribe(),
-                snapshot,
-                entry.deactivated,
+                binding.snapshot.clone(),
             )
         };
         let normalized = match normalize(request) {
@@ -643,10 +657,10 @@ impl EgressManager {
                 });
             }
         };
-        let decision = if deactivated {
+        let decision = if snapshot.revision == 0 {
             Decision::Deny(Denial::new(
                 AccessErrorCode::NotReady,
-                "deactivated lease or tombstone",
+                "access configuration is not installed",
             ))
         } else {
             snapshot
@@ -795,7 +809,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inline_entries_survive_lease_ticks_and_idempotent_reinstall_clears_deactivation() {
+    async fn inline_entries_stay_authorized_until_explicitly_revoked() {
         let manager = EgressManager::new();
         let sources = SourceRegistry::new();
         let ip: IpAddr = "10.0.0.2".parse().unwrap();
@@ -809,26 +823,9 @@ mod tests {
             .install(&identity(), ip, config(vec![get_rule()]), &sources)
             .await
             .unwrap();
-        manager.refresh_session_lease(1).await;
-        manager.lease_tick().await;
         assert!(matches!(
             pipeline_decision(&manager, "env-1", ip, &request).await,
             Decision::Allow(_)
-        ));
-        manager
-            .state
-            .lock()
-            .await
-            .entries
-            .get_mut("env-1")
-            .expect("installed entry")
-            .deactivated = true;
-        assert!(matches!(
-            pipeline_decision(&manager, "env-1", ip, &request).await,
-            Decision::Deny(Denial {
-                code: AccessErrorCode::NotReady,
-                ..
-            })
         ));
         manager
             .install(&identity(), ip, config(vec![get_rule()]), &sources)
@@ -837,6 +834,72 @@ mod tests {
         assert!(matches!(
             pipeline_decision(&manager, "env-1", ip, &request).await,
             Decision::Allow(_)
+        ));
+        manager.drop_entry("env-1", &sources).await;
+        assert!(matches!(
+            pipeline_decision(&manager, "env-1", ip, &request).await,
+            Decision::Deny(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn policy_entries_stay_active_without_coordinator_refresh_and_ttl_expires() {
+        let manager = EgressManager::new();
+        let ip: IpAddr = "10.0.0.2".parse().unwrap();
+        let sources = SourceRegistry::new();
+        manager.stage_truth(policy_config(1, "/ok")).await.unwrap();
+        let rev = manager
+            .bind_and_install("env-1", "rt-1", 1, ip)
+            .await
+            .unwrap();
+        assert_eq!(rev, 1);
+        let state = manager.access_state("env-1").await.unwrap();
+        assert!(state.active);
+        assert_eq!(state.applied_revision, 1);
+        let request = EgressRequest {
+            host: "example.test".into(),
+            port: 443,
+            method: "GET".into(),
+            path: "/ok".into(),
+        };
+        let mapping = SourceMapping {
+            runtime_id: "rt-1".into(),
+            environment_id: "env-1".into(),
+        };
+        assert!(matches!(
+            manager
+                .execute_on_connection(&mapping, ip, &request, "https")
+                .await
+                .unwrap()
+                .outcome
+                .decision,
+            Decision::Allow(_)
+        ));
+        manager.drop_entry("env-1", &sources).await;
+        assert!(manager
+            .execute_on_connection(&mapping, ip, &request, "https")
+            .await
+            .is_none());
+        let mut expired = policy_config(1, "/ok");
+        expired.policies[0].expires_at_unix_ms = Some(1);
+        manager.stage_truth(expired).await.unwrap();
+        manager
+            .bind_and_install("env-1", "rt-2", 1, ip)
+            .await
+            .unwrap();
+        let expired_mapping = SourceMapping {
+            runtime_id: "rt-2".into(),
+            environment_id: "env-1".into(),
+        };
+        let outcome = manager
+            .execute_on_connection(&expired_mapping, ip, &request, "https")
+            .await
+            .unwrap()
+            .outcome
+            .decision;
+        assert!(matches!(
+            outcome,
+            Decision::Deny(Denial { reason, .. }) if reason == "policy expired"
         ));
     }
 
@@ -944,7 +1007,6 @@ mod tests {
         AccessConfigEnvironment {
             environment_id: "env-1".into(),
             access_revision: revision,
-            removed: false,
             policies: vec![ResolvedAccessPolicy {
                 id: "p1".into(),
                 version: 1,
@@ -966,6 +1028,8 @@ mod tests {
                 },
             }],
             bindings: Vec::new(),
+            creation_generation: 1,
+            creation_request_id: "create-1".into(),
         }
     }
 
@@ -1015,40 +1079,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_truth_does_not_flip_watch_ownership() {
+    async fn stale_revision_never_replaces_newer_truth_and_lifetime_mismatch_conflicts() {
         let manager = EgressManager::new();
         let ip: IpAddr = "10.0.0.2".parse().unwrap();
-        let sources = SourceRegistry::new();
-        manager.stage_truth(policy_config(2, "/ok")).await.unwrap();
-        manager
-            .maintain_truth(policy_config(2, "/ok"))
-            .await
-            .unwrap();
-        manager.stage_truth(policy_config(1, "/ok")).await.unwrap();
-        assert_eq!(manager.truth_revision("env-1").await, Some(2));
         assert_eq!(
-            manager
-                .prune_unseen_watch_managed(&Default::default(), &sources)
-                .await,
-            vec!["env-1".to_string()],
-            "a delayed local stage must not detach the entry from watch pruning"
+            manager.stage_truth(policy_config(2, "/ok")).await.unwrap(),
+            2
         );
-
-        manager.stage_truth(policy_config(2, "/ok")).await.unwrap();
+        assert_eq!(
+            manager.stage_truth(policy_config(2, "/ok")).await.unwrap(),
+            2
+        );
+        assert_eq!(
+            manager.stage_truth(policy_config(1, "/old")).await.unwrap(),
+            2
+        );
+        assert_eq!(manager.truth_revision("env-1").await, Some(2));
+        let mut other_lifetime = policy_config(3, "/new");
+        other_lifetime.creation_generation = 2;
+        other_lifetime.creation_request_id = "create-2".into();
+        assert!(matches!(
+            manager.stage_truth(other_lifetime).await,
+            Err(Error::Conflict)
+        ));
         manager
             .bind_and_install("env-1", "rt-1", 1, ip)
             .await
             .unwrap();
-        manager
-            .maintain_truth(policy_config(1, "/ok"))
-            .await
-            .unwrap();
-        assert_eq!(manager.truth_revision("env-1").await, Some(2));
-        assert!(manager
-            .prune_unseen_watch_managed(&Default::default(), &sources)
-            .await
-            .is_empty());
-        assert!(manager.installed_revision("env-1").await.is_some());
+        let mapping = SourceMapping {
+            runtime_id: "rt-1".into(),
+            environment_id: "env-1".into(),
+        };
+        let request = EgressRequest {
+            host: "example.test".into(),
+            port: 443,
+            method: "GET".into(),
+            path: "/ok".into(),
+        };
+        assert!(matches!(
+            manager
+                .execute_on_connection(&mapping, ip, &request, "https")
+                .await
+                .unwrap()
+                .outcome
+                .decision,
+            Decision::Allow(_)
+        ));
     }
 
     #[tokio::test]

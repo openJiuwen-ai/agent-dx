@@ -8,20 +8,9 @@ use adx_core::inline_access::{EgressMatch, EgressRule, EnvironmentAccessConfig, 
 use adx_core::runtime::RuntimeIdentity;
 use adx_core::Error;
 use adxlet::egress_config::EgressSection;
-use adxlet::egress_control::{ConfirmationReporter, EgressControl};
+use adxlet::egress_control::EgressControl;
 use data_plane_gateway::egress_host::{EgressHost, EgressService};
 
-struct IgnoreConfirmations;
-
-#[async_trait::async_trait]
-impl ConfirmationReporter for IgnoreConfirmations {
-    async fn report_access_applied(
-        &self,
-        _report: adx_protocol::egress_control::EgressConfirmation,
-    ) -> adx_core::Result<()> {
-        Ok(())
-    }
-}
 async fn start(directory: &Path) -> (EgressControl, tempfile::TempDir) {
     let section: EgressSection = serde_json::from_value(serde_json::json!({
         "endpoint": "0.0.0.0:0",
@@ -41,12 +30,7 @@ async fn start(directory: &Path) -> (EgressControl, tempfile::TempDir) {
     tokio::spawn(async move {
         let _ = host.run(std::future::pending::<()>()).await;
     });
-    let control = EgressControl::new(
-        socket,
-        Duration::from_secs(2),
-        std::sync::Arc::new(IgnoreConfirmations),
-    )
-    .unwrap();
+    let control = EgressControl::new(socket, Duration::from_secs(2)).unwrap();
     (control, tempfile::tempdir().unwrap())
 }
 
@@ -83,6 +67,10 @@ async fn a_serving_data_plane_confirms_its_listener() {
     let (control, _guard) = start(directory.path()).await;
     let state = control.listener().await.unwrap();
     assert_ne!(state.port, 0);
+    assert_eq!(
+        state.access_control_protocol,
+        adx_protocol::egress_control::ACCESS_CONTROL_PROTOCOL_V1
+    );
     assert_eq!(control.listener().await.unwrap().instance, state.instance);
 }
 
@@ -108,7 +96,6 @@ async fn static_configuration_is_installed_and_released_over_the_contract() {
     let offline = EgressControl::new(
         directory.path().join("missing.sock"),
         Duration::from_secs(2),
-        std::sync::Arc::new(IgnoreConfirmations),
     )
     .unwrap();
     assert!(offline.drop_environment("env-1").await.is_err());
@@ -123,6 +110,164 @@ async fn static_configuration_is_installed_and_released_over_the_contract() {
         matches!(missing_ip, Error::Unavailable(_)),
         "{missing_ip:?}"
     );
+}
+
+fn policy_config(revision: u64, path: &str) -> adx_core::access_control::AccessConfigEnvironment {
+    use adx_core::access_control::{
+        AccessConfigEnvironment, HttpMatch, PolicyDefinition, PolicyRule, ResolvedAccessPolicy,
+    };
+    AccessConfigEnvironment {
+        environment_id: "env-p".into(),
+        access_revision: revision,
+        policies: vec![ResolvedAccessPolicy {
+            id: "p1".into(),
+            version: 1,
+            expires_at_unix_ms: None,
+            definition: PolicyDefinition {
+                id: "p1".into(),
+                rules: vec![PolicyRule {
+                    id: "r1".into(),
+                    match_: HttpMatch {
+                        scheme: "https".into(),
+                        host: "api.example.com".into(),
+                        port: 443,
+                        method: Some("GET".into()),
+                        path_exact: Some(path.into()),
+                    },
+                    credential_binding_ref: None,
+                    monitors: Vec::new(),
+                }],
+            },
+        }],
+        bindings: Vec::new(),
+        creation_generation: 1,
+        creation_request_id: "create-1".into(),
+    }
+}
+
+#[tokio::test]
+async fn policy_revisions_report_adopted_and_installed_revisions_over_the_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let (control, _guard) = start(directory.path()).await;
+    let identity = identity("env-p");
+    let sandbox_ip = Some("10.233.16.10".parse().unwrap());
+    assert_eq!(
+        control.stage_access(policy_config(2, "/v2")).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        control.stage_access(policy_config(1, "/v1")).await.unwrap(),
+        2,
+        "a stale stage cannot regress adopted truth"
+    );
+    assert_eq!(
+        control.install_policy(&identity, sandbox_ip).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        control
+            .apply_policy(&identity, policy_config(1, "/v1"))
+            .await
+            .unwrap(),
+        2,
+        "a stale request cannot regress the installed revision"
+    );
+    let state = control.access_state("env-p").await.unwrap().unwrap();
+    assert_eq!(state.access_revision, 2);
+    assert_eq!(state.applied_revision, 2);
+    assert_eq!(state.creation_generation, 1);
+    assert_eq!(state.creation_request_id, "create-1");
+    assert!(state.active);
+    assert_eq!(
+        control
+            .apply_policy(&identity, policy_config(3, "/v3"))
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        control
+            .access_state("env-p")
+            .await
+            .unwrap()
+            .unwrap()
+            .applied_revision,
+        3
+    );
+    control.drop_environment("env-p").await.unwrap();
+    assert!(control.access_state("env-p").await.unwrap().is_none());
+}
+
+fn large_policy_config(revision: u64) -> adx_core::access_control::AccessConfigEnvironment {
+    use adx_core::access_control::{
+        AccessConfigEnvironment, HttpMatch, MonitorBinding, PolicyDefinition, PolicyRule,
+        ResolvedAccessPolicy,
+    };
+    let rules = (0..10)
+        .map(|index| PolicyRule {
+            id: format!("r{index}"),
+            match_: HttpMatch {
+                scheme: "https".into(),
+                host: "api.example.com".into(),
+                port: 443,
+                method: None,
+                path_exact: Some(format!("/r{index}")),
+            },
+            credential_binding_ref: None,
+            monitors: (0..8)
+                .map(|monitor| MonitorBinding {
+                    name: format!("m{monitor}"),
+                    config: serde_json::json!({ "blob": "x".repeat(60_000) }),
+                })
+                .collect(),
+        })
+        .collect();
+    AccessConfigEnvironment {
+        environment_id: "env-large".into(),
+        access_revision: revision,
+        policies: vec![ResolvedAccessPolicy {
+            id: "large".into(),
+            version: 1,
+            expires_at_unix_ms: None,
+            definition: PolicyDefinition {
+                id: "large".into(),
+                rules,
+            },
+        }],
+        bindings: Vec::new(),
+        creation_generation: 1,
+        creation_request_id: "create-large".into(),
+    }
+}
+
+#[tokio::test]
+async fn messages_larger_than_four_mib_cross_the_control_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let (control, _guard) = start(directory.path()).await;
+    let identity = RuntimeIdentity {
+        environment_id: "env-large".into(),
+        runtime_id: "env-large-1-r1".into(),
+        ownership_generation: 1,
+    };
+    let large = large_policy_config(2);
+    let encoded: adx_protocol::control::AccessConfigEnvironment = large.clone().into();
+    assert!(prost::Message::encoded_len(&encoded) > 4 * 1024 * 1024);
+    assert_eq!(control.stage_access(large.clone()).await.unwrap(), 2);
+    assert_eq!(
+        control
+            .install_policy(&identity, Some("10.233.16.11".parse().unwrap()))
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        control
+            .apply_policy(&identity, large_policy_config(3))
+            .await
+            .unwrap(),
+        3
+    );
+    control.drop_environment("env-large").await.unwrap();
 }
 
 #[tokio::test]

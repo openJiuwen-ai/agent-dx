@@ -4,6 +4,7 @@
 {{- end -}}
 
 {{- define "adx.adx-node.statefulset" -}}
+{{- $v := include "adx.config" . | fromYaml -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -83,9 +84,11 @@ spec:
           name: credentials
         - mountPath: /registry
           name: registry
+        {{- if hasKey $v.node "egress" }}
         - mountPath: /lib/modules
           name: host-modules
           readOnly: true
+        {{- end }}
       dnsPolicy: ClusterFirst
       enableServiceLinks: false
       restartPolicy: Always
@@ -117,10 +120,12 @@ spec:
       - name: registry
         secret:
           defaultMode: 256
+      {{- if hasKey $v.node "egress" }}
       - hostPath:
           path: /lib/modules
           type: Directory
         name: host-modules
+      {{- end }}
   updateStrategy:
     type: {{ .Values.node.update_strategy }}
     {{- if eq .Values.node.update_strategy "RollingUpdate" }}
