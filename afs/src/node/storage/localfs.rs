@@ -72,6 +72,16 @@ impl LocalFs {
         Ok(Self { root, root_path })
     }
 
+    /// Resolve all subsequent operations relative to this directory, even if
+    /// a publisher replaces its original name during a recursive walk.
+    #[cfg(feature = "ownerfs")]
+    pub(crate) fn open_subdir(&self, path: &StoragePath) -> io::Result<Self> {
+        Ok(Self {
+            root: self.open_path_dir(path)?,
+            root_path: self.root_path.join(path.as_path()),
+        })
+    }
+
     #[must_use]
     pub fn root_path(&self) -> &Path {
         &self.root_path
@@ -391,6 +401,12 @@ impl LocalFile {
     #[cfg(feature = "ownerfs")]
     pub(crate) fn peer_alignment(&self) -> usize {
         self.peer_alignment
+    }
+
+    /// Copy between newly opened handles, including across local filesystems.
+    #[cfg(feature = "ownerfs")]
+    pub(crate) fn copy_to(&mut self, destination: &mut Self) -> io::Result<u64> {
+        io::copy(&mut self.file, &mut destination.file)
     }
 
     /// Copy once without changing either open file description's cursor.

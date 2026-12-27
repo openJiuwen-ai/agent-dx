@@ -162,6 +162,15 @@ pub struct WorkspaceApiConfig {
     pub listen: SocketAddr,
 }
 
+pub(crate) const JIUWENSWARM_HOME: &str = "/root/.jiuwenswarm";
+
+/// Initialize new OwnerFs workspaces from the local JiuwenSwarm installation.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceInitConfig {
+    pub enabled: bool,
+}
+
 /// External object storage durability. Deployment of the S3 service is external
 /// to AFS. Credentials remain in the process environment or an administrator file.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -744,6 +753,7 @@ struct FileConfig {
     experimental_ownerfs_workspace_bind: Option<bool>,
     ownerfs_workspace_bind: Option<WorkspaceBindConfig>,
     ownerfs_workspace_api: Option<WorkspaceApiConfig>,
+    ownerfs_workspace_init: Option<WorkspaceInitConfig>,
     ownerfs_workspace_default_user: Option<String>,
     ownerfs_workspace_default_uid: Option<u32>,
     ownerfs_workspace_default_gid: Option<u32>,
@@ -915,6 +925,7 @@ pub struct Config {
     pub experimental_ownerfs_workspace_bind: bool,
     pub ownerfs_workspace_bind: Option<WorkspaceBindConfig>,
     pub ownerfs_workspace_api: Option<WorkspaceApiConfig>,
+    pub ownerfs_workspace_init: WorkspaceInitConfig,
     pub ownerfs_workspace_default_user: String,
     pub ownerfs_workspace_default_uid: Option<u32>,
     pub ownerfs_workspace_default_gid: Option<u32>,
@@ -1205,6 +1216,7 @@ impl Config {
                 .unwrap_or(false),
             ownerfs_workspace_bind: file.ownerfs_workspace_bind,
             ownerfs_workspace_api: file.ownerfs_workspace_api,
+            ownerfs_workspace_init: file.ownerfs_workspace_init.unwrap_or_default(),
             ownerfs_workspace_default_user: file
                 .ownerfs_workspace_default_user
                 .unwrap_or_else(|| "agentos".into()),
@@ -1960,5 +1972,48 @@ mod read_concurrency_config_tests {
         let cli =
             Cli::try_parse_from(["afs-node", "--fs", BACKEND, "--fuse-max-tasks", "0"]).unwrap();
         assert!(Config::resolve(Role::Node, cli).is_err());
+    }
+}
+
+#[cfg(test)]
+mod workspace_init_tests {
+    use super::*;
+
+    fn resolve(config: &str) -> Result<Config> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), format!("auth_mode='plain'\n{config}")).unwrap();
+        Config::resolve(
+            Role::Node,
+            Cli::parse_from([
+                "afs-node",
+                "--fs",
+                "ownerfs",
+                "--config",
+                file.path().to_str().unwrap(),
+            ]),
+        )
+    }
+
+    #[test]
+    fn workspace_init_defaults_off_and_defers_source_lookup() {
+        assert!(!resolve("").unwrap().ownerfs_workspace_init.enabled);
+        let disabled = resolve("[ownerfs_workspace_init]").unwrap();
+        assert!(!disabled.ownerfs_workspace_init.enabled);
+        let enabled = resolve("[ownerfs_workspace_init]\nenabled=true").unwrap();
+        assert!(enabled.ownerfs_workspace_init.enabled);
+    }
+
+    #[test]
+    fn workspace_init_rejects_extra_keys_and_overlapping_storage() {
+        for field in ["source='/tmp/template'", "destination='seed'", "tasks=[]"] {
+            assert!(resolve(&format!("[ownerfs_workspace_init]\nenabled=true\n{field}")).is_err());
+        }
+        for field in [
+            "ownerfs_data_dir='/root'",
+            "ownerfs_data_dir='/root/.jiuwenswarm/agent/workspace'",
+            "ownerfs_mount='/root/.jiuwenswarm'",
+        ] {
+            assert!(resolve(&format!("{field}\n[ownerfs_workspace_init]\nenabled=true")).is_err());
+        }
     }
 }
