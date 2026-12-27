@@ -120,8 +120,10 @@ pub struct ProviderConfig {
     /// Backend kind: "mock" or "grpc" (external credential service process).
     pub backend: String,
     /// Node-local endpoint of the external credential service: a Unix
-    /// socket path (optionally `unix://`-prefixed) or a `host:port`
-    /// authority (optionally `http://`-prefixed). Required for "grpc".
+    /// socket path (optionally `unix://`-prefixed) in an owner-only
+    /// (0700) directory with the socket accessible only by its owner
+    /// (0600). `host:port` authorities are rejected because this protocol
+    /// has no caller authentication. Required for "grpc".
     #[serde(default)]
     pub endpoint: Option<String>,
     /// Per-call round-trip deadline for the external service, in
@@ -438,7 +440,7 @@ mod tests {
         );
         assert_eq!(grpc_config[0].timeout_ms, 750);
         let defaulted: Vec<ProviderConfig> = serde_json::from_str(
-            r#"[{"name":"external","backend":"grpc","endpoint":"127.0.0.1:50051"}]"#,
+            r#"[{"name":"external","backend":"grpc","endpoint":"/run/credential.sock"}]"#,
         )
         .unwrap();
         assert_eq!(defaulted[0].timeout_ms, grpc::DEFAULT_PROVIDER_TIMEOUT_MS);

@@ -20,5 +20,6 @@ tokio = { version = "1", features = ["sync", "time"] }
 tonic = "0.12"
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["net"] }

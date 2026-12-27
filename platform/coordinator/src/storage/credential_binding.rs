@@ -76,15 +76,17 @@ impl Session {
         self.header(&header)?;
         let mut command = redis::cmd("EVAL");
         command
-            .arg("if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return false end; return redis.call('HGET', KEYS[2], ARGV[2])")
+            .arg(
+                "if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 'F' end; local value = redis.call('HGET', KEYS[2], ARGV[2]); if not value then return 'M' end; return 'V' .. value",
+            )
             .arg(2)
             .arg(&self.store.key)
             .arg(format!("{}:{family}", self.store.key))
             .arg(self.epoch.to_string())
             .arg(artifact_field(tenant, id)?);
-        let value: Option<String> = self.store.query(command).await?;
-        Ok(match value {
-            Some(raw) => Some(decode(&raw)?),
+        let raw: String = self.store.query(command).await?;
+        Ok(match parse_artifact_reply(&raw)? {
+            Some(raw) => Some(decode(raw)?),
             None => None,
         })
     }
@@ -180,6 +182,17 @@ impl Session {
     }
 }
 
+fn parse_artifact_reply(raw: &str) -> Result<Option<&str>> {
+    match raw.strip_prefix('V') {
+        Some(value) => Ok(Some(value)),
+        None if raw == "M" => Ok(None),
+        None if raw == "F" => Err(Error::Conflict),
+        None => Err(Error::Unavailable(
+            "credential binding storage returned an invalid record marker".into(),
+        )),
+    }
+}
+
 fn artifact_field(tenant: &str, id: &str) -> Result<String> {
     adx_core::access_control::validate_artifact_id(id)?;
     if tenant.trim().is_empty() || tenant.len() > 256 {
@@ -193,4 +206,23 @@ pub(crate) fn now_unix_ms() -> Result<u64> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .map_err(|_| Error::Unavailable("clock unavailable".into()))
+}
+
+#[cfg(test)]
+mod artifact_marker_tests {
+    use super::*;
+
+    #[test]
+    fn credential_binding_markers_distinguish_fenced_missing_and_value() {
+        assert!(matches!(
+            super::parse_artifact_reply("F"),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(super::parse_artifact_reply("M"), Ok(None)));
+        assert_eq!(
+            super::parse_artifact_reply("V{\"latest\":1}").unwrap(),
+            Some("{\"latest\":1}")
+        );
+        assert!(super::parse_artifact_reply("?").is_err());
+    }
 }

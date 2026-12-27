@@ -11,9 +11,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use adx_core::access_control::ResolvedCredentialBinding;
-use adx_credential_provider::cache::{
-    injection_plan, BindingKey, CredentialCache, InjectionPlan,
-};
+use adx_credential_provider::cache::{injection_plan, BindingKey, CredentialCache, InjectionPlan};
 use adx_credential_provider::ProviderRegistry;
 
 /// Stable refusal marker returned to clients when managed credentials cannot
@@ -62,13 +60,7 @@ impl EgressCredential {
         let key = BindingKey::new(&binding.tenant_id, &binding.id, binding.version);
         let lease = self
             .cache
-            .resolve(
-                &self.providers,
-                &binding.definition,
-                key,
-                operation_id,
-                now,
-            )
+            .resolve(&self.providers, &binding.definition, key, operation_id, now)
             .await
             .map_err(|error| format!("{CREDENTIAL_UNAVAILABLE}: {error}"))?;
         Ok(injection_plan(&binding.definition.inject, &lease))
@@ -78,8 +70,23 @@ impl EgressCredential {
 fn valid_header_token(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && bytes.iter().all(|byte| {
-            matches!(byte, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
-                || byte.is_ascii_alphanumeric()
+            matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            ) || byte.is_ascii_alphanumeric()
         })
 }
 

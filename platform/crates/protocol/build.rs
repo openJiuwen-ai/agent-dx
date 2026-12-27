@@ -59,14 +59,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "cargo:rerun-if-changed={}",
         proto.join("runtime_control.proto").display()
     );
-    tonic_build::configure().compile_protos(&[proto.join("runtime_control.proto")], std::slice::from_ref(&proto))?;
+    tonic_build::configure().compile_protos(
+        &[proto.join("runtime_control.proto")],
+        std::slice::from_ref(&proto),
+    )?;
     println!(
         "cargo:rerun-if-changed={}",
         proto.join("egress_credential.proto").display()
     );
-    tonic_build::configure().compile_protos(
-        &[proto.join("egress_credential.proto")],
-        &[proto],
-    )?;
+    tonic_build::configure().compile_protos(&[proto.join("egress_credential.proto")], &[proto])?;
     Ok(())
 }
