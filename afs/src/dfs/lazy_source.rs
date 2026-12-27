@@ -5,14 +5,12 @@ use serde::{Deserialize, Serialize};
 pub(crate) const LAZY_FILE_DESCRIPTOR_XATTR: &[u8] = b"user.afs.lazy.v1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct LazyFillBinding {
     pub kind: String,
     pub payload: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct LazyFileSpec {
     pub length: u64,
     pub binding: LazyFillBinding,
@@ -47,4 +45,22 @@ pub struct BindLazySourceRequest {
     pub inode_id: super::InodeId,
     pub expected_inode_revision: u64,
     pub source: LazyFileSpec,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_upgrade_lazy_file_descriptor_still_checks_binding() {
+        let mut source: LazyFileSpec = serde_json::from_str(
+            r#"{"length":42,"future":true,"binding":{"kind":"image","payload":[1],"future":1}}"#,
+        )
+        .unwrap();
+        source.validate().unwrap();
+        assert_eq!(source.length, 42);
+        assert_eq!(source.binding.payload, vec![1]);
+        source.binding.kind.clear();
+        assert!(source.validate().is_err());
+    }
 }

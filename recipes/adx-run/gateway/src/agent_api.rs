@@ -251,6 +251,7 @@ struct AliasInput {
     seed: String,
     versions: Vec<adx_agent_core::alias::VersionWeight>,
     expected_revision: Option<String>,
+    #[serde(default, deserialize_with = "adx_agent_core::reject_ignored_fields")]
     service_pool: Option<adx_agent_core::service_pool::ServicePoolPolicy>,
     operation_id: Option<String>,
 }
@@ -869,6 +870,15 @@ struct SelectionRetry {
 #[cfg(test)]
 mod alias_input_tests {
     use super::*;
+    #[test]
+    fn public_pool_rejects_unknown_settings() {
+        let mut input = serde_json::json!({"seed":"stable","versions":[{"version":"1","weight":1}],
+            "service_pool":{"reserved_replicas":1,"max_replicas":2,"target_concurrency":3}});
+        assert!(serde_json::from_value::<AliasInput>(input.clone()).is_ok());
+        input["service_pool"]["scale_in_window_second"] = 5.into();
+        assert!(serde_json::from_value::<AliasInput>(input).is_err());
+    }
+
     #[test]
     fn distinguishes_omitted_clear_and_invalid_null() {
         let mut value =

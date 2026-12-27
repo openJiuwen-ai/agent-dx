@@ -1295,6 +1295,16 @@ fn legacy_packaged_bootstrap_upgrades_only_with_split_layout() {
 }
 
 #[test]
+fn runtime_profile_override_rejects_unknown_fields() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("standalone.yaml");
+    let config = format!("schema_version: 1\nprofile: standalone\npackage_dir: {}\nruntime_profile:\n  rootfs: {{readonyl: true}}\n", root.path().display());
+    std::fs::write(&path, config).unwrap();
+    let error = Deployment::load(&path).err().unwrap().to_string();
+    assert!(error.contains("readonyl"), "{error}");
+}
+
+#[test]
 fn legacy_root_only_profile_keeps_custom_runtime_image() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("runtime")).unwrap();

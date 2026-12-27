@@ -23,6 +23,10 @@ fn lifecycle_is_typed_and_validated_before_binding_admission() {
         json!({"idle_action":"suspend"}),
         json!({"idle_timeout_seconds":-1}),
         json!({"pause":{"storage":"unknown"}}),
+        json!({"pause":{"retention":{"kind":"unknown"}}}),
+        json!({"pause":{"retention":{"kind":{"forever":null}}}}),
+        json!({"pause":{"retention":{"kind":"ttl"}}}),
+        json!({"pause":{"retention":{"kind":"forever","ttl_seconds":null}}}),
         json!({"pause":{"retention":{"kind":"forever","ttl_seconds":60}}}),
     ] {
         assert!(serde_json::from_value::<TemplateVersion>(template(policy)).is_err());

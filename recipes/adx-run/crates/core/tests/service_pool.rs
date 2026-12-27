@@ -56,3 +56,14 @@ fn elastic_policy_defaults_and_validation_are_per_alias() {
     .unwrap();
     assert!(zero_window.validate(&versions(0, 1)).is_err());
 }
+
+#[test]
+fn rolling_upgrade_pool_ignores_extensions_and_validates_known_limits() {
+    let expected = policy();
+    let mut wire = serde_json::to_value(&expected).unwrap();
+    wire["future"] = true.into();
+    let mut decoded: ServicePoolPolicy = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded, expected);
+    decoded.max_replicas = 0;
+    assert!(decoded.validate(&versions(1, 0)).is_err());
+}

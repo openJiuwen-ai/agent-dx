@@ -97,7 +97,7 @@ pub struct LabelRequirement {
     pub values: Vec<String>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct LabelSelector {
     pub match_labels: BTreeMap<String, String>,
     pub expressions: Vec<LabelRequirement>,
@@ -200,7 +200,6 @@ pub enum PlacementTarget {
     Environment,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PlacementGroup {
     pub target: PlacementTarget,
     pub terms: Vec<WeightedSelector>,
@@ -223,7 +222,7 @@ impl PlacementGroup {
     }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SchedulingPolicy {
     /// Coordinator-only placement for an existing restore point. A client
     /// selector is never authority to replace the deployment's Execd.

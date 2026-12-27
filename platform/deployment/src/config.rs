@@ -194,7 +194,7 @@ fn redis_url_uses_tls(url: &str) -> bool {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Deployment {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "adx_core::reject_ignored_fields")]
     pub runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
     #[serde(default)]
     pub logging: crate::logging::Policy,
@@ -1351,7 +1351,7 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
         }
         let mut environment = serde_json::to_value(&deployment.runtime_profile)?;
         merge_value(&mut environment, patch);
-        deployment.runtime_profile = serde_json::from_value(environment)
+        deployment.runtime_profile = adx_core::reject_ignored_fields(environment)
             .map_err(|error| format!("invalid environment override: {error}"))?;
     }
     let http_listeners = input.ingress_http_listen.map(

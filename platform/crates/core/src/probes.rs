@@ -9,7 +9,7 @@ pub const fn default_init_timeout() -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProbeAction {
     HttpGet { port: u16, path: String },
     TcpSocket { port: u16 },
@@ -17,7 +17,6 @@ pub enum ProbeAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProbeSpec {
     pub action: ProbeAction,
     pub initial_delay_seconds: u64,
@@ -82,7 +81,6 @@ impl ProbeSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProbeConfig {
     pub readiness: Option<ProbeSpec>,
     pub healthcheck: Option<ProbeSpec>,
@@ -119,7 +117,6 @@ pub enum ProbeFailureKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProbeFailure {
     pub kind: ProbeFailureKind,
     pub message: String,

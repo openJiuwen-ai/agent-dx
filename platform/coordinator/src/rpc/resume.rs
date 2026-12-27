@@ -1,7 +1,7 @@
 //! One durable on-demand restore path for public resume and Ingress demand.
 use super::create_recovery::ReconciliationEvidence;
 use super::*;
-use crate::storage::ResumeAdmission;
+use crate::storage::{ResumeAdmission, ResumeRejection};
 
 #[derive(Debug)]
 enum ResumeDrive {
@@ -20,6 +20,7 @@ enum ResumeMutation {
     Reject {
         assignment: adx_core::Assignment,
         operation_id: String,
+        retry: bool,
     },
 }
 
@@ -148,6 +149,7 @@ impl CoordinatorRpc {
                 if let ResumeMutation::Reject {
                     assignment,
                     operation_id,
+                    ..
                 } = &mutation
                 {
                     if before.assignment != *assignment
@@ -185,10 +187,26 @@ impl CoordinatorRpc {
                 ResumeMutation::Reject {
                     assignment,
                     operation_id,
-                } => session
-                    .reject_local_resume(&assignment, &operation_id, now)
-                    .await
-                    .map(ResumeAdmission::Demanded),
+                    retry,
+                } => {
+                    // Pinning an input or rolling back a failed restore can advance
+                    // Paused. Fence the CAS at the revision read under publication.
+                    let rejection = if retry {
+                        ResumeRejection::Retry
+                    } else {
+                        let record = before
+                            .result
+                            .as_ref()
+                            .ok_or_else(|| status(Error::Conflict))?;
+                        ResumeRejection::Invalid {
+                            revision: record.revision,
+                        }
+                    };
+                    session
+                        .record_resume_rejection(&assignment, &operation_id, now, rejection)
+                        .await
+                        .map(ResumeAdmission::Demanded)
+                }
             };
             let inspection_ready = session.inspection_ready().await;
             let mut state = service.0.state.lock().await;
@@ -363,7 +381,7 @@ impl CoordinatorRpc {
             Duration::from_secs(seconds),
             Box::pin(async {
                 let _guard = lock.lock().await;
-                loop {
+                let demand = loop {
                     let (admission, evidence) = self
                         .resume_mutation(
                             &request.environment_id,
@@ -376,7 +394,7 @@ impl CoordinatorRpc {
                             request.caller.as_ref(),
                         )
                         .await?;
-                    let waiting_for_upgrade = {
+                    {
                         let state = self.0.state.lock().await;
                         let stored = match &admission {
                             ResumeAdmission::Running(stored)
@@ -390,7 +408,7 @@ impl CoordinatorRpc {
                             ResumeAdmission::Idle => {
                                 return Err(Status::aborted("resume intent disappeared"))
                             }
-                            ResumeAdmission::Upgrading => true,
+                            ResumeAdmission::Upgrading => {}
                             ResumeAdmission::Running(stored) => {
                                 let node = state
                                     .nodes
@@ -405,11 +423,17 @@ impl CoordinatorRpc {
                                     relay_address,
                                 });
                             }
-                            ResumeAdmission::Demanded(_) => false,
+                            ResumeAdmission::Demanded(stored) => {
+                                if stored.invalidated
+                                    || stored.recovery.as_ref().is_some_and(|r| r.pending)
+                                {
+                                    break None;
+                                }
+                                break stored
+                                    .resume
+                                    .map(|intent| (stored.assignment, intent.operation_id));
+                            }
                         }
-                    };
-                    if !waiting_for_upgrade {
-                        break;
                     }
                     // Never hold the state mutex while migration/rollback needs it.
                     // Polling also covers durable task updates without a notification;
@@ -418,16 +442,41 @@ impl CoordinatorRpc {
                         _ = self.0.changed.notified() => {},
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {},
                     }
-                }
-                match self.drive_resume(&request.environment_id, true).await? {
-                    ResumeDrive::Running(response) => Ok(*response),
-                    ResumeDrive::Idle => Err(Status::aborted("resume intent disappeared")),
+                };
+                match self.drive_resume(&request.environment_id, true).await {
+                    Ok(ResumeDrive::Running(response)) => Ok(*response),
+                    Ok(ResumeDrive::Idle) => Err(Status::aborted("resume intent disappeared")),
+                    // Only a foreground rejection ends demand. A background
+                    // sweep has no caller to notify and must preserve the wake.
+                    Err(error) if error.code() == tonic::Code::InvalidArgument => {
+                        let Some((assignment, operation_id)) = demand else {
+                            // Failover owns this request. Do not report a final
+                            // rejection while recovery can still complete it.
+                            return Err(Status::unavailable(format!(
+                                "resume recovery remains pending: {}",
+                                error.message()
+                            )));
+                        };
+                        self.resume_mutation(
+                            &request.environment_id,
+                            ResumeMutation::Reject {
+                                assignment,
+                                operation_id,
+                                retry: false,
+                            },
+                            true,
+                            None,
+                        )
+                        .await?;
+                        Err(error)
+                    }
+                    Err(error) => Err(error),
                 }
             }),
         )
         .await
         .map_err(|_| {
-            Status::deadline_exceeded("resume remains pending; retry the same Environment")
+            Status::deadline_exceeded("resume outcome unknown; retry the same Environment")
         })?
     }
 
@@ -835,6 +884,7 @@ impl CoordinatorRpc {
                             ResumeMutation::Reject {
                                 assignment: stored.assignment.clone(),
                                 operation_id: intent.operation_id.clone(),
+                                retry: true,
                             },
                             // Record a definitive response even when a local writer is busy.
                             true,
@@ -1074,6 +1124,24 @@ mod tests {
         assert!(session.get("resume").await.unwrap().resume.is_none());
         let new = session.request_resume("resume", 3).await.unwrap();
         assert_ne!(new.resume, old.resume);
+        // Neither an older wake nor a refusal from before a progress update
+        // may clear the pending operation on this same assignment.
+        let previous = old.resume.as_ref().unwrap();
+        let current = new.resume.as_ref().unwrap();
+        let revision = new.result.as_ref().unwrap().revision;
+        for (intent, revision) in [(previous, revision), (current, revision - 1)] {
+            assert_eq!(
+                session
+                    .record_resume_rejection(
+                        &new.assignment,
+                        &intent.operation_id,
+                        3,
+                        ResumeRejection::Invalid { revision },
+                    )
+                    .await,
+                Err(Error::Conflict)
+            );
+        }
         match session.admit_existing_resume("resume", 4).await.unwrap() {
             ResumeAdmission::Demanded(joined) => assert_eq!(joined.resume, new.resume),
             _ => panic!("new legitimate demand must remain admitted"),

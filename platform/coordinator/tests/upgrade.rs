@@ -413,6 +413,16 @@ async fn begin_validates_persists_replays_and_fences_disconnect_policy() {
         .0,
         400
     );
+    // Coordinator accepts extensions in the stored task, but an operator
+    // must not accidentally submit a misspelled node setting.
+    let mut invalid = begin(Some(3600));
+    invalid["nodes"][0]["migration_targte"] = json!(true);
+    assert_eq!(
+        http(address, "POST", "/v1/node-upgrades/tasks", invalid)
+            .await
+            .0,
+        400
+    );
     assert!(session.upgrade_task().await.unwrap().is_none());
     let (status, task) = http(
         address,

@@ -7,7 +7,6 @@ pub const SESSION_TTL_HEADER: &str = "x-adx-session-ttl-seconds";
 pub const DEFAULT_SESSION_TTL_SECONDS: u32 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SessionScope {
     pub tenant: String,
     pub template: String,
@@ -33,7 +32,6 @@ impl SessionScope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdmissionRequest {
     pub scope: SessionScope,
     pub request_id: String,
@@ -44,7 +42,9 @@ pub struct AdmissionRequest {
     pub member_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transient: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Only the caller needs the prior admission ID. Older Activators read
+    // this request from both the receipt and the unsettled index.
+    #[serde(default, skip_serializing)]
     pub retry_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_digest: Option<String>,

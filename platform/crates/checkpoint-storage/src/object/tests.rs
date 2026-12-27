@@ -16,6 +16,10 @@ async fn idle_verification_is_paced_and_yields_to_execution() {
             mode: 0o600,
         }],
     };
+    let mut wire = serde_json::to_value(manifest).unwrap();
+    wire["future"] = true.into();
+    wire["files"][0]["future"] = true.into();
+    let manifest = serde_json::from_value(wire).unwrap();
     let pin = Arc::new(());
     let idle = Arc::downgrade(&pin);
     let started = tokio::time::Instant::now();

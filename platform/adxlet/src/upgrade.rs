@@ -15,7 +15,6 @@ pub use adx_protocol::control::{
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct StoredControl {
     control: Option<NodeControl>,
     bootstrap_isolated: bool,
