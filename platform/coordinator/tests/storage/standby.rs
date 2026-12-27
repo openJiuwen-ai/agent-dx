@@ -205,6 +205,7 @@ async fn slow_full_reply_does_not_delay_stop_or_lease_observation() {
     use super::redis_proxy::Proxy;
     use adx_coordinator::{readiness::Readiness, storage::RedisStore};
     use std::time::Instant;
+    use tokio::time::timeout;
 
     for promote in [false, true] {
         let redis = Redis::new().await;
@@ -220,11 +221,11 @@ async fn slow_full_reply_does_not_delay_stop_or_lease_observation() {
             .acquire("primary", Duration::from_secs(10))
             .await
             .unwrap());
-        lease_proxy.gate.eval_times.lock().unwrap().clear();
+        let full_reply = proxy.gate.reached.notified();
         proxy.stall(1);
         let standby = Standby::new(store);
         let readiness = Readiness::new();
-        let stop = tokio::time::sleep(Duration::from_millis(300));
+        let start_stop_timer = tokio::sync::Notify::new();
         let run = standby.run_until_promotion(
             &lease,
             "standby",
@@ -232,35 +233,49 @@ async fn slow_full_reply_does_not_delay_stop_or_lease_observation() {
             Duration::from_secs(2),
             &readiness,
             async {
-                if !promote {
-                    stop.await
-                } else {
-                    std::future::pending().await
-                }
+                start_stop_timer.notified().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
             },
         );
+        tokio::pin!(run);
         let control = async {
-            tokio::time::timeout(Duration::from_secs(1), proxy.gate.reached.notified())
+            timeout(Duration::from_secs(1), full_reply)
                 .await
-                .unwrap();
+                .expect("proxy must hold the full reply");
             if promote {
+                // Redis release and acquisition can each take a full lease RPC
+                // budget. Time the loop's reaction once the acquire reply exists.
+                let acquire_reply = lease_proxy.gate.reached.notified();
+                lease_proxy.hold_matching_response(b"\r\nstandby\r\n");
                 assert!(lease.release("primary").await.unwrap());
+                timeout(Redis::COMMAND_TIMEOUT, acquire_reply)
+                    .await
+                    .expect("standby must acquire while the full reply is held");
+                lease_proxy.release();
+            } else {
+                // Count only observations made while the full reply is held.
+                lease_proxy.gate.eval_times.lock().unwrap().clear();
+                start_stop_timer.notify_one();
             }
         };
         let start = Instant::now();
-        let (result, ()) = tokio::join!(
-            tokio::time::timeout(Duration::from_millis(750), run),
-            control
-        );
+        tokio::select! {
+            biased;
+            result = &mut run => panic!("standby exited before the signal: {result:?}"),
+            () = control => {}
+        }
+        let triggered = Instant::now();
         assert_eq!(
-            result
+            timeout(Duration::from_millis(750), run)
+                .await
                 .expect("slow Redis reply must not hold the standby loop")
                 .unwrap(),
             promote
         );
         eprintln!(
-            "standby_slow_reply promote={promote} elapsed_us={}",
-            start.elapsed().as_micros()
+            "standby_slow_reply promote={promote} elapsed_us={} trigger_to_exit_us={}",
+            start.elapsed().as_micros(),
+            triggered.elapsed().as_micros()
         );
         if !promote {
             let times = lease_proxy.gate.eval_times.lock().unwrap();
@@ -278,7 +293,7 @@ async fn slow_full_reply_does_not_delay_stop_or_lease_observation() {
                 "standby_slow_reply observations={} max_gap_us={} signal_to_exit_us={}",
                 times.len(),
                 max_gap.as_micros(),
-                start
+                triggered
                     .elapsed()
                     .saturating_sub(Duration::from_millis(300))
                     .as_micros()
@@ -288,6 +303,7 @@ async fn slow_full_reply_does_not_delay_stop_or_lease_observation() {
             !readiness.get().ready(),
             "a blocked full check cannot latch readiness"
         );
+        proxy.release();
     }
 }
 
