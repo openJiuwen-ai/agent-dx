@@ -17,6 +17,7 @@
 //! needs permission to open an IP_TRANSPARENT listener.
 
 pub use adx_egress::egress_service::{EgressService, EgressServiceConfig};
+use adx_egress::egress_tls::EgressTlsConfig;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,16 @@ pub const HEAD_READ_TIMEOUT_SECONDS_ENV: &str = "ADX_EGRESS_HEAD_READ_TIMEOUT_SE
 /// Comma-separated node-internal endpoints exempt from egress
 /// adjudication.
 pub const INTERNAL_ENDPOINTS_ENV: &str = "ADX_EGRESS_INTERNAL_ENDPOINTS";
+/// PEM certificate of the Egress Certificate Authority.
+pub const TLS_CA_CERT_ENV: &str = "ADX_EGRESS_TLS_CA_CERT";
+/// PEM private key of the Egress Certificate Authority.
+pub const TLS_CA_KEY_ENV: &str = "ADX_EGRESS_TLS_CA_KEY";
+/// Dedicated node directory receiving the public Egress CA material.
+pub const TLS_CA_DISTRIBUTION_DIR_ENV: &str = "ADX_EGRESS_TLS_CA_DISTRIBUTION_DIR";
+/// Optional extra PEM CA certificates accepted when verifying upstream servers.
+pub const TLS_UPSTREAM_ROOTS_ENV: &str = "ADX_EGRESS_TLS_UPSTREAM_ROOTS";
+/// Optional PKCS12 trust store published for Java clients inside sandboxes.
+pub const TLS_JAVA_TRUSTSTORE_ENV: &str = "ADX_EGRESS_TLS_JAVA_TRUSTSTORE";
 
 /// File name of the control socket inside the relay's control socket
 /// directory, when no explicit path is configured.
@@ -94,7 +105,7 @@ impl EgressHost {
             endpoint,
             control_socket,
             lease_tick_seconds: 10,
-            tls: None,
+            tls: standalone_tls(&lookup)?,
             head_read_timeout_seconds: seconds(&lookup, HEAD_READ_TIMEOUT_SECONDS_ENV, 10)?,
             internal_endpoints: match setting(&lookup, INTERNAL_ENDPOINTS_ENV) {
                 Some(value) => value
@@ -173,6 +184,44 @@ impl EgressHost {
     }
 }
 
+/// Egress TLS configuration of a standalone `adx-relay` process. Any TLS
+/// variable switches TLS on; the three required paths must then all be set.
+fn standalone_tls(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<EgressTlsConfig>, String> {
+    let ca_cert = setting(lookup, TLS_CA_CERT_ENV);
+    let ca_key = setting(lookup, TLS_CA_KEY_ENV);
+    let distribution = setting(lookup, TLS_CA_DISTRIBUTION_DIR_ENV);
+    let upstream_roots = setting(lookup, TLS_UPSTREAM_ROOTS_ENV);
+    let java_truststore = setting(lookup, TLS_JAVA_TRUSTSTORE_ENV);
+    if ca_cert.is_none()
+        && ca_key.is_none()
+        && distribution.is_none()
+        && upstream_roots.is_none()
+        && java_truststore.is_none()
+    {
+        return Ok(None);
+    }
+    let missing: Vec<&str> = [
+        (ca_cert.is_none(), TLS_CA_CERT_ENV),
+        (ca_key.is_none(), TLS_CA_KEY_ENV),
+        (distribution.is_none(), TLS_CA_DISTRIBUTION_DIR_ENV),
+    ]
+    .into_iter()
+    .filter_map(|(missing, name)| missing.then_some(name))
+    .collect();
+    if !missing.is_empty() {
+        return Err(format!("egress TLS requires {}", missing.join(", ")));
+    }
+    Ok(Some(EgressTlsConfig {
+        ca_cert: PathBuf::from(ca_cert.expect("required TLS path checked")),
+        ca_key: PathBuf::from(ca_key.expect("required TLS path checked")),
+        ca_distribution_dir: PathBuf::from(distribution.expect("required TLS path checked")),
+        upstream_roots: upstream_roots.map(PathBuf::from),
+        java_truststore: java_truststore.map(PathBuf::from),
+    }))
+}
+
 /// A non-blank setting.
 fn setting(lookup: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
     lookup(name).filter(|value| !value.trim().is_empty())
@@ -232,6 +281,55 @@ mod tests {
             config.internal_endpoints,
             vec!["10.0.0.1:9000", "10.0.0.2:9000", "10.0.0.1:9000"]
         );
+    }
+
+    #[test]
+    fn standalone_tls_settings_come_from_the_environment_and_fail_when_partial() {
+        let config = EgressHost::standalone_from(
+            Some("/run/relay"),
+            lookup(&[
+                (ENDPOINT_ENV, "0.0.0.0:18080"),
+                (TLS_CA_CERT_ENV, "/run/adx/ca.pem"),
+                (TLS_CA_KEY_ENV, "/run/adx/ca-key.pem"),
+                (TLS_CA_DISTRIBUTION_DIR_ENV, "/run/adx/ca-distribution"),
+                (TLS_UPSTREAM_ROOTS_ENV, "/run/adx/upstream-roots.pem"),
+                (TLS_JAVA_TRUSTSTORE_ENV, "/run/adx/truststore.p12"),
+            ]),
+        )
+        .unwrap()
+        .unwrap();
+        let tls = config.tls.expect("TLS is configured");
+        assert_eq!(tls.ca_cert, PathBuf::from("/run/adx/ca.pem"));
+        assert_eq!(tls.ca_key, PathBuf::from("/run/adx/ca-key.pem"));
+        assert_eq!(
+            tls.ca_distribution_dir,
+            PathBuf::from("/run/adx/ca-distribution")
+        );
+        assert_eq!(
+            tls.upstream_roots.as_deref(),
+            Some(Path::new("/run/adx/upstream-roots.pem"))
+        );
+        assert_eq!(
+            tls.java_truststore.as_deref(),
+            Some(Path::new("/run/adx/truststore.p12"))
+        );
+        let error = EgressHost::standalone_from(
+            Some("/run/relay"),
+            lookup(&[
+                (ENDPOINT_ENV, "0.0.0.0:18080"),
+                (TLS_CA_CERT_ENV, "/run/adx/ca.pem"),
+            ]),
+        )
+        .unwrap_err();
+        assert!(error.contains(TLS_CA_KEY_ENV), "{error}");
+        assert!(error.contains(TLS_CA_DISTRIBUTION_DIR_ENV), "{error}");
+        let config = EgressHost::standalone_from(
+            Some("/run/relay"),
+            lookup(&[(ENDPOINT_ENV, "0.0.0.0:18080")]),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(config.tls.is_none());
     }
 
     #[test]
@@ -301,6 +399,7 @@ mod tests {
                 "control_socket": "/run/adx/x.sock"
             }),
             serde_json::json!({"endpoint": "0.0.0.0:18080", "head_read_timeout_seconds": null}),
+            serde_json::json!({"endpoint": "0.0.0.0:18080", "tls": 7}),
             serde_json::json!({"sandbox_cidr": "10.233.16.0/20", "providers": []}),
             serde_json::json!({"providers": []}),
         ] {

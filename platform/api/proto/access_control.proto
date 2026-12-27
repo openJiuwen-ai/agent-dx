@@ -253,6 +253,8 @@ message WatchAccessConfigRequest {
   // Node session the stream leases; the node identity itself comes from the
   // authenticated principal.
   string node_session_id = 1;
+  reserved 2;
+  reserved "cursor";
 }
 
 // One attached policy resolved to its published definition.
@@ -286,6 +288,8 @@ message AccessConfigEnvironment {
 }
 
 message AccessConfigFrame {
+  reserved 1;
+  reserved "cursor";
   // The stream lease: frames stay valid until this deadline.
   uint64 session_valid_until_unix_ms = 2;
   repeated AccessConfigEnvironment environments = 3;

@@ -92,6 +92,9 @@ tokio-tungstenite = "0.24"
 tokio-stream = { version = "0.1", features = ["net"] }
 
 [dev-dependencies]
+rcgen = { version = "0.13", features = ["x509-parser"] }
+webpki-roots = "1"
+x509-parser = "0.16"
 socket2 = { version = "0.6", features = ["all"] }
 tonic = "0.12"
 opentelemetry = { version = "0.31", features = ["trace"] }

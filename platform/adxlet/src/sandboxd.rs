@@ -87,8 +87,22 @@ pub struct Config {
 }
 
 impl Config {
+    fn vm_artifacts(&self) -> Option<(&str, &str)> {
+        let profile = self.runtime_profile.as_ref()?;
+        let boot = &profile.bootstrap;
+        let drive = profile
+            .vm_bootstrap
+            .as_deref()
+            .or_else(|| (boot.r#type == "erofs").then_some(boot.root.as_str()))?;
+        Some((&profile.rootfs.path, drive))
+    }
+
     pub(crate) fn add_execd_labels(&self, labels: &mut BTreeMap<String, String>) {
-        if let Some(bootstrap) = self.runtime_profile.as_ref().map(|p| &p.bootstrap) {
+        if let Some(profile) = &self.runtime_profile {
+            let bootstrap = &profile.bootstrap;
+            if let Some((_, drive)) = self.vm_artifacts() {
+                labels.insert(adx_core::checkpoint::VM_BOOTSTRAP.into(), drive.into());
+            }
             if let Some(digest) = bootstrap.execd_digest() {
                 labels.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
                 labels.insert(RECOVERY_EXECD_SHA256.into(), digest.into());
@@ -335,7 +349,10 @@ impl Sandboxd {
                 let bootstrap = &e.bootstrap;
                 let separate = (bootstrap.r#type == "erofs" && bootstrap.root != e.rootfs.path)
                     .then_some(&bootstrap.root);
-                for path in std::iter::once(&e.rootfs.path).chain(separate) {
+                for path in std::iter::once(&e.rootfs.path)
+                    .chain(separate)
+                    .chain(&e.vm_bootstrap)
+                {
                     let metadata = std::fs::metadata(path).map_err(|error| {
                         Error::Invalid(format!("runtime artifact {path}: {error}"))
                     })?;
@@ -1716,10 +1733,8 @@ fn effective_network(
         if port == 53 {
             return Err(Error::Invalid("access conflicts with managed DNS".into()));
         }
-        let peer_cidrs = crate::network_baseline::resolve_access_peer_cidrs(
-            &config.access_peer_cidrs,
-            &host,
-        );
+        let peer_cidrs =
+            crate::network_baseline::resolve_access_peer_cidrs(&config.access_peer_cidrs, &host);
         let mut domain_marked = false;
         let mut marked_cidrs = std::collections::BTreeSet::new();
         let mut domain_overlaps = false;
@@ -2190,6 +2205,10 @@ impl RuntimeDriver for Sandboxd {
     async fn sandbox_id(&self, runtime_id: &str) -> Option<String> {
         self.physical_id(runtime_id).await.ok().flatten()
     }
+    fn vm_artifacts(&self) -> Option<(&str, &str)> {
+        self.config.vm_artifacts()
+    }
+
     fn runtime_rootfs_identity(&self) -> Option<crate::RuntimeRootfsIdentity> {
         self.rootfs_identity.clone()
     }
@@ -2644,6 +2663,32 @@ mod tests {
     use prost::Message;
 
     #[test]
+    fn vm_bootstrap_advertises_the_selected_drive_alongside_bind() {
+        let tree = format!("/opt/runtime/execd/{}", "a".repeat(64));
+        let mut config = Config {
+            runtime_profile: Some(serde_json::from_value(serde_json::json!({
+                "rootfs":{"runtime_class":"runsc","type":"local","path":"/root.img"},
+                "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx_init/adx-init"]},
+                "vm_bootstrap":"/boot.img"
+            })).unwrap()),
+            ..Default::default()
+        };
+        let mut labels = BTreeMap::new();
+        config.add_execd_labels(&mut labels);
+        assert_eq!(labels[RECOVERY_EXECD_BIND], tree);
+        assert_eq!(labels[adx_core::checkpoint::VM_BOOTSTRAP], "/boot.img");
+        config
+            .runtime_profile
+            .as_mut()
+            .unwrap()
+            .select_runtime("kata");
+        labels.clear();
+        config.add_execd_labels(&mut labels);
+        assert!(!labels.contains_key(RECOVERY_EXECD_BIND));
+        assert_eq!(labels[adx_core::checkpoint::VM_BOOTSTRAP], "/boot.img");
+    }
+
+    #[test]
     fn only_consumers_of_the_delegated_directory_drop_trailing_slashes() {
         let bind = |path: &str| proto::Mount {
             r#type: "bind".into(),
@@ -2846,11 +2891,13 @@ mod tests {
         // Ordinary sandboxes without Access receive no synthetic CIDR rules.
         let mut ordinary = spec.clone();
         ordinary.access = None;
-        assert!(effective_network(&ordinary, &config).unwrap().is_none());
+        assert!(effective_network(&ordinary, &config, &[])
+            .unwrap()
+            .is_none());
 
         // Under default ALLOW, both GET model.test and POST MODEL.test share one
         // domain selector and one canonical CIDR selector per configured network.
-        let policy = effective_network(&spec, &config).unwrap().unwrap();
+        let policy = effective_network(&spec, &config, &[]).unwrap().unwrap();
         let traffic = policy.traffic.unwrap();
         assert_eq!(
             traffic.egress_default_action,
@@ -2932,7 +2979,7 @@ mod tests {
             }),
             dns: None,
         });
-        let mixed = effective_network(&spec, &config).unwrap().unwrap();
+        let mixed = effective_network(&spec, &config, &[]).unwrap().unwrap();
         let rules = mixed.traffic.unwrap().rules;
         assert_eq!(rules[0].priority, 50);
         assert_eq!(
@@ -2995,7 +3042,7 @@ mod tests {
 
         // Empty default-DENY policy remains empty: no CIDR allowance is synthesized.
         spec.execution.network = Some(deny_policy(vec![]));
-        let empty = effective_network(&spec, &config).unwrap().unwrap();
+        let empty = effective_network(&spec, &config, &[]).unwrap().unwrap();
         assert!(empty
             .traffic
             .unwrap()
@@ -3009,7 +3056,10 @@ mod tests {
         let mut expected = environment_network_policy(&one_policy, &[], None, &config).unwrap();
         expected.traffic.as_mut().unwrap().rules[0].delivery =
             Some(proto::TrafficDelivery::Proxy as i32);
-        assert_eq!(effective_network(&spec, &config).unwrap(), Some(expected));
+        assert_eq!(
+            effective_network(&spec, &config, &[]).unwrap(),
+            Some(expected)
+        );
 
         // When all configured CIDRs are decorated, an unrelated CIDR permit stays DIRECT.
         let all_policy = deny_policy(vec![
@@ -3023,7 +3073,10 @@ mod tests {
             Some(proto::TrafficDelivery::Proxy as i32);
         expected.traffic.as_mut().unwrap().rules[1].delivery =
             Some(proto::TrafficDelivery::Proxy as i32);
-        assert_eq!(effective_network(&spec, &config).unwrap(), Some(expected));
+        assert_eq!(
+            effective_network(&spec, &config, &[]).unwrap(),
+            Some(expected)
+        );
 
         // A single matching exact CIDR permit alongside an unrelated IP permit
         // keeps the matched CIDR proxied, leaves the unrelated permit DIRECT,
@@ -3037,14 +3090,17 @@ mod tests {
             environment_network_policy(&partial_with_unrelated, &[], None, &config).unwrap();
         expected.traffic.as_mut().unwrap().rules[0].delivery =
             Some(proto::TrafficDelivery::Proxy as i32);
-        assert_eq!(effective_network(&spec, &config).unwrap(), Some(expected));
+        assert_eq!(
+            effective_network(&spec, &config, &[]).unwrap(),
+            Some(expected)
+        );
 
         // Missing one configured CIDR alongside a broader subnet permit is rejected.
         spec.execution.network = Some(deny_policy(vec![
             cidr_permit("192.0.2.10/32", 42),
             cidr_permit("192.0.2.0/24", 42),
         ]));
-        assert!(effective_network(&spec, &config).is_err());
+        assert!(effective_network(&spec, &config, &[]).is_err());
 
         // A wildcard domain permit without an exact domain permit is still rejected.
         spec.execution.network = Some(deny_policy(vec![
@@ -3067,14 +3123,14 @@ mod tests {
                 priority: 42,
             },
         ]));
-        assert!(effective_network(&spec, &config).is_err());
+        assert!(effective_network(&spec, &config, &[]).is_err());
 
         // Invalid access_peer_cidrs fails validation even before emitting rules.
         config
             .access_peer_cidrs
             .insert("*.invalid".into(), vec!["192.0.2.10/32".parse().unwrap()]);
         spec.execution.network = Some(deny_policy(vec![]));
-        assert!(effective_network(&spec, &config).is_err());
+        assert!(effective_network(&spec, &config, &[]).is_err());
     }
 
     #[test]
@@ -3109,7 +3165,7 @@ mod tests {
 
         // Under default ALLOW, a containing subnet on the runtime-control port is rejected.
         let conflict = access_on_port(19003);
-        let error = effective_network(&conflict, &config).unwrap_err();
+        let error = effective_network(&conflict, &config, &[]).unwrap_err();
         assert!(error.to_string().contains("runtime control"), "{error}");
 
         // Under default DENY, marking a matching CIDR permit on the control port is also rejected.
@@ -3138,12 +3194,12 @@ mod tests {
             }),
             dns: None,
         });
-        let error = effective_network(&deny_conflict, &config).unwrap_err();
+        let error = effective_network(&deny_conflict, &config, &[]).unwrap_err();
         assert!(error.to_string().contains("runtime control"), "{error}");
 
         // The same subnet on a different port does not conflict with runtime control.
         let safe = access_on_port(8080);
-        let translated = effective_network(&safe, &config).unwrap().unwrap();
+        let translated = effective_network(&safe, &config, &[]).unwrap().unwrap();
         let rules = translated.traffic.unwrap().rules;
         assert!(rules.iter().any(|rule| {
             rule.delivery == Some(proto::TrafficDelivery::Proxy as i32)

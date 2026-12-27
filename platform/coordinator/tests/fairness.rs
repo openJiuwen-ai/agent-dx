@@ -5,6 +5,7 @@ use std::time::Duration;
 fn request(id: &str, tenant: &str) -> EnvironmentSpec {
     EnvironmentSpec {
         access: None,
+        policy_access: None,
         envd: None,
         run_policy: None,
         compatibility: None,

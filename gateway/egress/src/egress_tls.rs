@@ -339,12 +339,43 @@ impl CaDistribution {
             )),
             None => None,
         };
-        std::fs::create_dir_all(directory).map_err(|error| {
-            Error::Invalid(format!(
-                "egress tls ca_distribution_dir {}: {error}",
-                directory.display()
-            ))
-        })?;
+        if directory.exists() {
+            // Reject an existing non-dedicated directory before changing its
+            // permissions or creating anything inside it.
+            for entry in std::fs::read_dir(directory).map_err(|error| {
+                Error::Invalid(format!(
+                    "egress tls ca_distribution_dir {}: {error}",
+                    directory.display()
+                ))
+            })? {
+                let name = entry
+                    .map_err(|error| {
+                        Error::Invalid(format!(
+                            "egress tls ca_distribution_dir {}: {error}",
+                            directory.display()
+                        ))
+                    })?
+                    .file_name();
+                let name = name.to_string_lossy();
+                let published = [CA_CERT_FILE, JAVA_TRUSTSTORE_FILE]
+                    .iter()
+                    .any(|file| name == *file || name == temporary_name(file));
+                if !published {
+                    return Err(Error::Invalid(format!(
+                        "egress tls ca_distribution_dir {} holds {name}, which is not Egress CA \
+                         material; configure a dedicated directory",
+                        directory.display()
+                    )));
+                }
+            }
+        } else {
+            std::fs::create_dir_all(directory).map_err(|error| {
+                Error::Invalid(format!(
+                    "egress tls ca_distribution_dir {}: {error}",
+                    directory.display()
+                ))
+            })?;
+        }
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).map_err(
             |error| {
                 Error::Invalid(format!(
@@ -353,32 +384,6 @@ impl CaDistribution {
                 ))
             },
         )?;
-        for entry in std::fs::read_dir(directory).map_err(|error| {
-            Error::Invalid(format!(
-                "egress tls ca_distribution_dir {}: {error}",
-                directory.display()
-            ))
-        })? {
-            let name = entry
-                .map_err(|error| {
-                    Error::Invalid(format!(
-                        "egress tls ca_distribution_dir {}: {error}",
-                        directory.display()
-                    ))
-                })?
-                .file_name();
-            let name = name.to_string_lossy();
-            let published = [CA_CERT_FILE, JAVA_TRUSTSTORE_FILE]
-                .iter()
-                .any(|file| name == *file || name == temporary_name(file));
-            if !published {
-                return Err(Error::Invalid(format!(
-                    "egress tls ca_distribution_dir {} holds {name}, which is not Egress CA \
-                     material; configure a dedicated directory",
-                    directory.display()
-                )));
-            }
-        }
         replace_published_file(&certificate, &directory.join(CA_CERT_FILE))?;
         let truststore_target = directory.join(JAVA_TRUSTSTORE_FILE);
         match truststore {
@@ -862,6 +867,8 @@ mod tests {
 
         let shared = directory.path().join("shared");
         std::fs::create_dir(&shared).expect("create shared directory");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict shared directory");
         std::fs::write(shared.join("ca-key.pem"), "private key").expect("write unrelated file");
         config.ca_distribution_dir = shared.clone();
         assert!(
@@ -872,6 +879,11 @@ mod tests {
             published_names(&shared),
             vec!["ca-key.pem".to_string()],
             "a rejected directory is left untouched"
+        );
+        assert_eq!(
+            std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "a rejected directory keeps its original permissions"
         );
 
         config.ca_distribution_dir = directory.path().join("distribution");

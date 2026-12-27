@@ -173,7 +173,10 @@ the section holds the data plane settings themselves (`endpoint`,
 `internal_endpoints`, ...). With `proxy_mode: standalone` it
 holds only the node process's control socket (`control_socket`, omitted to
 default to `egress-control.sock` next to `proxy_socket`); the `relay`
-service takes the data plane settings from its `ADX_EGRESS_*` environment.
+service takes the data plane settings from its `ADX_EGRESS_*` environment
+(including the optional `ADX_EGRESS_TLS_CA_CERT`, `ADX_EGRESS_TLS_CA_KEY`,
+`ADX_EGRESS_TLS_CA_DISTRIBUTION_DIR`, `ADX_EGRESS_TLS_UPSTREAM_ROOTS` and
+`ADX_EGRESS_TLS_JAVA_TRUSTSTORE` Egress TLS settings).
 A node without the section cannot start or resume access-managed
 Environments. See
 [Egress data plane hosting](../../../docs/testing/relay-process-modes.md#egress-数据面的托管).

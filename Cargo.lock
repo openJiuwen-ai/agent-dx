@@ -1488,6 +1488,7 @@ dependencies = [
  "prost 0.13.5",
  "protoc-bin-vendored",
  "rand 0.10.2",
+ "rcgen",
  "ring",
  "rustls",
  "rustls-pemfile",
@@ -1509,6 +1510,8 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "webpki-roots",
+ "x509-parser",
 ]
 
 [[package]]

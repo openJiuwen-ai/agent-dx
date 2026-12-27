@@ -451,6 +451,11 @@ impl Jiuwenbox {
                 "protected ingress requires an ACL-capable runtime".into(),
             ));
         }
+        if spec.access_managed() {
+            return Err(Error::Invalid(
+                "Jiuwenbox runtimes do not support selective egress access".into(),
+            ));
+        }
         adx_core::execution::validate_process_identity(
             spec.execution.user.as_deref(),
             spec.execution.group.as_deref(),

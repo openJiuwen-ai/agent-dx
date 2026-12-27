@@ -299,6 +299,7 @@ mod tests {
         let mut spec = pb::EnvironmentSpec {
             runtime_class: "runc".into(),
             access: Some(Default::default()),
+            policy_access: None,
             ..Default::default()
         };
         assert_eq!(directory.select_for(&spec).unwrap().node_id, "new");

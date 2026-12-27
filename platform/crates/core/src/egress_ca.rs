@@ -54,9 +54,39 @@ pub fn parse_ca_distribution(
         }
     };
     validate_ca_distribution_dir(&directory)?;
-    let java_truststore = matches!(
-        tls.get("java_truststore"),
-        Some(serde_json::Value::String(path)) if !path.trim().is_empty()
-    );
+    let java_truststore = match tls.get("java_truststore") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(path)) if !path.trim().is_empty() => true,
+        Some(_) => {
+            return Err(
+                "egress tls java_truststore must be a non-empty path string when configured".into(),
+            )
+        }
+    };
     Ok((directory, java_truststore))
+}
+
+#[cfg(test)]
+mod cdistribution_tests {
+    use super::*;
+
+    #[test]
+    fn java_truststore_marker_requires_a_non_blank_string() {
+        let tls = |value: serde_json::Value| serde_json::json!({"ca_distribution_dir": "/run/adx/ca", "java_truststore": value});
+        let parse = |value: serde_json::Value| parse_ca_distribution(&tls(value));
+        assert!(!parse(serde_json::Value::Null).unwrap().1);
+        assert!(parse(serde_json::json!("/run/adx/trust.p12")).unwrap().1);
+        for value in [
+            serde_json::json!(""),
+            serde_json::json!("  "),
+            serde_json::json!(true),
+            serde_json::json!(7),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            assert!(parse(value.clone()).is_err(), "{value}");
+        }
+        let missing = serde_json::json!({"ca_distribution_dir": "/run/adx/ca"});
+        assert!(!parse_ca_distribution(&missing).unwrap().1);
+    }
 }
