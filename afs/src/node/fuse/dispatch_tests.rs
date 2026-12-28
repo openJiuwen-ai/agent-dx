@@ -1571,6 +1571,20 @@ fn kernel_writeback_does_not_hold_the_fuse_receiver() {
 }
 
 #[test]
+fn owned_write_input_stays_charged_after_moving_the_body() {
+    let dispatch = FuseDispatch::new(1);
+    let input = dispatch.copy_write_input(&[7; 4096]).unwrap();
+    let address = input.as_slice().as_ptr();
+    let charged = || dispatch.shared.queue.lock().unwrap().write_input_bytes;
+    input.with_data(|body| {
+        assert_eq!(body.as_ptr(), address);
+        drop(body);
+        assert_eq!(charged(), 4096);
+    });
+    assert_eq!(charged(), 0);
+}
+
+#[test]
 fn owned_write_input_waits_for_bytes_before_copying() {
     let dispatch = Arc::new(FuseDispatch::new(2));
     let held = dispatch

@@ -9,6 +9,7 @@ use crate::node::vfs::types::{RequestContext, WriteOptions};
 use crate::node::vfs::{Backend, WriteAdmissionMode};
 use afs_tracing::tracing;
 use fuser::{OpenFlags, ReplyWrite, WriteFlags};
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 
@@ -86,7 +87,7 @@ pub(super) struct DispatchedWrite {
 }
 
 impl DispatchedWrite {
-    pub(super) fn run(self, data: &[u8]) {
+    pub(super) fn run(self, data: Cow<'_, [u8]>) {
         let _front_guard = self.front_guard;
         let source = self.source;
         if let Some((metrics, filesystem)) = &self.timing {
@@ -111,13 +112,7 @@ impl DispatchedWrite {
                 AfsFuse::validate_handle_inode_in(&self.state, self.ino)?;
                 Ok(self.backend.as_ref()).and_then(|backend| {
                     backend
-                        .write_with_options(
-                            &self.context,
-                            file.handle,
-                            self.offset,
-                            data,
-                            self.options,
-                        )
+                        .write_payload(&self.context, file.handle, self.offset, data, self.options)
                         .map_err(errno_in(FuseOp::Write))
                 })
             })

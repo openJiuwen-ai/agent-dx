@@ -85,6 +85,7 @@ use fuser::{
     ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyLock, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr,
     Request, TimeOrNow, WriteFlags,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
@@ -1762,12 +1763,14 @@ impl Filesystem for AfsFuse {
         match input {
             None => {
                 self.dispatch
-                    .run_borrowed_keyed(self.file_dispatch_key(ino, fh), || dispatched.run(data));
+                    .run_borrowed_keyed(self.file_dispatch_key(ino, fh), || {
+                        dispatched.run(Cow::Borrowed(data))
+                    });
             }
             Some(data) => {
                 self.dispatch
                     .submit_keyed(self.file_dispatch_key(ino, fh), move || {
-                        dispatched.run(data.as_slice())
+                        data.with_data(|body| dispatched.run(Cow::Owned(body)))
                     });
             }
         }
