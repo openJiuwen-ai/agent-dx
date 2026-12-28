@@ -192,13 +192,25 @@ fn p2_c1a_stop_wakes_all_waiters_without_refunding_held_tickets() {
 fn p2_c1a_spurious_notifications_do_not_extend_entry_deadline() {
     let budget = OutboardBudget::create(RANGE_WORKING_BYTES, None, Duration::from_millis(5));
     let held = budget.try_reserve(RANGE_WORKING_BYTES).unwrap();
-    let waiting = budget.clone();
-    let waiter = std::thread::spawn(move || {
-        let entered = Instant::now();
-        let result = waiting.try_reserve_range_work();
-        (result.is_none(), entered.elapsed())
-    });
-    c1a_wait_for_waiters(&budget, 1);
+    let spawn_waiter = || {
+        let waiting = budget.clone();
+        std::thread::spawn(move || {
+            let entered = Instant::now();
+            let result = waiting.try_reserve_range_work();
+            (result.is_none(), entered.elapsed())
+        })
+    };
+    let guard = Instant::now() + Duration::from_secs(2);
+    let mut waiter = spawn_waiter();
+    // A waiter stalled past its own 5ms deadline returns without parking and
+    // proves nothing about wakeups. Respawn until one is really parked.
+    while budget.work_state.lock().unwrap().test_hooks.waiters != 1 {
+        assert!(Instant::now() < guard, "expected 1 parked range waiters");
+        if waiter.is_finished() {
+            waiter = spawn_waiter();
+        }
+        std::thread::yield_now();
+    }
     // Keep waking while capacity remains unavailable. Completion must not
     // depend on the notifications ending or the held allocation retiring.
     let notify_until = Instant::now() + Duration::from_millis(500);
