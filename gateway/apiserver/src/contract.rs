@@ -178,7 +178,7 @@ enum Retention {
 // fields and would accept a contradictory TTL on a forever policy.
 impl<'de> Deserialize<'de> for Retention {
     fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
+        use serde::de::Error as _;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Fields {
@@ -835,7 +835,7 @@ fn security(value: &str) -> Result<adx_core::execution::DataPlaneSecurityMode, S
 }
 // Seed registration predates server-side defaults. Preserve the original
 // representation of known fields, including the separately parsed subobjects.
-pub(crate) fn retain_seed_fields(body: &mut Value) -> serde_json::Result<Option<String>> {
+pub(crate) fn retain_seed_fields(body: &mut Value) -> serde_json::Result<Option<(String, String)>> {
     use adx_core::compat::decode_known;
     decode_known::<Create>(body)?;
     if let Some(mounts) = body.get_mut("mounts").and_then(Value::as_array_mut) {
@@ -852,17 +852,61 @@ pub(crate) fn retain_seed_fields(body: &mut Value) -> serde_json::Result<Option<
     if body["dataPlane"].is_object() {
         decode_known::<DataPlane>(&mut body["dataPlane"])?;
     }
-    // Keep the string wire form. Return a replacement separately so the
-    // caller can still recognize an existing registration with original spacing.
     if let Some(raw) = body["rootfs"].as_str() {
         if let Some(parsed) = embedded_rootfs(raw) {
             let mut root = parsed?;
             decode_known::<Rootfs>(&mut root)?;
-            let canonical = root.to_string();
-            return Ok((canonical != raw).then_some(canonical));
+            return Ok(Some((seed_rootfs(raw, &root)?, root.to_string())));
         }
     }
     Ok(None)
+}
+
+// Old servers hashed the JSON string verbatim. Copy retained members from
+// the validated input, including spacing, order and escapes. Serde finds
+// token boundaries even when a string or nested extension contains commas.
+fn seed_rootfs(raw: &str, known: &Value) -> serde_json::Result<String> {
+    use serde::de::Error as _;
+    use serde_json::{value::RawValue, Deserializer};
+
+    fn take<'a, T: Deserialize<'a>>(rest: &mut &'a str) -> serde_json::Result<T> {
+        let mut tokens = Deserializer::from_str(rest).into_iter::<T>();
+        let value = tokens
+            .next()
+            .ok_or_else(|| serde_json::Error::custom("missing rootfs member"))??;
+        *rest = &rest[tokens.byte_offset()..];
+        Ok(value)
+    }
+
+    let (prefix, mut rest) = raw
+        .split_once('{')
+        .ok_or_else(|| serde_json::Error::custom("invalid rootfs object"))?;
+    let mut out = format!("{prefix}{{");
+    let mut first = true;
+    while !rest.trim_start().starts_with('}') {
+        let separator = rest;
+        rest = rest.trim_start().strip_prefix(',').unwrap_or(rest);
+        let start = if first { rest } else { separator };
+        let key: String = take(&mut rest)?;
+        rest = rest
+            .trim_start()
+            .strip_prefix(':')
+            .ok_or_else(|| serde_json::Error::custom("invalid rootfs member"))?
+            .trim_start();
+        let header = &start[..start.len() - rest.len()];
+        let value: &RawValue = take(&mut rest)?;
+        if let Some(field) = known.get(&key) {
+            out.push_str(header);
+            if field.is_object() {
+                out.push_str(&seed_rootfs(value.get(), field)?);
+            } else {
+                out.push_str(value.get());
+            }
+            first = false;
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn create_spec(body: Value, caller: &pb::CallerContext) -> Result<pb::EnvironmentSpec, Status> {

@@ -420,12 +420,22 @@ async fn pending_pause_replays_only_equivalent_parameters_after_lost_replies() {
 
 #[tokio::test]
 async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_ready() {
-    for string_rootfs in [false, true] {
-        check_seed_replay(string_rootfs).await;
+    for rootfs in [
+        None,
+        Some((
+            r#"{"readonly":true}"#,
+            r#"{"readonly":true,"futureHint":1}"#,
+        )),
+        Some((
+            r#"{ "readonly": true }"#,
+            r#"{ "readonly": true, "futureHint": 1 }"#,
+        )),
+    ] {
+        check_seed_replay(rootfs).await;
     }
 }
 
-async fn check_seed_replay(string_rootfs: bool) {
+async fn check_seed_replay(rootfs: Option<(&str, &str)>) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let fixture =
         Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;
@@ -467,12 +477,10 @@ async fn check_seed_replay(string_rootfs: bool) {
         let value: Value = serde_json::from_slice(response.body()).unwrap();
         serde_json::from_slice(&STANDARD.decode(value["data"].as_str().unwrap()).unwrap()).unwrap()
     };
-    if string_rootfs {
-        input["environment"]["rootfs"] = json!(r#"{"readonly":true}"#);
-    }
     let mut extended = input.clone();
-    if string_rootfs {
-        extended["environment"]["rootfs"] = json!(r#"{ "readonly": true, "futureHint": 1 }"#);
+    if let Some((original, future)) = rootfs {
+        input["environment"]["rootfs"] = json!(original);
+        extended["environment"]["rootfs"] = json!(future);
     }
     extended["futureHint"] = true.into();
     extended["environment"]["readinessProbe"]["httpGet"]["futureHint"] = 1.into();
@@ -548,27 +556,48 @@ async fn check_seed_replay(string_rootfs: bool) {
         decode(response),
         json!({"status":"ready","snapshot_id":"snapshot-ready"})
     );
-    if string_rootfs {
-        // A previous server hashed the caller's original JSON string.
+    if rootfs.is_some() {
+        // Simulate a registration from the old raw-string writer and the compact writer.
         use sha2::{Digest, Sha256};
-        let mut old = input.clone();
-        old["environment"]["rootfs"] = json!(r#"{ "readonly": true }"#);
-        let hash = Sha256::digest(serde_json::to_vec(&old).unwrap());
-        fixture
-            .state
-            .native_preparation
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .name = format!("adx-agent-{id}-{hash:x}");
+        for raw in [r#"{ "readonly": true }"#, r#"{"readonly":true}"#] {
+            let mut old = input.clone();
+            old["environment"]["rootfs"] = json!(raw);
+            let hash = Sha256::digest(serde_json::to_vec(&old).unwrap());
+            fixture
+                .state
+                .native_preparation
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .name = format!("adx-agent-{id}-{hash:x}");
+            let mut retry = old.clone();
+            retry["environment"]["rootfs"] = json!(r#"{ "readonly": true, "futureHint": 1 }"#);
+            for body in [old, retry] {
+                assert_eq!(
+                    send(fixture.api.clone(), "seed-test", body.to_string())
+                        .await
+                        .status(),
+                    200
+                );
+            }
+        }
+        extended["environment"]["rootfs"] = json!(r#"{ "readonly": false, "futureHint": 1 }"#);
         assert_eq!(
-            send(fixture.api.clone(), "seed-test", old.to_string())
+            send(fixture.api.clone(), "seed-test", extended.to_string())
                 .await
                 .status(),
-            200
+            409
         );
     }
+    let mut changed_volume = input.clone();
+    changed_volume["volume"]["source"]["path"] = json!("test/workspaces/golden-seeds/b");
+    assert_eq!(
+        send(fixture.api.clone(), "seed-test", changed_volume.to_string())
+            .await
+            .status(),
+        409
+    );
     let mut changed = input.clone();
     changed["environment"]["cpu"] = json!(4000);
     assert_eq!(

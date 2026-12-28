@@ -666,6 +666,17 @@ fn afs_roles_are_explicit_and_render_from_existing_toml_files() {
     }))
     .unwrap();
 
+    let mut extended = serde_json::to_value(&deployment).unwrap();
+    for service in extended["services"].as_array_mut().unwrap() {
+        service["config"]["future_hint"] = json!("${ADX_TEST_DEPLOYMENT_UNSET}");
+    }
+    let path = root.path().join("deployment.yaml");
+    std::fs::write(&path, extended.to_string()).unwrap();
+    let loaded = Deployment::load(&path).unwrap();
+    assert_eq!(
+        loaded.effective_yaml().unwrap(),
+        deployment.effective_yaml().unwrap()
+    );
     let processes = deployment.render(&rendered).unwrap();
 
     assert_eq!(
@@ -1296,6 +1307,8 @@ fn unknown_variables_do_not_change_resolved_profiles() {
         Deployment::load(&path).unwrap().effective_yaml().unwrap()
     };
     for (base, extra) in [
+        ("schema_version: 1\nprofile: standalone\nlogging: null\n", "future_hint: ${ADX_TEST_DEPLOYMENT_UNSET}"),
+        ("schema_version: 1\nprofile: standalone\ntracing: null\n", "future_hint: ${ADX_TEST_DEPLOYMENT_UNSET}"),
         ("schema_version: 1\nprofile: ${ADX_REVIEW_PROFILE:-coordinator}\n", "future_hint: ${ADX_TEST_DEPLOYMENT_UNSET}"),
         ("schema_version: 1\nprofile: standalone\npackage_dir: /srv/adx/current\nruntime_profile:\n  rootfs:\n    readonly: true\n", "    future_hint: '${ADX_TEST_DEPLOYMENT_UNSET}'"),
     ] {
@@ -1307,6 +1320,43 @@ fn unknown_variables_do_not_change_resolved_profiles() {
         err.to_string().contains("ADX_TEST_DEPLOYMENT_UNSET"),
         "{err}"
     );
+}
+
+#[test]
+fn managed_redis_extensions_are_ignored_before_variable_errors_and_on_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    let load = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        Deployment::load(&path)
+    };
+    let profile = "schema_version: 1\nprofile: standalone\nservice_overrides:\n  redis:\n    config:\n      port: 6380\n";
+    let effective = load(profile).unwrap().effective_yaml().unwrap();
+    for extra in ["abc", "${ADX_TEST_DEPLOYMENT_UNSET}"] {
+        let extended = format!("{profile}      future_hint: {extra}");
+        let output = load(&extended).unwrap().effective_yaml().unwrap();
+        assert_eq!(output, effective);
+        assert_eq!(load(&output).unwrap().effective_yaml().unwrap(), effective);
+        let mut full: serde_json::Value = serde_saphyr::from_str(&effective).unwrap();
+        let redis = full["services"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["role"] == "redis")
+            .unwrap();
+        redis["config"]["future_hint"] = json!(extra);
+        assert_eq!(
+            load(&full.to_string()).unwrap().effective_yaml().unwrap(),
+            effective
+        );
+    }
+    assert!(load(&profile.replace("6380", "0")).is_err());
+    let invalid = format!("{profile}      data_dir: /data/${{ADX_TEST_DEPLOYMENT_UNSET}}");
+    assert!(load(&invalid)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("ADX_TEST_DEPLOYMENT_UNSET"));
 }
 
 #[test]

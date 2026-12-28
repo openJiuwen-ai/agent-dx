@@ -205,7 +205,7 @@ impl EnvironmentService {
         // a second registration when another API Server handles the retry.
         let mut input: Input = adx_core::compat::from_value(input)
             .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
-        let canonical_rootfs = crate::contract::retain_seed_fields(&mut input.environment)
+        let rootfs_forms = crate::contract::retain_seed_fields(&mut input.environment)
             .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
         let volume_id = format!("adx-agent-seed-{id}");
         let volume_obj = input
@@ -229,15 +229,22 @@ impl EnvironmentService {
                 .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
             Ok::<_, Status>(format!("adx-agent-{id}-{:x}", Sha256::digest(bytes)))
         };
-        let legacy = if let Some(rootfs) = canonical_rootfs {
-            let original = name(&input)?;
-            input.environment["rootfs"] = Value::String(rootfs);
-            Some(original)
-        } else {
-            None
-        };
+        // Write the old identity with just extensions removed. Also recognize
+        // existing raw and compact registrations without changing new writes.
+        let mut alternatives = Vec::new();
+        if let Some((filtered, compact)) = rootfs_forms {
+            if input.environment["rootfs"] != filtered {
+                alternatives.push(name(&input)?);
+            }
+            if compact != filtered {
+                input.environment["rootfs"] = Value::String(compact);
+                alternatives.push(name(&input)?);
+            }
+            input.environment["rootfs"] = Value::String(filtered);
+        }
         let registration = name(&input)?;
-        let matches_name = |value: &str| value == registration || legacy.as_deref() == Some(value);
+        let matches_name =
+            |value: &str| value == registration || alternatives.iter().any(|other| other == value);
         if seed_volume.id != volume_id
             || seed_volume.access_mode != adx_core::volumes::AccessMode::Exclusive
             || !seed_volume.create_if_missing
@@ -413,6 +420,24 @@ impl EnvironmentService {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn seed_string_keeps_member_order_escaping_and_nested_spacing() {
+        let original =
+            r#" { "type":"s3", "storageInfo": { "object":"a,b\u002fc", "bucket":"b" } } "#;
+        let extended = r#" { "hint":[1,{"k":"}, " }], "type":"s3", "storageInfo": { "object":"a,b\u002fc", "extra":null, "bucket":"b" }, "flag":true } "#;
+        for raw in [original, extended] {
+            let mut environment = json!({"rootfs":raw});
+            let (filtered, compact) = crate::contract::retain_seed_fields(&mut environment)
+                .unwrap()
+                .unwrap();
+            assert_eq!(filtered, original);
+            assert_eq!(
+                compact,
+                serde_json::from_str::<Value>(original).unwrap().to_string()
+            );
+        }
+    }
 
     #[test]
     fn reference_extensions_do_not_change_the_operation_or_drop_a_condition() {

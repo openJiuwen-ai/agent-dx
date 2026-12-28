@@ -168,8 +168,13 @@ falling back to the request when the limit is omitted or zero, and reserves
 conversion. Runtime limits remain unchanged. With neither supplied, CPU and
 memory limits default to 1000 millicores and 2048 MiB; disk defaults to zero.
 Native snapshot preparations use the same conversion and reuse the first
-registered resources for the same tenant, preparation UUID and input. A queued
-or Pending create with the same tenant, Environment ID and nonempty request ID
+registered resources for the same tenant, preparation UUID and input.
+For a JSON string in `rootfs`, keep the original field order, escapes and
+spacing on retries across upgrades and rollbacks. Registration drops optional
+extensions while retaining the spelling of supported fields. An old digest
+alone cannot recover a differently formatted request.
+
+A queued or Pending create with the same tenant, Environment ID and nonempty request ID
 keeps its first admitted requests and limits, including after a ratio change.
 Existing Environments and resumes keep their persisted resources. New
 snapshot-based Environments resolve source defaults and apply the current

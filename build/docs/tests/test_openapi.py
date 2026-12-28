@@ -78,12 +78,33 @@ class OpenApiContractTests(unittest.TestCase):
                 self.assertEqual(openapi_check.payload_errors(self.control, model, valid), [])
                 self.assertTrue(openapi_check.payload_errors(self.control, model, invalid))
 
+    def test_invoke_extensions_for_all_actions_and_aliases(self):
+        schemas = self.data['components']['schemas']
+        actions = set()
+        for ref in schemas['InvokeRequest']['oneOf']:
+            fields = schemas[ref['$ref'].split('/')[-1]]['properties']
+            schema = schemas[fields['args']['$ref'].split('/')[-1]]
+            args = {key: '00ff' if key == 'data' else 'a' for key in schema.get('required', [])}
+            if schema.get('anyOf'):
+                args['command_id'] = 'run-1'
+            for action in fields['action']['enum']:
+                actions.add(action)
+                body = {'action': action, 'args': args}
+                with self.subTest(action=action):
+                    for valid in (body, dict(body, futureHint=1), dict(body, args=dict(args, futureHint=1))):
+                        self.assertEqual(openapi_check.payload_errors(self.data, 'InvokeRequest', valid), [])
+        self.assertEqual(actions, openapi_check.runtime_actions())
+        for invalid in ({}, {'action': 'future.action'}, {'action': 'process.start', 'requestId': 42}):
+            body = {'args': {'command': 'pwd'}, 'futureHint': 1, **invalid}
+            self.assertTrue(openapi_check.payload_errors(self.data, 'InvokeRequest', body))
+
     def test_request_schema_rejects_wrong_action_args(self):
         good = {'action': 'process.start',
                 'args': {'command_id': 'cmd-1', 'command': 'pwd', 'cwd': '/tmp', 'want_stdin': True}}
         self.assertEqual(openapi_check.payload_errors(self.data, 'InvokeRequest', good), [])
         for bad in (
             {'action': 'process.start', 'args': {'command': 'pwd', 'want_stdin': 'yes'}},
+            {'action': 'process.exec', 'futureHint': 1, 'args': {'command': 'pwd', 'uid': 0}},
             {'action': 'file.rename', 'args': {'path': '/tmp/a'}},
             {'action': 'file.write_chunk', 'args': {'path': '/tmp/a', 'data': 'xyz'}},
             {'action': 'shell.run', 'args': {'command': 'pwd'}},

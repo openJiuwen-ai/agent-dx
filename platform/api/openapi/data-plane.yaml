@@ -63,6 +63,9 @@ paths:
       description: |
         `action` selects an EXECD operation. Mutating calls should carry one
         `X-ADX-Request-ID`; retry an unknown result with the same ID.
+        Existing actions accept optional extensions alongside `action` and
+        `args` and inside the argument object. Known fields retain their
+        validation rules. Unknown actions are rejected.
         `process.wait` returns HTTP 200 with `status: running`,
         `error_code: WAIT_TIMEOUT` and no `exit_code` when only its wait deadline
         expires; the command keeps running. `process.kill` returns HTTP 200 with
@@ -1510,7 +1513,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/ExecResult'
     ProcessStartRequest:
       type: object
@@ -1527,7 +1529,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/StartResult'
       examples:
       - action: process.start
@@ -1551,7 +1552,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandRecord'
     ProcessPollRequest:
       type: object
@@ -1568,7 +1568,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandRecord'
     ProcessWaitRequest:
       type: object
@@ -1585,7 +1584,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandResult'
     ProcessKillRequest:
       type: object
@@ -1602,7 +1600,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandKillResult'
     ProcessListRequest:
       type: object
@@ -1619,7 +1616,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandListResult'
     ProcessCapabilitiesRequest:
       type: object
@@ -1636,7 +1632,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandCapabilities'
     ProcessStdinRequest:
       type: object
@@ -1654,7 +1649,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/OperationResult'
     EntrypointPollRequest:
       type: object
@@ -1671,7 +1665,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/EntrypointResult'
     FileReadRequest:
       type: object
@@ -1688,7 +1681,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileReadResult'
       examples:
       - action: file.read
@@ -1710,7 +1702,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileWriteResult'
     FileWriteChunkRequest:
       type: object
@@ -1728,7 +1719,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileWriteChunkResult'
       examples:
       - action: file.write_chunk
@@ -1752,7 +1742,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileReadChunkResult'
     FileListRequest:
       type: object
@@ -1769,7 +1758,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileListResult'
     FileSearchRequest:
       type: object
@@ -1786,7 +1774,6 @@ components:
       required:
       - action
       - args
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileSearchResult'
       examples:
       - action: file.search
@@ -1809,7 +1796,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileExistsResult'
     FileRemoveRequest:
       type: object
@@ -1826,7 +1812,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/OperationResult'
     FileRenameRequest:
       type: object
@@ -1843,7 +1828,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileStatResult'
     FileMkdirRequest:
       type: object
@@ -1861,7 +1845,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileMkdirResult'
     FileStatRequest:
       type: object
@@ -1879,7 +1862,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileStatResult'
     ShellCreateRequest:
       type: object
@@ -1897,7 +1879,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/OperationResult'
     ShellRunRequest:
       type: object
@@ -1915,7 +1896,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/OperationResult'
       examples:
       - action: shell.run
@@ -1937,7 +1917,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/ShellPollResult'
     ShellCloseRequest:
       type: object
@@ -1956,7 +1935,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/OperationResult'
     InvokeRequest:
       oneOf:

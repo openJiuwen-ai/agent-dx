@@ -519,7 +519,7 @@ impl Deployment {
             return Err("deployment configuration must use a .yaml or .yml extension".into());
         }
         let bytes = fs::read(path)?;
-        let mut value: Value = serde_saphyr::from_slice(&bytes)
+        let value: Value = serde_saphyr::from_slice(&bytes)
             .map_err(|error| format!("invalid deployment YAML: {error}"))?;
         if value.get("profile").is_none() {
             for key in [
@@ -536,7 +536,6 @@ impl Deployment {
         if value.get("profile").is_some() && value.get("services").is_some() {
             return Err("profile and services are mutually exclusive".into());
         }
-        expand_config(&mut value)?;
         // Preserve the distinction between an inherited profile default and an explicit bind.
         let root_only = value.get("profile").is_some()
             && value
@@ -554,15 +553,7 @@ impl Deployment {
                         .iter()
                         .any(|key| fields.contains_key(*key))
                 });
-        let mut deployment = if value.get("profile").is_some() {
-            let profile: ProfileDeployment = adx_core::compat::from_value(value)
-                .map_err(|error| format!("invalid profile configuration: {error}"))?;
-            resolve_profile(profile)?
-        } else {
-            default_local_bootstrap(&mut value)?;
-            adx_core::compat::from_value(value)
-                .map_err(|error| format!("invalid deployment configuration: {error}"))?
-        };
+        let mut deployment = resolve_config(value)?;
         if let Some(env_var) = deployment.redis_password_env.take() {
             deployment.redis_url =
                 adx_core::redis_url::resolve(&deployment.redis_url, Some(&env_var))?;
@@ -1551,53 +1542,66 @@ fn default_local_bootstrap(value: &mut Value) -> Result<()> {
     Ok(())
 }
 
-// Resolve selectors (including a profile supplied by an environment variable)
-// before deciding which overrides are consumed. Unknown settings may reference
-// variables that do not exist on this release.
-fn expand_config(value: &mut Value) -> Result<()> {
-    let mut expanded = value.clone();
-    let mut failure = None;
-    map_string_values(
-        &mut expanded,
-        &mut |text| match expand_environment_string(text) {
-            Ok(result) => Ok(result),
-            Err(error) => {
-                failure.get_or_insert(error);
-                Ok(text.to_owned())
-            }
-        },
-    )?;
-    let Some(error) = failure else {
-        *value = expanded;
-        return Ok(());
-    };
-    // Use the same typed shapes as the normal loader. Overlays are partial,
-    // so inspect them against the built-in defaults without applying those
-    // defaults to the user's document.
-    if expanded.get("profile").is_some() {
-        let profile = adx_core::compat::decode_known::<ProfileDeployment>(&mut expanded)
-            .map_err(|_| error)?;
-        let mut defaults: Value = serde_saphyr::from_str(profile.profile.template())?;
-        const OVERRIDES: [&str; 3] = ["logging", "tracing", "runtime_profile"];
-        for key in OVERRIDES {
-            if let Some(patch) = expanded.get(key) {
-                merge_value(&mut defaults[key], patch.clone());
-            }
-        }
-        adx_core::compat::decode_known::<Deployment>(&mut defaults)?;
-        for key in OVERRIDES {
-            if let Some(patch) = expanded.get_mut(key) {
-                *patch = defaults[key].take();
-            }
-        }
+// Resolve the profile once. A missing variable is an error only if the
+// corresponding input survives decoding, including partial profile overrides.
+fn resolve_config(mut source: Value) -> Result<Deployment> {
+    use adx_core::compat::decode_known;
+
+    let mut expanded = source.clone();
+    let mut failed = false;
+    map_string_values(&mut expanded, &mut |text| {
+        expand_environment_string(text).or_else(|_| {
+            failed = true;
+            Ok(text.to_owned())
+        })
+    })?;
+    let profile = expanded.get("profile").is_some();
+    let mut deployment = if profile {
+        let input = decode_known::<ProfileDeployment>(&mut expanded)
+            .map_err(|error| format!("invalid profile configuration: {error}"))?;
+        resolve_profile(input)?
     } else {
         default_local_bootstrap(&mut expanded)?;
-        adx_core::compat::decode_known::<Deployment>(&mut expanded).map_err(|_| error)?;
+        decode_known::<Deployment>(&mut expanded)
+            .map_err(|error| format!("invalid deployment configuration: {error}"))?
+    };
+
+    // Only these service configs are consumed by deployment itself. Others
+    // belong to the target binary and must not be projected onto a local schema.
+    for (index, service) in deployment.services.iter_mut().enumerate() {
+        match service.role {
+            Role::Redis => {
+                decode_known::<RedisConfig>(&mut service.config)
+                    .map_err(|_| "invalid managed Redis config")?;
+            }
+            Role::AfsMeta | Role::AfsNode => {
+                decode_known::<AfsServiceConfig>(&mut service.config)
+                    .map_err(|error| format!("invalid AFS config: {error}"))?;
+            }
+            _ => continue,
+        }
+        if failed {
+            let entry = if profile {
+                expanded["service_overrides"].get_mut(service.role.name())
+            } else {
+                expanded["services"].get_mut(index)
+            };
+            if let Some(config) = entry.and_then(|entry| entry.get_mut("config")) {
+                retain_fields(config, &service.config);
+            }
+        }
     }
-    // Re-expand only retained inputs, starting from the original strings so
-    // escaped dollars and defaults are interpreted once.
-    retain_fields(value, &expanded);
-    map_string_values(value, &mut expand_environment_string)
+    if failed {
+        // Profile overrides are untyped until merged with their defaults.
+        if profile {
+            expanded["logging"] = serde_json::to_value(&deployment.logging)?;
+            expanded["tracing"] = serde_json::to_value(&deployment.tracing)?;
+            expanded["runtime_profile"] = serde_json::to_value(&deployment.runtime_profile)?;
+        }
+        retain_fields(&mut source, &expanded);
+        map_string_values(&mut source, &mut expand_environment_string)?;
+    }
+    Ok(deployment)
 }
 
 fn retain_fields(input: &mut Value, shape: &Value) {
