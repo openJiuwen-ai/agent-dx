@@ -105,6 +105,8 @@ struct Config {
     #[serde(default)]
     network_peer_aliases: BTreeMap<String, ipnet::Ipv4Net>,
     #[serde(default)]
+    access_peer_cidrs: BTreeMap<String, Vec<ipnet::Ipv4Net>>,
+    #[serde(default)]
     platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
     /// Egress data plane of this node; absent on nodes without one.
     #[serde(default)]
@@ -353,6 +355,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         baseline.validate()?;
     }
     adxlet::network_baseline::validate_peer_aliases(&config.network_peer_aliases)?;
+    adxlet::network_baseline::validate_access_peer_cidrs(&config.access_peer_cidrs)?;
     if config
         .platform_ingress_sources
         .as_ref()
@@ -510,6 +513,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime_logs: Some(config.runtime_logs.clone()),
         network_baseline: config.network_baseline,
         network_peer_aliases: config.network_peer_aliases,
+        access_peer_cidrs: config.access_peer_cidrs,
         platform_ingress_sources: config.platform_ingress_sources,
     };
     let jiuwenbox = match config.jiuwenbox {
@@ -1319,5 +1323,30 @@ mod tests {
     #[test]
     fn execd_readiness_poll_keeps_startup_jitter_below_twenty_milliseconds() {
         assert!(execd_ready_poll_interval() <= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn access_peer_cidrs_defaults_empty_and_deserializes_from_node_config() {
+        let mut node: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node.json"
+        )))
+        .unwrap();
+        let default: Config = serde_json::from_value(node.clone()).unwrap();
+        assert!(default.access_peer_cidrs.is_empty());
+
+        node["access_peer_cidrs"] = serde_json::json!({
+            "api.internal.example": ["192.0.2.10/32", "192.0.2.0/24"]
+        });
+        let configured: Config = serde_json::from_value(node).unwrap();
+        adxlet::network_baseline::validate_access_peer_cidrs(&configured.access_peer_cidrs)
+            .unwrap();
+        assert_eq!(
+            configured.access_peer_cidrs["api.internal.example"],
+            vec![
+                "192.0.2.10/32".parse::<ipnet::Ipv4Net>().unwrap(),
+                "192.0.2.0/24".parse::<ipnet::Ipv4Net>().unwrap(),
+            ]
+        );
     }
 }

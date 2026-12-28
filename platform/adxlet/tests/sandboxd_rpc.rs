@@ -3215,6 +3215,55 @@ fn independent_peer_aliases_accept_equivalent_domain_spellings() {
 }
 
 #[test]
+fn access_peer_cidrs_emit_static_proxy_selectors_for_equivalent_hosts() {
+    for configured in ["api.internal.example", "API.INTERNAL.EXAMPLE."] {
+        let mut environment = spec();
+        environment.access = Some(
+            serde_json::from_value(serde_json::json!({
+                "inlinePolicy": {
+                    "rules": [
+                        {"match": {"host": "Api.Internal.Example", "method": "POST"}}
+                    ]
+                }
+            }))
+            .unwrap(),
+        );
+        let config = Config {
+            access_peer_cidrs: BTreeMap::from([(
+                configured.into(),
+                vec!["192.0.2.10/32".parse().unwrap()],
+            )]),
+            ..Default::default()
+        };
+        let request = start_request((&environment).into(), "egress-cidr", 1, &[], &config).unwrap();
+        let rules = request.network_policy.unwrap().traffic.unwrap().rules;
+        let proxied: Vec<_> = rules
+            .iter()
+            .filter(|rule| rule.delivery == Some(TrafficDelivery::Proxy as i32))
+            .map(|rule| {
+                let peer = rule.peer.as_ref().unwrap();
+                let range = peer.port_range.as_ref().unwrap();
+                (
+                    rule.priority,
+                    peer.domain.as_str(),
+                    peer.cidr.as_str(),
+                    range.first,
+                    range.last,
+                )
+            })
+            .collect();
+        assert_eq!(
+            proxied,
+            vec![
+                (1, "api.internal.example", "", 80, 80),
+                (1, "", "192.0.2.10/32", 80, 80),
+            ]
+        );
+        assert!(environment.execution.network.is_none());
+    }
+}
+
+#[test]
 fn source_bounded_execd_replies_survive_policy_replacement() {
     use adx_core::execution as model;
     let mut environment = spec();

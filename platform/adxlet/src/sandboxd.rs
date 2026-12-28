@@ -41,6 +41,9 @@ pub struct Config {
     pub network_baseline: Option<crate::network_baseline::NetworkBaseline>,
     /// Resolve traffic peers on the destination node, independently of policy ceilings.
     pub network_peer_aliases: BTreeMap<String, ipnet::Ipv4Net>,
+    /// Optional stable IPv4 CIDR coverage for Access targets so selective egress
+    /// proxying does not depend on active DNS observation TTLs.
+    pub access_peer_cidrs: BTreeMap<String, Vec<ipnet::Ipv4Net>>,
     /// None keeps legacy exceptions; configured CIDRs constrain host-originated control traffic.
     pub platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
 }
@@ -83,6 +86,7 @@ impl Default for Config {
             runtime_logs: None,
             network_baseline: None,
             network_peer_aliases: BTreeMap::new(),
+            access_peer_cidrs: BTreeMap::new(),
             platform_ingress_sources: None,
         }
     }
@@ -1376,14 +1380,103 @@ fn environment_mount(value: &adx_core::execution::Mount) -> Result<proto::Mount>
     })
 }
 
-/// Translate the ACL first, including any node-local aliases. Access names
-/// remain domains: sandboxd learns their addresses from the sandbox's DNS.
+fn is_exact_egress_tcp_port(
+    existing: &proto::TrafficRule,
+    peer: &proto::NetworkEndpoint,
+    port: u32,
+) -> bool {
+    peer.port_range
+        .as_ref()
+        .is_some_and(|range| range.first == port && range.last == port)
+        && existing.direction == proto::NetworkDirection::Egress as i32
+        && existing.protocol == proto::NetworkProtocol::Tcp as i32
+        && existing.sandbox_port_range.is_none()
+}
+
+fn matched_access_cidr(
+    existing: &proto::TrafficRule,
+    peer: &proto::NetworkEndpoint,
+    port: u32,
+    peer_cidrs: &[ipnet::Ipv4Net],
+) -> Option<ipnet::Ipv4Net> {
+    if !is_exact_egress_tcp_port(existing, peer, port)
+        || peer.cidr.is_empty()
+        || !peer.address.is_empty()
+    {
+        return None;
+    }
+    let cidr = peer
+        .cidr
+        .parse::<ipnet::Ipv4Net>()
+        .ok()
+        .or_else(|| {
+            peer.cidr
+                .parse::<std::net::Ipv4Addr>()
+                .ok()
+                .map(ipnet::Ipv4Net::from)
+        })?
+        .trunc();
+    peer_cidrs.contains(&cidr).then_some(cidr)
+}
+
+fn peer_ipv4_net(peer: &proto::NetworkEndpoint) -> ipnet::Ipv4Net {
+    if !peer.cidr.is_empty() && peer.address.is_empty() {
+        peer.cidr
+            .parse::<ipnet::Ipv4Net>()
+            .ok()
+            .or_else(|| {
+                peer.cidr
+                    .parse::<std::net::Ipv4Addr>()
+                    .ok()
+                    .map(ipnet::Ipv4Net::from)
+            })
+            .map(|net| net.trunc())
+            .unwrap_or_else(|| ipnet::Ipv4Net::new_assert(std::net::Ipv4Addr::UNSPECIFIED, 0))
+    } else if !peer.address.is_empty() && peer.cidr.is_empty() {
+        peer.address
+            .parse::<std::net::Ipv4Addr>()
+            .ok()
+            .map(ipnet::Ipv4Net::from)
+            .unwrap_or_else(|| ipnet::Ipv4Net::new_assert(std::net::Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        ipnet::Ipv4Net::new_assert(std::net::Ipv4Addr::UNSPECIFIED, 0)
+    }
+}
+
+fn ipv4_nets_intersect(a: ipnet::Ipv4Net, b: ipnet::Ipv4Net) -> bool {
+    a.contains(&b.network()) || b.contains(&a.network())
+}
+
+fn runtime_control_target(
+    control: Option<&proto::NetworkEndpoint>,
+) -> Option<(std::net::Ipv4Addr, u32)> {
+    let peer = control?;
+    let ip = peer.cidr.parse::<ipnet::Ipv4Net>().ok()?.addr();
+    let port = peer.port_range.as_ref()?.first;
+    Some((ip, port))
+}
+
+fn cidr_conflicts_with_control(
+    cidr: ipnet::Ipv4Net,
+    port: u32,
+    control: Option<(std::net::Ipv4Addr, u32)>,
+) -> bool {
+    control.is_some_and(|(control_ip, control_port)| {
+        port == control_port && cidr.contains(&control_ip)
+    })
+}
+
+/// Translate the ACL first, including any node-local aliases. Access targets
+/// keep their domain selectors and, when configured in `access_peer_cidrs`,
+/// also receive static IPv4 CIDR selectors so selective proxying does not
+/// depend on active DNS observations.
 fn effective_network(
     spec: &EnvironmentSpec,
     config: &Config,
 ) -> Result<Option<proto::NetworkPolicy>> {
     use adx_core::execution::{NetworkAction, TrafficMode, TrafficPolicy};
     use proto::{NetworkDirection, NetworkPolicyAction, NetworkProtocol, TrafficDelivery};
+    crate::network_baseline::validate_access_peer_cidrs(&config.access_peer_cidrs)?;
     let options = &spec.execution;
     let Some(access) = &spec.access else {
         return optional_network_policy(
@@ -1419,6 +1512,7 @@ fn effective_network(
         })?;
     let proxy = Some(TrafficDelivery::Proxy as i32);
     let control = runtime_control_peer(config)?;
+    let control_target = runtime_control_target(control.as_ref());
     if let Some(peer) = &control {
         // Keep Execd's platform-owned control stream DIRECT. Stateful
         // tracking covers replies; only application targets use PROXY.
@@ -1437,8 +1531,14 @@ fn effective_network(
         if port == 53 {
             return Err(Error::Invalid("access conflicts with managed DNS".into()));
         }
-        let mut marked = false;
-        let mut overlaps = false;
+        let peer_cidrs = crate::network_baseline::resolve_access_peer_cidrs(
+            &config.access_peer_cidrs,
+            &target.host,
+        );
+        let mut domain_marked = false;
+        let mut marked_cidrs = std::collections::BTreeSet::new();
+        let mut domain_overlaps = false;
+        let mut unmatched_ip_permits = Vec::new();
         for existing in &mut traffic.rules {
             if existing.priority == u32::MAX
                 || existing.direction == NetworkDirection::Ingress as i32
@@ -1457,59 +1557,101 @@ fn effective_network(
                 .port_range
                 .as_ref()
                 .is_some_and(|range| port < range.first || port > range.last)
-                || (!peer.domain.is_empty()
-                    && !crate::network_baseline::domain_subset(&target.host, &peer.domain))
             {
                 continue;
             }
-            if peer
-                .domain
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(&target.host)
-                && peer
-                    .port_range
-                    .as_ref()
-                    .is_some_and(|range| range.first == port && range.last == port)
-                && existing.direction == NetworkDirection::Egress as i32
-                && existing.protocol == NetworkProtocol::Tcp as i32
-                && existing.sandbox_port_range.is_none()
-            {
+            if !peer.domain.is_empty() {
+                if !crate::network_baseline::domain_subset(&target.host, &peer.domain) {
+                    continue;
+                }
+                if peer
+                    .domain
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(&target.host)
+                    && is_exact_egress_tcp_port(existing, peer, port)
+                {
+                    existing.delivery = proxy;
+                    domain_marked = true;
+                } else {
+                    domain_overlaps = true;
+                }
+            } else if let Some(cidr) = matched_access_cidr(existing, peer, port, &peer_cidrs) {
+                if cidr_conflicts_with_control(cidr, port, control_target) {
+                    return Err(Error::Invalid(
+                        "access peer CIDR conflicts with runtime control endpoint".into(),
+                    ));
+                }
                 existing.delivery = proxy;
-                marked = true;
+                marked_cidrs.insert(cidr);
             } else {
-                overlaps = true;
+                unmatched_ip_permits.push(peer_ipv4_net(peer));
             }
         }
-        if marked {
-            continue;
-        }
+        let ip_conflict = if peer_cidrs.is_empty() {
+            !unmatched_ip_permits.is_empty()
+        } else {
+            peer_cidrs.iter().any(|target_cidr| {
+                !marked_cidrs.contains(target_cidr)
+                    && unmatched_ip_permits
+                        .iter()
+                        .any(|permit| ipv4_nets_intersect(*permit, *target_cidr))
+            })
+        };
         // With default DENY we can only decorate an existing exact permit.
         // Never proxy a whole subnet or wildcard, or invent a new allowance.
         if !open {
-            if overlaps {
+            if !domain_marked && (domain_overlaps || ip_conflict) {
                 return Err(Error::Invalid(
-                    "default DENY requires an exact egress TCP domain permit for the access endpoint".into(),
+                    "default DENY requires an exact egress TCP domain or configured peer CIDR permit for the access endpoint".into(),
                 ));
             }
             continue;
         }
         // A priority-1 selector cannot override a DENY (ties deny).
-        traffic.rules.push(proto::TrafficRule {
-            action: NetworkPolicyAction::Allow as i32,
-            direction: NetworkDirection::Egress as i32,
-            protocol: NetworkProtocol::Tcp as i32,
-            peer: Some(proto::NetworkEndpoint {
-                domain: target.host.to_ascii_lowercase(),
-                port_range: Some(proto::PortRange {
-                    first: port,
-                    last: port,
+        if !domain_marked {
+            traffic.rules.push(proto::TrafficRule {
+                action: NetworkPolicyAction::Allow as i32,
+                direction: NetworkDirection::Egress as i32,
+                protocol: NetworkProtocol::Tcp as i32,
+                peer: Some(proto::NetworkEndpoint {
+                    domain: target.host.to_ascii_lowercase(),
+                    port_range: Some(proto::PortRange {
+                        first: port,
+                        last: port,
+                    }),
+                    ..Default::default()
                 }),
+                priority: 1,
+                delivery: proxy,
                 ..Default::default()
-            }),
-            priority: 1,
-            delivery: proxy,
-            ..Default::default()
-        });
+            });
+        }
+        for cidr in peer_cidrs {
+            if marked_cidrs.contains(&cidr) {
+                continue;
+            }
+            if cidr_conflicts_with_control(cidr, port, control_target) {
+                return Err(Error::Invalid(
+                    "access peer CIDR conflicts with runtime control endpoint".into(),
+                ));
+            }
+            traffic.rules.push(proto::TrafficRule {
+                action: NetworkPolicyAction::Allow as i32,
+                direction: NetworkDirection::Egress as i32,
+                protocol: NetworkProtocol::Tcp as i32,
+                peer: Some(proto::NetworkEndpoint {
+                    cidr: cidr.to_string(),
+                    port_range: Some(proto::PortRange {
+                        first: port,
+                        last: port,
+                    }),
+                    ..Default::default()
+                }),
+                priority: 1,
+                delivery: proxy,
+                ..Default::default()
+            });
+        }
     }
     if traffic.rules.len() > 256 {
         return Err(Error::Invalid(
@@ -2454,6 +2596,334 @@ mod tests {
                 .unwrap(),
             restricted
         );
+    }
+
+    #[test]
+    fn selective_delivery_adds_deduplicated_cidr_selectors_under_default_allow() {
+        use adx_core::execution::*;
+        let mut spec = selective_spec();
+        let mut config = Config::default();
+        config.access_peer_cidrs.insert(
+            "MODEL.TEST.".into(),
+            vec![
+                "192.0.2.10/32".parse().unwrap(),
+                "192.0.2.15/24".parse().unwrap(),
+                "192.0.2.10/32".parse().unwrap(),
+            ],
+        );
+
+        // Ordinary sandboxes without Access receive no synthetic CIDR rules.
+        let mut ordinary = spec.clone();
+        ordinary.access = None;
+        assert!(effective_network(&ordinary, &config).unwrap().is_none());
+
+        // Under default ALLOW, both GET model.test and POST MODEL.test share one
+        // domain selector and one canonical CIDR selector per configured network.
+        let policy = effective_network(&spec, &config).unwrap().unwrap();
+        let traffic = policy.traffic.unwrap();
+        assert_eq!(
+            traffic.egress_default_action,
+            proto::NetworkPolicyAction::Allow as i32
+        );
+        let selected: Vec<_> = traffic
+            .rules
+            .iter()
+            .filter(|r| r.delivery == Some(proto::TrafficDelivery::Proxy as i32))
+            .collect();
+        assert_eq!(selected.len(), 3);
+        assert!(selected.iter().all(|r| r.priority == 1
+            && r.action == proto::NetworkPolicyAction::Allow as i32
+            && r.direction == proto::NetworkDirection::Egress as i32
+            && r.protocol == proto::NetworkProtocol::Tcp as i32
+            && r.sandbox_port_range.is_none()
+            && r.peer
+                .as_ref()
+                .and_then(|p| p.port_range.as_ref())
+                .is_some_and(|range| range.first == 80 && range.last == 80)));
+        assert_eq!(
+            selected
+                .iter()
+                .map(|r| {
+                    let peer = r.peer.as_ref().unwrap();
+                    (peer.domain.as_str(), peer.cidr.as_str())
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                ("model.test", ""),
+                ("", "192.0.2.0/24"),
+                ("", "192.0.2.10/32"),
+            ]
+        );
+        assert!(spec.execution.network.is_none());
+
+        // Under default ALLOW with an existing exact domain permit and explicit
+        // DENY on one CIDR, decorate the domain permit and still add priority-1
+        // CIDR selectors so explicit DENY continues to win ties/higher priority.
+        spec.execution.network = Some(NetworkPolicy {
+            traffic: Some(TrafficPolicy {
+                ingress_default_action: NetworkAction::Allow,
+                egress_default_action: NetworkAction::Allow,
+                mode: TrafficMode::Stateful,
+                rules: vec![
+                    NetworkRule {
+                        action: NetworkAction::Allow,
+                        direction: NetworkDirection::Egress,
+                        protocol: NetworkProtocol::Tcp,
+                        peer: NetworkPeer {
+                            domain: "model.test".into(),
+                            port_range: Some(PortRange {
+                                first: 80,
+                                last: 80,
+                            }),
+                            ..Default::default()
+                        },
+                        environment_port: 0,
+                        environment_port_range: None,
+                        priority: 50,
+                    },
+                    NetworkRule {
+                        action: NetworkAction::Deny,
+                        direction: NetworkDirection::Egress,
+                        protocol: NetworkProtocol::Tcp,
+                        peer: NetworkPeer {
+                            cidr: "192.0.2.10/32".into(),
+                            port_range: Some(PortRange {
+                                first: 80,
+                                last: 80,
+                            }),
+                            ..Default::default()
+                        },
+                        environment_port: 0,
+                        environment_port_range: None,
+                        priority: 1,
+                    },
+                ],
+            }),
+            dns: None,
+        });
+        let mixed = effective_network(&spec, &config).unwrap().unwrap();
+        let rules = mixed.traffic.unwrap().rules;
+        assert_eq!(rules[0].priority, 50);
+        assert_eq!(
+            rules[0].delivery,
+            Some(proto::TrafficDelivery::Proxy as i32)
+        );
+        assert_eq!(rules[1].action, proto::NetworkPolicyAction::Deny as i32);
+        assert_eq!(rules[1].delivery, None);
+        let cidr_proxies: Vec<_> = rules[2..]
+            .iter()
+            .filter(|r| r.delivery == Some(proto::TrafficDelivery::Proxy as i32))
+            .map(|r| (r.priority, r.peer.as_ref().unwrap().cidr.as_str()))
+            .collect();
+        assert_eq!(
+            cidr_proxies,
+            vec![(1, "192.0.2.0/24"), (1, "192.0.2.10/32")]
+        );
+    }
+
+    #[test]
+    fn selective_delivery_decorates_configured_cidr_permits_without_weakening_default_deny() {
+        use adx_core::execution::*;
+        let mut spec = selective_spec();
+        let mut config = Config::default();
+        config.access_peer_cidrs.insert(
+            "model.test".into(),
+            vec![
+                "192.0.2.10/32".parse().unwrap(),
+                "192.0.2.11/32".parse().unwrap(),
+            ],
+        );
+        let cidr_permit = |cidr: &str, priority: u32| NetworkRule {
+            action: NetworkAction::Allow,
+            direction: NetworkDirection::Egress,
+            protocol: NetworkProtocol::Tcp,
+            peer: NetworkPeer {
+                cidr: cidr.into(),
+                port_range: Some(PortRange {
+                    first: 80,
+                    last: 80,
+                }),
+                ..Default::default()
+            },
+            environment_port: 0,
+            environment_port_range: None,
+            priority,
+        };
+        let deny_policy = |rules| NetworkPolicy {
+            traffic: Some(TrafficPolicy {
+                ingress_default_action: NetworkAction::Deny,
+                egress_default_action: NetworkAction::Deny,
+                mode: TrafficMode::Stateful,
+                rules,
+            }),
+            dns: Some(DnsPolicy {
+                default_action: NetworkAction::Deny,
+                rules: vec![],
+            }),
+        };
+
+        // Empty default-DENY policy remains empty: no CIDR allowance is synthesized.
+        spec.execution.network = Some(deny_policy(vec![]));
+        let empty = effective_network(&spec, &config).unwrap().unwrap();
+        assert!(empty
+            .traffic
+            .unwrap()
+            .rules
+            .iter()
+            .all(|r| r.priority == u32::MAX && r.delivery.is_none()));
+
+        // A single matching exact CIDR permit is decorated without inventing the second CIDR.
+        let one_policy = deny_policy(vec![cidr_permit("192.0.2.10/32", 42)]);
+        spec.execution.network = Some(one_policy.clone());
+        let mut expected = environment_network_policy(&one_policy, &[], None, &config).unwrap();
+        expected.traffic.as_mut().unwrap().rules[0].delivery =
+            Some(proto::TrafficDelivery::Proxy as i32);
+        assert_eq!(effective_network(&spec, &config).unwrap(), Some(expected));
+
+        // When all configured CIDRs are decorated, an unrelated CIDR permit stays DIRECT.
+        let all_policy = deny_policy(vec![
+            cidr_permit("192.0.2.10/32", 42),
+            cidr_permit("192.0.2.11/32", 42),
+            cidr_permit("198.51.100.20/32", 42),
+        ]);
+        spec.execution.network = Some(all_policy.clone());
+        let mut expected = environment_network_policy(&all_policy, &[], None, &config).unwrap();
+        expected.traffic.as_mut().unwrap().rules[0].delivery =
+            Some(proto::TrafficDelivery::Proxy as i32);
+        expected.traffic.as_mut().unwrap().rules[1].delivery =
+            Some(proto::TrafficDelivery::Proxy as i32);
+        assert_eq!(effective_network(&spec, &config).unwrap(), Some(expected));
+
+        // A single matching exact CIDR permit alongside an unrelated IP permit
+        // keeps the matched CIDR proxied, leaves the unrelated permit DIRECT,
+        // and grants nothing to the second configured CIDR.
+        let partial_with_unrelated = deny_policy(vec![
+            cidr_permit("192.0.2.10/32", 42),
+            cidr_permit("198.51.100.20/32", 42),
+        ]);
+        spec.execution.network = Some(partial_with_unrelated.clone());
+        let mut expected =
+            environment_network_policy(&partial_with_unrelated, &[], None, &config).unwrap();
+        expected.traffic.as_mut().unwrap().rules[0].delivery =
+            Some(proto::TrafficDelivery::Proxy as i32);
+        assert_eq!(effective_network(&spec, &config).unwrap(), Some(expected));
+
+        // Missing one configured CIDR alongside a broader subnet permit is rejected.
+        spec.execution.network = Some(deny_policy(vec![
+            cidr_permit("192.0.2.10/32", 42),
+            cidr_permit("192.0.2.0/24", 42),
+        ]));
+        assert!(effective_network(&spec, &config).is_err());
+
+        // A wildcard domain permit without an exact domain permit is still rejected.
+        spec.execution.network = Some(deny_policy(vec![
+            cidr_permit("192.0.2.10/32", 42),
+            cidr_permit("192.0.2.11/32", 42),
+            NetworkRule {
+                action: NetworkAction::Allow,
+                direction: NetworkDirection::Egress,
+                protocol: NetworkProtocol::Tcp,
+                peer: NetworkPeer {
+                    domain: "*.test".into(),
+                    port_range: Some(PortRange {
+                        first: 80,
+                        last: 80,
+                    }),
+                    ..Default::default()
+                },
+                environment_port: 0,
+                environment_port_range: None,
+                priority: 42,
+            },
+        ]));
+        assert!(effective_network(&spec, &config).is_err());
+
+        // Invalid access_peer_cidrs fails validation even before emitting rules.
+        config
+            .access_peer_cidrs
+            .insert("*.invalid".into(), vec!["192.0.2.10/32".parse().unwrap()]);
+        spec.execution.network = Some(deny_policy(vec![]));
+        assert!(effective_network(&spec, &config).is_err());
+    }
+
+    #[test]
+    fn selective_delivery_rejects_cidr_selectors_conflicting_with_runtime_control() {
+        use adx_core::execution::*;
+        let mut config = Config::default();
+        config.env.insert(
+            "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+            "http://10.88.0.1:19003".into(),
+        );
+        config
+            .env
+            .insert("ADX_RUNTIME_CONTROL_SECRET".into(), "test".into());
+        config
+            .access_peer_cidrs
+            .insert("model.test".into(), vec!["10.88.0.0/24".parse().unwrap()]);
+
+        let access_on_port = |port: u16| {
+            let mut spec = selective_spec();
+            spec.access = Some(
+                serde_json::from_value(serde_json::json!({
+                    "inlinePolicy": {
+                        "rules": [
+                            {"match": {"host": "model.test", "port": port, "method": "POST"}}
+                        ]
+                    }
+                }))
+                .unwrap(),
+            );
+            spec
+        };
+
+        // Under default ALLOW, a containing subnet on the runtime-control port is rejected.
+        let conflict = access_on_port(19003);
+        let error = effective_network(&conflict, &config).unwrap_err();
+        assert!(error.to_string().contains("runtime control"), "{error}");
+
+        // Under default DENY, marking a matching CIDR permit on the control port is also rejected.
+        let mut deny_conflict = access_on_port(19003);
+        deny_conflict.execution.network = Some(NetworkPolicy {
+            traffic: Some(TrafficPolicy {
+                ingress_default_action: NetworkAction::Deny,
+                egress_default_action: NetworkAction::Deny,
+                mode: TrafficMode::Stateful,
+                rules: vec![NetworkRule {
+                    action: NetworkAction::Allow,
+                    direction: NetworkDirection::Egress,
+                    protocol: NetworkProtocol::Tcp,
+                    peer: NetworkPeer {
+                        cidr: "10.88.0.0/24".into(),
+                        port_range: Some(PortRange {
+                            first: 19003,
+                            last: 19003,
+                        }),
+                        ..Default::default()
+                    },
+                    environment_port: 0,
+                    environment_port_range: None,
+                    priority: 42,
+                }],
+            }),
+            dns: None,
+        });
+        let error = effective_network(&deny_conflict, &config).unwrap_err();
+        assert!(error.to_string().contains("runtime control"), "{error}");
+
+        // The same subnet on a different port does not conflict with runtime control.
+        let safe = access_on_port(8080);
+        let translated = effective_network(&safe, &config).unwrap().unwrap();
+        let rules = translated.traffic.unwrap().rules;
+        assert!(rules.iter().any(|rule| {
+            rule.delivery == Some(proto::TrafficDelivery::Proxy as i32)
+                && rule.peer.as_ref().is_some_and(|peer| {
+                    peer.cidr == "10.88.0.0/24"
+                        && peer
+                            .port_range
+                            .as_ref()
+                            .is_some_and(|range| range.first == 8080 && range.last == 8080)
+                })
+        }));
     }
 
     #[test]
