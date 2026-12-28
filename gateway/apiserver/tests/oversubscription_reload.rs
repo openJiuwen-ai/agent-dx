@@ -47,7 +47,11 @@ async fn reloads_configmap_swaps_and_recreated_keys() {
     let service = EnvironmentService::new(clients.clone());
     assert_eq!(clients.oversubscription().unwrap().memory, 2.0);
 
-    update_projection(dir, "..rev2", r#"{"oversubscription":{"memory":4}}"#);
+    update_projection(
+        dir,
+        "..rev2",
+        r#"{"next_generation":2,"oversubscription":{"memory":4,"new_ratio":3}}"#,
+    );
     wait_for_reload(&service, "success", 1).await;
     assert_eq!(clients.oversubscription().unwrap().memory, 4.0);
 
@@ -78,6 +82,9 @@ async fn startup_requires_a_readable_and_valid_ratios_file() {
     assert!(Clients::new(config(&file)).is_err());
     for invalid in [
         "{}",
+        r#"{"future_only":true}"#,
+        r#"{"oversubscription":{"cpu":"wrong","new_ratio":1}}"#,
+        r#"{"oversubscription":null,"oversubscription":{}}"#,
         "null",
         "[null]",
         "{",
@@ -87,6 +94,13 @@ async fn startup_requires_a_readable_and_valid_ratios_file() {
         fs::write(&file, invalid).unwrap();
         assert!(Clients::new(config(&file)).is_err(), "accepted {invalid}");
     }
+    fs::write(
+        &file,
+        r#"{"next_generation":3,"oversubscription":{"cpu":2,"new_ratio":4}}"#,
+    )
+    .unwrap();
+    let clients = Clients::new(config(&file)).unwrap();
+    assert_eq!(clients.oversubscription().unwrap().cpu, 2.0);
     fs::write(&file, r#"{"oversubscription":null}"#).unwrap();
     let mut config = config(&file);
     config.oversubscription = Some(Default::default());

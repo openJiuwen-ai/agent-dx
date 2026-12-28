@@ -2,7 +2,7 @@
 
 Console 是 `recipes/adx-run` 工作区内的独立服务，提供管理员登录、租户目录、模板版本、别名、Binding、Environment 状态，以及配置后的文件浏览和终端入口。
 
-租户目录由部署配置维护。平台管理员可选择配置内的租户；租户管理员只可访问自己的租户。配置中的 `tenants` 统一使用 `tenant_id`、`display_name`、`admin_token_sha256` 和 `upstream_token_file`，完整示例见 [config.example.json](config.example.json)。管理台不提供业务用户管理、模型 Key 或额度查询，也不需要 Accounts 服务。升级前从旧配置中删除 `ingress.execd_port`、`audit_target`、`tenants[].agent` 以及旧的 `type` 和 `business` 字段。配置解析拒绝未知字段。
+租户目录由部署配置维护。平台管理员可选择配置内的租户；租户管理员只可访问自己的租户。配置中的 `tenants` 统一使用 `tenant_id`、`display_name`、`admin_token_sha256` 和 `upstream_token_file`，完整示例见 [config.example.json](config.example.json)。管理台不提供业务用户管理、模型 Key 或额度查询，也不需要 Accounts 服务。升级前从旧配置中删除 `ingress.execd_port`、`audit_target`、`tenants[].agent` 以及旧的 `type` 和 `business` 字段。普通配置新增字段会被忽略并按字段限频告警。管理员、租户和共享文件访问配置仍会拒绝未知字段。
 
 ## 工作空间操作
 

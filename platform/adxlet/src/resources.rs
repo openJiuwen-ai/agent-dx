@@ -32,8 +32,7 @@ pub struct Observation {
     pub devices: Vec<Device>,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone)]
 pub enum ResourceSource {
     File {
         path: PathBuf,
@@ -47,6 +46,54 @@ pub enum ResourceSource {
         valid_for_seconds: u64,
     },
 }
+
+// Reading the fields before dispatching on kind preserves extension warnings
+// and keeps settings belonging to a different source mutually exclusive.
+#[derive(Deserialize)]
+struct ResourceSettings {
+    kind: String,
+    #[serde(default, deserialize_with = "supplied")]
+    path: Option<PathBuf>,
+    #[serde(default, deserialize_with = "supplied")]
+    socket: Option<PathBuf>,
+    #[serde(default, deserialize_with = "supplied")]
+    disk_path: Option<PathBuf>,
+    #[serde(default, deserialize_with = "supplied")]
+    valid_for_seconds: Option<u64>,
+}
+
+// Omission is permitted. An explicit null must not bypass variant checks.
+fn supplied<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+impl<'de> Deserialize<'de> for ResourceSource {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        let value: ResourceSettings = adx_core::compat::object(input)?;
+        match (
+            value.kind.as_str(),
+            value.path,
+            value.socket,
+            value.disk_path,
+            value.valid_for_seconds,
+        ) {
+            ("file", Some(path), None, None, None) => Ok(Self::File { path }),
+            ("sandboxd", None, Some(socket), None, Some(valid_for_seconds)) => Ok(Self::Sandboxd {
+                socket,
+                valid_for_seconds,
+            }),
+            ("auto", None, None, Some(disk_path), Some(valid_for_seconds)) => Ok(Self::Auto {
+                disk_path,
+                valid_for_seconds,
+            }),
+            _ => Err(serde::de::Error::custom(
+                "invalid or conflicting resource source settings",
+            )),
+        }
+    }
+}
 impl ResourceSource {
     pub async fn sample(&self, timeout: Duration) -> Result<(Observation, Duration)> {
         let (observation, valid) = match self {
@@ -57,9 +104,10 @@ impl ResourceSource {
                     observation: Observation,
                     valid_until_unix_seconds: u64,
                 }
-                let o: FileObservation =
-                    serde_json::from_slice(&tokio::fs::read(path).await.map_err(unavailable)?)
-                        .map_err(invalid)?;
+                let o: FileObservation = adx_core::compat::from_slice(
+                    &tokio::fs::read(path).await.map_err(unavailable)?,
+                )
+                .map_err(invalid)?;
                 let valid = o
                     .valid_until_unix_seconds
                     .checked_sub(crate::checkpoint::now()?)
@@ -134,7 +182,7 @@ pub fn parse_external(bytes: &[u8]) -> Result<Observation> {
         product_model: String,
         device_ids: Vec<u32>,
     }
-    let source: External = serde_json::from_slice(bytes).map_err(invalid)?;
+    let source: External = adx_core::compat::from_slice(bytes).map_err(invalid)?;
     let capacity = Resources {
         cpu_millis: source
             .cpu
@@ -408,7 +456,7 @@ impl PressureResources {
     }
 }
 #[derive(Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct PressurePolicy {
     pub memory_high_percent: u8,
     pub memory_low_percent: u8,

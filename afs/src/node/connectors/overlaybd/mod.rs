@@ -56,7 +56,6 @@ struct Server {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Request {
     runtime_id: String,
     image: Option<String>,
@@ -206,7 +205,7 @@ impl ConnectorModule for OverlaybdConnector {
 
 async fn acquire(
     State(control): State<ControlState>,
-    Json(request): Json<Request>,
+    Json(adx_compat::Input(request)): Json<adx_compat::Input<Request>>,
 ) -> std::result::Result<Json<Option<PathBuf>>, HttpError> {
     request.validate()?;
     let image = request
@@ -234,7 +233,7 @@ async fn acquire(
 
 async fn release(
     State(control): State<ControlState>,
-    Json(request): Json<Request>,
+    Json(adx_compat::Input(request)): Json<adx_compat::Input<Request>>,
 ) -> std::result::Result<StatusCode, HttpError> {
     request.validate()?;
     let permit = control.admission.try_acquire_owned().map_err(http_error)?;
@@ -259,4 +258,19 @@ fn http_error(error: impl std::fmt::Display) -> HttpError {
 
 fn config_error(error: impl std::fmt::Display) -> Error {
     Error::coded(afs_error::CONFIG_INVALID, error.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn acquire_extensions_do_not_replace_runtime_identity() {
+    let input = serde_json::json!({"runtime_id":"r1", "future":true, "image":"image", "acquire_deadline_ms":99});
+    let adx_compat::Input(request) =
+        serde_json::from_value::<adx_compat::Input<Request>>(input).unwrap();
+    request.validate().unwrap();
+    assert_eq!(request.runtime_id, "r1");
+    assert_eq!(request.acquire_deadline_ms, Some(99));
+    assert!(
+        serde_json::from_value::<adx_compat::Input<Request>>(serde_json::json!({"future":true}))
+            .is_err()
+    );
 }

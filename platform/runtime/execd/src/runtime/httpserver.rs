@@ -551,19 +551,19 @@ async fn control_response(method: &str, path: &str, body: &[u8]) -> CachedRespon
     let result = match (method, path) {
         ("GET", "/control/v1/status") => Ok(controller.status()),
         ("POST", "/control/v1/checkpoint/finish") => {
-            match serde_json::from_slice::<FinishWorkloadCheckpoint>(body) {
+            match adx_core::compat::from_slice::<FinishWorkloadCheckpoint>(body) {
                 Ok(request) => controller.finish_checkpoint(request),
                 Err(error) => Err(Error::Invalid(error.to_string())),
             }
         }
         ("POST", "/control/v1/checkpoint/prepare") => {
-            match serde_json::from_slice::<PrepareCheckpoint>(body) {
+            match adx_core::compat::from_slice::<PrepareCheckpoint>(body) {
                 Ok(request) => controller.prepare(request).await,
                 Err(error) => Err(Error::Invalid(error.to_string())),
             }
         }
         ("POST", "/control/v1/checkpoint/abort-unstarted") => {
-            match serde_json::from_slice::<AbortCheckpoint>(body) {
+            match adx_core::compat::from_slice::<AbortCheckpoint>(body) {
                 Ok(request) => {
                     controller
                         .abort_unstarted(
@@ -2420,6 +2420,8 @@ mod tests {
             ("timeout", serde_json::json!(f64::MAX)),
             ("timeout", serde_json::json!(9.3e18)),
             ("timeuot", serde_json::json!(1)),
+            ("user", serde_json::json!("restricted")),
+            ("uid", serde_json::json!(1000)),
         ] {
             let mut args = serde_json::json!({"cmd": command});
             args[field] = value;

@@ -26,7 +26,6 @@ const RETAIN_FINISHED: Duration = Duration::from_secs(600);
 const JOB_TIMEOUT: Duration = Duration::from_secs(900);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(super) struct SeedRequest {
     pub source: String,
     pub manifest_digest: String,
@@ -35,7 +34,6 @@ pub(super) struct SeedRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(super) struct WarmRequest {
     pub source: String,
     pub manifest_digest: String,
@@ -44,7 +42,6 @@ pub(super) struct WarmRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(super) struct BlobRange {
     pub blob_digest: String,
     pub offset: u64,
@@ -271,7 +268,7 @@ pub(super) fn routes(jobs: Arc<Jobs>, token: AdminToken) -> Router {
 
 async fn seed(
     State(jobs): State<Arc<Jobs>>,
-    Json(request): Json<SeedRequest>,
+    Json(adx_compat::Input(request)): Json<adx_compat::Input<SeedRequest>>,
 ) -> std::result::Result<(StatusCode, Json<Status>), crate::error::RestError> {
     Ok((
         StatusCode::ACCEPTED,
@@ -281,7 +278,7 @@ async fn seed(
 
 async fn warm(
     State(jobs): State<Arc<Jobs>>,
-    Json(request): Json<WarmRequest>,
+    Json(adx_compat::Input(request)): Json<adx_compat::Input<WarmRequest>>,
 ) -> std::result::Result<(StatusCode, Json<Status>), crate::error::RestError> {
     Ok((
         StatusCode::ACCEPTED,
@@ -311,4 +308,19 @@ fn invalid(message: &str) -> Error {
 
 fn busy(message: &str) -> Error {
     Error::coded(afs_error::NODE_VFS_UNAVAILABLE, message)
+}
+
+#[cfg(test)]
+#[test]
+fn warm_extensions_preserve_the_requested_range() {
+    let mut input = serde_json::json!({
+        "source":"s","manifest_digest":"m","request_id":"id","future":true,
+        "ranges":[{"blob_digest":"blob","offset":12,"length":9,"future":42}]
+    });
+    let adx_compat::Input(request) =
+        serde_json::from_value::<adx_compat::Input<WarmRequest>>(input.clone()).unwrap();
+    assert_eq!(request.ranges[0].offset, 12);
+    assert_eq!(request.ranges[0].length, 9);
+    input["ranges"][0]["length"] = (-1).into();
+    assert!(serde_json::from_value::<adx_compat::Input<WarmRequest>>(input).is_err());
 }

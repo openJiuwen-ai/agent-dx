@@ -5,6 +5,7 @@ use adx_agent_core::{
     limits,
     transport::{RequestProgress, ServiceAuth},
 };
+use adx_core::compat::Input;
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::{header::AUTHORIZATION, StatusCode},
@@ -183,7 +184,7 @@ fn reply<T: serde::Serialize>(result: Result<T>) -> Response {
 async fn publish(
     Extension(activator): Extension<Arc<Activator>>,
     Extension(p): Extension<Arc<RequestProgress>>,
-    Json(r): Json<PublishRequest>,
+    Json(Input(r)): Json<Input<PublishRequest>>,
 ) -> Response {
     p.start_write();
     reply(
@@ -194,51 +195,51 @@ async fn publish(
 }
 async fn template(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(r): Json<TemplateRequest>,
+    Json(Input(r)): Json<Input<TemplateRequest>>,
 ) -> Response {
     reply(activator.template(&r.tenant, &r.name, &r.version).await)
 }
 async fn templates_catalog(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(r): Json<CatalogRequest>,
+    Json(Input(r)): Json<Input<CatalogRequest>>,
 ) -> Response {
     reply(activator.list_templates(&r).await)
 }
 async fn versions_catalog(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(r): Json<CatalogRequest>,
+    Json(Input(r)): Json<Input<CatalogRequest>>,
 ) -> Response {
     reply(activator.list_versions(&r).await)
 }
 async fn aliases_catalog(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(r): Json<CatalogRequest>,
+    Json(Input(r)): Json<Input<CatalogRequest>>,
 ) -> Response {
     reply(activator.list_aliases(&r).await)
 }
 async fn bindings_catalog(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(r): Json<BindingCatalog>,
+    Json(Input(r)): Json<Input<BindingCatalog>>,
 ) -> Response {
     reply(activator.list_bindings_tenant(&r).await)
 }
 async fn alias(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(r): Json<AliasRequest>,
+    Json(Input(r)): Json<Input<AliasRequest>>,
 ) -> Response {
     reply(activator.alias_config(&r).await)
 }
 async fn update_alias(
     Extension(activator): Extension<Arc<Activator>>,
     Extension(p): Extension<Arc<RequestProgress>>,
-    Json(r): Json<AliasUpdate>,
+    Json(Input(r)): Json<Input<AliasUpdate>>,
 ) -> Response {
     p.start_write();
     reply(activator.update_alias(&r).await)
 }
 async fn query_service_pool(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(query): Json<adx_agent_core::service_pool::PoolQuery>,
+    Json(Input(query)): Json<Input<adx_agent_core::service_pool::PoolQuery>>,
 ) -> Response {
     reply(
         activator
@@ -252,14 +253,14 @@ async fn query_service_pool(
 
 async fn binding(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(r): Json<ScopeRequest>,
+    Json(Input(r)): Json<Input<ScopeRequest>>,
 ) -> Response {
     reply(activator.binding(&r.scope).await)
 }
 async fn retire_golden(
     Extension(activator): Extension<Arc<Activator>>,
     Extension(p): Extension<Arc<RequestProgress>>,
-    Json(request): Json<adx_agent_core::prewarm::GoldenRetirement>,
+    Json(Input(request)): Json<Input<adx_agent_core::prewarm::GoldenRetirement>>,
 ) -> Response {
     p.start_write();
     reply(
@@ -270,14 +271,14 @@ async fn retire_golden(
 }
 async fn bindings(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(r): Json<BindingList>,
+    Json(Input(r)): Json<Input<BindingList>>,
 ) -> Response {
     reply(activator.list_bindings(&r).await)
 }
 async fn delete(
     Extension(activator): Extension<Arc<Activator>>,
     Extension(p): Extension<Arc<RequestProgress>>,
-    Json(r): Json<DeleteBindingRequest>,
+    Json(Input(r)): Json<Input<DeleteBindingRequest>>,
 ) -> Response {
     p.start_write();
     reply(
@@ -291,7 +292,7 @@ async fn activate(
     Extension(activator): Extension<Arc<Activator>>,
     Extension(p): Extension<Arc<RequestProgress>>,
     Extension(deadline): Extension<u64>,
-    Json(r): Json<ActivationRequest>,
+    Json(Input(r)): Json<Input<ActivationRequest>>,
 ) -> Response {
     p.start_write();
     reply(
@@ -313,14 +314,14 @@ async fn activate_status(
     Extension(activator): Extension<Arc<Activator>>,
     Extension(p): Extension<Arc<RequestProgress>>,
     Extension(deadline): Extension<u64>,
-    Json(r): Json<ActivationRequest>,
+    Json(Input(r)): Json<Input<ActivationRequest>>,
 ) -> Response {
     p.start_write();
     reply(activator.activate_binding(&r, deadline).await)
 }
 async fn binding_status(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(r): Json<ScopeRequest>,
+    Json(Input(r)): Json<Input<ScopeRequest>>,
 ) -> Response {
     reply(activator.binding_status(&r.scope).await)
 }
@@ -328,7 +329,7 @@ async fn pause(
     Extension(activator): Extension<Arc<Activator>>,
     Extension(p): Extension<Arc<RequestProgress>>,
     Extension(deadline): Extension<u64>,
-    Json(r): Json<PauseRequest>,
+    Json(Input(r)): Json<Input<PauseRequest>>,
 ) -> Response {
     p.start_write();
     reply(activator.pause_binding(&r, deadline).await)
@@ -337,7 +338,7 @@ async fn resume(
     Extension(activator): Extension<Arc<Activator>>,
     Extension(p): Extension<Arc<RequestProgress>>,
     Extension(deadline): Extension<u64>,
-    Json(r): Json<ScopeRequest>,
+    Json(Input(r)): Json<Input<ScopeRequest>>,
 ) -> Response {
     p.start_write();
     reply(activator.resume_binding(&r.scope, deadline).await)
@@ -347,14 +348,14 @@ async fn resolve(
     Extension(activator): Extension<Arc<Activator>>,
     Extension(p): Extension<Arc<RequestProgress>>,
     Extension(deadline): Extension<u64>,
-    Json(request): Json<ResolveRequest>,
+    Json(Input(request)): Json<Input<ResolveRequest>>,
 ) -> Response {
     p.start_write();
     reply(activator.resolve(&request, deadline).await)
 }
 async fn binding_view(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(request): Json<ScopeRequest>,
+    Json(Input(request)): Json<Input<ScopeRequest>>,
 ) -> Response {
     reply(activator.binding_view(&request.scope).await)
 }

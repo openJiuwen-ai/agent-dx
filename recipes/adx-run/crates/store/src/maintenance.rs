@@ -159,8 +159,8 @@ impl RedisRepository {
                     let raw = raw.ok_or_else(|| {
                         Error::Corrupt("missing or invalid Binding record".into())
                     })?;
-                    let record: Record =
-                        serde_json::from_str(&raw).map_err(|e| Error::Corrupt(e.to_string()))?;
+                    let record: Record = adx_agent_core::compat::from_str(&raw)
+                        .map_err(|e| Error::Corrupt(e.to_string()))?;
                     let binding: AgentBinding = record.decode()?;
                     let s = &binding.scope;
                     if key.strip_prefix(&self.prefix) != Some(binding_key(s)?.as_str()) {

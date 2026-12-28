@@ -310,7 +310,7 @@ impl NydusService {
                 }
                 body.extend_from_slice(&part);
             }
-            serde_json::from_slice(&body)
+            adx_compat::from_slice(&body)
                 .map(Some)
                 .map_err(|_| invalid("invalid prepared image descriptor"))
         })();

@@ -133,7 +133,8 @@ impl RedisRegistry {
             self.store.execute(self.command("list"), false).await?;
         let mut members = Vec::with_capacity(values.len());
         for (id, value) in values {
-            let Ok(registration) = serde_json::from_slice::<Registration>(&value) else {
+            let Ok(registration) = adx_agent_core::compat::from_slice::<Registration>(&value)
+            else {
                 tracing::warn!("Skipping missing or malformed Activator registration");
                 continue;
             };

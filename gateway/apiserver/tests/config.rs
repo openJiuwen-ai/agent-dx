@@ -335,3 +335,16 @@ async fn check_https_workspace_affinity(mode: &str) {
     assert_eq!(resolver.node_id("alice").await.unwrap(), "node-1");
     server.await.unwrap();
 }
+
+#[test]
+fn generated_config_tolerates_optional_extensions_but_validates_known_settings() {
+    let mut input = base();
+    input["future_policy_file"] = json!("/etc/adx/future.json");
+    input["workspace_affinity"] = json!({"root":"/workspaces", "future_hint": 42});
+    let parsed: Config = adx_core::compat::from_value(input.clone()).unwrap();
+    assert!(parsed.oversubscription.is_none());
+    assert!(parsed.oversubscription_file.is_none());
+    assert_eq!(parsed.rpc_timeout_seconds, 30);
+    input["rpc_timeout_seconds"] = json!("bad");
+    assert!(adx_core::compat::from_value::<Config>(input).is_err());
+}

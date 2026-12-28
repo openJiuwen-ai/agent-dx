@@ -9,7 +9,7 @@ pub(super) fn descriptor(inode: &InodeRecord) -> Result<Option<LazyFileSpec>> {
         .xattrs
         .get(DESCRIPTOR_XATTR)
         .map(|value| {
-            let source: LazyFileSpec = serde_json::from_slice(value)
+            let source: LazyFileSpec = adx_compat::from_slice(value)
                 .map_err(|e| invalid(format!("invalid lazy-file descriptor: {e}")))?;
             source.validate()?;
             Ok(source)

@@ -48,7 +48,7 @@ impl PublishedTemplate {
             .unwrap_or(Value::Null);
         let corrupt = |e: serde_json::Error| Error::Corrupt(e.to_string());
         Ok(Self {
-            template: serde_json::from_value(value).map_err(corrupt)?,
+            template: adx_agent_core::compat::from_value(value).map_err(corrupt)?,
             execution_image: serde_json::from_value(image).map_err(corrupt)?,
         })
     }

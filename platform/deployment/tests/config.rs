@@ -194,7 +194,7 @@ fn tracing_without_endpoints_renders_no_trace_environment() {
 }
 
 #[test]
-fn tracing_rejects_unsupported_schemes_bad_ports_and_removed_sample() {
+fn tracing_rejects_unsupported_schemes_bad_ports_and_paths() {
     let root = tempfile::tempdir().unwrap();
     for (tracing, expected) in [
         (
@@ -202,10 +202,6 @@ fn tracing_rejects_unsupported_schemes_bad_ports_and_removed_sample() {
             "https://",
         ),
         ("tracing:\n  endpoints: [\"collector:0\"]\n", "1..65535"),
-        (
-            "tracing:\n  endpoints: [\"collector:4318\"]\n  sample: \"on\"\n",
-            "unknown field",
-        ),
         (
             "tracing:\n  endpoints: [\"collector:4318/other\"]\n",
             "path must be",
@@ -367,7 +363,7 @@ schema_version: 1
 profile: coordinator
 services: []
 "#,
-            "unknown field",
+            "profile and services are mutually exclusive",
         ),
     ] {
         let path = root.path().join(name);
@@ -690,46 +686,21 @@ fn afs_roles_require_explicit_afs_enablement() {
 }
 
 #[test]
-fn afs_roles_reject_legacy_with_dfs_field() {
+fn legacy_with_dfs_never_enables_afs() {
     let root = tempfile::tempdir().unwrap();
-    let error = serde_json::from_value::<Deployment>(json!({
-        "schema_version": 1,
-        "with_dfs": true,
-        "package_dir": root.path().join("package"),
-        "state_dir": root.path().join("state"),
-        "redis_url": "redis://localhost:6379/",
-        "namespace": "test",
-        "restart_delay_ms": 20,
-        "stop_timeout_seconds": 3,
-        "services": [],
-    }))
-    .err()
-    .expect("legacy field must fail")
-    .to_string();
-
-    assert!(error.contains("with_dfs"), "unexpected error: {error}");
-}
-
-#[test]
-fn profile_deployment_rejects_legacy_with_dfs_field() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("deployment.yaml");
-    std::fs::write(
-        &path,
-        r#"
-schema_version: 1
-profile: standalone
-with_dfs: true
-"#,
-    )
-    .unwrap();
-
-    let error = Deployment::load(&path)
-        .err()
-        .expect("legacy field must fail")
-        .to_string();
-
-    assert!(error.contains("with_dfs"), "unexpected error: {error}");
+    for yaml in [
+        MINIMAL_YAML.to_string(),
+        "schema_version: 1\nprofile: standalone\n".into(),
+    ] {
+        let path = root.path().join("deployment.yaml");
+        std::fs::write(&path, format!("{yaml}\nwith_dfs: true\n")).unwrap();
+        let deployment = Deployment::load(&path).unwrap();
+        assert!(!deployment.with_afs);
+        assert!(serde_json::to_value(deployment)
+            .unwrap()
+            .get("with_dfs")
+            .is_none());
+    }
 }
 
 #[test]
@@ -743,10 +714,6 @@ fn afs_roles_reject_implicit_or_unsafe_configuration() {
         (
             json!({"config_file":root.path().join("meta.toml"),"health_url":"https://127.0.0.1/health"}),
             "AFS health_url",
-        ),
-        (
-            json!({"config_file":root.path().join("meta.toml"),"unknown":true}),
-            "invalid AFS config",
         ),
     ] {
         let deployment: Deployment = serde_json::from_value(json!({
@@ -1295,13 +1262,18 @@ fn legacy_packaged_bootstrap_upgrades_only_with_split_layout() {
 }
 
 #[test]
-fn runtime_profile_override_rejects_unknown_fields() {
+fn deployment_accepts_extensions_without_retaining_them() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("standalone.yaml");
-    let config = format!("schema_version: 1\nprofile: standalone\npackage_dir: {}\nruntime_profile:\n  rootfs: {{readonyl: true}}\n", root.path().display());
+    let config = format!("schema_version: 1\nprofile: standalone\npackage_dir: {}\nfuture: 42\ntracing: {{sample: on}}\nruntime_profile:\n  rootfs: {{readonyl: true}}\n", root.path().display());
     std::fs::write(&path, config).unwrap();
-    let error = Deployment::load(&path).err().unwrap().to_string();
-    assert!(error.contains("readonyl"), "{error}");
+    let deployment = Deployment::load(&path).unwrap();
+    let output = serde_json::to_value(deployment).unwrap();
+    assert!(output.get("future").is_none());
+    assert!(output["tracing"].get("sample").is_none());
+    assert!(output["runtime_profile"]["rootfs"]
+        .get("readonyl")
+        .is_none());
 }
 
 #[test]
@@ -1321,6 +1293,15 @@ fn legacy_root_only_profile_keeps_custom_runtime_image() {
     assert_eq!(
         runtime.bootstrap.root,
         root.path().join("runtime/execd").to_str().unwrap()
+    );
+    std::fs::write(
+        &path,
+        config.replace("bootstrap: {root:", "bootstrap: {future: 1, root:"),
+    )
+    .unwrap();
+    assert_eq!(
+        Deployment::load(&path).unwrap().runtime_profile.unwrap(),
+        runtime
     );
     // A multi-stage image copies bin/ and manifest.json but supplies its own RootFS.
     std::fs::remove_file(root.path().join("runtime/adx-runtime-rootfs.json")).unwrap();

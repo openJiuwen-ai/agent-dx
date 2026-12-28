@@ -70,7 +70,7 @@ pub enum RetentionPolicy {
 }
 
 // A tagged enum buffers its fields before serde_ignored can see them. Decode
-// the map directly so write requests reject typos and stored records can evolve.
+// the map directly to report extensions and reject conflicting retention fields.
 impl<'de> Deserialize<'de> for RetentionPolicy {
     fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         use serde::de::Error;
@@ -85,7 +85,7 @@ impl<'de> Deserialize<'de> for RetentionPolicy {
             u64::deserialize(input).map(Some)
         }
 
-        let fields = Fields::deserialize(input)?;
+        let fields: Fields = crate::compat::object(input)?;
         match (fields.kind.as_str(), fields.ttl_seconds) {
             ("ttl", Some(ttl_seconds)) => Ok(Self::Ttl { ttl_seconds }),
             ("ttl", None) => Err(D::Error::missing_field("ttl_seconds")),

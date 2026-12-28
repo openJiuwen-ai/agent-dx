@@ -3,13 +3,11 @@ use serde::Deserialize;
 use std::{collections::BTreeSet, path::Path};
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub base_url: String,
     pub timeout_ms: u64,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Ingress {
     pub base_url: String,
     pub connect_timeout_ms: u64,
@@ -36,7 +34,6 @@ pub struct SharedFiles {
     pub directory_entries_limit: usize,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ConsoleConfig {
     pub upstream_ca_file: Option<String>,
     pub listen: String,
@@ -81,8 +78,8 @@ fn digest(value: &str) -> bool {
 impl ConsoleConfig {
     pub fn from_path(path: &str) -> Result<Self, String> {
         let raw = std::fs::read(path).map_err(|_| "console configuration unreadable")?;
-        let config: Self =
-            serde_json::from_slice(&raw).map_err(|_| "invalid console configuration")?;
+        let config: Self = adx_agent_core::compat::from_slice(&raw)
+            .map_err(|_| "invalid console configuration")?;
         config.validate()?;
         Ok(config)
     }

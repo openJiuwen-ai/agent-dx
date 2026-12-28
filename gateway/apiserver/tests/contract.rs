@@ -1176,8 +1176,38 @@ fn vm_bootstrap_selects_the_deployment_drive_before_rpc() {
 }
 
 #[test]
-fn process_extensions_are_internal_only() {
+fn process_extensions_are_ignored_at_both_create_readers() {
     let body = json!({"image":"image", "process":{"commands":[["true"]], "future":true}});
-    assert!(create_spec(body.clone(), &caller()).is_err());
-    assert!(adx_apiserver::contract::create_timeouts(&body).is_err());
+    assert!(create_spec(body.clone(), &caller()).is_ok());
+    assert!(adx_apiserver::contract::create_timeouts(&body).is_ok());
+}
+
+#[test]
+fn ordinary_extensions_do_not_relax_policy_or_retention_checks() {
+    let defaults = adx_core::lifecycle::PausePolicy::default().retention;
+    let extended = json!({"retention":{"kind":"ttl","ttlSeconds":60,"future":true}});
+    assert_eq!(
+        adx_apiserver::contract::pause_retention(&extended, defaults).unwrap(),
+        adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 60 }
+    );
+    for retention in [
+        json!(["ttl", 60]),
+        json!({"kind":"forever","ttlSeconds":60}),
+        json!({"kind":"forever","ttlSeconds":null}),
+        json!({"kind":"ttl"}),
+        json!({"kind":"unsupported"}),
+    ] {
+        assert!(adx_apiserver::contract::pause_retention(
+            &json!({"retention":retention}),
+            defaults
+        )
+        .is_err());
+    }
+    for policy in [
+        json!({"futureConstraint":true}),
+        json!({"traffic":{"rules":[{"peer":{"futureConstraint":true}}]}}),
+    ] {
+        let body = json!({"image":"image","network":policy});
+        assert!(create_spec(body, &caller()).is_err());
+    }
 }

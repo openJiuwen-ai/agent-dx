@@ -16,7 +16,7 @@ pub mod prewarm;
 pub mod probes;
 pub mod service_pool;
 pub mod session;
-pub use adx_core::{redis_url, reject_ignored_fields};
+pub use adx_core::{compat, redis_url, reject_ignored_fields};
 pub mod target;
 pub mod transport;
 pub mod volumes;
@@ -208,7 +208,7 @@ const fn is_true(value: &bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self")]
 pub struct TemplateDraft {
     pub name: String,
     pub image: String,
@@ -226,11 +226,9 @@ pub struct TemplateDraft {
     pub prefer_golden_snapshot_source: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    #[serde(deserialize_with = "reject_ignored_fields")]
     pub resources: Resources,
     #[serde(
         default,
-        deserialize_with = "reject_ignored_fields",
         skip_serializing_if = "lifecycle::LifecyclePolicy::is_default"
     )]
     pub lifecycle: lifecycle::LifecyclePolicy,
@@ -238,23 +236,15 @@ pub struct TemplateDraft {
     pub mounts: Vec<mounts::Mount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<volumes::VolumeSpec>,
-    #[serde(default, deserialize_with = "reject_ignored_fields")]
+    #[serde(default)]
     pub service: Vec<Service>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<network::TemplateNetwork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_timeout_seconds: Option<u64>,
-    #[serde(
-        default,
-        deserialize_with = "crate::reject_ignored_fields",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness_probe: Option<probes::ReadinessProbe>,
-    #[serde(
-        default,
-        deserialize_with = "crate::reject_ignored_fields",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healthcheck: Option<probes::Healthcheck>,
 }
 
@@ -301,6 +291,48 @@ pub struct TemplateVersion {
     pub readiness_probe: Option<probes::ReadinessProbe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healthcheck: Option<probes::Healthcheck>,
+}
+
+// Publication cannot override platform-owned identity or executable settings.
+// Use the derived layout so known fields and duplicate checks stay in one place.
+impl<'de> Deserialize<'de> for TemplateDraft {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let mut reserved = None;
+        let mut check = |path: serde_ignored::Path<'_>| {
+            if let serde_ignored::Path::Map {
+                parent: serde_ignored::Path::Root,
+                key,
+            } = path
+            {
+                if matches!(
+                    key.as_str(),
+                    "version"
+                        | "prewarm_recipe"
+                        | "golden_seed_profile"
+                        | "execution_image"
+                        | "entrypoint"
+                        | "working_dir"
+                        | "user"
+                        | "session_idle_timeout_seconds"
+                ) {
+                    reserved = Some(key);
+                }
+            }
+        };
+        let draft = Self::deserialize(serde_ignored::Deserializer::new(input, &mut check))?;
+        if let Some(field) = reserved {
+            return Err(serde::de::Error::custom(format!(
+                "reserved template field `{field}`"
+            )));
+        }
+        Ok(draft)
+    }
+}
+
+impl Serialize for TemplateDraft {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
 }
 
 impl TemplateDraft {

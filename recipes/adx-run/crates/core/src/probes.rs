@@ -118,61 +118,15 @@ impl ReadinessProbe {
 }
 
 /// Periodic workload health check evaluated by Platform, never by Activator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Healthcheck {
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "crate::compat::flattened")]
     pub probe: ReadinessProbe,
     #[serde(default = "default_failure_threshold")]
     pub failure_threshold: u32,
 }
 const fn default_failure_threshold() -> u32 {
     3
-}
-
-// Serde buffers flattened fields, hiding unknown keys from the request
-// deserializer. Read the wire fields directly so only requests reject them.
-impl<'de> Deserialize<'de> for Healthcheck {
-    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Fields {
-            http_get: Option<HttpGetProbe>,
-            tcp_socket: Option<TcpSocketProbe>,
-            exec: Option<ExecProbe>,
-            #[serde(default)]
-            initial_delay_seconds: u64,
-            #[serde(default = "default_period_seconds")]
-            period_seconds: u64,
-            #[serde(default = "default_timeout_seconds")]
-            timeout_seconds: u64,
-            #[serde(default = "default_failure_threshold")]
-            failure_threshold: u32,
-        }
-        // A flattened probe has always required an object, never a positional array.
-        struct Object;
-        impl<'de> serde::de::Visitor<'de> for Object {
-            type Value = Fields;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a healthcheck object")
-            }
-
-            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Fields, M::Error> {
-                Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-            }
-        }
-        let fields = input.deserialize_map(Object)?;
-        Ok(Self {
-            probe: ReadinessProbe {
-                http_get: fields.http_get,
-                tcp_socket: fields.tcp_socket,
-                exec: fields.exec,
-                initial_delay_seconds: fields.initial_delay_seconds,
-                period_seconds: fields.period_seconds,
-                timeout_seconds: fields.timeout_seconds,
-            },
-            failure_threshold: fields.failure_threshold,
-        })
-    }
 }
 
 impl Healthcheck {

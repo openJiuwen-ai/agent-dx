@@ -21,9 +21,13 @@ Commands/files use Ingress → Relay → EXECD. See
 [placement](../../../docs/testing/http-node-placement.md) and
 [node lifecycle](../../../docs/testing/node-lifecycle.md).
 
-Create requests accept and ignore unknown top-level fields for caller
-compatibility; those fields do not configure the runtime. Declared fields and
-nested objects retain their documented types and constraints.
+The API Server ignores optional extensions on ordinary request objects,
+including nested process, probe and pause settings. It logs rate-limited
+warnings with sanitized field paths and drops the extensions when building
+typed requests. Known types, mutually exclusive settings and required
+fields still apply. Authorization, network restrictions, process identity,
+ownership and administrator termination evidence remain closed. Confirm
+support before relying on a new requirement.
 
 `name` and `namespace` each accept at most 256 UTF-8 bytes and reject slash,
 backslash and control characters. Unicode, spaces and dots are accepted within

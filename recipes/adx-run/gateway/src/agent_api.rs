@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ActivatorClientConfig {
     #[serde(default)]
     pub urls: Vec<String>,
@@ -32,7 +31,6 @@ fn default_timeout_seconds() -> u64 {
 pub const DEFAULT_EXECD_HTTP_PORT: u16 = 50090;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SessionStoreConfig {
     pub redis_url: String,
     pub redis_password_env: Option<String>,
@@ -40,7 +38,6 @@ pub struct SessionStoreConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     pub session_store: Option<SessionStoreConfig>,
     #[serde(default = "default_timeout_seconds")]
@@ -209,7 +206,7 @@ fn execd_access(
     };
     let invalid = || Error::Invalid("invalid Environment file configuration".into());
     let settings: data_plane_gateway::ingress::environment_files::FileAccessConfig =
-        serde_json::from_slice(&std::fs::read(path).map_err(|_| invalid())?)
+        adx_agent_core::compat::from_slice(&std::fs::read(path).map_err(|_| invalid())?)
             .map_err(|_| invalid())?;
     if settings.port != execd_http_port || settings.port != direct_port {
         return Err(Error::Invalid(format!(
@@ -221,7 +218,6 @@ fn execd_access(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ResolveInput {
     protocol: Protocol,
     port: Option<u16>,
@@ -229,7 +225,6 @@ struct ResolveInput {
     bypass_cache: bool,
 }
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ActivateInput {
     /// Initialization parameters, used only when the Binding does not exist yet.
     #[serde(default)]
@@ -238,20 +233,18 @@ struct ActivateInput {
     wait_ready: bool,
 }
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PauseInput {
     #[serde(default)]
     timeout_seconds: Option<u64>,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AliasInput {
     #[serde(default, deserialize_with = "present_rules")]
     rules: Option<Vec<adx_agent_core::alias::Rule>>,
     seed: String,
     versions: Vec<adx_agent_core::alias::VersionWeight>,
     expected_revision: Option<String>,
-    #[serde(default, deserialize_with = "adx_agent_core::reject_ignored_fields")]
+    #[serde(default)]
     service_pool: Option<adx_agent_core::service_pool::ServicePoolPolicy>,
     operation_id: Option<String>,
 }
@@ -532,7 +525,7 @@ impl AgentApi {
                 return Err(Error::NotFound);
             };
             let bytes = read_body(body).await?;
-            let input: AliasInput = serde_json::from_slice(&bytes)
+            let input: AliasInput = adx_agent_core::compat::from_slice(&bytes)
                 .map_err(|e| Error::Invalid(format!("invalid alias or service_pool: {e}")))?;
             let request = adx_agent_core::activator::AliasUpdate {
                 rules_omitted: input.rules.is_none(),
@@ -849,7 +842,7 @@ pub(crate) async fn decode_body<T: serde::de::DeserializeOwned>(
 }
 
 fn decode_bytes<T: serde::de::DeserializeOwned>(bytes: Bytes) -> Result<T, Error> {
-    serde_json::from_slice(&bytes)
+    adx_agent_core::compat::from_slice(&bytes)
         .map_err(|_| Error::Invalid("invalid managed request JSON".into()))
 }
 async fn read_body(body: hyper::body::Incoming) -> Result<Bytes, Error> {
@@ -871,11 +864,13 @@ struct SelectionRetry {
 mod alias_input_tests {
     use super::*;
     #[test]
-    fn public_pool_rejects_unknown_settings() {
+    fn public_pool_ignores_extensions_but_rejects_invalid_settings() {
         let mut input = serde_json::json!({"seed":"stable","versions":[{"version":"1","weight":1}],
             "service_pool":{"reserved_replicas":1,"max_replicas":2,"target_concurrency":3}});
         assert!(serde_json::from_value::<AliasInput>(input.clone()).is_ok());
         input["service_pool"]["scale_in_window_second"] = 5.into();
+        assert!(adx_agent_core::compat::from_value::<AliasInput>(input.clone()).is_ok());
+        input["service_pool"]["max_replicas"] = "bad".into();
         assert!(serde_json::from_value::<AliasInput>(input).is_err());
     }
 
@@ -997,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn optional_request_fields_default_and_unknown_fields_are_rejected() {
+    fn optional_request_fields_default_and_extensions_are_ignored() {
         let bytes = |body: &str| Bytes::copy_from_slice(body.as_bytes());
         // An absent body is the default; it is handled before decoding.
         assert_eq!(
@@ -1007,7 +1002,7 @@ mod tests {
             ),
             (None, None)
         );
-        let activate: ActivateInput = decode_bytes(bytes("{}")).unwrap();
+        let activate: ActivateInput = decode_bytes(bytes(r#"{"unexpected":1}"#)).unwrap();
         assert_eq!((activate.parameters, activate.wait_ready), (None, false));
         let pause: PauseInput = decode_bytes(bytes("{}")).unwrap();
         assert_eq!(pause.timeout_seconds, None);
@@ -1023,7 +1018,6 @@ mod tests {
             r#"{"wait_ready":"true"}"#,
             r#"{"parameters":["model"]}"#,
             r#"{"parameters":{"a":1}}"#,
-            r#"{"unexpected":1}"#,
         ] {
             assert!(decode_bytes::<ActivateInput>(bytes(invalid)).is_err());
         }

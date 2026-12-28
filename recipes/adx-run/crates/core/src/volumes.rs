@@ -23,7 +23,6 @@ pub enum VolumeSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct VolumeSpec {
     pub id: String,
     pub source: VolumeSource,

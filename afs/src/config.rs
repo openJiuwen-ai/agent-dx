@@ -206,7 +206,6 @@ pub(crate) const MAX_DFS_EXTERNAL_CACHE_CAPACITY_BYTES: u64 = 1 << 40;
 
 /// Bounded asynchronous cache. Neither pending nor disk data is a durable replica.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct DfsExternalCacheConfig {
     pub directory: PathBuf,
     pub capacity_bytes: u64,
@@ -219,7 +218,6 @@ pub struct DfsExternalCacheConfig {
 /// Optional native Peer read disk cache. It carries no durability or authority.
 /// Payload memory is temporary; there is no resident RAM cache configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct DfsPeerCacheConfig {
     pub directory: PathBuf,
     pub capacity_bytes: u64,

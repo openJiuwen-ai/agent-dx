@@ -435,7 +435,8 @@ impl Repository for RedisRepository {
         }
         for (key, raw) in batch.iter().zip(values) {
             let Some(raw) = raw else { continue };
-            let value = serde_json::from_slice(&raw).map_err(|e| Error::Corrupt(e.to_string()))?;
+            let value = adx_agent_core::compat::from_slice(&raw)
+                .map_err(|e| Error::Corrupt(e.to_string()))?;
             records.push((key[self.prefix.len()..].to_owned(), value));
         }
 
@@ -446,7 +447,9 @@ impl Repository for RedisRepository {
         command.arg(self.key(key));
         let result: Option<Vec<u8>> = self.execute(command, false).await?;
         result
-            .map(|raw| serde_json::from_slice(&raw).map_err(|e| Error::Corrupt(e.to_string())))
+            .map(|raw| {
+                adx_agent_core::compat::from_slice(&raw).map_err(|e| Error::Corrupt(e.to_string()))
+            })
             .transpose()
     }
     async fn commit(&self, tx: &Transaction) -> Result<bool> {
@@ -633,7 +636,7 @@ impl RedisRepository {
             .ok_or_else(|| Error::Corrupt("invalid Redis index member".into()))?;
         let value =
             value.ok_or_else(|| Error::Corrupt("missing or invalid Redis index record".into()))?;
-        let record = serde_json::from_slice(&value)
+        let record = adx_agent_core::compat::from_slice(&value)
             .map_err(|_| Error::Corrupt("invalid Redis index record JSON".into()))?;
         Ok((key.into(), record))
     }
@@ -712,7 +715,7 @@ impl RedisRepository {
                 raw
             }
         };
-        serde_json::from_slice(&raw)
+        adx_agent_core::compat::from_slice(&raw)
             .map(Some)
             .map_err(|_| Error::Corrupt("invalid Binding record JSON".into()))
     }

@@ -27,6 +27,7 @@ node-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 
 
 [dependencies]
+adx-compat = { path = "../crates/compat" }
 afs-error = { path = "crates/error" }
 afs-logging = { path = "crates/logging" }
 afs-metrics = { path = "crates/metrics" }

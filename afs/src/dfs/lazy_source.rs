@@ -53,13 +53,16 @@ mod tests {
 
     #[test]
     fn rolling_upgrade_lazy_file_descriptor_still_checks_binding() {
-        let mut source: LazyFileSpec = serde_json::from_str(
+        let mut source: LazyFileSpec = adx_compat::from_str(
             r#"{"length":42,"future":true,"binding":{"kind":"image","payload":[1],"future":1}}"#,
         )
         .unwrap();
         source.validate().unwrap();
         assert_eq!(source.length, 42);
         assert_eq!(source.binding.payload, vec![1]);
+        let rewritten = serde_json::to_value(&source).unwrap();
+        assert!(rewritten.get("future").is_none());
+        assert!(rewritten["binding"].get("future").is_none());
         source.binding.kind.clear();
         assert!(source.validate().is_err());
     }

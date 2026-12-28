@@ -7,7 +7,7 @@ const MAX_TIMEOUT_SECONDS: u64 = 86_400;
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateRequest {
     #[serde(rename = "templateID", default = "base_template")]
     pub template_id: String,
@@ -32,19 +32,18 @@ fn base_template() -> String {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct AutoResume {
     pub enabled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct TimeoutRequest {
     pub timeout: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectRequest {
     pub timeout: Option<u64>,
     pub memory: Option<bool>,
@@ -52,7 +51,7 @@ pub struct ConnectRequest {
 
 /// The deprecated E2B resume contract differs from v2 Connect.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct ResumeRequest {
     pub timeout: Option<u64>,
     pub memory: Option<bool>,
@@ -60,13 +59,13 @@ pub(super) struct ResumeRequest {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PauseRequest {
     pub memory: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SnapshotRequest {
     pub name: Option<String>,
     pub memory: Option<bool>,
@@ -386,7 +385,12 @@ mod tests {
 
     #[test]
     fn create_accepts_secure_defaults_but_rejects_insecure_or_malformed_values() {
-        for value in [json!({}), json!({"secure": null}), json!({"secure": true})] {
+        for value in [
+            json!({}),
+            json!({"secure": null}),
+            json!({"secure": true}),
+            json!({"extra":true}),
+        ] {
             let request: CreateRequest = serde_json::from_value(value).unwrap();
             assert!(request.validate().is_ok());
         }
@@ -395,11 +399,7 @@ mod tests {
             request.validate().unwrap_err().error_code,
             "capability_not_supported"
         );
-        for value in [
-            json!({"secure": "true"}),
-            json!({"secure": 1}),
-            json!({"extra": true}),
-        ] {
+        for value in [json!({"secure": "true"}), json!({"secure": 1})] {
             assert!(serde_json::from_value::<CreateRequest>(value).is_err());
         }
     }
@@ -435,14 +435,14 @@ mod tests {
     }
 
     #[test]
-    fn memory_request_dtos_reject_unknown_fields() {
+    fn memory_request_dtos_accept_extensions() {
         assert!(
             serde_json::from_value::<ConnectRequest>(json!({"memory": true, "extra": true}))
-                .is_err()
+                .is_ok()
         );
         assert!(
             serde_json::from_value::<SnapshotRequest>(json!({"name": "base", "extra": true}))
-                .is_err()
+                .is_ok()
         );
     }
 

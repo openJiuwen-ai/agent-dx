@@ -69,6 +69,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "adx-compat"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_ignored",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "adx-coordinator"
 version = "0.1.0"
 dependencies = [
@@ -115,6 +125,7 @@ dependencies = [
 name = "adx-core"
 version = "0.1.0"
 dependencies = [
+ "adx-compat",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -259,6 +270,7 @@ dependencies = [
 name = "adx-process"
 version = "0.1.0"
 dependencies = [
+ "adx-compat",
  "clap",
  "libc",
  "serde",
@@ -362,6 +374,7 @@ dependencies = [
 name = "afs"
 version = "0.1.0"
 dependencies = [
+ "adx-compat",
  "afs-client",
  "afs-error",
  "afs-logging",

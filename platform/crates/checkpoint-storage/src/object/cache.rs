@@ -265,7 +265,7 @@ fn read_record(path: &Path) -> Result<CacheRecord> {
     if !metadata.is_file() || metadata.len() > super::MANIFEST_LIMIT as u64 + 4096 {
         return Err(invalid("invalid local cache index"));
     }
-    serde_json::from_slice(&std::fs::read(path).map_err(io_error)?).map_err(invalid)
+    adx_core::compat::from_slice(&std::fs::read(path).map_err(io_error)?).map_err(invalid)
 }
 async fn write_record(index: &Path, record: &CacheRecord) -> Result<()> {
     let temporary = index.with_file_name(format!(".index-{}", uuid::Uuid::new_v4()));

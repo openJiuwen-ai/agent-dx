@@ -41,7 +41,7 @@ impl Adxlet {
         let handoff = match path.as_ref().map(std::fs::read) {
             Some(Ok(bytes)) => {
                 let handoff: crate::controller::run_timer::TimerHandoff =
-                    serde_json::from_slice(&bytes).map_err(|error| {
+                    adx_core::compat::from_slice(&bytes).map_err(|error| {
                         Error::Invalid(format!("invalid timer handoff: {error}"))
                     })?;
                 if handoff.version != 1 {

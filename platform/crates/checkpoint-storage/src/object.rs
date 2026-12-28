@@ -159,7 +159,7 @@ impl ObjectCheckpointStore {
             .await
             .map_err(io_error)?;
         let data = read_limited(result, MANIFEST_LIMIT, || invalid("manifest too large")).await?;
-        let m: Manifest = serde_json::from_slice(&data).map_err(invalid)?;
+        let m: Manifest = adx_core::compat::from_slice(&data).map_err(invalid)?;
         Self::validate_manifest(&m, a)?;
         Ok(m)
     }

@@ -356,7 +356,7 @@ impl CheckpointAccess for FilesystemCheckpointStore {
         if bytes.len() > 4 * 1024 * 1024 {
             return Err(Error::Invalid("manifest too large".into()));
         }
-        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io_error)?;
+        let manifest: Manifest = adx_core::compat::from_slice(&bytes).map_err(io_error)?;
         if manifest.version != 1 || manifest.size_bytes != artifact.size_bytes {
             return Err(Error::Conflict);
         }

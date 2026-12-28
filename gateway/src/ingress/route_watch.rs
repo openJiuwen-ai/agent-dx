@@ -79,9 +79,11 @@ impl RouteWatcher {
                 .await
                 .map_err(|error| PointGetError::Backend(error.to_string()))?;
             let route = match response.kvs().first() {
-                Some(kv) => Some(serde_json::from_slice::<RouteInfo>(kv.value()).map_err(
-                    |error| PointGetError::Backend(format!("invalid RouteInfo at {key}: {error}")),
-                )?),
+                Some(kv) => Some(
+                    adx_core::compat::from_slice::<RouteInfo>(kv.value()).map_err(|error| {
+                        PointGetError::Backend(format!("invalid RouteInfo at {key}: {error}"))
+                    })?,
+                ),
                 None => None,
             };
             if let Some(route) = route.clone() {
@@ -158,7 +160,7 @@ impl RouteWatcher {
         if !is_full_route_key(key) {
             return;
         }
-        match serde_json::from_slice::<RouteInfo>(value) {
+        match adx_core::compat::from_slice::<RouteInfo>(value) {
             Ok(route) if !route.instance_id.is_empty() => cache.put(route),
             _ => cache.delete(route_key_id(key)),
         }
@@ -168,7 +170,7 @@ impl RouteWatcher {
         if !is_full_route_key(key) {
             return;
         }
-        match serde_json::from_slice::<RouteInfo>(value) {
+        match adx_core::compat::from_slice::<RouteInfo>(value) {
             Ok(route) if !route.instance_id.is_empty() => self.store.put(route),
             _ => self.store.delete(route_key_id(key)),
         }

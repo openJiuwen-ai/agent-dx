@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ReadDistributionConfig {
     /// One preserves sequential reads; 2..=8 permits independent source reads.
     pub parallelism: usize,

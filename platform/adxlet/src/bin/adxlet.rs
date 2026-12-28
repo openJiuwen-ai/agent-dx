@@ -29,7 +29,6 @@ mod observations;
 const DMI_HOST_UUID_PATH: &str = "/sys/class/dmi/id/product_uuid";
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Config {
     node_id: String,
     #[serde(default)]
@@ -90,7 +89,7 @@ struct Config {
     execd_port: u16,
     #[serde(default)]
     runtime_control: Option<adxlet::control_stream::StreamConfig>,
-    #[serde(default, deserialize_with = "adx_core::reject_ignored_fields")]
+    #[serde(default)]
     runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
     #[serde(default)]
     checkpoint_runtime_binaries: BTreeMap<String, PathBuf>,
@@ -163,13 +162,12 @@ fn default_max_concurrent_checkpoints() -> usize {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Discovery {
     redis_url: String,
     namespace: String,
 }
 #[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct PressureConfig {
     sandbox_cgroup_root: Option<String>,
     memory_enabled: bool,
@@ -240,7 +238,7 @@ impl PressureConfig {
     }
 }
 #[derive(Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct PressurePauseConfig {
     enabled: bool,
     min_idle_seconds: u64,
@@ -1224,6 +1222,28 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[test]
+    fn nested_node_extensions_preserve_source_and_pressure_validation() {
+        let mut node: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../build/config/examples/node.json"))
+                .unwrap();
+        node["pressure"]["new_window"] = 12.into();
+        node["resource_source"]["future"] = true.into();
+        let _: Config = adx_core::compat::from_value(node.clone()).unwrap();
+        let mut positional = node.clone();
+        positional["resource_source"] = serde_json::json!(["file", "/tmp/path"]);
+        assert!(adx_core::compat::from_value::<Config>(positional).is_err());
+        for (section, key, value) in [
+            ("pressure", "memory_enabled", serde_json::json!(42)),
+            ("resource_source", "disk_path", serde_json::json!("/other")),
+            ("resource_source", "disk_path", serde_json::Value::Null),
+        ] {
+            let mut bad = node.clone();
+            bad[section][key] = value;
+            assert!(adx_core::compat::from_value::<Config>(bad).is_err());
+        }
     }
 
     #[test]

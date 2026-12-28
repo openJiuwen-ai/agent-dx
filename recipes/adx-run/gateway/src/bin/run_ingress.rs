@@ -18,10 +18,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(nofile_soft_limit, "Agent Ingress FD limit configured");
     let control_path = std::env::var("ADX_INGRESS_CONTROL_CONFIG")
         .map_err(|_| "ADX_INGRESS_CONTROL_CONFIG is required")?;
-    let control: ControlConfig = serde_json::from_slice(&std::fs::read(control_path)?)?;
+    let control: ControlConfig = adx_agent_core::compat::from_slice(&std::fs::read(control_path)?)?;
     let agent_path =
         std::env::var("ADX_AGENT_CONFIG").map_err(|_| "ADX_AGENT_CONFIG is required")?;
-    let agent_config: AgentConfig = serde_json::from_slice(&std::fs::read(agent_path)?)
+    let agent_config: AgentConfig = adx_agent_core::compat::from_slice(&std::fs::read(agent_path)?)
         .map_err(|_| "invalid Agent configuration")?;
     let agent_api = Arc::new(AgentApi::new(agent_config).await.map_err(local_error)?);
     let extension = Arc::new(AgentExtension::new(agent_api.clone()));
@@ -30,7 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(local_error)?;
     if let Ok(ssh_path) = std::env::var("ADX_SSH_CONFIG") {
-        let ssh_config: SshConfig = serde_json::from_slice(&std::fs::read(ssh_path)?)
+        let ssh_config: SshConfig = adx_agent_core::compat::from_slice(&std::fs::read(ssh_path)?)
             .map_err(|_| "invalid SSH configuration")?;
         let ssh = SshListener::bind(ssh_config, service.gateway(), Some(agent_api))
             .await

@@ -51,7 +51,7 @@ fn template_preserves_shared_http_ws_port() {
 }
 
 #[test]
-fn template_extensions_are_ignored_only_on_read() {
+fn template_extensions_are_ignored_on_publication_and_read() {
     let mut wire = template();
     wire["lifecycle"] = json!({"pause":{"retention":{"kind":"ttl","ttl_seconds":90}}});
     wire["readiness_probe"] = json!({"tcp_socket":{"port":8080}});
@@ -96,14 +96,17 @@ fn template_extensions_are_ignored_only_on_read() {
             version
         );
         let publish = extend(publish.clone());
-        assert!(
-            serde_json::from_value::<TemplateDraft>(publish).is_err(),
+        assert_eq!(
+            compat::from_value::<TemplateDraft>(publish).unwrap(),
+            draft,
             "{pointer}"
         );
         let extended = extend(input.clone());
-        assert!(
-            serde_json::from_value::<environment::CreateEnvironment>(create(extended.clone()))
-                .is_err(),
+        assert_eq!(
+            compat::from_value::<environment::CreateEnvironment>(create(extended.clone()))
+                .unwrap()
+                .execution,
+            execution,
             "{pointer}"
         );
         let seed = json!({"execution":extended,"volume":{"id":"v","source":{
@@ -181,7 +184,7 @@ fn isolation_and_reserved_environment_are_not_silently_changed() {
 }
 
 #[test]
-fn internal_response_additions_are_allowed_but_write_specs_remain_strict() {
+fn internal_requests_and_responses_accept_additions() {
     let observation = serde_json::json!({"id":"i", "tenant":"t", "phase":"running", "ready":true, "runtime_id":null, "message":null, "future_field":42});
     assert!(
         serde_json::from_value::<adx_agent_core::environment::EnvironmentObservation>(observation)
@@ -194,7 +197,7 @@ fn internal_response_additions_are_allowed_but_write_specs_remain_strict() {
         serde_json::from_value::<environment::CreateEnvironment>(json!({
             "tenant": "t", "id": "e", "execution": execution
         }))
-        .is_err()
+        .is_ok()
     );
 }
 
@@ -222,6 +225,7 @@ fn managed_template_inherits_image_process_without_overrides() {
     for (field, value) in [
         ("entrypoint", json!(["/override"])),
         ("working_dir", json!("/override")),
+        ("execution_image", json!("alternate:1")),
     ] {
         let mut changed = wire.clone();
         changed[field] = value;

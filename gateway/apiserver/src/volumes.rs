@@ -16,7 +16,7 @@ pub(crate) fn parse_volume_spec(input: Value) -> Result<VolumeSpec, Status> {
     }) {
         return Err(Status::invalid_argument("invalid Volume definition"));
     }
-    adx_core::reject_ignored_fields(input)
+    adx_core::compat::from_value(input)
         .map_err(|_| Status::invalid_argument("invalid Volume definition"))
 }
 
@@ -177,7 +177,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_stored_volumes_accept_extensions() {
+    fn volume_metadata_is_extensible_but_requests_must_bind_an_exact_source() {
         let input = json!({"tenant_id":"t","id":"v",
             "source":{"type":"directory","storage_domain":"s","path":"p"}});
         let expected = parse_volume_spec(input.clone()).unwrap();
@@ -188,7 +188,11 @@ mod tests {
                 serde_json::from_value::<VolumeSpec>(wire.clone()).unwrap(),
                 expected
             );
-            assert!(parse_volume_spec(wire).is_err());
+            if pointer == "/source" {
+                assert!(parse_volume_spec(wire).is_err());
+            } else {
+                assert_eq!(parse_volume_spec(wire).unwrap(), expected);
+            }
         }
     }
 }

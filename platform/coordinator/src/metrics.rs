@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 
 /// Coordinator inventory settings. Only the private detail endpoint exports labels.
 #[derive(Clone, Copy, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct EnvironmentMetricsConfig {
     pub export_environment_labels: bool,
     pub environment_labels_max_bytes: usize,

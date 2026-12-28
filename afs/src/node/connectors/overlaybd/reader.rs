@@ -7,7 +7,7 @@ const MAX_LAYERS: usize = 32;
 const RANGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ImageConfig {
     #[serde(default)]
     repo_blob_url: String,
@@ -17,7 +17,7 @@ struct ImageConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct LayerConfig {
     digest: String,
     size: u64,
@@ -130,7 +130,7 @@ impl Blob {
 
 impl Image {
     pub(super) async fn open(path: &Path) -> io::Result<Self> {
-        let config: ImageConfig = serde_json::from_slice(&tokio::fs::read(path).await?)?;
+        let config: ImageConfig = adx_compat::from_slice(&tokio::fs::read(path).await?)?;
         if config.lowers.is_empty() || config.lowers.len() > MAX_LAYERS {
             return Err(invalid("invalid number of OverlayBD layers"));
         }

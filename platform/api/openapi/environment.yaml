@@ -1366,7 +1366,6 @@ components:
         gid: {type: integer, format: int64, minimum: 0, maximum: 4294967294}
     WorkloadProcess:
       type: object
-      additionalProperties: false
       description: |
         Explicit workload process or inherited image workload overrides. Without
         inheritEntrypoint, commands is required. With inheritEntrypoint=true,
@@ -1396,20 +1395,17 @@ components:
       properties:
         httpGet:
           type: object
-          additionalProperties: false
           required: [port]
           properties:
             port: {type: integer, minimum: 1, maximum: 65535}
             path: {type: string, default: "/", pattern: "^/", maxLength: 2048}
         tcpSocket:
           type: object
-          additionalProperties: false
           required: [port]
           properties:
             port: {type: integer, minimum: 1, maximum: 65535}
         exec:
           type: object
-          additionalProperties: false
           required: [command]
           properties:
             command:
@@ -1429,7 +1425,7 @@ components:
             initialDelaySeconds: {type: integer, minimum: 0, maximum: 86400, default: 0}
             periodSeconds: {type: integer, minimum: 1, maximum: 86400, default: 2}
             timeoutSeconds: {type: integer, minimum: 1, maximum: 3600, default: 1}
-      unevaluatedProperties: false
+            failureThreshold: false
       description: One-time Execd startup gate, retried until initCallTimeoutSeconds. Requires an explicit workload process or inheritEntrypoint=true.
     HealthcheckProbe:
       allOf:
@@ -1440,7 +1436,6 @@ components:
             periodSeconds: {type: integer, minimum: 1, maximum: 86400, default: 10}
             timeoutSeconds: {type: integer, minimum: 1, maximum: 3600, default: 2}
             failureThreshold: {type: integer, minimum: 1, maximum: 4294967295, default: 3}
-      unevaluatedProperties: false
       description: Periodic check after readiness. Requires an explicit workload process or inheritEntrypoint=true. Consecutive failures trigger the existing Adxlet lifecycle policy.
     ProbeFailure:
       type: object
@@ -1453,7 +1448,6 @@ components:
         http_status: {type: integer, minimum: 100, maximum: 599}
     Rootfs:
       type: object
-      additionalProperties: false
       description: >-
         An explicit Local source requires an absolute node path and an effective
         runtime that supports Local rootfs. Conch and Supervisor require image bindings.
@@ -1479,7 +1473,6 @@ components:
         storageInfo: {$ref: "#/components/schemas/S3Source"}
     S3Source:
       type: object
-      additionalProperties: false
       required: [endpoint, bucket, object]
       properties:
         endpoint: {type: string, minLength: 1}
@@ -1489,7 +1482,6 @@ components:
         secretKey: {type: string}
     Mount:
       type: object
-      additionalProperties: false
       description: |
         Caller-supplied Local source paths are checked against the API Server's
         allowed_host_paths policy before creation. A denied source
@@ -1628,7 +1620,6 @@ components:
         pattern: {type: string, minLength: 1}
     RestartPolicy:
       type: object
-      additionalProperties: false
       description: |
         Omit restartPolicy to disable automatic restart through this policy.
         Explicit policies require positive attempts and initial backoff;
@@ -1644,7 +1635,6 @@ components:
           description: Must be at least initialBackoffSeconds.
     ScheduleAffinity:
       type: object
-      additionalProperties: false
       required: [labelOps]
       properties:
         kind:
@@ -1678,7 +1668,6 @@ components:
           maxItems: 64
           items:
             type: object
-            additionalProperties: false
             required: [labelKey]
             properties:
               type:
@@ -1702,7 +1691,6 @@ components:
                     labelValues: {minItems: 1}
     TunnelRequest:
       type: object
-      additionalProperties: false
       properties:
         enabled: {type: boolean, default: false}
         proxyPort: {type: integer, minimum: 1, maximum: 65535}
@@ -1832,19 +1820,17 @@ components:
       description: Finite retention starts after publication; forever retains the point until deletion or replacement.
       oneOf:
         - type: object
-          additionalProperties: false
           required: [kind, ttlSeconds]
           properties:
             kind: {type: string, const: ttl}
             ttlSeconds: {type: integer, format: int64, minimum: 1}
         - type: object
-          additionalProperties: false
           required: [kind]
           properties:
             kind: {type: string, const: forever}
+            ttlSeconds: false
     PausePolicy:
       type: object
-      additionalProperties: false
       properties:
         retention:
           allOf: [{$ref: "#/components/schemas/RetentionPolicy"}]
@@ -1955,7 +1941,6 @@ components:
           description: Optional exact request path without query string; omitted means unrestricted.
     PauseRequest:
       type: object
-      additionalProperties: false
       properties:
         retention:
           allOf: [{$ref: "#/components/schemas/RetentionPolicy"}]

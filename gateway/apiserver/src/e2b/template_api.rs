@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tonic::{Code, Status};
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Registration {
     name: Option<String>,
     alias: Option<String>,
@@ -872,6 +872,10 @@ mod tests {
             serde_json::from_value(json!({"fromImage":"python:3.11","steps":[],"force":false}))
                 .unwrap();
         assert_eq!(input.image().unwrap(), "python:3.11");
+        assert!(serde_json::from_value::<Build>(json!({
+            "fromImage":"python:3.11", "preBuildSteps":["required"]
+        }))
+        .is_err());
         for extra in [
             json!({"steps":[{"type":"RUN","args":["echo ignored"]}]}),
             json!({"startCmd":"server"}),

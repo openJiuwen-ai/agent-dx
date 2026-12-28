@@ -484,7 +484,7 @@ impl AccessPolicyRef {
 /// Last execution-side confirmation observed by the Coordinator. Serves the
 /// read model; the runtime remains the authority on its own state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct AccessAppliedObservation {
     pub revision: u64,
     pub runtime_id: String,
@@ -672,7 +672,7 @@ impl AccessUpdateState {
 /// One change receipt. `operation_id` equals the caller's request id, so an
 /// idempotent retry returns the identical handle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct AccessUpdateReceipt {
     pub operation_id: String,
     pub request_id: String,
@@ -687,7 +687,7 @@ pub struct AccessUpdateReceipt {
 /// Idempotency index entry: the request digest proving that a replayed
 /// request id carries the same content as the accepted change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct AccessRequestIndex {
     pub operation_id: String,
     pub digest: String,

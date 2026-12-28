@@ -71,7 +71,6 @@ fn empty_object() -> Value {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Config {
     pub socket: PathBuf,
     pub state_dir: PathBuf,

@@ -8,7 +8,6 @@ const MAX_PATTERN_BYTES: usize = 4096;
 const MAX_RULE_IDS: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct VersionWeight {
     pub version: String,
     pub weight: u64,

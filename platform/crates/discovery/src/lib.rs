@@ -330,13 +330,15 @@ fn decode(values: Vec<Option<String>>) -> Result<CoordinatorEndpoint> {
         return Err(Error::Unavailable("invalid discovery response".into()));
     }
     let value = values[0].as_deref().ok_or(Error::NotFound)?;
-    let endpoint: CoordinatorEndpoint = serde_json::from_str(value)
+    let endpoint: CoordinatorEndpoint = adx_core::compat::from_str(value)
         .map_err(|_| Error::Unavailable("invalid Coordinator discovery record".into()))?;
     endpoint.validate()?;
     #[derive(Deserialize)]
     struct Header {
         epoch: u64,
     }
+    // This projection intentionally skips the rest of the control header.
+    // Coordinator diagnoses extensions when reading the complete record.
     let header: Header = serde_json::from_str(values[1].as_deref().ok_or(Error::NotFound)?)
         .map_err(|_| Error::Unavailable("invalid discovery epoch".into()))?;
     if endpoint.epoch != header.epoch {

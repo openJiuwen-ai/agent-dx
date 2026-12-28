@@ -191,7 +191,8 @@ impl Record {
         })
     }
     pub fn decode<T: DeserializeOwned>(&self) -> Result<T> {
-        serde_json::from_value(self.value.clone()).map_err(|e| Error::Corrupt(e.to_string()))
+        adx_agent_core::compat::from_value(self.value.clone())
+            .map_err(|e| Error::Corrupt(e.to_string()))
     }
 }
 

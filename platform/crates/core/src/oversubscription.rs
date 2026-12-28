@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 /// Deployment-owned ratios for new Environment scheduling reservations.
 #[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Oversubscription {
     pub cpu: f64,
     pub memory: f64,

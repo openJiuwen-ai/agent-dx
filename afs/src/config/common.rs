@@ -7,7 +7,8 @@ use std::path::Path;
 /// The TOML layer (`--config`), or defaults when no file is given.
 pub(super) fn read_file(path: Option<&Path>) -> Result<FileConfig> {
     let file: FileConfig = match path {
-        Some(path) => toml::from_str(&std::fs::read_to_string(path)?)
+        Some(path) => toml::Deserializer::parse(&std::fs::read_to_string(path)?)
+            .and_then(adx_compat::deserialize)
             .map_err(|error| invalid(error.to_string()))?,
         None => FileConfig::default(),
     };
@@ -162,4 +163,18 @@ pub(super) fn validate_process(cfg: &Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn read_tuning_accepts_extensions_but_not_unknown_root_switches() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let parse = |text: &str| {
+        std::fs::write(file.path(), text).unwrap();
+        read_file(Some(file.path()))
+    };
+    let cfg = parse("[dfs_read_pipeline]\nmax_rpcs = 7\nfuture_window = 64").unwrap();
+    assert_eq!(cfg.dfs_read_pipeline.unwrap().max_rpcs, 7);
+    assert!(parse("[dfs_read_pipeline]\nmax_rpcs = 'bad'").is_err());
+    assert!(parse("unknown_node_switch = true").is_err());
 }

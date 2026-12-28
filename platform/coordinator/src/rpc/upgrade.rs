@@ -62,7 +62,6 @@ struct Begin {
     target_image: String,
     #[serde(default)]
     scoped_registration: bool,
-    #[serde(deserialize_with = "adx_core::reject_ignored_fields")]
     nodes: Vec<UpgradeNode>,
 }
 #[derive(Clone, Default, Deserialize)]
@@ -108,7 +107,8 @@ impl Action {
 }
 
 fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value).map_err(|_| Error::Invalid("invalid upgrade request".into()))
+    adx_core::compat::from_value(value)
+        .map_err(|_| Error::Invalid("invalid upgrade request".into()))
 }
 
 fn require_bootstrap_session(
