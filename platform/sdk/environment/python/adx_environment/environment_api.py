@@ -17,6 +17,8 @@ from urllib.parse import urlparse
 from ._transport import EnvironmentClient, EnvironmentError
 from .commands import Commands
 from .filesystem import Filesystem
+from .inference_trigger import InferenceWaitPolicy
+from .inference_wait import InferenceRequestDetector
 from .pty import Pty
 from .scheduling import encode_affinities, instance_labels
 from .shell import Shells
@@ -445,6 +447,8 @@ class Environment:
         extra_config: Optional[Dict[str, Any]] = None,
         user: Optional[str] = None,
         group: Optional[str] = None,
+        inference_wait_pause: Optional["InferenceWaitPolicy"] = None,
+        inference_detector: Optional["InferenceRequestDetector"] = None,
         _snapshot_resource_fields: Optional[frozenset[str]] = None,
     ):
         """Create a new environment.
@@ -496,6 +500,20 @@ class Environment:
             tunnel_http_timeout_seconds: HTTP wait for this new environment's
                 Execd and TunnelClient, from 1 through 86400 seconds. Requires
                 an upstream and cannot override a captured snapshot setting.
+            inference_wait_pause: Pause the environment automatically while a
+                streaming inference request waits for its response, and resume
+                it when the response arrives; an ``InferenceWaitPolicy`` sets
+                when. ``None`` (the default) keeps the tunnel as it is without
+                the feature: nothing pauses or resumes on its own. Every
+                request is independent — one the caller sends again is a new
+                inference and may be charged again, while only a reconnect of
+                the same request resumes without a second upstream call. See
+                "Pausing while an inference request waits" in the README.
+            inference_detector: Rule deciding which requests are streaming
+                inference requests for ``inference_wait_pause``, as an
+                ``InferenceRequestDetector``. The default covers POST requests
+                to the OpenAI- and Anthropic-style inference paths whose JSON
+                body sets ``"stream": true``.
             detached: If True, ``kill()`` / context-manager exit skips teardown.
             xpu: Optional whole-device XPU request in ``type:model:count``
                 format. Leave ``model`` empty to accept any model. The first
@@ -880,9 +898,25 @@ class Environment:
                 # auth-disabled local/dev frontends.
                 tunnel_token = self._client.token if tls else None
                 timeout_options = {} if confirmed_timeout is None else {"http_timeout_seconds": confirmed_timeout}
+                iwp_kwargs: Dict[str, Any] = {}
+                if inference_wait_pause is not None:
+                    # Inference-wait pause wiring: the
+                    # SDK owns detection/trigger/parking; the callables are
+                    # late-bound so the client is fully constructed first.
+                    iwp_kwargs = {
+                        "inference_wait_policy": inference_wait_pause,
+                        "inference_pause": self.pause,
+                        "inference_resume": self.resume,
+                        "inference_status": self._probe_environment_state,
+                        "inference_detector": inference_detector,
+                    }
                 self._tunnel_client = TunnelClient(
-                    upstream, token=tunnel_token, environment_id=self._sid,
-                    max_inflight=max_inflight, **timeout_options,
+                    upstream,
+                    token=tunnel_token,
+                    environment_id=self._sid,
+                    max_inflight=max_inflight,
+                    **timeout_options,
+                    **iwp_kwargs,
                 )
                 logger.info(
                     "Starting TunnelClient: environment_id=%s name=%s url=%s timeout=%.1fs",
@@ -1192,6 +1226,24 @@ class Environment:
                     timeout_seconds=timeout_seconds,
                 )
             )
+
+    def _probe_environment_state(self) -> str:
+        """Control-plane state probe for the inference-wait wiring.
+
+        Used by the TunnelClient's reconnect-suppression poll:
+        must be a cheap, blocking control-plane query returning the lowercase
+        lifecycle state; errors yield "" (unknown — never treated as Running).
+        """
+        try:
+            info = self._client.environment_info(self._sid)
+        except Exception:
+            return ""
+        if isinstance(info, Mapping):
+            # The /api/instances view serializes the lifecycle as "status"
+            # (the same key attach/is_running/get_info read); anything else
+            # leaves the probe unknown so the suppression poll holds.
+            return str(info.get("status", "")).lower()
+        return ""
 
     def pause(
         self,
