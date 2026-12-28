@@ -148,7 +148,7 @@ Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{
 
 亲和空闲到期解绑后，成员连续 `scale_in_window_seconds` 秒无亲和、在途转发和待服务需求，且 `scale_in_cooldown_seconds` 允许缩容、回收后仍满足保底，才进入空闲回收。扩容计划撤销但未实际下发创建任务时不消耗 `scale_out_cooldown_seconds`；空池且无待创建任务时可以立即冷启动。排空成员的告警观察阈值由 Activator 运维配置 `drain_alert_seconds`（默认 60 秒）控制，超过阈值后由周期扫描输出告警日志。
 
-Run Ingress 启动时读取 `ADX_RUN_SESSION_QUEUE_LIMIT`（默认 32）和 `ADX_RUN_POOL_QUEUE_LIMIT`（默认 1000）。前者限制每个亲和键的等待请求数，后者限制每池等待请求总数。两个值均为正的 32 位无符号整数，非法值导致启用共享池的入口启动失败。所有入口副本须保持一致，修改后重启生效。
+Run Ingress 启动时读取 `ADX_RUN_AFFINITY_QUEUE_LIMIT`（默认 32）和 `ADX_RUN_POOL_QUEUE_LIMIT`（默认 1000）。前者限制每个亲和键的等待请求数，后者限制每池等待请求总数。两个值均为正的 32 位无符号整数，非法值导致启用共享池的入口启动失败。所有入口副本须保持一致，修改后重启生效。
 
 SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文件入口从 Activator 的只读 Binding/模板联合结果读取实际版本配置与 EnvID，不重新根据 Alias 选择模板，也不因查询元数据创建 Env。业务会话鉴权、下载令牌与文件范围检查仍由 Ingress 负责。
 

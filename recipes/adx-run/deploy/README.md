@@ -40,7 +40,7 @@
   "timeout_seconds": 120,
   "affinity_store": {
     "redis_url": "redis://redis:6379/",
-    "redis_password_env": "ADX_RUN_SESSION_REDIS_PASSWORD",
+    "redis_password_env": "ADX_REDIS_PASSWORD",
     "namespace": "agent"
   },
   "execd_http_port": 50090,
@@ -198,7 +198,7 @@ make -C recipes/adx-run release JOBS=4
 - 共享池查询与模板、别名管理共用 Run Ingress 和租户鉴权。通过可信网关的路由规则限制管理端点的访问，并用网络策略限制原生 Environment API、底层 Gateway 和 Relay 的调用方。
 - 最终用户的 Session 访问授权由受信业务入口处理，Harness 按会话隔离请求上下文、工作区与业务凭据。转发可以携带 Harness 所需的业务 Authorization。
 - 并发扩容和空闲缩容使用共享 Redis 中的亲和、等待、转发和创建记录。无需额外部署资源采集服务。
-- 所有 Run Ingress 配置相同的 `ADX_RUN_SESSION_QUEUE_LIMIT` 和 `ADX_RUN_POOL_QUEUE_LIMIT`。省略时分别为 32 和 1000。使用新存储命名空间部署，避免不同协议版本共写。详见[自动扩缩容及运维配置](../reference.md#自动扩缩容及运维配置)。
+- 所有 Run Ingress 配置相同的 `ADX_RUN_AFFINITY_QUEUE_LIMIT` 和 `ADX_RUN_POOL_QUEUE_LIMIT`。省略时分别为 32 和 1000。使用新存储命名空间部署，避免不同协议版本共写。详见[自动扩缩容及运维配置](../reference.md#自动扩缩容及运维配置)。
 
 ### 组件重启与恢复
 
