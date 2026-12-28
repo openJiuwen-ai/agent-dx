@@ -52,6 +52,8 @@ struct Server {
     start_timeout: Option<String>,
     list_unavailable: Arc<std::sync::atomic::AtomicBool>,
     wait_pending: bool,
+    retry_reserved: Arc<Mutex<Vec<String>>>,
+    reject_capture: Arc<Mutex<Option<Status>>>,
 }
 impl Default for Server {
     fn default() -> Self {
@@ -85,6 +87,8 @@ impl Default for Server {
             start_timeout: None,
             list_unavailable: Arc::default(),
             wait_pending: false,
+            retry_reserved: Arc::default(),
+            reject_capture: Arc::default(),
         }
     }
 }
@@ -236,13 +240,27 @@ impl sandbox_service_server::SandboxService for Server {
         &self,
         request: Request<CheckpointRequest>,
     ) -> Result<Response<CheckpointResponse>, Status> {
+        assert_eq!(
+            request.metadata().get("x-checkpoint-retention").unwrap(),
+            "execution-v2"
+        );
         let r = request.into_inner();
         assert_eq!(r.id, "generated-backend-id");
         self.requests
             .lock()
             .unwrap()
             .push(format!("checkpoint:leave_running={}", r.leave_running));
-        assert_eq!(r.timeout_seconds, 60);
+        if let Some(status) = self.reject_capture.lock().unwrap().take() {
+            return Err(status);
+        }
+        if let Some(path) = self.retry_reserved.lock().unwrap().pop() {
+            assert!(!r.leave_running);
+            assert_eq!(path, r.checkpoint_dir);
+            return Err(Status::failed_precondition(
+                "CHECKPOINT_RETRY_RESERVED: interrupted publish",
+            ));
+        }
+        assert!(r.timeout_seconds > 0 && r.timeout_seconds <= 60);
         assert_eq!(r.snapshot_type, "Full");
         std::fs::write(
             std::path::Path::new(&r.checkpoint_dir).join("memory"),
@@ -291,6 +309,7 @@ impl sandbox_service_server::SandboxService for Server {
         let mut runtimes = vec![RuntimeInfo {
             runtime_class: "runsc".into(),
             supports_checkpoint_restore: true,
+            checkpoint_input_policy: CheckpointInputPolicy::Independent as i32,
             selective_egress_v1: false,
             supports_host_path_creation: self.host_path_creation,
             checkpoint_handoff_path: "/run/backend/checkpoint".into(),
@@ -425,6 +444,31 @@ async fn selective_delivery_rechecks_the_requested_class_before_each_rpc() {
 }
 
 #[tokio::test]
+async fn runsc_with_unspecified_capture_policy_keeps_its_inputs() {
+    let server = Server {
+        runtime_snapshot: Some(Ok(ListAvailableRuntimesResponse {
+            runtime_classes: vec!["runsc".into()],
+            runtimes: vec![RuntimeInfo {
+                runtime_class: "runsc".into(),
+                supports_checkpoint_restore: true,
+                checkpoint_handoff_path: "/run/backend/checkpoint".into(),
+                restore_env_path: "/run/backend/environment".into(),
+                ..Default::default()
+            }],
+        })),
+        ..Default::default()
+    };
+    let (adapter, _server) = connect(server).await;
+    assert_eq!(
+        adapter
+            .running_capture_policy("runsc", "legacy")
+            .await
+            .unwrap(),
+        adxlet::CapturePolicy::Keep
+    );
+}
+
+#[tokio::test]
 async fn running_runsc_retains_input_after_restore_acknowledgement() {
     let (adapter, _server) = connect(Server::default()).await;
     let mut source = spec();
@@ -443,7 +487,13 @@ async fn running_runsc_retains_input_after_restore_acknowledgement() {
     // Start may acknowledge before background page loading has finished.
     // The controller must retain its file access and durable input reference.
     assert!(adapter.retains_checkpoint_files(&source.runtime_class));
-    assert!(!adapter.retains_capture_files(&source.runtime_class));
+    assert_eq!(
+        adapter
+            .running_capture_policy(&source.runtime_class, "background-restore")
+            .await
+            .unwrap(),
+        adxlet::CapturePolicy::Independent
+    );
     adapter.remove("background-restore").await.unwrap();
 }
 fn spec() -> EnvironmentSpec {
@@ -2130,6 +2180,45 @@ async fn node_startup_waits_when_sandboxd_socket_appears_late() {
 }
 
 #[tokio::test]
+async fn checkpoint_abort_requires_a_definitive_preflight_rejection() {
+    use tonic::Code;
+
+    for (code, markers, rejected) in [
+        (Code::InvalidArgument, vec![], false),
+        (Code::FailedPrecondition, vec!["other"], false),
+        (Code::DeadlineExceeded, vec!["not-started-v1"], false),
+        (Code::Cancelled, vec!["not-started-v1"], false),
+        (Code::Internal, vec!["not-started-v1", "other"], false),
+        (Code::FailedPrecondition, vec!["not-started-v1"], true),
+    ] {
+        let server = Server::default();
+        let (adapter, _harness) = connect(server.clone()).await;
+        adapter
+            .start((&spec()).into(), "i-1", 1, &[])
+            .await
+            .unwrap();
+        let mut status = Status::new(code, "capture rejected");
+        for marker in markers {
+            status
+                .metadata_mut()
+                .append("x-checkpoint-outcome", marker.parse().unwrap());
+        }
+        *server.reject_capture.lock().unwrap() = Some(status);
+        let checkpoint = tempfile::tempdir().unwrap();
+        let capture =
+            || adapter.checkpoint_running("i-1", checkpoint.path(), Duration::from_secs(60));
+        let error = capture().await.unwrap_err();
+        assert_eq!(
+            matches!(error, adxlet::CaptureFailure::NotStarted(_)),
+            rejected
+        );
+        if rejected {
+            capture().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn workload_checkpoint_keeps_backend_running() {
     let server = Server::default();
     let (adapter, _harness) = connect(server.clone()).await;
@@ -3547,5 +3636,65 @@ async fn historical_execd_survives_restore_recapture_and_restart() {
             Some(mount::Source::HostPath(path.display().to_string()))
         );
         assert_eq!(request.mounts[1].target, "/__adx_init");
+    }
+}
+
+#[tokio::test]
+async fn stopped_checkpoint_retry_uses_the_same_reservation() {
+    let server = Server::default();
+    let (adapter, _harness) = connect(server.clone()).await;
+    adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
+    let checkpoint = tempfile::tempdir().unwrap();
+    *server.retry_reserved.lock().unwrap() =
+        vec![checkpoint.path().to_str().unwrap().to_owned(); 2];
+    adapter
+        .checkpoint("i-1", checkpoint.path(), Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(checkpoint.path().join("memory").is_file());
+    assert_eq!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.as_str() == "checkpoint:leave_running=false")
+            .count(),
+        3
+    );
+    adapter.remove("i-1").await.unwrap();
+}
+
+#[tokio::test]
+async fn stopped_checkpoint_transport_failure_never_authorizes_replay() {
+    for status in [
+        Status::unavailable("reply lost"),
+        Status::deadline_exceeded("deadline"),
+    ] {
+        let server = Server::default();
+        let (adapter, _harness) = connect(server.clone()).await;
+        adapter
+            .start((&spec()).into(), "i-1", 1, &[])
+            .await
+            .unwrap();
+        let checkpoint = tempfile::tempdir().unwrap();
+        *server.reject_capture.lock().unwrap() = Some(status);
+        assert!(adapter
+            .checkpoint("i-1", checkpoint.path(), Duration::from_secs(60))
+            .await
+            .is_err());
+        assert_eq!(
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("checkpoint:"))
+                .count(),
+            1
+        );
     }
 }

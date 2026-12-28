@@ -72,6 +72,20 @@ pub struct ExecutionObservation {
     pub intent: Option<OperationIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_stage: Option<CreateStage>,
+    /// Evidence for the single capture allowed on this execution. User
+    /// intent alone cannot distinguish pause from a subsequent reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<Box<CaptureObservation>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureObservation {
+    pub runtime_id: String,
+    pub operation_id: String,
+    pub stopping: bool,
+    /// A resumed workload can use this input even without a recovery point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_input: Option<crate::CheckpointArtifact>,
 }
 
 pub fn now_millis() -> Result<u64> {

@@ -21,11 +21,15 @@ use std::{
 mod egress;
 #[path = "pause_resume/publication_budget.rs"]
 mod publication_budget;
+#[path = "pause_resume/shared_runsc.rs"]
+mod shared_runsc;
 #[path = "pause_resume/upgrade_idle.rs"]
 mod upgrade_idle;
 
 #[derive(Default)]
 struct Backend {
+    declared_capture: std::sync::atomic::AtomicBool,
+    declare_running_inputs: std::sync::atomic::AtomicBool,
     journal_after_capture: Mutex<bool>,
     snapshot_journal_failures: Mutex<usize>,
     snapshot_hold_error: Mutex<Option<Error>>,
@@ -45,6 +49,7 @@ struct Backend {
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     checkpoint_entered: tokio::sync::Notify,
     checkpoint_delay: Mutex<Duration>,
+    lose_stopping_reply: Mutex<bool>,
     checkpoints_active: std::sync::atomic::AtomicUsize,
     checkpoints_peak: std::sync::atomic::AtomicUsize,
     running_checkpoint_delay: Mutex<Duration>,
@@ -52,6 +57,7 @@ struct Backend {
     snapshots: Mutex<BTreeMap<String, adx_core::snapshots::Snapshot>>,
     committed_records: Mutex<BTreeMap<String, EnvironmentRecord>>,
     fail_snapshot_publish: Mutex<bool>,
+    withdraw_before_reply: Mutex<bool>,
     snapshot_publish_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     snapshot_publish_entered: tokio::sync::Notify,
     running: Mutex<BTreeSet<String>>,
@@ -88,7 +94,8 @@ struct Backend {
     workload_deadline_unix_millis: Mutex<Option<u64>>,
     workload_checkpoint_timeouts: Mutex<Vec<Duration>>,
     fail_workload_checkpoint: Mutex<bool>,
-    workload_prepared: Mutex<bool>,
+    reject_running_capture: Mutex<bool>,
+    workload_phase: Mutex<Option<adx_core::runtime::CheckpointPhase>>,
     background_restore: Mutex<bool>,
 }
 impl Backend {
@@ -145,8 +152,26 @@ impl RuntimeDriver for Backend {
     fn retains_checkpoint_files(&self, runtime_class: &str) -> bool {
         *self.background_restore.lock().unwrap() || runtime_class != "runsc"
     }
-    fn retains_capture_files(&self, runtime_class: &str) -> bool {
-        runtime_class != "runsc"
+    async fn running_capture_policy(
+        &self,
+        class: &str,
+        runtime_id: &str,
+    ) -> Result<adxlet::CapturePolicy> {
+        self.checkpoint_supported(class).await?;
+        Ok(
+            if self
+                .declared_capture
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                adxlet::CapturePolicy::DeclaredV1 {
+                    execution: runtime_id.into(),
+                }
+            } else if class == "runsc" {
+                adxlet::CapturePolicy::Independent
+            } else {
+                adxlet::CapturePolicy::Keep
+            },
+        )
     }
     async fn inventory(&self) -> Result<Vec<adxlet::RuntimeObservation>> {
         Ok(self
@@ -224,9 +249,17 @@ impl RuntimeDriver for Backend {
         if !*self.checkpoint_leaves_running.lock().unwrap() {
             self.running.lock().unwrap().remove(id);
         }
+        if *self.lose_stopping_reply.lock().unwrap() {
+            return Err(Error::Unavailable("lost stopping reply".into()));
+        }
         Ok(())
     }
-    async fn checkpoint_running(&self, id: &str, path: &Path, timeout: Duration) -> Result<()> {
+    async fn checkpoint_running(
+        &self,
+        id: &str,
+        path: &Path,
+        timeout: Duration,
+    ) -> adxlet::CaptureResult {
         self.event("checkpoint-running");
         self.checkpoint_entered.notify_one();
         let delay = *self.running_checkpoint_delay.lock().unwrap();
@@ -238,8 +271,18 @@ impl RuntimeDriver for Backend {
             .unwrap()
             .push(timeout);
         assert!(self.running.lock().unwrap().contains(id));
+        if *self.reject_running_capture.lock().unwrap() {
+            return Err(adxlet::CaptureFailure::NotStarted(Error::Conflict));
+        }
         if *self.fail_workload_checkpoint.lock().unwrap() {
-            return Err(Error::Unavailable("reply lost".into()));
+            return Err(Error::Unavailable("reply lost".into()).into());
+        }
+        if self
+            .declare_running_inputs
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let record = self.committed_records.lock().unwrap()["environment"].clone();
+            shared_runsc::declare_current_input(&record, path);
         }
         std::fs::write(path.join("memory"), b"actual saved memory").unwrap();
         if *self.journal_after_capture.lock().unwrap() {
@@ -321,10 +364,10 @@ impl CheckpointCooperation for Backend {
                 identity: adxlet::runtime_control::RuntimeControlClient::identity(record),
                 revision: 1,
                 phase: adx_core::runtime::RuntimePhase::Running,
-                checkpoint: self.workload_prepared.lock().unwrap().then(|| {
+                checkpoint: self.workload_phase.lock().unwrap().map(|phase| {
                     adx_core::runtime::CheckpointStatus {
                         operation_id: id.clone(),
-                        phase: adx_core::runtime::CheckpointPhase::Prepared,
+                        phase,
                         error: None,
                     }
                 }),
@@ -354,7 +397,7 @@ impl CheckpointCooperation for Backend {
         _: &str,
         error: Option<String>,
     ) -> Result<()> {
-        if error.is_none() {
+        {
             let mut failures = self.workload_ack_failures.lock().unwrap();
             if *failures > 0 {
                 *failures -= 1;
@@ -373,6 +416,15 @@ impl CheckpointCooperation for Backend {
     async fn prepare(&self, _: &EnvironmentRecord, operation_id: &str) -> Result<()> {
         self.prepare_ids.lock().unwrap().push(operation_id.into());
         self.event("prepare");
+        if self
+            .workload_request
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|id| id != operation_id)
+        {
+            return Err(Error::Conflict);
+        }
         self.prepare_entered.notify_one();
         let gate = self.prepare_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
@@ -383,8 +435,17 @@ impl CheckpointCooperation for Backend {
         }
         Ok(())
     }
-    async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn abort_unstarted(&self, _: &EnvironmentRecord, operation_id: &str) -> Result<()> {
         self.event("abort");
+        if self
+            .workload_request
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|id| id != operation_id)
+        {
+            return Err(Error::Conflict);
+        }
         if *self.fail_abort.lock().unwrap() {
             return Err(Error::Unavailable("abort unavailable".into()));
         }
@@ -554,13 +615,12 @@ impl StateSink for Backend {
     ) -> Result<Durability> {
         let durability = self.commit(record).await?;
         if durability == Durability::Published && !artifacts.is_empty() {
-            let task = adx_core::CheckpointCleanup {
-                assignment: record.assignment.clone(),
-                revision: record.revision,
-                artifacts: artifacts.to_vec(),
-            };
-            task.validate()?;
-            self.checkpoint_cleanups.lock().unwrap().push(task);
+            let tasks = adx_core::CheckpointCleanup::batches(
+                &record.assignment,
+                record.revision,
+                artifacts,
+            )?;
+            self.checkpoint_cleanups.lock().unwrap().extend(tasks);
         }
         Ok(durability)
     }
@@ -672,6 +732,158 @@ async fn pause_rollback_after_lost_route_reply_keeps_runtime_admission_closed() 
         .unwrap()
         .iter()
         .all(|event| event != "checkpoint"));
+
+    let rolled_back = handle.sync().await.unwrap().record;
+    assert_eq!(rolled_back.execution_artifacts, running.execution_artifacts);
+    *backend.runtime_unavailable.lock().unwrap() = false;
+    let mut retry = pause(rolled_back.revision);
+    retry.operation_id = "retry-pause".into();
+    let paused = handle.pause(retry).await.unwrap();
+    assert_eq!(paused.record.state, EnvironmentState::Paused);
+}
+
+#[tokio::test]
+async fn lost_stopping_reply_preserves_unsealed_output_until_delete() {
+    let (temp, backend, node, spec, assignment) = fixture();
+    let h = node.environment(spec.clone(), assignment.clone()).unwrap();
+    let running = h.create().await.unwrap().record;
+    *backend.lose_stopping_reply.lock().unwrap() = true;
+    assert!(matches!(
+        h.pause(pause(running.revision)).await,
+        Err(Error::Unavailable(_))
+    ));
+    h.tick().await.unwrap();
+    let failed = h.sync().await.unwrap().record;
+    assert_eq!(failed.state, EnvironmentState::Failed);
+    assert!(!failed.resources_held);
+    assert!(failed.checkpoint.is_none());
+    // The API server retries Unavailable once using the original revision.
+    // A conflict would incorrectly report that the request never started.
+    assert!(matches!(
+        h.pause(pause(running.revision)).await,
+        Err(Error::Unavailable(_))
+    ));
+    let [output] = failed.execution_artifacts.as_slice() else {
+        panic!("lost the only copy of an unconfirmed stopping checkpoint")
+    };
+    assert_eq!(output.size_bytes, 0);
+    let image = Path::new(&output.location).join("memory");
+    assert_eq!(std::fs::read(&image).unwrap(), b"actual saved memory");
+    drop(h);
+    drop(node);
+
+    let (restarted, _journal) = snapshot_journal_node(&temp, &backend, spec.resources);
+    restarted.reconcile(vec![failed.clone()]).await.unwrap();
+    let h = restarted.environment(spec, assignment).unwrap();
+    h.tick().await.unwrap();
+    let current = h.sync().await.unwrap().record;
+    assert_eq!(current.execution_artifacts, failed.execution_artifacts);
+    assert!(current.checkpoint.is_none());
+    assert_eq!(std::fs::read(image).unwrap(), b"actual saved memory");
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| *e == "checkpoint")
+            .count(),
+        1
+    );
+    assert!(h
+        .delete()
+        .await
+        .unwrap()
+        .record
+        .execution_artifacts
+        .is_empty());
+}
+
+#[tokio::test]
+async fn local_restore_input_survives_workload_then_named_snapshot_and_restart() {
+    let (temp, backend, node, mut spec, assignment) = fixture();
+    spec.runtime_class = "runsc".into();
+    *backend.background_restore.lock().unwrap() = true;
+    let h = node.environment(spec.clone(), assignment.clone()).unwrap();
+    let created = h.create().await.unwrap();
+    let paused = h.pause(pause(created.record.revision)).await.unwrap();
+    let input = paused.record.checkpoint.unwrap().artifact;
+    h.resume(resume(paused.record.revision)).await.unwrap();
+    *backend.workload_request.lock().unwrap() = Some("new-point".into());
+    h.tick().await.unwrap();
+    let current = h.sync().await.unwrap().record;
+    let saved = h
+        .snapshot(adxlet::checkpoint::SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "named".into(),
+            expected_revision: current.revision,
+            names: vec!["named".into()],
+            timeout_seconds: 60,
+        })
+        .await
+        .unwrap();
+    let state = saved.environment.record;
+    assert_eq!(state.execution_artifacts, std::slice::from_ref(&input));
+    assert!(Path::new(&input.location).join("memory").is_file());
+    drop(h);
+    drop(node);
+    let (restarted, _journal) = snapshot_journal_node(&temp, &backend, spec.resources);
+    restarted.reconcile(vec![state]).await.unwrap();
+    let h = restarted.environment(spec, assignment).unwrap();
+    assert_eq!(
+        h.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+}
+
+#[tokio::test]
+async fn local_keep_policy_collects_every_directory_at_cleanup_boundary() {
+    for count in [1024, 1025] {
+        let (temp, backend, node, spec, assignment) = fixture();
+        let h = node.environment(spec, assignment).unwrap();
+        h.create().await.unwrap();
+        for index in 0..count {
+            *backend.workload_request.lock().unwrap() = Some(format!("live-{index}"));
+            h.tick().await.unwrap();
+        }
+        let live = h.sync().await.unwrap().record;
+        assert_eq!(live.execution_artifacts.len(), count);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), count);
+        h.delete().await.unwrap();
+        backend
+            .collect_deleted(&node, &live.checkpoint.unwrap().artifact)
+            .await;
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn local_restore_keeps_only_its_input_and_latest_workload_checkpoint() {
+    for count in [1024, 1025] {
+        let (temp, backend, node, mut spec, assignment) = fixture();
+        spec.runtime_class = "runsc".into();
+        *backend.background_restore.lock().unwrap() = true;
+        let h = node.environment(spec, assignment).unwrap();
+        let created = h.create().await.unwrap();
+        let paused = h.pause(pause(created.record.revision)).await.unwrap();
+        let input = paused.record.checkpoint.unwrap().artifact;
+        h.resume(resume(paused.record.revision)).await.unwrap();
+        for index in 0..count {
+            *backend.workload_request.lock().unwrap() = Some(format!("live-{index}"));
+            h.tick().await.unwrap();
+        }
+        let state = h.sync().await.unwrap().record;
+        let last = state.checkpoint.unwrap();
+        assert_eq!(last.id, format!("live-{}", count - 1));
+        assert_eq!(state.execution_artifacts, std::slice::from_ref(&input));
+        for artifact in [&input, &last.artifact] {
+            assert!(Path::new(&artifact.location).join("memory").is_file());
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
+        h.delete().await.unwrap();
+        backend.collect_deleted(&node, &last.artifact).await;
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
 }
 
 #[tokio::test]
@@ -1631,6 +1843,20 @@ impl adxlet::checkpoint::SnapshotCatalog for Backend {
             })
         {
             return Err(Error::Conflict);
+        }
+        if let Some(previous) = self.snapshots.lock().unwrap().get(&snapshot.id) {
+            assert!(previous.same_content(&snapshot));
+            return Ok(previous.clone());
+        }
+        if std::mem::take(&mut *self.withdraw_before_reply.lock().unwrap()) {
+            let mut deleted = snapshot;
+            assert!(deleted.can_defer_reclamation());
+            deleted.delete("tenant")?;
+            self.snapshots
+                .lock()
+                .unwrap()
+                .insert(deleted.id.clone(), deleted);
+            return Err(Error::Unavailable("lost publication reply".into()));
         }
         self.snapshots
             .lock()
@@ -3159,7 +3385,7 @@ async fn restart_retires_uncommitted_workload_checkpoint_without_recapture() {
         .await
         .unwrap();
     *backend.workload_request.lock().unwrap() = Some("interrupted".into());
-    *backend.workload_prepared.lock().unwrap() = true;
+    *backend.workload_phase.lock().unwrap() = Some(adx_core::runtime::CheckpointPhase::Prepared);
     let restarted = Adxlet::new(
         "node".into(),
         backend.clone(),
@@ -3569,36 +3795,70 @@ async fn idle_pause_after_aborted_prepare_uses_a_new_operation() {
 
 #[tokio::test]
 async fn pause_retries_input_publication_without_capturing_twice() {
-    let (_temp, backend, node, spec, assignment) = fixture();
-    let h = node.environment(spec, assignment).unwrap();
-    let created = h.create().await.unwrap();
-    let request = pause(created.record.revision);
-    *backend.unavailable_commit.lock().unwrap() = true;
-    assert!(h.pause(request.clone()).await.is_err());
-    assert!(backend
-        .running
-        .lock()
-        .unwrap()
-        .contains(&created.record.runtime.id));
-    assert!(!backend
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|e| e == "checkpoint"));
-    *backend.unavailable_commit.lock().unwrap() = false;
-    let paused = h.pause(request).await.unwrap();
-    assert_eq!(paused.record.state, EnvironmentState::Paused);
-    assert_eq!(
-        backend
+    for lose_abort in [false, true] {
+        let (temp, backend, node, spec, assignment) = fixture();
+        let h = node.environment(spec, assignment).unwrap();
+        let running = h.create().await.unwrap().record;
+        *backend.fail_abort.lock().unwrap() = lose_abort;
+        *backend.unavailable_commit.lock().unwrap() = true;
+        assert!(h.pause(pause(running.revision)).await.is_err());
+        assert!(backend.events.lock().unwrap().iter().any(|e| e == "abort"));
+        assert!(!backend
             .events
             .lock()
             .unwrap()
             .iter()
-            .filter(|e| *e == "checkpoint")
-            .count(),
-        1
-    );
+            .any(|e| e == "checkpoint"));
+        *backend.unavailable_commit.lock().unwrap() = false;
+        assert!(backend
+            .running
+            .lock()
+            .unwrap()
+            .contains(&running.runtime.id));
+        let current = h.sync().await.unwrap().record;
+        assert_eq!(current.execution_artifacts.len(), usize::from(lose_abort));
+        assert_eq!(
+            std::fs::read_dir(temp.path()).unwrap().count(),
+            usize::from(lose_abort)
+        );
+        let mut next = pause(current.revision);
+        next.operation_id = "fresh".into();
+        if lose_abort {
+            assert!(h.pause(next.clone()).await.is_err());
+            assert_eq!(
+                h.sync().await.unwrap().record.execution_artifacts,
+                current.execution_artifacts
+            );
+            *backend.fail_abort.lock().unwrap() = false;
+            assert!(h.pause(pause(running.revision)).await.is_err());
+            assert_eq!(backend.prepare_ids.lock().unwrap().len(), 1);
+            let released = h.sync().await.unwrap().record;
+            assert!(released.execution_artifacts.is_empty());
+            next.expected_revision = released.revision;
+        } else {
+            // Execd keeps the aborted operation and rejects preparing it at
+            // a newer guest revision. A replay must not send another Prepare.
+            assert!(matches!(
+                h.pause(pause(running.revision)).await,
+                Err(Error::Conflict)
+            ));
+            assert_eq!(backend.prepare_ids.lock().unwrap().len(), 1);
+        }
+        assert_eq!(
+            h.pause(next).await.unwrap().record.state,
+            EnvironmentState::Paused
+        );
+        assert_eq!(
+            backend
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| *e == "checkpoint")
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]

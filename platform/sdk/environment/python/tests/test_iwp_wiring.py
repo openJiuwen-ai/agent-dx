@@ -1595,12 +1595,15 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
             reconnect_at[0] - registered_at, limit,
             "the restore did not cross the original deadline",
         )
+        # The final binary chunk and the end marker arrive in separate frames.
         ok = await self._wait(
-            lambda: self.execd.binary_payload("late-restore") == body, timeout=20
+            lambda: any(
+                f["type"] == "http_resp_end" for f in self.execd.resps("late-restore")
+            ),
+            timeout=20,
         )
-        self.assertTrue(
-            ok, "the answer collected before the late restore never reached the caller"
-        )
+        self.assertTrue(ok, "the response never ended after the late restore")
+        self.assertEqual(self.execd.binary_payload("late-restore"), body)
         frames = [frame["type"] for frame in self.execd.resps("late-restore")]
         self.assertEqual(frames.count("http_resp_end"), 1, "the response ended more than once")
         self.assertEqual(_ControllableUpstream.posts, 1, "the inference ran more than once")
@@ -1654,9 +1657,13 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         # Byte for byte: no gap, nothing twice — the acknowledged prefix is
         # not repeated and the rest follows it.
         ok = await self._wait(
-            lambda: self.execd.binary_payload("midstream-late") == body, timeout=20
+            lambda: any(
+                f["type"] == "http_resp_end" for f in self.execd.resps("midstream-late")
+            ),
+            timeout=20,
         )
-        self.assertTrue(ok, "the rest of the answer never followed the late restore")
+        self.assertTrue(ok, "the response never ended after the late restore")
+        self.assertEqual(self.execd.binary_payload("midstream-late"), body)
         frames = [frame["type"] for frame in self.execd.resps("midstream-late")]
         self.assertEqual(frames.count("http_resp_end"), 1, "the response ended more than once")
         self.assertEqual(_ControllableUpstream.posts, 1, "the inference ran more than once")

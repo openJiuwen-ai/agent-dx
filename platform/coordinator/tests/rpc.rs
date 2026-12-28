@@ -318,7 +318,12 @@ impl RuntimeDriver for Backend {
     async fn checkpoint_supported(&self, _: &str) -> Result<()> {
         Ok(())
     }
-    async fn checkpoint_running(&self, _: &str, path: &std::path::Path, _: Duration) -> Result<()> {
+    async fn checkpoint_running(
+        &self,
+        _: &str,
+        path: &std::path::Path,
+        _: Duration,
+    ) -> adxlet::CaptureResult {
         std::fs::write(path.join("memory"), b"saved runtime state").unwrap();
         Ok(())
     }
@@ -3226,6 +3231,10 @@ impl adxlet::checkpoint::CheckpointCooperation for LocalChecks {
 #[tokio::test]
 #[ignore = "requires isolated Redis and generated mTLS certificates"]
 async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
+    Box::pin(snapshot_gc_and_publication_replay()).await;
+}
+
+async fn snapshot_gc_and_publication_replay() {
     use adx_checkpoint_storage::{CheckpointAccess, LocalCheckpointStore};
     use adx_core::snapshots::{Reference, Snapshot, SnapshotState};
     let redis = common::Redis::new().await;
@@ -3721,7 +3730,8 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
             size_bytes: 1,
         };
         let mut published_artifact = artifact.clone();
-        published_artifact.location = "normal-source-capture".into();
+        published_artifact.location = "85aed200-19ba-47d7-9812-180b7bca411d".into();
+        published_artifact.scope = "fs:a6718340-43ac-421e-94a3-1753df70835f".into();
         captured
             .execution_artifacts
             .push(published_artifact.clone());
@@ -3745,7 +3755,7 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
             artifact.clone(),
         )
         .unwrap();
-        let published = Snapshot::new(
+        let mut published = Snapshot::new(
             "normal-source-publication".into(),
             vec![],
             captured.spec.clone(),
@@ -3754,6 +3764,7 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
             published_artifact.clone(),
         )
         .unwrap();
+        published.deferred_reclamation = true;
         snapshots
             .publish_snapshot(pb::PublishSnapshotRequest {
                 snapshot: Some(published.clone().try_into().unwrap()),
@@ -3761,6 +3772,42 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
             })
             .await
             .unwrap();
+        // The first response was lost. Withdrawal must not turn replay
+        // into either a new Ready snapshot or a perpetual conflict.
+        let withdrawn = session
+            .delete_snapshot(&published.id, "tenant")
+            .await
+            .unwrap();
+        let replay: Snapshot = snapshots
+            .publish_snapshot(pb::PublishSnapshotRequest {
+                snapshot: Some(published.clone().try_into().unwrap()),
+                node_session_id: "gc-boot".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .try_into()
+            .unwrap();
+        assert_eq!(replay, withdrawn);
+        assert_eq!(replay.state, SnapshotState::Deleting);
+        assert!(session
+            .list_snapshots("tenant", Some(&source_id))
+            .await
+            .unwrap()
+            .is_empty());
+        let mut changed = published.clone();
+        changed.created_at_unix_ms += 1;
+        assert_eq!(
+            snapshots
+                .publish_snapshot(pb::PublishSnapshotRequest {
+                    snapshot: Some(changed.try_into().unwrap()),
+                    node_session_id: "gc-boot".into(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::AlreadyExists
+        );
         let request = pb::PublishSnapshotRequest {
             snapshot: Some(snapshot.clone().try_into().unwrap()),
             node_session_id: "gc-boot".into(),

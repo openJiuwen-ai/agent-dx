@@ -104,6 +104,7 @@ impl CoordinatorRpc {
                 }
                 if let Some((address, node_session_id)) = local_collector {
                     let local = adx_core::CheckpointCleanup {
+                        batch: task.batch,
                         assignment: task.assignment.clone(),
                         revision: task.revision,
                         artifacts: task

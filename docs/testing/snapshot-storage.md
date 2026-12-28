@@ -159,9 +159,9 @@ Environment 删除后，已登记共享制品继续由 registry/引用/holds 和
 S3 的本地缓存 pin 和 Coordinator 的持久化执行引用共同保护输入；adxlet 重新对账时
 重建访问保护。代价是恢复输入的缓存占用时间更长，活跃输入可以暂时超过缓存预算。
 
-运行中创建新 checkpoint 时，runsc 不把新捕获输出作为后续执行输入；已有后台恢复
-输入继续受到保护。Firecracker 仍保留可能作为增量基线的新捕获文件。
-可复用 Snapshot 发布前仍先提交新制品的临时输入引用，发布成功后 runsc 释放该临时引用。
+运行中创建新 checkpoint 时，已有后台恢复输入继续受到保护。
+可复用 Snapshot 发布前先提交新制品的临时输入引用，发布成功后根据处理器声明
+决定是否保留新输出。未声明能力的处理器保留捕获文件直到执行停止。
 后台恢复需要配套的外部 sandboxd 开关与未压缩 split pages；它不改变本页的捕获和持久化发布合同。
 
 `seal()` 完成不代表 Environment/Snapshot 元数据已经提交；对外成功需要两者完成。
@@ -173,6 +173,9 @@ local-only 沿用异步写回语义，不强制 fsync，也不承诺主机断电
 `EnvironmentRecord.checkpoint` 是该 Environment 的匿名恢复点。
 显式有限 TTL 或永久保留沿用 pause 的 retention；永久保留持续到替换或删除 Environment。
 到期、替换或删除会移除对应保留关系。旧文件若仍被运行时映射，需等该执行停止后才能回收。
+同一共享文件系统上已登记的旧匿名恢复点由 Coordinator 统一追踪和回收。
+使用 `DECLARED_V1` 的执行只需在删除时提交当前恢复点及仍需节点清理的制品，
+无需重复提交此前已交给 Coordinator 的历代恢复点。
 
 `pauseOptions.storage` 的 typed 枚举值为 `configured`（默认）、`local`、`shared`。
 `configured` 使用配置后端，`shared` 要求共享后端；S3 节点可用 `local` 保留本地恢复点。
@@ -194,7 +197,51 @@ local-only 沿用异步写回语义，不强制 fsync，也不承诺主机断电
 API Server 即使配置 `local_first`，带 `snapshotId` 的创建也直接进入 Coordinator，
 避免任意入口节点绕过偏好。SDK 调用保持 `Environment.create(snapshot_id, ...)`。
 
-Snapshot 使用中删除立即返回 HTTP 409：
+分布式文件系统上的普通 Snapshot 只有在捕获时验证并记录了延迟回收能力，才支持带活跃引用的逻辑删除。删除请求通过 Redis CAS 关闭新引用，
+公开列表不再展示该快照，按 ID 查询返回 HTTP 404。已获取恢复引用的执行仍可重试，节点可继续读取原制品。名称可重新使用，底层 UUID 不重复使用。Coordinator 在
+所有恢复、执行与失联节点的保护引用释放后才能回收。Golden 和模板绑定沿用原有规则。
+
+在双挂载模式下，先初始化同一前缀的 `store-id` 和 `store-scope`，再启动匹配的 sandboxd。
+给 runsc 配置 `checkpoint_mode = "incremental"`，`checkpoint_rw_root` 指向该前缀，
+`checkpoint_ro_root` 指向独立只读客户端上的同一前缀。保持本机可写层和重试目录私有。
+adxlet 从现有运行时能力查询读取 `checkpoint_input_policy`，在捕获前持久化本次执行的预留引用。
+未声明时保留捕获文件到执行结束。独立输出不需要新增执行引用，已有的恢复引用仍受保护。
+删除 Environment 时，Coordinator 在同一事务中记录删除回执和全部待清理批次。
+每批最多 1024 个制品，各批单独确认。重启后继续处理尚未完成的批次。
+先升级 Coordinator，再升级 adxlet。回滚前须排空进行中的捕获和待清理批次。
+双挂载处理器通过 `DECLARED_V1` 宣告能力，要求请求携带 `x-checkpoint-retention: execution-v2`。
+确认双方版本匹配后再启用。此前实验快照、未完成捕获、运行实例和未清理的旧记录须先排空。
+
+应用主动保存与创建普通 Snapshot 都会先让 Execd 进入 Prepared 状态。
+当 sandboxd 确认在启动捕获前拒绝请求时，失败的在线 Checkpoint RPC 可返回唯一的
+`x-checkpoint-outcome: not-started-v1` 元数据。adxlet 等待 Execd 确认同一次操作
+已中止并恢复 Running 后，才撤销本次预留。未提供该信号的旧版本、信号重复或非法、
+取消、超时及丢失回执均按结果不确定处理，保留该执行的共享预留。
+若 Execd 已确认回到 Running 并标记同一次操作为 Aborted，但应用仍在等待失败通知，
+adxlet 会在再次对账时补发失败通知，不会重做捕获或终止该执行。
+
+处理器在预留制品根目录写入不可变的 `checkpoint-dependencies.json`。
+版本 1 绑定 `execution`（sandboxd 实例 ID）、`scope`（`fs:<UUID>`）和 `output`（本次预留 UUID）。
+`retained` 和 `released` 都是必填数组，只允许引用本次执行在同一存储范围持有的制品。
+`retained` 可包含新输出。只有已封存的旧输入可以列入 `released`。
+两者均为空时没有新增依赖或明确释放项。省略 ID 不能撤销任何旧引用。
+`binding` 是运行时私有字段。adxlet 只在封存结果和预留一致时更新本次执行的持有集合。
+普通快照记录 `deferred_reclamation`，Coordinator 重启后继续依据该记录处理删除。
+旧记录、未启用能力的处理器、本地快照和模板继续采用原有删除限制。
+
+运行时报告成功而声明缺失或无效时，不发布恢复点。可复用快照请求可在原持有者上重试读取声明。
+应用主动请求会收到失败回执，原输入与已交付的目录继续受保护。运行中捕获的回复丢失或超时时，
+保留未封存的目录直到确认执行停止，期间拒绝再次捕获。不要据此重试捕获或清理目录。
+预留随执行记录保存运行实例、操作 ID 和捕获类型。Reload 确认旧实例停止后释放其在线预留，
+未确认的停机输出继续受保护。停机前预留发布失败时，等 Execd 确认中止后再释放本次预留。
+新请求使用新的操作 ID 和当前修订号。停机式保存仅在 sandboxd 明确返回
+`CHECKPOINT_RETRY_RESERVED` 时沿用原实例和目录退避重试，不延长原期限。
+隔离失联节点后再释放其持有的制品。
+
+如果发布回复丢失且快照已被撤回，同一次发布的重放只完成原操作的收尾。
+已撤回的快照保持隐藏，仍有执行引用的制品继续保留。
+
+其他 Snapshot 使用中删除立即返回 HTTP 409。
 
 ```json
 {"code":409,"message":"snapshot is in use","error":{"code":"SNAPSHOT_IN_USE","retry":"never","outcome":"not_started","requestId":"request-id","sandbox_ids":["sandbox-a","sandbox-b"],"template_ids":["node/base"]}}

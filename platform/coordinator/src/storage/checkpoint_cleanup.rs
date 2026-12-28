@@ -67,7 +67,7 @@ impl Session {
         old: &StoredEnvironment,
         result: &EnvironmentRecord,
         artifacts: &[CheckpointArtifact],
-    ) -> Result<Option<(CheckpointCleanup, Vec<ArtifactDeletionGuard>)>> {
+    ) -> Result<(Vec<CheckpointCleanup>, Vec<ArtifactDeletionGuard>)> {
         let mut artifacts = artifacts.to_vec();
         // A snapshot source is owned by the snapshot catalog entry and stays
         // alive for other restores; only the Environment's own checkpoint is
@@ -87,7 +87,7 @@ impl Session {
             );
         }
         if artifacts.is_empty() {
-            return Ok(None);
+            return Ok((Vec::new(), Vec::new()));
         }
         // Shared artifacts already registered by normal lifecycle publication are
         // reclaimed by the existing registry/GC, including refs and execution holds.
@@ -115,24 +115,21 @@ impl Session {
         }
         let artifacts = normalized_artifacts(&artifacts);
         if artifacts.is_empty() {
-            return Ok(None);
+            return Ok((Vec::new(), Vec::new()));
         }
-        let task = CheckpointCleanup {
-            assignment: result.assignment.clone(),
-            revision: result.revision,
-            artifacts,
-        };
-        task.validate()?;
-        // Replace the former global header dependency with exclusion only for
-        // these candidates. Callers retain the guards until retirement commits.
-        let guards = self.store.lock_artifact_deletions(&task.artifacts)?;
-        if !self
-            .checkpoint_cleanup_unreferenced(&task, Some(&result.spec.id))
-            .await?
-        {
-            return Err(Error::Conflict);
+        let tasks = CheckpointCleanup::batches(&result.assignment, result.revision, &artifacts)?;
+        // Keep exclusion for the entire retirement until every batch and the
+        // deletion receipt have been committed in one transaction.
+        let guards = self.store.lock_artifact_deletions(&artifacts)?;
+        for task in &tasks {
+            if !self
+                .checkpoint_cleanup_unreferenced(task, Some(&result.spec.id))
+                .await?
+            {
+                return Err(Error::Conflict);
+            }
         }
-        Ok(Some((task, guards)))
+        Ok((tasks, guards))
     }
 
     /// Defense against corrupt aliased ownership and incomplete catalog cleanup.

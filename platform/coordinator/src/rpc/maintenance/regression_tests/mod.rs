@@ -264,6 +264,21 @@ async fn restore_deletion(session: &Session, source: &str, id: &str) -> Environm
     deleted(running(session, stored).await)
 }
 
+// A release waits for artifact inspection. Holding that lock in the caller
+// cannot simulate a failed release. Instead, temporarily trip the snapshot
+// CAS's deletion receipt check in the isolated Redis fixture.
+async fn set_release_conflict(redis: &cancellation_test_redis::Redis, id: &str, active: bool) {
+    use redis::AsyncCommands;
+    let mut conn = connection(redis).await;
+    let key = format!("adx:{{test}}:control:v1:deleted-snapshot:{id}");
+    if active {
+        let inserted: bool = conn.set_nx(key, "conflict").await.unwrap();
+        assert!(inserted);
+    } else {
+        assert_eq!(conn.del::<_, usize>(key).await.unwrap(), 1);
+    }
+}
+
 // A reference CAS holds artifact access while queued behind the Snapshot writer.
 async fn wait_for_snapshot_writer(session: &Session, id: &str) {
     tokio::time::timeout(Duration::from_secs(4), async {
