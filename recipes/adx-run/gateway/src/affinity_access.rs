@@ -1,9 +1,9 @@
 use adx_agent_api::Error;
-use adx_agent_core::session::{SESSION_HEADER, SESSION_TTL_HEADER};
+use adx_agent_core::affinity::{AFFINITY_HEADER, AFFINITY_TTL_HEADER};
 use http::HeaderMap;
 
 pub(crate) fn ttl(headers: &HeaderMap) -> Result<Option<u32>, Error> {
-    let mut values = headers.get_all(SESSION_TTL_HEADER).iter();
+    let mut values = headers.get_all(AFFINITY_TTL_HEADER).iter();
     let ttl = values
         .next()
         .map(|value| {
@@ -21,21 +21,21 @@ pub(crate) fn ttl(headers: &HeaderMap) -> Result<Option<u32>, Error> {
 }
 
 fn invalid_ttl() -> Error {
-    Error::Invalid("X-ADX-Session-TTL-Seconds requires one unsigned 32-bit decimal value".into())
+    Error::Invalid("X-ADX-Affinity-TTL-Seconds requires one unsigned 32-bit decimal value".into())
 }
 
-fn session_id(headers: &HeaderMap) -> Result<Option<&str>, Error> {
-    let mut values = headers.get_all(SESSION_HEADER).iter();
+fn affinity_key(headers: &HeaderMap) -> Result<Option<&str>, Error> {
+    let mut values = headers.get_all(AFFINITY_HEADER).iter();
     let Some(value) = values.next() else {
         return Ok(None);
     };
     let id = value
         .to_str()
-        .map_err(|_| Error::Invalid("invalid X-ADX-Session".into()))?;
+        .map_err(|_| Error::Invalid("invalid X-ADX-Affinity".into()))?;
     if values.next().is_some() || id.contains(',') {
-        return Err(Error::Invalid("expected one X-ADX-Session".into()));
+        return Err(Error::Invalid("expected one X-ADX-Affinity".into()));
     }
-    adx_agent_core::identifier(id, "X-ADX-Session").map_err(Error::Invalid)?;
+    adx_agent_core::identifier(id, "X-ADX-Affinity").map_err(Error::Invalid)?;
     Ok(Some(id))
 }
 
@@ -44,16 +44,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_session_requires_one_header_without_url_decoding() {
+    fn shared_affinity_requires_one_header_without_url_decoding() {
         let mut headers = HeaderMap::new();
-        assert_eq!(session_id(&headers).unwrap(), None);
-        headers.insert(SESSION_HEADER, "S+%2F".parse().unwrap());
-        assert_eq!(session_id(&headers).unwrap(), Some("S+%2F"));
-        headers.append(SESSION_HEADER, "other".parse().unwrap());
-        assert!(session_id(&headers).is_err());
+        assert_eq!(affinity_key(&headers).unwrap(), None);
+        headers.insert(AFFINITY_HEADER, "S+%2F".parse().unwrap());
+        assert_eq!(affinity_key(&headers).unwrap(), Some("S+%2F"));
+        headers.append(AFFINITY_HEADER, "other".parse().unwrap());
+        assert!(affinity_key(&headers).is_err());
         for invalid in ["", " ", "a,b"] {
-            headers.insert(SESSION_HEADER, invalid.parse().unwrap());
-            assert!(session_id(&headers).is_err());
+            headers.insert(AFFINITY_HEADER, invalid.parse().unwrap());
+            assert!(affinity_key(&headers).is_err());
         }
     }
 
@@ -61,12 +61,12 @@ mod tests {
     fn ttl_accepts_zero_and_rejects_ambiguous_or_out_of_range_values() {
         let mut headers = HeaderMap::new();
         assert_eq!(ttl(&headers).unwrap(), None);
-        headers.insert(SESSION_TTL_HEADER, "0".parse().unwrap());
+        headers.insert(AFFINITY_TTL_HEADER, "0".parse().unwrap());
         assert_eq!(ttl(&headers).unwrap(), Some(0));
-        headers.append(SESSION_TTL_HEADER, "11".parse().unwrap());
+        headers.append(AFFINITY_TTL_HEADER, "11".parse().unwrap());
         assert!(ttl(&headers).is_err());
         for invalid in ["", "+1", "-1", "12,30", "4294967296", " 1"] {
-            headers.insert(SESSION_TTL_HEADER, invalid.parse().unwrap());
+            headers.insert(AFFINITY_TTL_HEADER, invalid.parse().unwrap());
             assert!(ttl(&headers).is_err());
         }
     }
@@ -75,7 +75,7 @@ mod tests {
 use adx_agent_api::request::RequestContext;
 use adx_agent_core::{
     activator::ServiceSelector,
-    session::{AdmissionRequest, Receipt, ReceiptUpdateKind},
+    affinity::{AdmissionRequest, Receipt, ReceiptUpdateKind},
     target::Target,
     TemplateRef,
 };
@@ -90,7 +90,7 @@ use tokio::sync::{oneshot, watch};
 use crate::{agent_access::AccessRequest, agent_api::AgentApi, agent_response};
 
 #[derive(Clone)]
-pub(crate) struct PreparedSession {
+pub(crate) struct PreparedAffinity {
     receipt: Receipt,
     context: Arc<RequestContext>,
 }
@@ -101,7 +101,7 @@ enum ForwardGate {
 }
 
 impl AgentApi {
-    pub(crate) async fn prepare_session<B>(
+    pub(crate) async fn prepare_affinity<B>(
         &self,
         request: &mut Request<B>,
         tenant: &str,
@@ -115,23 +115,23 @@ impl AgentApi {
             .binding_id
             .as_ref()
             .filter(|id| adx_agent_store::is_pool_binding(id));
-        let session = session_id(request.headers())?;
-        if session.is_none() && directed.is_none() {
+        let affinity = affinity_key(request.headers())?;
+        if affinity.is_none() && directed.is_none() {
             return Ok(false);
         }
         let TemplateRef::Alias(alias) = template_ref else {
             return Err(Error::Invalid(
-                "shared sessions require a service alias target".into(),
+                "shared affinities require a service alias target".into(),
             ));
         };
-        let transient = session.is_none();
-        let session = session
+        let transient = affinity.is_none();
+        let affinity = affinity
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let context = Arc::new(RequestContext::new(self.request_timeout));
         if access.binding_id.is_some() && directed.is_none() {
             return Err(Error::Invalid(
-                "shared session access requires a pool member Binding ID when specified".into(),
+                "shared affinity access requires a pool member Binding ID when specified".into(),
             ));
         }
         if request
@@ -139,16 +139,16 @@ impl AgentApi {
             .contains_key(adx_agent_core::parameters::HEADER)
         {
             return Err(Error::Invalid(
-                "shared sessions do not accept startup parameters".into(),
+                "shared affinities do not accept startup parameters".into(),
             ));
         }
         if request.method() == http::Method::CONNECT {
             return Err(Error::Invalid(
-                "shared session access does not accept CONNECT".into(),
+                "shared affinity access does not accept CONNECT".into(),
             ));
         }
         let uri = &access.backend_uri;
-        request.headers_mut().remove(SESSION_HEADER);
+        request.headers_mut().remove(AFFINITY_HEADER);
         request
             .headers_mut()
             .remove(adx_agent_core::target::BINDING_ID_HEADER);
@@ -163,11 +163,11 @@ impl AgentApi {
             .map_err(|_| Error::Invalid("invalid request ID".into()))?;
         request.headers_mut().insert("x-request-id", header);
         let admission = AdmissionRequest {
-            scope: adx_agent_core::session::SessionScope {
+            scope: adx_agent_core::affinity::AffinityScope {
                 tenant: tenant.into(),
                 template: name.clone(),
                 alias: alias.clone(),
-                session,
+                affinity,
             },
             request_id,
             owner: owner.into(),
@@ -212,15 +212,15 @@ impl AgentApi {
         *request.uri_mut() = uri.clone();
         request
             .extensions_mut()
-            .insert(PreparedSession { receipt, context });
+            .insert(PreparedAffinity { receipt, context });
         Ok(true)
     }
 
-    pub(crate) async fn proxy_session(
+    pub(crate) async fn proxy_affinity(
         self: &Arc<Self>,
         ingress: &Ingress,
         request: Request<Incoming>,
-        prepared: PreparedSession,
+        prepared: PreparedAffinity,
     ) -> Response<ProxyBody> {
         let mut receipt = prepared.receipt;
         let tenant = receipt.request.scope.tenant.clone();
@@ -264,12 +264,12 @@ impl AgentApi {
                         | IngressOpenError::Auth(_)
                         | IngressOpenError::Draining),
                     )) => {
-                        self.finish_session(receipt);
+                        self.finish_affinity(receipt);
                         return error_response(error);
                     }
                     Err(_) => {
-                        self.finish_session(receipt);
-                        return agent_response::session_error_response(Error::Unavailable(
+                        self.finish_affinity(receipt);
+                        return agent_response::affinity_error_response(Error::Unavailable(
                             "route deadline elapsed".into(),
                         ));
                     }
@@ -277,8 +277,8 @@ impl AgentApi {
                 }
                 tokio::time::sleep_until(retry_at.min(deadline)).await;
                 if tokio::time::Instant::now() >= deadline {
-                    self.finish_session(receipt);
-                    return agent_response::session_error_response(Error::Unavailable(
+                    self.finish_affinity(receipt);
+                    return agent_response::affinity_error_response(Error::Unavailable(
                         "no route to admitted runtime".into(),
                     ));
                 }
@@ -301,14 +301,14 @@ impl AgentApi {
                             refreshed = false;
                         }
                         Ok(_) => {
-                            return agent_response::session_error_response(Error::OutcomeUnknown(
+                            return agent_response::affinity_error_response(Error::OutcomeUnknown(
                                 "attempt identity mismatch".into(),
                             ))
                         }
                         Err(Error::NotReady(_)) => {}
                         Err(error) => {
-                            self.finish_session(receipt);
-                            return agent_response::session_error_response(error);
+                            self.finish_affinity(receipt);
+                            return agent_response::affinity_error_response(error);
                         }
                     }
                 }
@@ -322,14 +322,14 @@ impl AgentApi {
             // Start the local deadline before the Store CAS, so reply latency never extends the lease.
             let valid_until =
                 tokio::time::Instant::now() + Duration::from_millis(adx_agent_store::LEASE_MS);
-            let observer = self.observe_session(attempt.clone(), forwarded, valid_until);
+            let observer = self.observe_affinity(attempt.clone(), forwarded, valid_until);
             if let Err(error) = self
                 .managed
                 .update_receipt(&prepared.context, &attempt, ReceiptUpdateKind::Forwarding)
                 .await
             {
                 if matches!(error, Error::OutcomeUnknown(_)) {
-                    return agent_response::session_error_response(error);
+                    return agent_response::affinity_error_response(error);
                 }
                 let retry_confirmed = if tokio::time::Instant::now() >= prepared.context.deadline()
                 {
@@ -342,19 +342,19 @@ impl AgentApi {
                     {
                         Ok(confirmed) => confirmed,
                         Err(error @ Error::OutcomeUnknown(_)) => {
-                            return agent_response::session_error_response(error);
+                            return agent_response::affinity_error_response(error);
                         }
                         Err(_) => false,
                     }
                 };
                 if !retry_confirmed {
-                    return agent_response::session_error_response(error);
+                    return agent_response::affinity_error_response(error);
                 }
                 let _ = forwarding.send(ForwardGate::Settled);
                 drop(observer);
                 drop(connection);
                 if tokio::time::Instant::now() >= prepared.context.deadline() {
-                    return agent_response::session_error_response(Error::Unavailable(
+                    return agent_response::affinity_error_response(Error::Unavailable(
                         "route deadline elapsed".into(),
                     ));
                 }
@@ -366,17 +366,17 @@ impl AgentApi {
                         continue;
                     }
                     Ok(_) => {
-                        return agent_response::session_error_response(Error::OutcomeUnknown(
+                        return agent_response::affinity_error_response(Error::OutcomeUnknown(
                             "attempt identity mismatch".into(),
                         ))
                     }
-                    Err(error) => return agent_response::session_error_response(error),
+                    Err(error) => return agent_response::affinity_error_response(error),
                 }
             }
             if tokio::time::Instant::now() >= valid_until
                 || forwarding.send(ForwardGate::Start).is_err()
             {
-                return agent_response::session_error_response(Error::NotReady(
+                return agent_response::affinity_error_response(Error::NotReady(
                     "forwarding lease elapsed".into(),
                 ));
             }
@@ -385,7 +385,7 @@ impl AgentApi {
                 .proxy_pinned_http(request, connection, observer)
                 .await;
             if response.extensions().get::<ForwardEnd>() == Some(&ForwardEnd::Uncertain) {
-                return agent_response::session_error_response(Error::OutcomeUnknown(
+                return agent_response::affinity_error_response(Error::OutcomeUnknown(
                     "upstream disconnected before returning a response".into(),
                 ));
             }
@@ -398,15 +398,15 @@ impl AgentApi {
         }
     }
 
-    fn finish_session(self: &Arc<Self>, receipt: Receipt) {
+    fn finish_affinity(self: &Arc<Self>, receipt: Receipt) {
         let api = self.clone();
         tokio::spawn(async move {
-            api.report_session(&receipt, ReceiptUpdateKind::Complete)
+            api.report_affinity(&receipt, ReceiptUpdateKind::Complete)
                 .await;
         });
     }
 
-    async fn report_session(&self, receipt: &Receipt, kind: ReceiptUpdateKind) {
+    async fn report_affinity(&self, receipt: &Receipt, kind: ReceiptUpdateKind) {
         let ctx = RequestContext::new(Duration::from_secs(3));
         if let Err(error) = self.managed.update_receipt(&ctx, receipt, kind).await {
             tracing::warn!(
@@ -416,7 +416,7 @@ impl AgentApi {
         }
     }
 
-    fn observe_session(
+    fn observe_affinity(
         self: &Arc<Self>,
         receipt: Arc<Receipt>,
         forwarded: oneshot::Receiver<ForwardGate>,
@@ -467,7 +467,7 @@ impl AgentApi {
                 duration_ms = started.elapsed().as_secs_f64() * 1000.0,
             );
             lease.send_replace(tokio::time::Instant::now());
-            api.report_session(&receipt, kind).await;
+            api.report_affinity(&receipt, kind).await;
         });
         ForwardObserver::new(expires, move |end| {
             let _ = completed.send(end);

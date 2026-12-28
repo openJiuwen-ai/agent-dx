@@ -1,4 +1,4 @@
-//! Gateway product facade. Session traffic uses shared state directly. Lifecycle stays behind the Activator.
+//! Gateway product facade. Affinity traffic uses shared state directly. Lifecycle stays behind the Activator.
 use crate::request::RequestContext;
 use crate::{activator::ActivatorClient, Error, Result};
 use adx_agent_core::cache::BoundedCache;
@@ -17,14 +17,14 @@ struct ActivationInput<'a> {
 
 pub struct ManagedService {
     control: Arc<ActivatorClient>,
-    sessions: Option<adx_agent_store::AgentState>,
+    affinities: Option<adx_agent_store::AgentState>,
     templates: Mutex<BoundedCache<TemplateKey, Arc<OnceCell<TemplateVersion>>>>,
 }
 impl ManagedService {
     pub fn new(control: Arc<ActivatorClient>) -> Self {
         Self {
             control,
-            sessions: None,
+            affinities: None,
             templates: Mutex::new(BoundedCache::new(1024)),
         }
     }
@@ -38,36 +38,37 @@ impl ManagedService {
             .await
     }
 
-    pub fn with_sessions(mut self, state: adx_agent_store::AgentState) -> Self {
-        self.sessions = Some(state);
+    pub fn with_affinities(mut self, state: adx_agent_store::AgentState) -> Self {
+        self.affinities = Some(state);
         self
     }
 
-    fn session_state(&self) -> Result<&adx_agent_store::AgentState> {
-        self.sessions
+    fn affinity_state(&self) -> Result<&adx_agent_store::AgentState> {
+        self.affinities
             .as_ref()
-            .ok_or_else(|| Error::Unavailable("Session Redis is not configured".into()))
+            .ok_or_else(|| Error::Unavailable("Affinity Redis is not configured".into()))
     }
 
     pub async fn admit_service(
         &self,
         ctx: &RequestContext,
-        request: &session::AdmissionRequest,
-    ) -> Result<session::Receipt> {
-        ctx.run(
-            self.session_state()?
-                .admit_service(request, ctx.deadline_unix_ms(), &ctx.progress),
-        )
+        request: &affinity::AdmissionRequest,
+    ) -> Result<affinity::Receipt> {
+        ctx.run(self.affinity_state()?.admit_service(
+            request,
+            ctx.deadline_unix_ms(),
+            &ctx.progress,
+        ))
         .await
     }
 
     pub async fn update_receipt(
         &self,
         ctx: &RequestContext,
-        receipt: &session::Receipt,
-        kind: session::ReceiptUpdateKind,
+        receipt: &affinity::Receipt,
+        kind: affinity::ReceiptUpdateKind,
     ) -> Result<()> {
-        let state = self.session_state()?;
+        let state = self.affinity_state()?;
         ctx.run(async {
             ctx.start_write();
             state
@@ -84,9 +85,9 @@ impl ManagedService {
     pub async fn settle_fenced_unforwarded_attempt(
         &self,
         ctx: &RequestContext,
-        receipt: &session::Receipt,
+        receipt: &affinity::Receipt,
     ) -> Result<bool> {
-        let state = self.session_state()?;
+        let state = self.affinity_state()?;
         ctx.run(async {
             ctx.start_write();
             let allowed = state

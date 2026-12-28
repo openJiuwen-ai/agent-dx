@@ -18,11 +18,11 @@ mod state;
 pub use state::{AgentState, PreparedTemplate, PublishedTemplate};
 mod aliases;
 pub use aliases::PoolIntent;
+mod affinity;
 mod service_admin;
 mod service_pool;
 mod service_scale;
-mod session;
-pub use session::LEASE_MS;
+pub use affinity::LEASE_MS;
 mod waiting;
 pub use service_pool::{is_pool_binding, is_pool_environment, ServiceMember, ServiceMemberPhase};
 #[cfg(feature = "test-memory")]
@@ -95,8 +95,8 @@ impl Key {
                 | "service-binding"
                 | "service-member-environment"
                 | "service-waiters"
-                | "service-session"
-                | "service-active-session"
+                | "service-affinity"
+                | "service-active-affinity"
                 | "service-receipt"
                 | "service-unsettled-receipt"
                 | "binding-history"
@@ -131,7 +131,10 @@ impl Key {
             indexes.push(Index::snapshot_preparations());
         }
         if let [tenant, template, alias, member, ..] = parts {
-            if matches!(kind, "service-active-session" | "service-unsettled-receipt") {
+            if matches!(
+                kind,
+                "service-active-affinity" | "service-unsettled-receipt"
+            ) {
                 indexes.push(Index(format!(
                     "{kind}:{}",
                     adx_agent_core::encode_key(&[tenant, template, alias, member])
