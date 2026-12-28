@@ -77,7 +77,7 @@ impl Tickets {
 
 pub(super) struct Admission {
     pub(super) spec: EnvironmentSpec,
-    pub(super) request_id: String,
+    pub(super) creation: CreationSummary,
     pub(super) queue_timeout: Duration,
     pub(super) deadline: adx_transport::deadline::Deadline,
     pub(super) stats: Arc<ScheduleStats>,
@@ -136,7 +136,6 @@ impl Inner {
             .checked_add(admission.queue_timeout)
             .ok_or_else(|| Status::invalid_argument("central scheduling deadline overflow"))?
             .min(admission.deadline.instant());
-        let creation = CreationSummary::new(&admission.request_id).map_err(status)?;
         let mut wake = CancellationWake {
             changed: &self.changed,
             armed: true,
@@ -150,7 +149,7 @@ impl Inner {
         permit.send(Pending {
             ticket: Ticket {
                 spec: admission.spec,
-                creation,
+                creation: admission.creation,
                 deadline,
                 stats: admission.stats,
                 reply,
@@ -199,7 +198,9 @@ fn admit(state: &mut State, ticket: &Ticket) -> Result<bool> {
     state
         .scheduling_deadlines
         .insert(spec.id.clone(), ticket.deadline);
-    state.specs.insert(spec.id.clone(), spec.clone());
+    state
+        .specs
+        .insert_queued(spec.clone(), ticket.creation.clone());
     ticket.stats.submitted();
     Ok(true)
 }

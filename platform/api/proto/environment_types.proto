@@ -32,6 +32,8 @@ message EnvironmentSpec {
   // Static inline access configuration. Absent means the environment is
   // not access-managed.
   optional EnvironmentAccessConfig access = 18;
+  reserved 19;
+  reserved "creation_resource_policy";
 }
 
 message ResourceOversubscription {

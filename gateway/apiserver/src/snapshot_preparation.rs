@@ -200,11 +200,12 @@ impl EnvironmentService {
         {
             return Err(Status::invalid_argument("invalid seed launch geometry"));
         }
+        let oversubscription = self.clients.oversubscription();
         let mut spec = crate::contract::create_spec_with_oversubscription(
             input.environment,
             caller,
             self.clients.config.runtime_profile.as_ref(),
-            self.clients.config.oversubscription.as_ref(),
+            oversubscription.as_ref(),
         )?;
         // Preparation seed metadata is reusable and must never carry inline
         // access rules or header values toward snapshot templates.
@@ -217,6 +218,9 @@ impl EnvironmentService {
             template_id: id.into(),
             preparation_id: id.into(),
             caller: Some(caller.clone()),
+        };
+        let same_preparation = |view: &pb::SnapshotPreparationView| {
+            view.template_id == id && view.preparation_id == id && view.name == registration
         };
         let view = match self
             .clients
@@ -250,6 +254,23 @@ impl EnvironmentService {
                             && registration_deadline_unix_ms.is_some() =>
                     {
                         return Ok(SeedResult::Failed)
+                    }
+                    Err(conflict) if conflict.code() == Code::FailedPrecondition => {
+                        // Another replica can register the same input after our lookup
+                        // using a different ratio. Start uses the stored reservation.
+                        match self
+                            .clients
+                            .rpc(
+                                "apiserver.snapshot_preparation.get",
+                                client.get_snapshot_preparation(trace::inject(lookup())),
+                            )
+                            .await
+                        {
+                            Ok(view) if same_preparation(&view) => view,
+                            Ok(_) => return Err(conflict),
+                            Err(e) if e.code() == Code::NotFound => return Err(conflict),
+                            Err(e) => return Err(e),
+                        }
                     }
                     Err(e) => return Err(e),
                 }

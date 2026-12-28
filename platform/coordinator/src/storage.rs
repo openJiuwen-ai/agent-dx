@@ -2528,6 +2528,16 @@ impl Session {
         assignment: Assignment,
         request_id: &str,
     ) -> Result<StoredEnvironment> {
+        self.reserve_observed(spec, assignment, CreationSummary::new(request_id)?)
+            .await
+    }
+
+    pub(crate) async fn reserve_observed(
+        &self,
+        spec: EnvironmentSpec,
+        assignment: Assignment,
+        creation: CreationSummary,
+    ) -> Result<StoredEnvironment> {
         self.pin_volumes(&spec).await?;
         if let Some(id) = &spec.snapshot_id {
             let snapshot = self.get_snapshot(id).await?;
@@ -2543,7 +2553,7 @@ impl Session {
         }
         let record = StoredEnvironment {
             creation_generation: assignment.generation,
-            creation: Some(CreationSummary::new(request_id)?),
+            creation: Some(creation),
             last_interruption: None,
             volume_execution: None,
             resume: None,

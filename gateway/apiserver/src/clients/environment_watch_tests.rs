@@ -289,6 +289,7 @@ async fn list_filters_and_owner_authorization_run_after_bounded_read_unlock() {
     // actual list and lookup entrypoints against a controlled directory.
     let clients = Clients {
         config,
+        oversubscription: watch::channel(PolicyState::default()).1,
         workspace: None,
         directory: Mutex::default(),
         tls: RpcClient::network(adx_protocol::auth::Principal::ApiServer),
