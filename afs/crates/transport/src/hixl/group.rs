@@ -197,9 +197,13 @@ impl HixlRuntimeGroup {
         validate_group_options(&options, budget).map_err(start_phase)?;
         let mut lanes = Vec::with_capacity(options.len());
         for options in options {
+            let device = options.device_id;
             match start_lane(options) {
                 Ok(lane) => lanes.push(lane),
-                Err(start_error) => return Err(rollback_start(&lanes, start_error)),
+                Err(mut error) => {
+                    error.message = format!("device {device}: {}", error.message);
+                    return Err(rollback_start(&lanes, error));
+                }
             }
         }
         if lanes[0].info().transport.requires_super_pod_id() {
@@ -322,10 +326,7 @@ fn rollback_start(lanes: &[Arc<HixlRuntime>], start_error: HixlError) -> HixlErr
             HixlPhase::Start,
             HixlErrorKind::ShutdownIncomplete,
             cleanup_error.native_status,
-            format!(
-                "{}; partial HIXL group cleanup is incomplete: {}",
-                start_error.message, cleanup_error.message
-            ),
+            format!("{start_error}; partial HIXL group cleanup is incomplete: {cleanup_error}"),
         ),
         None => start_error,
     }

@@ -136,6 +136,7 @@ impl ExportProvider for RuntimeExportProvider {
 
 fn invalid_runtime_lane() -> HixlError {
     HixlError {
+        startup_fallback: None,
         phase: afs_transport::hixl::HixlPhase::PrepareExport,
         kind: afs_transport::hixl::HixlErrorKind::InvalidArgument,
         native_status: None,

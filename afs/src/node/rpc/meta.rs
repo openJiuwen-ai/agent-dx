@@ -163,6 +163,12 @@ impl GrpcRootMeta {
 
     /// Returns the registered endpoint and Node incarnation for connection reuse.
     pub fn lookup_node_location(&self, node_id: &str) -> Result<(String, u64)> {
+        self.lookup_node_registration(node_id)
+            .map(|(endpoint, epoch, _)| (endpoint, epoch))
+    }
+
+    /// Read the endpoint, monotonic lease epoch and process ID from one Meta snapshot.
+    pub(crate) fn lookup_node_registration(&self, node_id: &str) -> Result<(String, u64, String)> {
         let reply = self.workspace_node(node_id)?;
         if !reply.found {
             return Err(Error::coded(
@@ -178,7 +184,7 @@ impl GrpcRootMeta {
                 "Home Node has no gRPC endpoint",
             ));
         }
-        Ok((endpoint, reply.lease_epoch))
+        Ok((endpoint, reply.lease_epoch, node.session_id))
     }
 
     pub(crate) fn workspace_node(
