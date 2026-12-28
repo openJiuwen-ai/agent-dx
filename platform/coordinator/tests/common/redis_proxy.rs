@@ -10,6 +10,10 @@ use tokio::{
     sync::Notify,
     task::JoinHandle,
 };
+
+// Report each complete reply on a connection with one outstanding EVAL.
+const NOTIFY_EVAL: u8 = 3;
+
 #[derive(Default)]
 pub struct Gate {
     // 1 stalls responses after Redis has executed; 2 stalls outgoing commands.
@@ -19,7 +23,6 @@ pub struct Gate {
     // Hide an upstream close until the next command reaches the old socket.
     pub hold_disconnect: AtomicBool,
     pub commands: Mutex<Vec<Vec<u8>>>,
-    pub eval_times: Mutex<Vec<std::time::Instant>>,
     pub reached: Notify,
     pub mutations: Mutex<Vec<Vec<Vec<u8>>>>,
     pub response_bytes: AtomicU64,
@@ -38,7 +41,7 @@ async fn forward<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) {
     let mut buffer = [0; 8192];
     loop {
-        let size = match reader.read(&mut buffer).await {
+        let mut size = match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => {
                 while gate.hold_disconnect.load(Ordering::Acquire) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -47,6 +50,17 @@ async fn forward<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
             Ok(size) => size,
         };
+        let report = gate.mode.load(Ordering::Acquire) == NOTIFY_EVAL
+            && gate.mutation_seen.swap(false, Ordering::AcqRel);
+        if report {
+            // A socket read can split a small lease reply across packets.
+            while let Err(error) = redis::parse_redis_value(&buffer[..size]) {
+                assert!(error.is_io_error(), "invalid Redis reply: {error}");
+                let n = reader.read(&mut buffer[size..]).await.unwrap();
+                assert_ne!(n, 0, "incomplete or oversized EVAL reply");
+                size += n;
+            }
+        }
         if direction == 1 {
             gate.response_bytes
                 .fetch_add(size as u64, Ordering::Relaxed);
@@ -61,6 +75,9 @@ async fn forward<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         if writer.write_all(&buffer[..size]).await.is_err() {
             break;
+        }
+        if report {
+            gate.reached.notify_one();
         }
     }
 }
@@ -103,10 +120,6 @@ async fn forward_commands<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             frame.extend_from_slice(&bytes);
         }
         if eval {
-            gate.eval_times
-                .lock()
-                .unwrap()
-                .push(std::time::Instant::now());
             gate.mutations.lock().unwrap().push(arguments);
         }
         gate.hold_disconnect.store(false, Ordering::Release);
@@ -199,6 +212,11 @@ impl Proxy {
     pub fn hold_matching_command(&self, fragment: &'static [u8]) {
         *self.gate.mutation_filter.lock().unwrap() = Some(fragment);
         self.stall_mutation(2);
+    }
+    /// Only for small, sequential EVALs on an established connection.
+    #[allow(dead_code)] // Only standby tests count individual EVAL replies.
+    pub fn notify_eval_replies(&self) {
+        self.stall_mutation(NOTIFY_EVAL);
     }
     /// Hold the reply to the first EVAL containing this argument fragment.
     pub fn hold_matching_response(&self, fragment: &'static [u8]) {
