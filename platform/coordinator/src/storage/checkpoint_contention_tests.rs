@@ -363,8 +363,9 @@ async fn pending_cleanup_excludes_aliases_until_retirement_or_cancellation() {
         let prepared = session
             .prepare_checkpoint_cleanup(&old, &deleted, std::slice::from_ref(&candidate))
             .await
-            .unwrap()
             .unwrap();
+        assert_eq!(prepared.0.len(), 1);
+        assert_eq!(prepared.0[0].artifacts, std::slice::from_ref(&candidate));
         other.execution_artifacts = vec![candidate.clone()];
         other.revision += 1;
         assert!(matches!(
@@ -391,12 +392,14 @@ async fn pending_cleanup_excludes_aliases_until_retirement_or_cancellation() {
         drop(prepared);
         other.revision += 1;
         session.commit(other.clone()).await.unwrap();
-        assert!(matches!(
-            session
-                .prepare_checkpoint_cleanup(&old, &deleted, std::slice::from_ref(&candidate))
-                .await,
-            Err(Error::Conflict) | Ok(None)
-        ));
+        match session
+            .prepare_checkpoint_cleanup(&old, &deleted, std::slice::from_ref(&candidate))
+            .await
+        {
+            Err(Error::Conflict) => {}
+            Ok((tasks, guards)) => assert!(tasks.is_empty() && guards.is_empty()),
+            Err(error) => panic!("unexpected cleanup error: {error}"),
+        }
     }
 }
 

@@ -765,3 +765,43 @@ async fn historical_inventory_recovers_only_active_snapshots_at_scale() -> TestR
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires dedicated real Redis"]
+async fn concurrent_fanout_preserves_every_owner_of_one_snapshot() {
+    const COUNT: usize = 100;
+    let rig = common::Redis::new().await;
+    let session = std::sync::Arc::new(rig.store().await.begin(1).await.unwrap());
+    let parent = snapshot();
+    session.publish_snapshot(parent.clone()).await.unwrap();
+    for acquire in [true, false] {
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(COUNT));
+        let mut operations = tokio::task::JoinSet::new();
+        for index in 0..COUNT {
+            let gate = gate.clone();
+            let session = session.clone();
+            let id = parent.id.clone();
+            operations.spawn(async move {
+                let owner = Reference::Restore {
+                    environment_id: format!("child-{index}"),
+                };
+                gate.wait().await;
+                if acquire {
+                    session.acquire_snapshot(&id, "tenant", owner).await
+                } else {
+                    session.release_snapshot(&id, owner).await
+                }
+            });
+        }
+        let mut errors = Vec::new();
+        while let Some(result) = operations.join_next().await {
+            if let Err(error) = result.unwrap() {
+                errors.push(error)
+            }
+        }
+        assert!(errors.is_empty(), "owner failures: {errors:?}");
+        let latest = session.get_snapshot(&parent.id).await.unwrap();
+        assert_eq!(latest.references.len(), if acquire { COUNT } else { 0 });
+        assert_eq!(latest.state, SnapshotState::Ready);
+    }
+}

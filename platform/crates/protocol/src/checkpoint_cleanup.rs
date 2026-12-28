@@ -8,6 +8,7 @@ impl TryFrom<CheckpointCleanup> for pb::CheckpointCleanup {
         Ok(Self {
             assignment: Some(task.assignment.try_into()?),
             revision: task.revision,
+            batch: task.batch,
             artifacts: task.artifacts.into_iter().map(Into::into).collect(),
         })
     }
@@ -22,6 +23,7 @@ impl TryFrom<pb::CheckpointCleanup> for CheckpointCleanup {
                 .ok_or_else(|| Error::Invalid("cleanup assignment required".into()))?
                 .try_into()?,
             revision: task.revision,
+            batch: task.batch,
             artifacts: task
                 .artifacts
                 .into_iter()

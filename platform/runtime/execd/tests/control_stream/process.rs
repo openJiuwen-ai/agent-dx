@@ -254,7 +254,7 @@ impl RuntimeDriver for ManagedRuntime {
         _: &str,
         path: &std::path::Path,
         _: Duration,
-    ) -> adx_core::Result<()> {
+    ) -> adxlet::CaptureResult {
         std::fs::write(path.join("checkpoint"), b"fixture; not a kernel checkpoint").unwrap();
         let mut current = self.process.lock().unwrap();
         let mut writer = current.as_mut().unwrap().writer.take().unwrap();

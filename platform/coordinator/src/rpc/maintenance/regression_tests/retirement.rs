@@ -359,11 +359,9 @@ async fn maintenance_quota_retirement_matches_recovery_with_and_without_release_
         let (redis, session) = fixture().await;
         dormant_restore(&session, "quota-source").await;
         let rpc = rpc(&session).await;
-        let guard = block.then(|| {
-            session
-                .hold_artifact_deletion_for_test(&artifact("quota-source"))
-                .unwrap()
-        });
+        if block {
+            set_release_conflict(&redis, "quota-source", true).await;
+        }
         let result = rpc
             .retire_dormant(pb::RetireDormantRequest {
                 environment_id: "sleeping".into(),
@@ -380,7 +378,9 @@ async fn maintenance_quota_retirement_matches_recovery_with_and_without_release_
                 }),
             })
             .await;
-        drop(guard);
+        if block {
+            set_release_conflict(&redis, "quota-source", false).await;
+        }
         let stored = session.get("sleeping").await.unwrap();
         assert!(stored.quota_failed_retirement_settled());
         if block {

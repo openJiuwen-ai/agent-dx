@@ -322,6 +322,7 @@ message CheckpointCleanup {
   Assignment assignment = 1;
   uint64 revision = 2;
   repeated CheckpointArtifact artifacts = 3;
+  uint32 batch = 4;
 }
 message CollectCheckpointCleanupRequest {
   CheckpointCleanup cleanup = 1;

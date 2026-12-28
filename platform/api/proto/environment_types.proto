@@ -368,6 +368,13 @@ message ExecutionObservation {
   InterruptionEvidence interruption = 1;
   string intent = 2;
   string create_stage = 3;
+  CaptureObservation capture = 4;
+}
+message CaptureObservation {
+  string runtime_id = 1;
+  string operation_id = 2;
+  bool stopping = 3;
+  CheckpointArtifact retained_input = 4;
 }
 message InterruptionEvidence {
   string event_id = 1;
