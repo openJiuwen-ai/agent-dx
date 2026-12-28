@@ -523,10 +523,16 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             for (request, receipt) in occupied {
                 state.complete_service_request(&request, &receipt.admission_id).await.unwrap();
             }
+            // Settlement uses the session store. The receipt API calls Activator's pools/query.
+            assert_eq!(state.session(&scope).await.unwrap().unwrap().in_flight, 0);
+            let (unavailable, _) = get_json(&mut sender, receipt.as_str(), Some("Bearer test-user")).await;
+            assert_eq!(unavailable, hyper::StatusCode::SERVICE_UNAVAILABLE);
+            offline.send(false).unwrap();
             let (status, completed_receipt) =
                 get_json(&mut sender, receipt.as_str(), Some("Bearer test-user")).await;
             assert_eq!(status, hyper::StatusCode::OK);
             assert_eq!(completed_receipt["phase"], "completed");
+            offline.send(true).unwrap();
             // No local route: the admitted request must expire without being sent or moving S1.
             let missing = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:prod").header("X-ADX-Session", "S1")
                 .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
