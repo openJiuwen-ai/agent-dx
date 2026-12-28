@@ -225,7 +225,7 @@ pub fn decode_known<T: DeserializeOwned>(input: &mut serde_json::Value) -> serde
 
 /// A known input that is invalid for this operation, even when explicitly null.
 /// Use with `#[serde(default)]` so omission is valid. Never inspects the value.
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unsupported;
 
 impl<'de> Deserialize<'de> for Unsupported {

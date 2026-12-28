@@ -602,22 +602,29 @@ fn validate_rootfs_object(
     Ok(())
 }
 
+fn embedded_rootfs(value: &str) -> Option<serde_json::Result<Value>> {
+    value
+        .trim_start()
+        .starts_with('{')
+        .then(|| serde_json::from_str(value))
+}
+
 fn rootfs(value: Value, top_level_image: &str) -> Result<Rootfs, Status> {
     let value = match value {
         Value::Null => return Ok(Rootfs::default()),
-        Value::String(value) if value.trim().starts_with('{') => {
-            serde_json::from_str(&value).map_err(|_| invalid("invalid rootfs"))?
-        }
-        Value::String(value) => {
-            if value.trim().is_empty() || !top_level_image.trim().is_empty() {
+        Value::String(value) => match embedded_rootfs(&value) {
+            Some(parsed) => parsed.map_err(|_| invalid("invalid rootfs"))?,
+            None if value.trim().is_empty() || !top_level_image.trim().is_empty() => {
                 return Err(invalid("invalid or conflicting rootfs image"));
             }
-            return Ok(Rootfs {
-                r#type: "image".into(),
-                imageurl: value,
-                ..Default::default()
-            });
-        }
+            None => {
+                return Ok(Rootfs {
+                    r#type: "image".into(),
+                    imageurl: value,
+                    ..Default::default()
+                })
+            }
+        },
         value => value,
     };
     let fields = value
@@ -828,7 +835,7 @@ fn security(value: &str) -> Result<adx_core::execution::DataPlaneSecurityMode, S
 }
 // Seed registration predates server-side defaults. Preserve the original
 // representation of known fields, including the separately parsed subobjects.
-pub(crate) fn retain_seed_fields(body: &mut Value) -> serde_json::Result<()> {
+pub(crate) fn retain_seed_fields(body: &mut Value) -> serde_json::Result<Option<String>> {
     use adx_core::compat::decode_known;
     decode_known::<Create>(body)?;
     if let Some(mounts) = body.get_mut("mounts").and_then(Value::as_array_mut) {
@@ -845,7 +852,17 @@ pub(crate) fn retain_seed_fields(body: &mut Value) -> serde_json::Result<()> {
     if body["dataPlane"].is_object() {
         decode_known::<DataPlane>(&mut body["dataPlane"])?;
     }
-    Ok(())
+    // Keep the string wire form. Return a replacement separately so the
+    // caller can still recognize an existing registration with original spacing.
+    if let Some(raw) = body["rootfs"].as_str() {
+        if let Some(parsed) = embedded_rootfs(raw) {
+            let mut root = parsed?;
+            decode_known::<Rootfs>(&mut root)?;
+            let canonical = root.to_string();
+            return Ok((canonical != raw).then_some(canonical));
+        }
+    }
+    Ok(None)
 }
 
 pub fn create_spec(body: Value, caller: &pb::CallerContext) -> Result<pb::EnvironmentSpec, Status> {

@@ -310,7 +310,7 @@ Redis 使用明文连接、不带认证配置（URL 可带口令，打印配置�
 
 ## 配置分类
 
-Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，CLI 把下划线写成连字符。TOML 顶层和嵌套对象均忽略普通扩展键，按脱敏字段路径限频告警。已知参数继续校验。新增键不会启用未安装的插件，使用新功能前须确认目标节点支持。CLI 仍拒绝未知参数。详见[读取规则](../development/rust-coding-guidelines.md#afs-readers)。下表列出配置键，其中 `config` 和 `print_config` 仅支持 CLI。除标注"仅 TOML"的键和这两个 CLI 项外，其余键两边都能设置。
+Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，CLI 把下划线写成连字符。TOML 顶层和嵌套对象均忽略普通扩展键，按脱敏字段路径限频告警。已知参数继续校验。当前二进制不支持的 connector 可以省略或设置 `enabled = false`，显式设置 `enabled = true` 会报错。CLI 仍拒绝未知参数。详见[读取规则](../development/rust-coding-guidelines.md#afs-readers)。下表列出配置键，其中 `config` 和 `print_config` 仅支持 CLI。除标注"仅 TOML"的键和这两个 CLI 项外，其余键两边都能设置。
 
 - **产品差异**：不同部署按需选择的功能或拓扑。
 - **调优**：资源与性能预算，默认值可以直接用于部署。

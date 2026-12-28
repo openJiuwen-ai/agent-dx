@@ -1420,8 +1420,8 @@ components:
             initialDelaySeconds: {type: integer, minimum: 0, maximum: 86400, default: 0}
             periodSeconds: {type: integer, minimum: 1, maximum: 86400, default: 2}
             timeoutSeconds: {type: integer, minimum: 1, maximum: 3600, default: 1}
-            failureThreshold: false
-      description: One-time Execd startup gate, retried until initCallTimeoutSeconds. Requires an explicit workload process or inheritEntrypoint=true.
+          not: {required: [failureThreshold]}
+      description: One-time Execd startup gate, retried until initCallTimeoutSeconds. Only the periodic healthcheck accepts failureThreshold. Requires an explicit workload process or inheritEntrypoint=true.
     HealthcheckProbe:
       allOf:
         - {$ref: "#/components/schemas/ProbeActions"}
@@ -1813,7 +1813,7 @@ components:
           required: [kind]
           properties:
             kind: {type: string, const: forever}
-            ttlSeconds: false
+          not: {required: [ttlSeconds]}
     PausePolicy:
       type: object
       properties:
@@ -2002,7 +2002,6 @@ components:
         success: {type: boolean, const: true}
     CreateSnapshotRequest:
       type: object
-      additionalProperties: false
       properties:
         name: {type: string}
         timeoutSeconds: {type: integer, format: int64, minimum: 1, maximum: 3600, default: 300}

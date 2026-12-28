@@ -676,7 +676,7 @@ impl Cli {
 }
 
 #[derive(Debug, Default, Deserialize)]
-/// TOML 输入层。拒绝未知字段，让拼错开关在启动时失败，而不是静默使用默认行为。
+/// TOML inputs accept optional extensions. Known values and explicit plugin selections are validated.
 struct FileConfig {
     #[serde(default)]
     management: crate::management::ManagementConfig,

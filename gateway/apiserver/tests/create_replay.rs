@@ -376,14 +376,63 @@ async fn http_create_returns_the_persisted_tunnel_concurrency_on_reuse() {
 }
 
 #[tokio::test]
+async fn pending_pause_replays_only_equivalent_parameters_after_lost_replies() {
+    let fixture = Fixture::new().await;
+    let id = "pause-replay";
+    fixture.create(id, "create-pause").await.unwrap();
+    let owner = {
+        let mut owners = fixture.state.owners.lock().unwrap();
+        let owner = owners.get_mut(id).unwrap();
+        owner.node_address = fixture.clients.config.coordinator_address.clone();
+        owner.clone()
+    };
+    fixture.clients.put_owner(owner).await.unwrap();
+    let path = format!("/api/environment/v1/environments/{id}/pause");
+    let headers = [
+        ("authorization", format!("Bearer {}", "seed-test".repeat(4))),
+        ("content-type", "application/json".into()),
+        ("x-adx-request-id", "pause-retry".into()),
+    ];
+    for (body, status) in [
+        (json!({"timeoutSeconds":10}), 503),
+        (json!({"timeoutSeconds":11}), 409),
+        (json!({"timeoutSeconds":10,"futureHint":true}), 200),
+    ] {
+        let response = http::request(
+            fixture.api.clone(),
+            "POST",
+            &path,
+            &headers,
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            status,
+            "{}",
+            String::from_utf8_lossy(response.body())
+        );
+    }
+    let requests = fixture.state.pauses.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request == &requests[0]));
+}
+
+#[tokio::test]
 async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_ready() {
+    for string_rootfs in [false, true] {
+        check_seed_replay(string_rootfs).await;
+    }
+}
+
+async fn check_seed_replay(string_rootfs: bool) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let fixture =
         Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;
     let id = "8ae5d16d-545e-4a25-9773-2f51464003b5";
     let path = format!("/api/environment/v1/snapshot-preparations/{id}");
     let volume_id = format!("adx-agent-seed-{id}");
-    let input = json!({
+    let mut input = json!({
         "environment": {"namespace":"adx", "name":id, "image":"repo/dm:1", "runtime":"runsc",
             "cpu":2000,"memory":4096,"inheritEntrypoint":true,"ports":["18092"],
             "env":{"DIGITALMATE_GOLDEN_PHASE":"seed"},
@@ -418,7 +467,13 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         let value: Value = serde_json::from_slice(response.body()).unwrap();
         serde_json::from_slice(&STANDARD.decode(value["data"].as_str().unwrap()).unwrap()).unwrap()
     };
+    if string_rootfs {
+        input["environment"]["rootfs"] = json!(r#"{"readonly":true}"#);
+    }
     let mut extended = input.clone();
+    if string_rootfs {
+        extended["environment"]["rootfs"] = json!(r#"{ "readonly": true, "futureHint": 1 }"#);
+    }
     extended["futureHint"] = true.into();
     extended["environment"]["readinessProbe"]["httpGet"]["futureHint"] = 1.into();
     extended["environment"]["mounts"][0]["futureHint"] = 2.into();
@@ -493,6 +548,27 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         decode(response),
         json!({"status":"ready","snapshot_id":"snapshot-ready"})
     );
+    if string_rootfs {
+        // A previous server hashed the caller's original JSON string.
+        use sha2::{Digest, Sha256};
+        let mut old = input.clone();
+        old["environment"]["rootfs"] = json!(r#"{ "readonly": true }"#);
+        let hash = Sha256::digest(serde_json::to_vec(&old).unwrap());
+        fixture
+            .state
+            .native_preparation
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .name = format!("adx-agent-{id}-{hash:x}");
+        assert_eq!(
+            send(fixture.api.clone(), "seed-test", old.to_string())
+                .await
+                .status(),
+            200
+        );
+    }
     let mut changed = input.clone();
     changed["environment"]["cpu"] = json!(4000);
     assert_eq!(

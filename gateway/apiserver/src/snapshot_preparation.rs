@@ -205,7 +205,7 @@ impl EnvironmentService {
         // a second registration when another API Server handles the retry.
         let mut input: Input = adx_core::compat::from_value(input)
             .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
-        crate::contract::retain_seed_fields(&mut input.environment)
+        let canonical_rootfs = crate::contract::retain_seed_fields(&mut input.environment)
             .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
         let volume_id = format!("adx-agent-seed-{id}");
         let volume_obj = input
@@ -224,9 +224,20 @@ impl EnvironmentService {
         if let Some(volume) = input.volume.as_object_mut() {
             volume.remove("tenant_id");
         }
-        let bytes = serde_json::to_vec(&input)
-            .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
-        let registration = format!("adx-agent-{id}-{:x}", Sha256::digest(bytes));
+        let name = |input: &Input| {
+            let bytes = serde_json::to_vec(input)
+                .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
+            Ok::<_, Status>(format!("adx-agent-{id}-{:x}", Sha256::digest(bytes)))
+        };
+        let legacy = if let Some(rootfs) = canonical_rootfs {
+            let original = name(&input)?;
+            input.environment["rootfs"] = Value::String(rootfs);
+            Some(original)
+        } else {
+            None
+        };
+        let registration = name(&input)?;
+        let matches_name = |value: &str| value == registration || legacy.as_deref() == Some(value);
         if seed_volume.id != volume_id
             || seed_volume.access_mode != adx_core::volumes::AccessMode::Exclusive
             || !seed_volume.create_if_missing
@@ -267,7 +278,7 @@ impl EnvironmentService {
             caller: Some(caller.clone()),
         };
         let same_preparation = |view: &pb::SnapshotPreparationView| {
-            view.template_id == id && view.preparation_id == id && view.name == registration
+            view.template_id == id && view.preparation_id == id && matches_name(&view.name)
         };
         let view = match self
             .clients
@@ -327,7 +338,7 @@ impl EnvironmentService {
         if view.template_id != id || view.preparation_id != id {
             return Err(Status::data_loss("snapshot preparation identity mismatch"));
         }
-        if view.name != registration {
+        if !matches_name(&view.name) {
             return Err(Status::already_exists(
                 "preparation UUID already used with different input",
             ));

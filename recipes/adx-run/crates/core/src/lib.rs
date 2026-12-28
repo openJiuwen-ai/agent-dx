@@ -208,8 +208,27 @@ const fn is_true(value: &bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(remote = "Self")]
 pub struct TemplateDraft {
+    // Only the platform can attach a prewarm recipe or override these fields.
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "prewarm_recipe",
+        deserialize_with = "reject_prewarm"
+    )]
+    prewarm: (),
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "version",
+        alias = "golden_seed_profile",
+        alias = "execution_image",
+        alias = "entrypoint",
+        alias = "working_dir",
+        alias = "user",
+        alias = "affinity_idle_timeout_seconds"
+    )]
+    reserved: compat::Unsupported,
     pub name: String,
     pub image: String,
     pub isolation_runtime: String,
@@ -293,61 +312,10 @@ pub struct TemplateVersion {
     pub healthcheck: Option<probes::Healthcheck>,
 }
 
-// Publication cannot override platform-owned identity or executable settings.
-// Use the derived layout so known fields and duplicate checks stay in one place.
-impl<'de> Deserialize<'de> for TemplateDraft {
-    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        let mut reserved = None;
-        let mut check = |path: serde_ignored::Path<'_>| {
-            use serde_ignored::Path;
-            // Rule priority belongs to the platform policy, never the template.
-            if let Path::Map {
-                parent:
-                    Path::Seq {
-                        parent: Path::Map { key: list, .. },
-                        ..
-                    },
-                key,
-            } = &path
-            {
-                if key == "priority" && matches!(list.as_str(), "allow" | "deny") {
-                    reserved = Some(key.clone());
-                }
-            }
-            if let Path::Map {
-                parent: Path::Root,
-                key,
-            } = path
-            {
-                if matches!(
-                    key.as_str(),
-                    "version"
-                        | "prewarm_recipe"
-                        | "golden_seed_profile"
-                        | "execution_image"
-                        | "entrypoint"
-                        | "working_dir"
-                        | "user"
-                        | "affinity_idle_timeout_seconds"
-                ) {
-                    reserved = Some(key);
-                }
-            }
-        };
-        let draft = Self::deserialize(serde_ignored::Deserializer::new(input, &mut check))?;
-        if let Some(field) = reserved {
-            return Err(serde::de::Error::custom(format!(
-                "reserved template field `{field}`"
-            )));
-        }
-        Ok(draft)
-    }
-}
-
-impl Serialize for TemplateDraft {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
+fn reject_prewarm<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "reserved template field `prewarm_recipe`",
+    ))
 }
 
 impl TemplateDraft {
@@ -396,6 +364,8 @@ impl TemplateDraft {
 impl From<&TemplateVersion> for TemplateDraft {
     fn from(template: &TemplateVersion) -> Self {
         Self {
+            prewarm: (),
+            reserved: compat::Unsupported,
             name: template.name.clone(),
             image: template.image.clone(),
             isolation_runtime: template.isolation_runtime.clone(),

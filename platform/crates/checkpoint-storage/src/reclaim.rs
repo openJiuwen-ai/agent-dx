@@ -110,7 +110,7 @@ impl ArtifactReclaimer for FilesystemCheckpointStore {
     }
 }
 #[derive(Clone, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(remote = "Self", tag = "kind", rename_all = "snake_case")]
 pub enum ReclaimerConfig {
     S3 {
         alias: String,
@@ -127,6 +127,12 @@ pub enum ReclaimerConfig {
         prefix: PathBuf,
     },
 }
+impl<'de> Deserialize<'de> for ReclaimerConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        Self::deserialize(super::backend_config(input, true)?).map_err(serde::de::Error::custom)
+    }
+}
+
 impl ReclaimerConfig {
     pub fn shared_scope(&self) -> Option<String> {
         let Self::S3 {

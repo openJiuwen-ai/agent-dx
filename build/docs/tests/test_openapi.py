@@ -45,11 +45,42 @@ class OpenApiContractTests(unittest.TestCase):
 
     def test_dangling_reference_is_detected(self):
         doc = copy.deepcopy(self.data)
-        doc['components']['schemas']['ProcessStartRequest']['properties']['args'] = {'$ref': '#/components/schemas/Absent'}
+        doc['components']['schemas']['ProcessStartRequest']['properties']['args'] = {
+                '$ref': '#/components/schemas/Absent'}
         self.assertIn('Absent', '\n'.join(openapi_check.audit(self.control, doc)))
 
+    def test_optional_request_extensions_do_not_change_known_argument_validation(self):
+        for doc, model, valid, invalid in (
+            (self.control, 'CreateSnapshotRequest', {'name': 'seed'}, {'timeoutSeconds': 'soon'}),
+            (self.data, 'StartArgs', {'command': 'pwd'}, {'want_stdin': 'yes'}),
+            (self.data, 'FilePathArgs', {'path': '/tmp'}, {'path': 1}),
+            (self.data, 'FileReadArgs', {'path': '/tmp/a'}, {'binary': 1}),
+            (self.data, 'FileSearchArgs', {'path': '/tmp'}, {'depth': 'all'}),
+            (self.data, 'FileRenameArgs', {'old_path': 'a', 'new_path': 'b'}, {'new_path': 2}),
+        ):
+            with self.subTest(model=model):
+                extended = {**valid, 'futureHint': 1}
+                self.assertEqual(openapi_check.payload_errors(doc, model, valid), [])
+                self.assertEqual(openapi_check.payload_errors(doc, model, extended), [])
+                self.assertTrue(openapi_check.payload_errors(doc, model, {**extended, **invalid}))
+
+    def test_probe_and_retention_options_are_specific_to_the_selected_mode(self):
+        probe = {'tcpSocket': {'port': 80}, 'futureHint': True}
+        threshold = {**probe, 'failureThreshold': 3}
+        forever = {'kind': 'forever', 'futureHint': True}
+        for model, valid, invalid in (
+            ('ReadinessProbe', probe, threshold),
+            ('HealthcheckProbe', threshold, {**probe, 'failureThreshold': 0}),
+            ('RetentionPolicy', forever, {**forever, 'ttlSeconds': 60}),
+            ('RetentionPolicy', {'kind': 'ttl', 'ttlSeconds': 60}, {'kind': 'ttl'}),
+        ):
+            with self.subTest(model=model, valid=valid):
+                self.assertEqual(openapi_check.payload_errors(self.control, model, valid), [])
+                self.assertTrue(openapi_check.payload_errors(self.control, model, invalid))
+
     def test_request_schema_rejects_wrong_action_args(self):
-        good = {'action': 'process.start', 'args': {'command_id': 'cmd-1', 'command': 'pwd', 'cwd': '/tmp', 'want_stdin': True}}
+        good = {'action': 'process.start',
+                'args': {'command_id': 'cmd-1', 'command': 'pwd', 'cwd': '/tmp', 'want_stdin': True}}
         self.assertEqual(openapi_check.payload_errors(self.data, 'InvokeRequest', good), [])
         for bad in (
             {'action': 'process.start', 'args': {'command': 'pwd', 'want_stdin': 'yes'}},
@@ -64,8 +95,11 @@ class OpenApiContractTests(unittest.TestCase):
     def test_response_schema_covers_running_spawn_failure_and_wait_timeout(self):
         for response in (
             {'command_id': 'cmd-1', 'pid': 42, 'status': 'RUNNING', 'error': None, 'error_code': None},
-            {'command_id': 'cmd-1', 'pid': -1, 'status': 'FAILED', 'running': False, 'cmd': 'pwd', 'state_version': 2, 'stdout': '', 'stderr': '', 'exit_code': None, 'exit_signal': None, 'error_code': 'SPAWN_FAILED', 'error_message': 'No such file or directory'},
-            {'status': 'running', 'error_code': 'WAIT_TIMEOUT', 'error_message': 'command wait timed out', 'error': None},
+            {'command_id': 'cmd-1', 'pid': -1, 'status': 'FAILED', 'running': False, 'cmd': 'pwd',
+                'state_version': 2, 'stdout': '', 'stderr': '', 'exit_code': None,
+                'exit_signal': None, 'error_code': 'SPAWN_FAILED', 'error_message': 'No such file or directory'},
+            {'status': 'running', 'error_code': 'WAIT_TIMEOUT',
+                'error_message': 'command wait timed out', 'error': None},
         ):
             with self.subTest(response=response):
                 self.assertEqual(openapi_check.payload_errors(self.data, 'InvokeResult', response), [])
@@ -115,14 +149,17 @@ class OpenApiContractTests(unittest.TestCase):
                 self.assertEqual(openapi_check.payload_errors(self.data, 'InvokeRequest', request), [])
 
     def test_key_request_and_list_use_real_wire_fields(self):
-        self.assertEqual(openapi_check.payload_errors(self.control, 'CreateTenantKeyRequest', {'tenantId': 'team-a', 'expiresAtUnixSeconds': 0}), [])
+        self.assertEqual(openapi_check.payload_errors(self.control,
+                'CreateTenantKeyRequest', {'tenantId': 'team-a', 'expiresAtUnixSeconds': 0}), [])
         self.assertTrue(openapi_check.payload_errors(self.control, 'CreateTenantKeyRequest', {'tenant': 'team-a'}))
         self.assertTrue(openapi_check.payload_errors(self.control, 'TenantKeyList', {'items': [], 'apiKey': 'secret'}))
 
     def test_affinity_enums_and_label_requirements_match_the_contract(self):
-        good = {'kind': 0, 'affinity': 2, 'weight': 1, 'labelOps': [{'type': 0, 'labelKey': 'NODE_ID', 'labelValues': ['node-1']}]}
+        good = {'kind': 0, 'affinity': 2, 'weight': 1,
+                'labelOps': [{'type': 0, 'labelKey': 'NODE_ID', 'labelValues': ['node-1']}]}
         self.assertEqual(openapi_check.payload_errors(self.control, 'ScheduleAffinity', good), [])
-        for change in ({'kind': 2}, {'weight': 1001}, {'preferredAntiOtherLabels': True}, {'labelOps': [{'type': 0, 'labelKey': 'NODE_ID'}]}):
+        for change in ({'kind': 2}, {'weight': 1001},
+                {'preferredAntiOtherLabels': True}, {'labelOps': [{'type': 0, 'labelKey': 'NODE_ID'}]}):
             with self.subTest(change=change):
                 self.assertTrue(openapi_check.payload_errors(self.control, 'ScheduleAffinity', {**good, **change}))
 

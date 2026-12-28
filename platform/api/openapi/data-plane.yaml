@@ -539,7 +539,6 @@ components:
             launch. Omitted or zero disables the execution deadline; output capture
             then lasts up to 600 seconds after process exit, completing early at EOF.
       required: []
-      additionalProperties: false
     CommandIdentity:
       type: object
       properties:
@@ -550,7 +549,6 @@ components:
           type: integer
           format: int64
       required: []
-      additionalProperties: false
       anyOf:
       - required:
         - command_id
@@ -572,7 +570,6 @@ components:
           minimum: 0
           default: 0
       required: []
-      additionalProperties: false
       anyOf:
       - required:
         - command_id
@@ -594,7 +591,6 @@ components:
             Wait budget for process exit and output capture. Expiry does not cancel
             the command or capture; omission waits for the result without a wait deadline.
       required: []
-      additionalProperties: false
       anyOf:
       - required:
         - command_id
@@ -616,7 +612,6 @@ components:
           type: boolean
           default: false
       required: []
-      additionalProperties: false
       anyOf:
       - required:
         - command_id
@@ -626,7 +621,6 @@ components:
       type: object
       properties: {}
       required: []
-      additionalProperties: false
     EntrypointArgs:
       type: object
       properties:
@@ -636,7 +630,6 @@ components:
           default: 10
           description: Wait up to this many seconds, clamped to 30; does not kill the entrypoint.
       required: []
-      additionalProperties: false
     FilePathArgs:
       type: object
       properties:
@@ -646,7 +639,6 @@ components:
           description: Path inside the runtime filesystem.
       required:
       - path
-      additionalProperties: false
     FileMkdirArgs:
       type: object
       description: >-
@@ -678,7 +670,6 @@ components:
           default: false
       required:
       - path
-      additionalProperties: false
     FileWriteArgs:
       type: object
       description: Writes file contents with filesystem-default creation permissions subject to the runtime umask; existing file permissions are preserved. Use process.exec with chmod to set permissions.
@@ -724,7 +715,6 @@ components:
       required:
       - path
       - data
-      additionalProperties: false
     FileReadChunkArgs:
       type: object
       properties:
@@ -746,7 +736,6 @@ components:
           description: Read chunk bytes; the backend clamps to this interval.
       required:
       - path
-      additionalProperties: false
     FileListArgs:
       type: object
       properties:
@@ -806,7 +795,6 @@ components:
           default: 10000
       required:
       - path
-      additionalProperties: false
       description: Missing roots and non-directory roots return no matches. Nested symlink directories are not followed.
     FileRenameArgs:
       type: object
@@ -822,7 +810,6 @@ components:
       required:
       - old_path
       - new_path
-      additionalProperties: false
     ShellCreateArgs:
       type: object
       properties:
@@ -834,7 +821,6 @@ components:
           default: /bin/bash
       required:
       - session_id
-      additionalProperties: false
       description: Creates a persistent PTY shell. Apply cwd/env through shell.run commands; these are not shell.create
         parameters.
     ShellIdentityArgs:
@@ -845,7 +831,6 @@ components:
           minLength: 1
       required:
       - session_id
-      additionalProperties: false
     ShellRunArgs:
       type: object
       properties:
@@ -862,7 +847,6 @@ components:
       required:
       - session_id
       - command
-      additionalProperties: false
       description: Submits asynchronously. Poll for completion; cwd/env are applied in the command string. The backend
         ignores timeout.
     ShellPollArgs:
@@ -878,7 +862,6 @@ components:
             does not wait.
       required:
       - session_id
-      additionalProperties: false
     ExecResult:
       type: object
       properties:

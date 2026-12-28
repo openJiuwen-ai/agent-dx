@@ -7,7 +7,7 @@ use super::vfs::{Backend, lazy_fill::LazyFillRegistry, types::BackendInode};
 use afs_error::Result;
 use axum::Router;
 use serde::{Deserialize, Serialize};
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -15,6 +15,33 @@ pub struct ConnectorsConfig {
     pub nydus: nydus::NydusConfig,
     #[cfg(all(target_os = "linux", feature = "overlaybd-connector"))]
     pub overlaybd: overlaybd::OverlaybdConfig,
+    #[serde(flatten, skip_serializing)]
+    _extensions: DisabledConnectors,
+}
+
+// Serde leaves only uncompiled or unrecognized connectors in this map.
+// An explicit enable selects a capability that this binary cannot provide.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(try_from = "BTreeMap<String, serde_json::Value>")]
+struct DisabledConnectors;
+
+impl TryFrom<BTreeMap<String, serde_json::Value>> for DisabledConnectors {
+    type Error = &'static str;
+
+    fn try_from(
+        extra: BTreeMap<String, serde_json::Value>,
+    ) -> std::result::Result<Self, Self::Error> {
+        for config in extra.values() {
+            if config
+                .get("enabled")
+                .is_some_and(|v| v.as_bool() != Some(false))
+            {
+                return Err("cannot enable an unsupported connector");
+            }
+        }
+        adx_compat::warn_unknown("ConnectorsConfig", extra.keys(), &[]);
+        Ok(Self)
+    }
 }
 
 impl ConnectorsConfig {

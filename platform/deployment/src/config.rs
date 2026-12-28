@@ -536,26 +536,7 @@ impl Deployment {
         if value.get("profile").is_some() && value.get("services").is_some() {
             return Err("profile and services are mutually exclusive".into());
         }
-        if let Err(error) = map_string_values(&mut value, expand_environment_string) {
-            // A variable belonging only to a future setting need not exist yet.
-            // Retry with the original YAML so escaped dollars expand exactly once.
-            let mut original: Value = serde_saphyr::from_slice(&bytes)?;
-            if original.get("profile").is_some() {
-                adx_core::compat::decode_known::<ProfileDeployment>(&mut original)
-                    .map_err(|_| error)?;
-                // These partial overrides are raw JSON until the profile is merged.
-                if let Some(patch) = original.get_mut("tracing") {
-                    adx_core::compat::decode_known::<Option<Tracing>>(patch)?;
-                }
-                if let Some(patch) = original.get_mut("logging") {
-                    adx_core::compat::decode_known::<Option<crate::logging::Policy>>(patch)?;
-                }
-            } else {
-                adx_core::compat::decode_known::<Deployment>(&mut original).map_err(|_| error)?;
-            }
-            map_string_values(&mut original, expand_environment_string)?;
-            value = original;
-        }
+        expand_config(&mut value)?;
         // Preserve the distinction between an inherited profile default and an explicit bind.
         let root_only = value.get("profile").is_some()
             && value
@@ -578,15 +559,7 @@ impl Deployment {
                 .map_err(|error| format!("invalid profile configuration: {error}"))?;
             resolve_profile(profile)?
         } else {
-            let runtime = &value["runtime_profile"];
-            if runtime.get("bootstrap").is_none() && runtime["rootfs"]["type"] == "local" {
-                let package = value["package_dir"].as_str().ok_or("missing package_dir")?;
-                let class = runtime["rootfs"]["runtime_class"]
-                    .as_str()
-                    .unwrap_or_default();
-                value["runtime_profile"]["bootstrap"] =
-                    serde_json::to_value(local_bootstrap(Path::new(package), class)?)?;
-            }
+            default_local_bootstrap(&mut value)?;
             adx_core::compat::from_value(value)
                 .map_err(|error| format!("invalid deployment configuration: {error}"))?
         };
@@ -720,7 +693,7 @@ impl Deployment {
     /// Serialize resolved configuration with literal dollar signs preserved on reload.
     pub fn effective_yaml(&self) -> Result<String> {
         let mut value = serde_json::to_value(self)?;
-        map_string_values(&mut value, |text| Ok(text.replace('$', "$$")))?;
+        map_string_values(&mut value, &mut |text| Ok(text.replace('$', "$$")))?;
         serde_saphyr::to_string(&value)
             .map_err(|error| format!("cannot serialize effective deployment: {error}").into())
     }
@@ -1404,16 +1377,32 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
         deployment.runtime_profile = adx_core::compat::from_value(environment)
             .map_err(|error| format!("invalid environment override: {error}"))?;
     }
-    let http_listeners = input.ingress_http_listen.map(
-        |listen| serde_json::json!([{"listen":listen,"tls":false,"allow_http_credentials":true}]),
-    );
+    #[derive(Deserialize, Serialize, PartialEq)]
+    struct Listener {
+        listen: std::net::SocketAddr,
+        #[serde(default)]
+        tls: bool,
+        #[serde(default)]
+        allow_http_credentials: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        allowed_routes: Option<Vec<Value>>,
+    }
+    let http_listeners = input.ingress_http_listen.map(|listen| {
+        [Listener {
+            listen,
+            tls: false,
+            allow_http_credentials: true,
+            allowed_routes: None,
+        }]
+    });
     for (role, patch) in input.service_overrides {
         if role == Role::Ingress {
             if let (Some(expected), Some(listeners)) = (
                 &http_listeners,
                 patch.env.get("ADX_DATA_PLANE_INGRESS_LISTENERS"),
             ) {
-                if serde_json::from_str::<Value>(listeners)? != *expected {
+                let actual: Vec<Listener> = adx_core::compat::from_str(listeners)?;
+                if actual.as_slice() != expected {
                     return Err("ingress_http_listen conflicts with service_overrides.ingress.env.ADX_DATA_PLANE_INGRESS_LISTENERS".into());
                 }
             }
@@ -1500,7 +1489,7 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
             .ok_or("ingress_http_listen requires an Ingress role")?;
         ingress.env.insert(
             "ADX_DATA_PLANE_INGRESS_LISTENERS".into(),
-            listeners.to_string(),
+            serde_json::to_string(&listeners)?,
         );
         for key in [
             "ADX_DATA_PLANE_INGRESS_TLS_CERT",
@@ -1549,7 +1538,91 @@ fn merge_value(target: &mut Value, patch: Value) {
     }
 }
 
-fn map_string_values(value: &mut Value, transform: fn(&str) -> Result<String>) -> Result<()> {
+fn default_local_bootstrap(value: &mut Value) -> Result<()> {
+    let runtime = &value["runtime_profile"];
+    if runtime.get("bootstrap").is_none() && runtime["rootfs"]["type"] == "local" {
+        let package = value["package_dir"].as_str().ok_or("missing package_dir")?;
+        let class = runtime["rootfs"]["runtime_class"]
+            .as_str()
+            .unwrap_or_default();
+        value["runtime_profile"]["bootstrap"] =
+            serde_json::to_value(local_bootstrap(Path::new(package), class)?)?;
+    }
+    Ok(())
+}
+
+// Resolve selectors (including a profile supplied by an environment variable)
+// before deciding which overrides are consumed. Unknown settings may reference
+// variables that do not exist on this release.
+fn expand_config(value: &mut Value) -> Result<()> {
+    let mut expanded = value.clone();
+    let mut failure = None;
+    map_string_values(
+        &mut expanded,
+        &mut |text| match expand_environment_string(text) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                failure.get_or_insert(error);
+                Ok(text.to_owned())
+            }
+        },
+    )?;
+    let Some(error) = failure else {
+        *value = expanded;
+        return Ok(());
+    };
+    // Use the same typed shapes as the normal loader. Overlays are partial,
+    // so inspect them against the built-in defaults without applying those
+    // defaults to the user's document.
+    if expanded.get("profile").is_some() {
+        let profile = adx_core::compat::decode_known::<ProfileDeployment>(&mut expanded)
+            .map_err(|_| error)?;
+        let mut defaults: Value = serde_saphyr::from_str(profile.profile.template())?;
+        const OVERRIDES: [&str; 3] = ["logging", "tracing", "runtime_profile"];
+        for key in OVERRIDES {
+            if let Some(patch) = expanded.get(key) {
+                merge_value(&mut defaults[key], patch.clone());
+            }
+        }
+        adx_core::compat::decode_known::<Deployment>(&mut defaults)?;
+        for key in OVERRIDES {
+            if let Some(patch) = expanded.get_mut(key) {
+                *patch = defaults[key].take();
+            }
+        }
+    } else {
+        default_local_bootstrap(&mut expanded)?;
+        adx_core::compat::decode_known::<Deployment>(&mut expanded).map_err(|_| error)?;
+    }
+    // Re-expand only retained inputs, starting from the original strings so
+    // escaped dollars and defaults are interpreted once.
+    retain_fields(value, &expanded);
+    map_string_values(value, &mut expand_environment_string)
+}
+
+fn retain_fields(input: &mut Value, shape: &Value) {
+    match (input, shape) {
+        (Value::Object(fields), Value::Object(known)) => fields.retain(|key, value| {
+            if let Some(child) = known.get(key) {
+                retain_fields(value, child);
+                true
+            } else {
+                false
+            }
+        }),
+        (Value::Array(items), Value::Array(known)) => {
+            for (item, child) in items.iter_mut().zip(known) {
+                retain_fields(item, child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn map_string_values(
+    value: &mut Value,
+    transform: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<()> {
     match value {
         Value::String(text) => *text = transform(text)?,
         Value::Array(values) => {

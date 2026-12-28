@@ -121,7 +121,11 @@ optional fields on these same objects are allowed. Execd uses only
 `timeoutSeconds` for a local checkpoint, even when a similar key is present.
 
 Inspect all conversions, including tagged variants, flattened fields, raw maps,
-retry comparisons and digests. Use effective arguments for retries. Redis
+retry comparisons and digests. Unknown options must not require environment
+variables. Check partial profile overrides against the merged configuration.
+Select exactly one mount source and reject known options for a different
+checkpoint backend. Use effective arguments for retries, including embedded
+JSON and equivalent listener settings. Redis
 compare-and-set operations must fence on the exact record inspected. Decoding
 and encoding a record before comparing bytes can lose an extension and simulate
 a concurrent modification. Do not persist an extra copy of the original record.
@@ -131,8 +135,8 @@ Keep the existing epoch, revision, identity and conflict checks.
 
 Apply the same rule to operator TOML, nested HIXL and workspace settings,
 recognized connector options, credential files, jobs and shared descriptors.
-CLI flags still use the CLI parser. Ignoring a new configuration key cannot
-install a missing connector or provide a new transport. Validate the selected
+CLI flags still use the CLI parser. Ignore disabled connectors that the binary
+does not provide. Reject an explicit request to enable one. Validate the selected
 backend, device set, trust settings, directories, identities and bounds.
 
 Quota updates reject the delete operation's `epoch` precondition because the

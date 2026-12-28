@@ -167,16 +167,23 @@ pub(super) fn validate_process(cfg: &Config) -> Result<()> {
 
 #[cfg(test)]
 #[test]
-fn read_tuning_accepts_extensions_but_not_unknown_root_switches() {
+fn root_and_read_tuning_extensions_preserve_known_settings() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let parse = |text: &str| {
         std::fs::write(file.path(), text).unwrap();
         read_file(Some(file.path()))
     };
-    let cfg = parse("[dfs_read_pipeline]\nmax_rpcs = 7\nfuture_window = 64").unwrap();
-    assert_eq!(cfg.dfs_read_pipeline.unwrap().max_rpcs, 7);
+    for text in [
+        "[dfs_read_pipeline]\nmax_rpcs = 7",
+        "unknown_node_switch = true\n[dfs_read_pipeline]\nmax_rpcs = 7\nfuture_window = 64",
+    ] {
+        assert_eq!(parse(text).unwrap().dfs_read_pipeline.unwrap().max_rpcs, 7);
+    }
     assert!(parse("[dfs_read_pipeline]\nmax_rpcs = 'bad'").is_err());
-    assert!(parse("unknown_node_switch = true").is_err());
+    assert!(parse("[connectors.future]\nenabled = false").is_ok());
+    assert!(parse("[connectors.future]\nenabled = true").is_err());
+    #[cfg(not(feature = "overlaybd-connector"))]
+    assert!(parse("[connectors.overlaybd]\nenabled = true").is_err());
 }
 
 #[cfg(test)]

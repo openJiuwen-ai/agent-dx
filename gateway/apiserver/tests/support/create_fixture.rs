@@ -4,6 +4,7 @@ const BUILD_ID: &str = "550e8400-e29b-41d4-a716-446655440011";
 #[derive(Default)]
 struct State {
     entry_node: Mutex<Option<pb::NodeEndpoint>>,
+    pauses: Mutex<Vec<pb::PauseEnvironmentRequest>>,
     local_persistence: Mutex<Vec<bool>>,
     local_requests: Mutex<Vec<String>>,
     owners: Mutex<HashMap<String, pb::GetEnvironmentResponse>>,
@@ -903,6 +904,29 @@ fn caller() -> pb::CallerContext {
 }
 
 service_impl!(pb::node_service_server::NodeService, {
+    async fn pause_environment(&self, request: Request<pb::PauseEnvironmentRequest>) -> Result<Response<pb::EnvironmentResult>, Status> {
+        let request = request.into_inner();
+        let mut pauses = self.0.pauses.lock().unwrap();
+        pauses.push(request.clone());
+        if pauses.len() <= 2 {
+            return Err(Status::unavailable("lost pause reply"));
+        }
+        let id = &request.assignment.as_ref().unwrap().environment_id;
+        let mut record = self.0.owners.lock().unwrap()[id].record.clone().unwrap();
+        record.state = pb::EnvironmentState::Paused as i32;
+        record.last_operation = Some(pb::CompletedOperation {
+            id: request.operation_id.clone(), kind: pb::LifecycleKind::Pause as i32,
+            expected_revision: request.expected_revision,
+        });
+        record.checkpoint = Some(pb::RestorePoint {
+            id: request.operation_id,
+            artifact: Some(pb::CheckpointArtifact { size_bytes: 1, ..Default::default() }),
+            ..Default::default()
+        });
+        Ok(Response::new(pb::EnvironmentResult {
+            record: Some(record), durability: pb::Durability::Published as i32, ..Default::default()
+        }))
+    }
     async fn create_local_environment(&self, request: Request<pb::LocalEnvironmentCreateRequest>) -> Result<Response<pb::EnvironmentResult>, Status> {
         let trace = adx_observability::trace::Trace::rpc("test.node.create_local_environment", &request);
         trace.run_result(async {
@@ -925,7 +949,6 @@ service_impl!(pb::node_service_server::NodeService, {
     get_session(GetNodeSessionRequest) -> GetNodeSessionResponse,
     create_environment(StartAssignedEnvironmentRequest) -> EnvironmentResult,
     delete_environment(DeleteEnvironmentRequest) -> EnvironmentResult,
-    pause_environment(PauseEnvironmentRequest) -> EnvironmentResult,
     resume_environment(ResumeEnvironmentRequest) -> EnvironmentResult,
     ensure_environment_running(EnsureEnvironmentRunningRequest) -> EnvironmentResult,
     update_network_policy(UpdateNetworkPolicyRequest) -> EnvironmentResult,

@@ -1288,6 +1288,28 @@ fn legacy_packaged_bootstrap_upgrades_only_with_split_layout() {
 }
 
 #[test]
+fn unknown_variables_do_not_change_resolved_profiles() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    let load = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        Deployment::load(&path).unwrap().effective_yaml().unwrap()
+    };
+    for (base, extra) in [
+        ("schema_version: 1\nprofile: ${ADX_REVIEW_PROFILE:-coordinator}\n", "future_hint: ${ADX_TEST_DEPLOYMENT_UNSET}"),
+        ("schema_version: 1\nprofile: standalone\npackage_dir: /srv/adx/current\nruntime_profile:\n  rootfs:\n    readonly: true\n", "    future_hint: '${ADX_TEST_DEPLOYMENT_UNSET}'"),
+    ] {
+        assert_eq!(load(base), load(&format!("{base}{extra}")));
+    }
+    std::fs::write(&path, "schema_version: 1\nprofile: standalone\nfuture: ${ADX_FUTURE_HINT}\nnamespace: ${ADX_TEST_DEPLOYMENT_UNSET}").unwrap();
+    let err = Deployment::load(&path).err().unwrap();
+    assert!(
+        err.to_string().contains("ADX_TEST_DEPLOYMENT_UNSET"),
+        "{err}"
+    );
+}
+
+#[test]
 fn deployment_accepts_extensions_without_retaining_them() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("standalone.yaml");
@@ -1364,6 +1386,7 @@ fn bootstrap_defaults_follow_package_layout_and_preserve_overrides() {
         assert!(Deployment::load(&path).is_err());
         for (extra, expected) in [
             ("", "/srv/adx/runtime/execd"),
+            ("  future_hint: ${ADX_TEST_DEPLOYMENT_UNSET}", "/srv/adx/runtime/execd"),
             ("  bootstrap: {type: bind, root: /custom/execd, target: /__adx, entrypoint: [/__adx_init/adx-init]}", "/custom/execd"),
         ] {
             std::fs::write(&path, format!("{config}{extra}")).unwrap();

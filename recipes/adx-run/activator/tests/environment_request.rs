@@ -39,8 +39,13 @@ fn creates_with_platform_and_template_egress_in_one_network_policy() {
     });
     template["network"]["egress"]["allow"][0]["futureHint"] = json!(true);
     let draft: adx_agent_core::TemplateDraft = serde_json::from_value(template.clone()).unwrap();
-    template["network"]["egress"]["allow"][0]["priority"] = json!(400);
-    assert!(serde_json::from_value::<adx_agent_core::TemplateDraft>(template).is_err());
+    for list in ["allow", "deny"] {
+        let mut invalid = template.clone();
+        let mut rule = template["network"]["egress"]["allow"][0].clone();
+        rule["priority"] = json!(400);
+        invalid["network"]["egress"][list] = json!([rule]);
+        assert!(serde_json::from_value::<adx_agent_core::TemplateDraft>(invalid).is_err());
+    }
     let mut request = request();
     request.execution = (&draft.with_version("1".into())).into();
     let input = create_input(&request, Duration::from_secs(60), Some(&config)).unwrap();

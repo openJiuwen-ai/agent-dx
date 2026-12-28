@@ -80,6 +80,9 @@ pub struct PlatformEgressRule {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct EgressRule {
+    // PlatformEgressRule consumes this before flattening its destination.
+    #[serde(default, rename = "priority", skip_serializing)]
+    reserved_priority: crate::compat::Unsupported,
     pub cidr: ipnet::Ipv4Net,
     pub protocol: EgressProtocol,
     #[serde(skip_serializing_if = "Option::is_none")]
