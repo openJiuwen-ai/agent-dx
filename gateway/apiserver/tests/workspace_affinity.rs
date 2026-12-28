@@ -890,6 +890,13 @@ async fn resolve_paths_timeout_keeps_placement_even_when_fail_closed() {
     let expected = service
         .prepare_create_with_request(input.clone(), &caller(), "slow")
         .unwrap();
+
+    // Freeze time before either lookup starts its deadline. The blocking task
+    // prevents Tokio from auto-advancing while we wait for real TCP I/O.
+    let (release, wait) = std::sync::mpsc::channel();
+    let guard = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(5)));
+    tokio::time::pause();
+
     let first_server = path_service(vec![serve(response("200 OK", READY))], "fail_closed");
     let initial = first_server
         .prepare_create_with_workspace_affinity(create_request(REAL), &caller(), "slow")
@@ -905,10 +912,6 @@ async fn resolve_paths_timeout_keeps_placement_even_when_fail_closed() {
         socket = receive_request(&first) => socket,
         result = &mut request => panic!("first endpoint skipped: {result:?}"),
     };
-    // A blocking task prevents the paused clock from auto-advancing during TCP I/O.
-    let (release, wait) = std::sync::mpsc::channel();
-    let guard = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(5)));
-    tokio::time::pause();
     tokio::time::advance(Duration::from_millis(800)).await;
     socket
         .write_all(&response("503 Service Unavailable", "{}"))
