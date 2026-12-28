@@ -42,7 +42,9 @@ struct Backend {
     stats_active: std::sync::atomic::AtomicUsize,
     stats_peak: std::sync::atomic::AtomicUsize,
     checkpoint_commit_failures: Mutex<usize>,
+    workload_status_reads: Mutex<usize>,
     workload_ack_failures: Mutex<usize>,
+    lose_workload_reply: Mutex<bool>,
     prepare_ids: Mutex<Vec<String>>,
     prepare_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     prepare_entered: tokio::sync::Notify,
@@ -357,6 +359,7 @@ impl CheckpointCooperation for Backend {
         &self,
         record: &EnvironmentRecord,
     ) -> Result<Option<adx_core::runtime::RuntimeStatus>> {
+        *self.workload_status_reads.lock().unwrap() += 1;
         Ok(self.workload_request.lock().unwrap().clone().map(|id| {
             adx_core::runtime::RuntimeStatus {
                 required_services: Default::default(),
@@ -411,6 +414,11 @@ impl CheckpointCooperation for Backend {
             "checkpoint-error"
         });
         self.workload_request.lock().unwrap().take();
+        if std::mem::take(&mut *self.lose_workload_reply.lock().unwrap()) {
+            return Err(Error::Unavailable(
+                "workload reply lost after delivery".into(),
+            ));
+        }
         Ok(())
     }
     async fn prepare(&self, _: &EnvironmentRecord, operation_id: &str) -> Result<()> {

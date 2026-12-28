@@ -415,17 +415,145 @@ async fn failed_workload_reply_after_abort_does_not_retire_a_running_execution()
 }
 
 #[tokio::test]
+async fn snapshot_after_acknowledged_workload_does_not_query_execd_again() {
+    let (temp, backend, _, spec, assignment) = fixture();
+    let node = shared_node(&temp, &backend, &spec, false);
+    let h = node.environment(spec, assignment).unwrap();
+    h.create().await.unwrap();
+    backend
+        .declare_running_inputs
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    for generation in 1..=3 {
+        *backend.workload_request.lock().unwrap() = Some(format!("workload-{generation}"));
+        h.tick().await.unwrap();
+        let current = h.sync().await.unwrap().record;
+        h.snapshot(SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: format!("snapshot-{generation}"),
+            expected_revision: current.revision,
+            names: vec![],
+            timeout_seconds: 60,
+        })
+        .await
+        .unwrap();
+        // Each tick observes the request once. Neither capture needs another read.
+        assert_eq!(*backend.workload_status_reads.lock().unwrap(), generation);
+    }
+}
+
+#[tokio::test]
+async fn polling_reply_loss_does_not_arm_stream_disconnect() {
+    use adxlet::runtime_control::RuntimeControlClient;
+    let (temp, backend, _, spec, assignment) = fixture();
+    let (node, _) = snapshot_journal_node(&temp, &backend, spec.resources);
+    let node = node
+        .with_runtime_control(RuntimeControlClient::new(1, Duration::from_secs(2)).unwrap())
+        .unwrap()
+        .with_health_check(Some(1))
+        .unwrap();
+    let h = node.environment(spec, assignment).unwrap();
+    h.create().await.unwrap();
+    *backend.workload_request.lock().unwrap() = Some("workload-a".into());
+    *backend.lose_workload_reply.lock().unwrap() = true;
+    assert!(h.tick().await.is_err());
+    assert!(backend.workload_request.lock().unwrap().is_none());
+
+    // Wake the lifecycle timer for an unrelated journal retry, then pass
+    // the reconnect grace period without another polling tick.
+    *backend.unavailable_commit.lock().unwrap() = true;
+    assert_eq!(h.sync().await.unwrap().durability, Durability::Journaled);
+    *backend.unavailable_commit.lock().unwrap() = false;
+    for seconds in [2, 6] {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+        let state = h.sync().await.unwrap().record.state;
+        assert_eq!(state, EnvironmentState::Running);
+    }
+    assert_eq!(*backend.workload_status_reads.lock().unwrap(), 1);
+
+    // An empty poll clears the pending request. B needs no extra lookup.
+    *backend.activity.lock().unwrap() = Some((1, 0));
+    h.tick().await.unwrap();
+    h.snapshot(SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "snapshot-b".into(),
+        expected_revision: h.sync().await.unwrap().record.revision,
+        names: vec![],
+        timeout_seconds: 60,
+    })
+    .await
+    .unwrap();
+    assert_eq!(*backend.workload_status_reads.lock().unwrap(), 2);
+}
+
+#[tokio::test]
 async fn snapshot_waits_for_failed_workload_reply_before_replacing_the_hold() {
+    check_interleaved_snapshot(WorkloadOutcome::MissingDeclaration, false).await;
+}
+
+#[tokio::test]
+async fn snapshot_waits_for_aborted_workload_reply() {
+    check_interleaved_snapshot(WorkloadOutcome::Aborted, false).await;
+}
+
+#[tokio::test]
+async fn snapshot_waits_for_committed_workload_reply() {
+    check_interleaved_snapshot(WorkloadOutcome::Committed, false).await;
+}
+
+#[tokio::test]
+async fn snapshot_can_follow_an_acknowledged_workload_after_reply_loss() {
+    for outcome in [
+        WorkloadOutcome::Aborted,
+        WorkloadOutcome::MissingDeclaration,
+        WorkloadOutcome::Committed,
+    ] {
+        check_interleaved_snapshot(outcome, true).await;
+    }
+}
+
+enum WorkloadOutcome {
+    Aborted,
+    MissingDeclaration,
+    Committed,
+}
+
+async fn check_interleaved_snapshot(outcome: WorkloadOutcome, delivered: bool) {
+    use adx_core::runtime::CheckpointPhase;
+    let aborted = matches!(outcome, WorkloadOutcome::Aborted);
+    let committed = matches!(outcome, WorkloadOutcome::Committed);
     let (temp, backend, _, spec, assignment) = fixture();
     let node = shared_node(&temp, &backend, &spec, false);
     let h = node.environment(spec, assignment).unwrap();
     let running = h.create().await.unwrap().record;
     *backend.workload_request.lock().unwrap() = Some("workload-a".into());
-    *backend.workload_ack_failures.lock().unwrap() = 1;
+    *backend.reject_running_capture.lock().unwrap() = aborted;
+    backend
+        .declare_running_inputs
+        .store(committed, std::sync::atomic::Ordering::Relaxed);
+    *backend.workload_ack_failures.lock().unwrap() = usize::from(!delivered);
+    *backend.lose_workload_reply.lock().unwrap() = delivered;
     assert!(h.tick().await.is_err());
-    *backend.workload_phase.lock().unwrap() = Some(adx_core::runtime::CheckpointPhase::Resumed);
+    *backend.workload_phase.lock().unwrap() = Some(if aborted {
+        CheckpointPhase::Aborted
+    } else {
+        CheckpointPhase::Resumed
+    });
+    assert_eq!(
+        backend.workload_request.lock().unwrap().is_none(),
+        delivered
+    );
     let pending = h.sync().await.unwrap().record;
-    assert!(matches!(pending.execution_artifacts.as_slice(), [a] if a.size_bytes > 0));
+    assert_eq!(
+        pending.checkpoint.as_ref().map(|cp| cp.id.as_str()),
+        committed.then_some("workload-a")
+    );
+    if aborted {
+        assert!(pending.execution_artifacts.is_empty());
+    } else {
+        assert!(matches!(pending.execution_artifacts.as_slice(), [a] if a.size_bytes > 0));
+    }
     let request = SnapshotRequest {
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "snapshot-b".into(),
@@ -433,34 +561,43 @@ async fn snapshot_waits_for_failed_workload_reply_before_replacing_the_hold() {
         names: vec![],
         timeout_seconds: 60,
     };
-    assert!(h.snapshot(request.clone()).await.is_err());
-    let current = h.sync().await.unwrap().record;
-    assert_eq!(current.state, EnvironmentState::Running);
-    assert_eq!(current.runtime, running.runtime);
-    assert_eq!(current.execution_artifacts, pending.execution_artifacts);
-    assert_eq!(current.observation, pending.observation);
-    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
-    assert_eq!(
-        backend.prepare_ids.lock().unwrap().as_slice(),
-        ["workload-a"]
-    );
-    assert!(!backend.events.lock().unwrap().iter().any(|e| e == "remove"));
-
-    assert!(h.tick().await.is_err());
-    assert!(backend.workload_request.lock().unwrap().is_none());
+    *backend.reject_running_capture.lock().unwrap() = false;
     backend
         .declare_running_inputs
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    if !delivered {
+        let result = h.snapshot(request.clone()).await;
+        let current = h.sync().await.unwrap().record;
+        assert_eq!(current.state, EnvironmentState::Running);
+        assert!(matches!(result, Err(Error::Unavailable(_))));
+        assert_eq!(current.runtime, running.runtime);
+        assert_eq!(current.checkpoint, pending.checkpoint);
+        assert_eq!(current.execution_artifacts, pending.execution_artifacts);
+        assert_eq!(current.observation, pending.observation);
+        assert_eq!(
+            std::fs::read_dir(temp.path()).unwrap().count(),
+            usize::from(!aborted)
+        );
+        assert_eq!(
+            backend.prepare_ids.lock().unwrap().as_slice(),
+            ["workload-a"]
+        );
+        assert!(!backend.events.lock().unwrap().iter().any(|e| e == "remove"));
+        assert_eq!(h.tick().await.is_ok(), committed);
+        assert!(backend.workload_request.lock().unwrap().is_none());
+    }
     h.snapshot(request).await.unwrap();
     let current = h.sync().await.unwrap().record;
     assert_eq!(current.runtime, running.runtime);
     assert_eq!(current.state, EnvironmentState::Running);
+    assert_eq!(current.checkpoint, pending.checkpoint);
     let events = backend.events.lock().unwrap();
-    assert_eq!(
-        events.iter().filter(|e| *e == "checkpoint-running").count(),
-        2
-    );
-    assert!(!events.iter().any(|e| e == "remove"));
+    let count = |name: &str| events.iter().filter(|e| e.as_str() == name).count();
+    assert_eq!(count("checkpoint-running"), 2);
+    assert_eq!(count("handoff"), if aborted { 1 } else { 2 });
+    assert_eq!(count("checkpoint-ack"), usize::from(committed));
+    assert_eq!(count("checkpoint-error"), usize::from(!committed));
+    assert_eq!(count("remove"), 0);
 }
 
 #[tokio::test]

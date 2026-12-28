@@ -99,12 +99,9 @@ impl Controller {
         let Some(services) = self.services.checkpoint.clone() else {
             return Ok(());
         };
-        let Some(status) = services.cooperation.workload_status(&self.record).await? else {
+        let Some(status) = self.observe_workload(&services).await? else {
             return Ok(());
         };
-        if status.identity != crate::runtime_control::RuntimeControlClient::identity(&self.record) {
-            return Err(Error::Conflict);
-        }
         let protected = self.protected_handoff(&status);
         let aborted = workload_aborted(&status);
         let Some(id) = status.requested_checkpoint else {
@@ -149,8 +146,7 @@ impl Controller {
         let Some(services) = self.services.checkpoint.clone() else {
             return Ok(false);
         };
-        let status = services.cooperation.workload_status(&self.record).await?;
-        let Some(status) = status else {
+        let Some(status) = self.observe_workload(&services).await? else {
             return Ok(false);
         };
         let storage = self
@@ -175,9 +171,6 @@ impl Controller {
             return Err(error);
         }
         self.idle = None;
-        if status.identity != crate::runtime_control::RuntimeControlClient::identity(&self.record) {
-            return Err(Error::Conflict);
-        }
         let deadline = match checkpoint_deadline(status.requested_checkpoint_deadline_unix_millis)
             .and_then(|deadline| {
                 let fixed = self.workload_deadline(&status.identity, &id);
@@ -218,6 +211,7 @@ impl Controller {
                     .finish_workload(&self.record, &id, None),
             )
             .await?;
+            self.workload_finished();
             return Ok(true);
         }
         if status.phase != RuntimePhase::Running
@@ -512,6 +506,7 @@ impl Controller {
                 .finish_workload(&self.record, &id, None),
         )
         .await?;
+        self.workload_finished();
         Ok(true)
     }
 }
