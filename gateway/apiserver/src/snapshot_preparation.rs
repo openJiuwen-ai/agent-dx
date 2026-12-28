@@ -440,6 +440,37 @@ mod tests {
     }
 
     #[test]
+    fn seed_string_extensions_preserve_object_boundaries() {
+        for (original, extended) in [
+            ("{}", "{\n  \"futureHint\": 1\n}"),
+            ("{ }", "{ }"),
+            (r#"{"storageInfo":{}}"#, r#"{"storageInfo":{ "hint":1 }}"#),
+            (
+                r#"{ "readonly": true }"#,
+                r#"{ "hint":1,"readonly": true }"#,
+            ),
+            (
+                r#"{ "readonly": true }"#,
+                r#"{ "readonly": true ,"hint":1}"#,
+            ),
+            (
+                r#"{ "runtime": "runsc", "readonly": true }"#,
+                r#"{ "runtime": "runsc", "hint":1,"readonly": true }"#,
+            ),
+            (
+                "{\n  \"readonly\": true\n}",
+                "{\n  \"readonly\": true,\n  \"hint\": 1\n}",
+            ),
+        ] {
+            let mut environment = json!({"rootfs":extended});
+            let (filtered, _) = crate::contract::retain_seed_fields(&mut environment)
+                .unwrap()
+                .unwrap();
+            assert_eq!(filtered, original, "{extended}");
+        }
+    }
+
+    #[test]
     fn reference_extensions_do_not_change_the_operation_or_drop_a_condition() {
         let owner = json!({"kind":"template","name":"app","version":"1"});
         let mut request = json!({"operation":"release","owner":owner});

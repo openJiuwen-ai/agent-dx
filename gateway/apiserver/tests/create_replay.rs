@@ -431,11 +431,16 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
             r#"{ "readonly": true, "futureHint": 1 }"#,
         )),
     ] {
-        check_seed_replay(rootfs).await;
+        check_seed_replay(rootfs, None).await;
+    }
+    // A pretty serializer emits {} until it has a member to indent. Exercise
+    // both registration orders explicitly, without racing the first write.
+    for extra_first in [false, true] {
+        check_seed_replay(Some(("{}", "{\n  \"futureHint\": 1\n}")), Some(extra_first)).await;
     }
 }
 
-async fn check_seed_replay(rootfs: Option<(&str, &str)>) {
+async fn check_seed_replay(rootfs: Option<(&str, &str)>, extra_first: Option<bool>) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let fixture =
         Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;
@@ -454,8 +459,9 @@ async fn check_seed_replay(rootfs: Option<(&str, &str)>) {
     let mut config = fixture.clients.config.clone();
     config.oversubscription.as_mut().unwrap().cpu = 2.0;
     let replica = Api::new(Clients::new(config).unwrap()).unwrap();
-    *fixture.state.native_initial_lookups.lock().unwrap() =
-        Some(Arc::new(tokio::sync::Barrier::new(2)));
+    *fixture.state.native_initial_lookups.lock().unwrap() = extra_first
+        .is_none()
+        .then(|| Arc::new(tokio::sync::Barrier::new(2)));
     let send = |api, key: &str, body: String| {
         let path = path.clone();
         let authorization = format!("Bearer {}", key.repeat(4));
@@ -488,10 +494,13 @@ async fn check_seed_replay(rootfs: Option<(&str, &str)>) {
     extended["volume"]["source"]["futureHint"] = 3.into();
     extended["volume"]["create_options"]["futureHint"] = 4.into();
     let responses = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            send(fixture.api.clone(), "seed-test", extended.to_string()),
-            send(replica, "seed-test", input.to_string()),
-        )
+        let extra = send(fixture.api.clone(), "seed-test", extended.to_string());
+        let original = send(replica, "seed-test", input.to_string());
+        match extra_first {
+            Some(true) => (extra.await, original.await),
+            Some(false) => (original.await, extra.await),
+            None => tokio::join!(extra, original),
+        }
     })
     .await
     .unwrap();
@@ -556,7 +565,11 @@ async fn check_seed_replay(rootfs: Option<(&str, &str)>) {
         decode(response),
         json!({"status":"ready","snapshot_id":"snapshot-ready"})
     );
-    if rootfs.is_some() {
+    if extra_first.is_some() {
+        let retry = send(fixture.api.clone(), "seed-test", extended.to_string()).await;
+        assert_eq!(retry.status(), 200);
+        assert_eq!(decode(retry)["snapshot_id"], "snapshot-ready");
+    } else if rootfs.is_some() {
         // Simulate a registration from the old raw-string writer and the compact writer.
         use sha2::{Digest, Sha256};
         for raw in [r#"{ "readonly": true }"#, r#"{"readonly":true}"#] {

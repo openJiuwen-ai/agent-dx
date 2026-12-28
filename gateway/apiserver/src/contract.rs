@@ -881,12 +881,20 @@ fn seed_rootfs(raw: &str, known: &Value) -> serde_json::Result<String> {
     let (prefix, mut rest) = raw
         .split_once('{')
         .ok_or_else(|| serde_json::Error::custom("invalid rootfs object"))?;
+    if rest.trim_start().starts_with('}') {
+        return Ok(raw.to_owned());
+    }
     let mut out = format!("{prefix}{{");
-    let mut first = true;
+    // Keep the whitespace on each side of a retained member. Across skipped
+    // keys, the first nonempty indentation belongs to the next retained key.
+    let mut indent = "";
+    let mut trailing = None;
     while !rest.trim_start().starts_with('}') {
-        let separator = rest;
         rest = rest.trim_start().strip_prefix(',').unwrap_or(rest);
-        let start = if first { rest } else { separator };
+        let start = rest.trim_start();
+        if indent.is_empty() {
+            indent = &rest[..rest.len() - start.len()];
+        }
         let key: String = take(&mut rest)?;
         rest = rest
             .trim_start()
@@ -896,14 +904,29 @@ fn seed_rootfs(raw: &str, known: &Value) -> serde_json::Result<String> {
         let header = &start[..start.len() - rest.len()];
         let value: &RawValue = take(&mut rest)?;
         if let Some(field) = known.get(&key) {
+            if let Some(space) = trailing {
+                out.push_str(space);
+                out.push(',');
+            }
+            out.push_str(indent);
+            indent = "";
             out.push_str(header);
             if field.is_object() {
                 out.push_str(&seed_rootfs(value.get(), field)?);
             } else {
                 out.push_str(value.get());
             }
-            first = false;
+            trailing = Some(&rest[..rest.len() - rest.trim_start().len()]);
         }
+    }
+    // A pretty serializer prints an empty object as {}. Drop indentation
+    // from removed members, including the newline before the closing brace.
+    if let Some(space) = trailing {
+        if rest.starts_with('}') {
+            out.push_str(space);
+        }
+    } else {
+        rest = rest.trim_start();
     }
     out.push_str(rest);
     Ok(out)
