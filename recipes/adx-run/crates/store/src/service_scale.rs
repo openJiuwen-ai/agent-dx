@@ -43,7 +43,7 @@ impl AgentState {
             if w.pinned.is_some() {
                 continue;
             }
-            if groups.insert(&w.session) {
+            if groups.insert(&w.affinity) {
                 cap.queued += 1;
                 earliest = Some(earliest.map_or(w.until.min(w.live_until), |t| {
                     t.min(w.until).min(w.live_until)
@@ -106,7 +106,7 @@ impl AgentState {
                 continue;
             }
             let idle = m.ready_for_admission()
-                && m.sessions == 0
+                && m.affinities == 0
                 && m.running_requests == 0
                 && !bound.contains_key(m.binding.binding_id.as_str())
                 && cap.queued == 0;

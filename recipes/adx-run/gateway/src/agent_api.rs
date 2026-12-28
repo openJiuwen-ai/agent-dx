@@ -31,7 +31,7 @@ fn default_timeout_seconds() -> u64 {
 pub const DEFAULT_EXECD_HTTP_PORT: u16 = 50090;
 
 #[derive(Deserialize)]
-pub struct SessionStoreConfig {
+pub struct AffinityStoreConfig {
     pub redis_url: String,
     pub redis_password_env: Option<String>,
     pub namespace: String,
@@ -39,7 +39,7 @@ pub struct SessionStoreConfig {
 
 #[derive(Deserialize)]
 pub struct AgentConfig {
-    pub session_store: Option<SessionStoreConfig>,
+    pub affinity_store: Option<AffinityStoreConfig>,
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
     pub activator: Option<ActivatorClientConfig>,
@@ -96,7 +96,7 @@ impl AgentApi {
             .activator
             .ok_or_else(|| Error::Invalid("independent Activator configuration required".into()))?;
         let ca = settings.ca_path.map(std::fs::read).transpose()?;
-        let sessions = config.session_store;
+        let affinities = config.affinity_store;
         let control = Arc::new(match settings.discovery {
             Some(discovery) => {
                 if !settings.urls.is_empty() {
@@ -122,7 +122,7 @@ impl AgentApi {
             )?,
         });
         let mut managed = ManagedService::new(control);
-        if let Some(config) = sessions {
+        if let Some(config) = affinities {
             let url = adx_agent_core::redis_url::resolve(
                 &config.redis_url,
                 config.redis_password_env.as_deref(),
@@ -134,7 +134,8 @@ impl AgentApi {
                 Duration::from_secs(3),
             )
             .await?;
-            managed = managed.with_sessions(adx_agent_store::AgentState::ingress(Arc::new(store))?);
+            managed =
+                managed.with_affinities(adx_agent_store::AgentState::ingress(Arc::new(store))?);
         }
         Ok(Self {
             managed: Arc::new(managed),
