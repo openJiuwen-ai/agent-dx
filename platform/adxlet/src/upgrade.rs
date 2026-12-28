@@ -85,7 +85,7 @@ impl UpgradeGate {
             return Err(Error::Invalid("upgrade node session required".into()));
         }
         let mut state: StoredControl = match fs::read(&path) {
-            Ok(bytes) => adx_core::compat::from_slice(&bytes)
+            Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| Error::Invalid(format!("invalid upgrade authority: {e}")))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoredControl::default(),
             Err(e) => return Err(io_error(e)),

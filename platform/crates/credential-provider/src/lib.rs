@@ -37,7 +37,7 @@ pub const LEASE_CACHE_SECONDS: u64 = 60;
 
 /// Metadata about a referenced secret, without its value.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct SecretMetadata {
     pub exists: bool,
     pub version_resolvable: bool,
@@ -262,6 +262,24 @@ pub fn precheck(metadata: &SecretMetadata) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_extensions_do_not_grant_read_access() {
+        let mut wire = serde_json::json!({
+            "exists": true, "versionResolvable": true, "withinReadableScope": false,
+            "futureHint": "available"
+        });
+        let metadata: SecretMetadata = serde_json::from_value(wire.clone()).unwrap();
+        assert!(precheck(&metadata).is_err());
+        assert!(serde_json::to_value(metadata)
+            .unwrap()
+            .get("futureHint")
+            .is_none());
+        wire["withinReadableScope"] = "yes".into();
+        assert!(serde_json::from_value::<SecretMetadata>(wire.clone()).is_err());
+        wire.as_object_mut().unwrap().remove("withinReadableScope");
+        assert!(serde_json::from_value::<SecretMetadata>(wire).is_err());
+    }
 
     #[test]
     fn precheck_requires_existence_resolution_and_scope() {

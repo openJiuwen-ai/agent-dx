@@ -551,19 +551,19 @@ async fn control_response(method: &str, path: &str, body: &[u8]) -> CachedRespon
     let result = match (method, path) {
         ("GET", "/control/v1/status") => Ok(controller.status()),
         ("POST", "/control/v1/checkpoint/finish") => {
-            match adx_core::compat::from_slice::<FinishWorkloadCheckpoint>(body) {
+            match serde_json::from_slice::<FinishWorkloadCheckpoint>(body) {
                 Ok(request) => controller.finish_checkpoint(request),
                 Err(error) => Err(Error::Invalid(error.to_string())),
             }
         }
         ("POST", "/control/v1/checkpoint/prepare") => {
-            match adx_core::compat::from_slice::<PrepareCheckpoint>(body) {
+            match serde_json::from_slice::<PrepareCheckpoint>(body) {
                 Ok(request) => controller.prepare(request).await,
                 Err(error) => Err(Error::Invalid(error.to_string())),
             }
         }
         ("POST", "/control/v1/checkpoint/abort-unstarted") => {
-            match adx_core::compat::from_slice::<AbortCheckpoint>(body) {
+            match serde_json::from_slice::<AbortCheckpoint>(body) {
                 Ok(request) => {
                     controller
                         .abort_unstarted(

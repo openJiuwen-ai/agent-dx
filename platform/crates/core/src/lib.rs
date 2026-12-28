@@ -26,8 +26,9 @@ pub mod volumes;
 
 pub use adx_compat as compat;
 
-/// Retain the strict reader for earlier adx-run releases. Use `compat` for
-/// extensible requests, configuration and persisted data.
+/// Retain the strict reader for earlier adx-run releases. Use native Serde
+/// for extensible records and messages. Reserve `compat` diagnostics for
+/// configuration and public input.
 pub fn reject_ignored_fields<'de, D, T>(input: D) -> std::result::Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,

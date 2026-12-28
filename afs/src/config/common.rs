@@ -178,3 +178,28 @@ fn read_tuning_accepts_extensions_but_not_unknown_root_switches() {
     assert!(parse("[dfs_read_pipeline]\nmax_rpcs = 'bad'").is_err());
     assert!(parse("unknown_node_switch = true").is_err());
 }
+
+#[cfg(test)]
+#[test]
+fn backend_and_connector_options_accept_tuning_hints() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let text = r#"
+[dfs_external_backend]
+store_id = "store"
+generation = "g"
+endpoint = "https://example.org"
+bucket = "bucket"
+region = "region"
+future_batch = 2
+
+[connectors.nydus]
+future_window = 4
+max_requests = 8
+"#;
+    std::fs::write(file.path(), text).unwrap();
+    let cfg = read_file(Some(file.path())).unwrap();
+    assert_eq!(cfg.dfs_external_backend.unwrap().bucket, "bucket");
+    assert_eq!(cfg.connectors.unwrap().nydus.max_requests, 8);
+    std::fs::write(file.path(), text.replace("= 8", "= 'bad'")).unwrap();
+    assert!(read_file(Some(file.path())).is_err());
+}

@@ -118,15 +118,48 @@ impl ReadinessProbe {
 }
 
 /// Periodic workload health check evaluated by Platform, never by Activator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Healthcheck {
-    #[serde(flatten, deserialize_with = "crate::compat::flattened")]
+    #[serde(flatten)]
     pub probe: ReadinessProbe,
     #[serde(default = "default_failure_threshold")]
     pub failure_threshold: u32,
 }
 const fn default_failure_threshold() -> u32 {
     3
+}
+
+// Decode the object directly so public readers can observe probe extensions
+// without enabling path tracking on stored templates and private messages.
+impl<'de> Deserialize<'de> for Healthcheck {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            http_get: Option<HttpGetProbe>,
+            tcp_socket: Option<TcpSocketProbe>,
+            exec: Option<ExecProbe>,
+            #[serde(default)]
+            initial_delay_seconds: u64,
+            #[serde(default = "default_period_seconds")]
+            period_seconds: u64,
+            #[serde(default = "default_timeout_seconds")]
+            timeout_seconds: u64,
+            #[serde(default = "default_failure_threshold")]
+            failure_threshold: u32,
+        }
+        let fields: Fields = crate::compat::object(input)?;
+        Ok(Self {
+            probe: ReadinessProbe {
+                http_get: fields.http_get,
+                tcp_socket: fields.tcp_socket,
+                exec: fields.exec,
+                initial_delay_seconds: fields.initial_delay_seconds,
+                period_seconds: fields.period_seconds,
+                timeout_seconds: fields.timeout_seconds,
+            },
+            failure_threshold: fields.failure_threshold,
+        })
+    }
 }
 
 impl Healthcheck {

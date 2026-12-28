@@ -103,14 +103,14 @@ impl Devices {
 
     fn open(config: OverlaybdConfig) -> io::Result<Self> {
         let journal = match fs::read(config.directory.join("state.json")) {
-            Ok(bytes) => Some(adx_compat::from_slice(&bytes)?),
+            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
         let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
         let released = match fs::read(config.directory.join("released.json")) {
             Ok(bytes) => {
-                let released: Released = adx_compat::from_slice(&bytes)?;
+                let released: Released = serde_json::from_slice(&bytes)?;
                 if released.boot_id == boot_id {
                     released
                 } else {

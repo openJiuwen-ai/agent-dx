@@ -18,7 +18,7 @@ use std::{
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct NydusConfig {
     pub enabled: bool,
     pub root_name: String,

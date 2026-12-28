@@ -522,8 +522,17 @@ impl Deployment {
         let mut value: Value = serde_saphyr::from_slice(&bytes)
             .map_err(|error| format!("invalid deployment YAML: {error}"))?;
         map_string_values(&mut value, expand_environment_string)?;
-        if value.get("profile").is_none() && value.get("service_overrides").is_some() {
-            return Err("service_overrides requires a profile".into());
+        if value.get("profile").is_none() {
+            for key in [
+                "service_overrides",
+                "internal_security",
+                "ingress_http_listen",
+                "unauthenticated_tenant",
+            ] {
+                if value.get(key).is_some() {
+                    return Err(format!("{key} requires a profile").into());
+                }
+            }
         }
         // Preserve the distinction between an inherited profile default and an explicit bind.
         let root_only = value.get("profile").is_some()

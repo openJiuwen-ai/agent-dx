@@ -1,4 +1,6 @@
-//! Additive extensions on typed ADX boundaries. Unknown data never enters the model.
+//! Unknown-field diagnostics for configuration and public requests.
+//! Use native Serde on internal messages and persisted records. Tracking a
+//! path copies map keys even when every field is known.
 use serde::de::{value::MapAccessDeserializer, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_ignored::Path;

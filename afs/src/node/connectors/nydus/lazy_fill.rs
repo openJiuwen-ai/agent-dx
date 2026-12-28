@@ -23,7 +23,7 @@ impl LazyFillHandler for NydusLazyFillHandler {
                 return Err(invalid());
             }
             let source: RegistrySource =
-                adx_compat::from_slice(&request.binding.payload).map_err(|_| invalid())?;
+                serde_json::from_slice(&request.binding.payload).map_err(|_| invalid())?;
             if request.binding.kind == PLAN_KIND {
                 let plan = self
                     .provider

@@ -245,13 +245,11 @@ pub async fn update_alias(
         {
             Ok(value) => {
                 let snapshot: adx_agent_core::activator::AliasSnapshot =
-                    adx_agent_core::compat::from_value(
-                        value.get("alias").cloned().unwrap_or(Value::Null),
-                    )
-                    .map_err(|_| UpstreamError {
-                        status: StatusCode::BAD_GATEWAY,
-                        kind: "upstream_response_invalid",
-                    })?;
+                    serde_json::from_value(value.get("alias").cloned().unwrap_or(Value::Null))
+                        .map_err(|_| UpstreamError {
+                            status: StatusCode::BAD_GATEWAY,
+                            kind: "upstream_response_invalid",
+                        })?;
                 if snapshot.config.tenant != target.tenant_id
                     || snapshot.config.template != template
                     || snapshot.config.alias != alias
@@ -364,7 +362,7 @@ pub(crate) async fn batch_environment_statuses(
         kind: "upstream_response_invalid",
     };
     let catalog: adx_agent_core::activator::BindingCatalogPage =
-        adx_agent_core::compat::from_value(catalog).map_err(|_| invalid())?;
+        serde_json::from_value(catalog).map_err(|_| invalid())?;
     if catalog.bindings.len() > adx_agent_core::limits::BINDING_PAGE_SIZE
         || catalog.bindings.iter().any(|b| {
             b.scope.tenant != tenant.tenant_id
@@ -396,8 +394,7 @@ pub(crate) async fn batch_environment_statuses(
         let value = clients
             .json(tenant, reqwest::Method::GET, url, None, endpoint.timeout_ms)
             .await?;
-        let page: InstancePage =
-            adx_agent_core::compat::from_value(value).map_err(|_| invalid())?;
+        let page: InstancePage = serde_json::from_value(value).map_err(|_| invalid())?;
         if page.items.len() > PAGE_SIZE
             || (!page.next_page_token.is_empty() && !seen.insert(page.next_page_token.clone()))
         {

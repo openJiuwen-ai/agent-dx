@@ -722,7 +722,7 @@ pub(crate) fn network_policy(
         return Ok(None);
     }
     let value: Network =
-        adx_core::compat::from_value(value).map_err(|_| invalid("invalid network policy"))?;
+        serde_json::from_value(value).map_err(|_| invalid("invalid network policy"))?;
     if value.block_network && (!value.dns_blacklist.is_empty() || value.schema_version != 0) {
         return Err(invalid("legacy network policies cannot be combined"));
     }
@@ -1062,7 +1062,7 @@ pub fn create_spec_with_oversubscription(
         .collect::<Result<Vec<_>, _>>()?;
     let network = network_policy(r.network)?;
     let data_plane: DataPlane = if active(&r.data_plane) {
-        adx_core::compat::from_value(r.data_plane)
+        serde_json::from_value(r.data_plane)
             .map_err(|_| invalid("invalid data-plane security policy"))?
     } else {
         DataPlane::default()
@@ -1458,8 +1458,9 @@ pub struct CreateTimeouts {
 }
 
 pub fn create_timeouts(body: &Value) -> Result<CreateTimeouts, Status> {
-    let r: Create = adx_core::compat::from_value(body.clone())
-        .map_err(|_| invalid("invalid create request"))?;
+    // The public spec conversion reports extensions. Budget checks only need the values.
+    let r: Create =
+        serde_json::from_value(body.clone()).map_err(|_| invalid("invalid create request"))?;
     let create_seconds =
         resolve_create_timeout(r.create_timeout, r.schedule_timeout, r.init_timeout)?;
     let schedule_seconds = if r.schedule_timeout == 0 {

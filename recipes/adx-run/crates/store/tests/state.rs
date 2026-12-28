@@ -261,3 +261,35 @@ async fn redis_binding_pagination() {
     ))
     .await;
 }
+
+#[test]
+fn binding_record_drops_extensions_but_requires_generation() {
+    let record = Record::new(&serde_json::json!({
+        "scope":{"tenant":"tenant","template":"agent","template_ref":{"version":"1"},"binding_id":"env"},
+        "generation":"g1","current":{"version":"1","environment_id":"env"},"phase":"active"
+    })).unwrap();
+    let binding = record.decode::<AgentBinding>().unwrap();
+    let mut wire = serde_json::to_value(&record).unwrap();
+    wire["future_hint"] = true.into();
+    wire["value"]["scope"]["future_hint"] = true.into();
+    let read: Record = serde_json::from_slice(&serde_json::to_vec(&wire).unwrap()).unwrap();
+    assert_eq!(read.revision, record.revision);
+    assert!(serde_json::to_value(&read)
+        .unwrap()
+        .get("future_hint")
+        .is_none());
+    let decoded = read.decode::<AgentBinding>().unwrap();
+    assert_eq!(decoded, binding);
+    let mut rewritten = Record::new(&decoded).unwrap();
+    assert!(rewritten.value["scope"].get("future_hint").is_none());
+    assert_eq!(rewritten.decode::<AgentBinding>().unwrap(), binding);
+    rewritten
+        .value
+        .as_object_mut()
+        .unwrap()
+        .remove("generation");
+    assert!(matches!(
+        rewritten.decode::<AgentBinding>(),
+        Err(Error::Corrupt(_))
+    ));
+}

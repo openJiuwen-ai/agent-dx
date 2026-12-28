@@ -604,7 +604,7 @@ async fn read_binding(
     scope: &adx_agent_core::Scope,
 ) -> Result<adx_agent_core::AgentBinding, Failure> {
     let mut value = binding_response(app, tenant, scope).await?;
-    adx_agent_core::compat::from_value(
+    serde_json::from_value(
         value
             .get_mut("binding")
             .map(Value::take)
@@ -1587,15 +1587,16 @@ async fn terminal(
         )
         .await
         .map_err(|e| Failure(e.status, e.kind, "模板查询失败"))?;
-    let snapshot: adx_agent_core::TemplateVersion =
-        adx_agent_core::compat::from_value(snapshot.get("template").cloned().unwrap_or(snapshot))
-            .map_err(|_| {
-            Failure(
-                StatusCode::BAD_GATEWAY,
-                "upstream_response_invalid",
-                "模板响应无效",
-            )
-        })?;
+    let snapshot: adx_agent_core::TemplateVersion = serde_json::from_value(
+        snapshot.get("template").cloned().unwrap_or(snapshot),
+    )
+    .map_err(|_| {
+        Failure(
+            StatusCode::BAD_GATEWAY,
+            "upstream_response_invalid",
+            "模板响应无效",
+        )
+    })?;
     let profile = app
         .profiles
         .iter()

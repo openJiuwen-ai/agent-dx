@@ -348,3 +348,16 @@ fn generated_config_tolerates_optional_extensions_but_validates_known_settings()
     input["rpc_timeout_seconds"] = json!("bad");
     assert!(adx_core::compat::from_value::<Config>(input).is_err());
 }
+
+#[test]
+fn e2b_settings_accept_hints_and_check_known_sources() {
+    let mut input = base();
+    input["e2b"] = json!({
+        "domain":"example.org", "envdVersion":"1", "futureHint":42,
+        "envdIngressSources":["192.0.2.1"]
+    });
+    let config: Config = adx_core::compat::from_value(input.clone()).unwrap();
+    assert_eq!(config.e2b.unwrap().envd_ingress_sources, ["192.0.2.1"]);
+    input["e2b"]["envdIngressSources"] = json!(true);
+    assert!(adx_core::compat::from_value::<Config>(input).is_err());
+}

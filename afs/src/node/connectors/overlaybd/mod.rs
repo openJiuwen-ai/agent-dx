@@ -22,7 +22,7 @@ use tokio::{
 };
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct OverlaybdConfig {
     pub enabled: bool,
     /// Keep the kernel device and resume reads after this process exits.
@@ -205,7 +205,7 @@ impl ConnectorModule for OverlaybdConnector {
 
 async fn acquire(
     State(control): State<ControlState>,
-    Json(adx_compat::Input(request)): Json<adx_compat::Input<Request>>,
+    Json(request): Json<Request>,
 ) -> std::result::Result<Json<Option<PathBuf>>, HttpError> {
     request.validate()?;
     let image = request
@@ -233,7 +233,7 @@ async fn acquire(
 
 async fn release(
     State(control): State<ControlState>,
-    Json(adx_compat::Input(request)): Json<adx_compat::Input<Request>>,
+    Json(request): Json<Request>,
 ) -> std::result::Result<StatusCode, HttpError> {
     request.validate()?;
     let permit = control.admission.try_acquire_owned().map_err(http_error)?;
@@ -264,13 +264,9 @@ fn config_error(error: impl std::fmt::Display) -> Error {
 #[test]
 fn acquire_extensions_do_not_replace_runtime_identity() {
     let input = serde_json::json!({"runtime_id":"r1", "future":true, "image":"image", "acquire_deadline_ms":99});
-    let adx_compat::Input(request) =
-        serde_json::from_value::<adx_compat::Input<Request>>(input).unwrap();
+    let request: Request = serde_json::from_value(input).unwrap();
     request.validate().unwrap();
     assert_eq!(request.runtime_id, "r1");
     assert_eq!(request.acquire_deadline_ms, Some(99));
-    assert!(
-        serde_json::from_value::<adx_compat::Input<Request>>(serde_json::json!({"future":true}))
-            .is_err()
-    );
+    assert!(serde_json::from_value::<Request>(serde_json::json!({"future":true})).is_err());
 }

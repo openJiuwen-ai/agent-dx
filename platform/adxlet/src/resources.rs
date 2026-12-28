@@ -104,10 +104,9 @@ impl ResourceSource {
                     observation: Observation,
                     valid_until_unix_seconds: u64,
                 }
-                let o: FileObservation = adx_core::compat::from_slice(
-                    &tokio::fs::read(path).await.map_err(unavailable)?,
-                )
-                .map_err(invalid)?;
+                let o: FileObservation =
+                    serde_json::from_slice(&tokio::fs::read(path).await.map_err(unavailable)?)
+                        .map_err(invalid)?;
                 let valid = o
                     .valid_until_unix_seconds
                     .checked_sub(crate::checkpoint::now()?)
@@ -182,7 +181,7 @@ pub fn parse_external(bytes: &[u8]) -> Result<Observation> {
         product_model: String,
         device_ids: Vec<u32>,
     }
-    let source: External = adx_core::compat::from_slice(bytes).map_err(invalid)?;
+    let source: External = serde_json::from_slice(bytes).map_err(invalid)?;
     let capacity = Resources {
         cpu_millis: source
             .cpu

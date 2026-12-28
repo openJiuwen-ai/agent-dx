@@ -103,7 +103,7 @@ fn template_extensions_are_ignored_on_publication_and_read() {
         );
         let extended = extend(input.clone());
         assert_eq!(
-            compat::from_value::<environment::CreateEnvironment>(create(extended.clone()))
+            serde_json::from_value::<environment::CreateEnvironment>(create(extended.clone()))
                 .unwrap()
                 .execution,
             execution,

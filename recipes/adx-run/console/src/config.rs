@@ -28,7 +28,6 @@ pub struct Tenant {
     pub upstream_token_file: String,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SharedFiles {
     pub mappings_file: String,
     pub directory_entries_limit: usize,
@@ -154,4 +153,16 @@ impl ConsoleConfig {
         }
         Ok(())
     }
+}
+
+#[test]
+fn shared_file_hints_do_not_replace_the_mapping_or_limit() {
+    let mut input = serde_json::json!({
+        "mappings_file":"/data/mappings.json", "directory_entries_limit":100, "future_hint":1
+    });
+    let settings: SharedFiles = adx_agent_core::compat::from_value(input.clone()).unwrap();
+    assert_eq!(settings.directory_entries_limit, 100);
+    assert_eq!(settings.mappings_file, "/data/mappings.json");
+    input["directory_entries_limit"] = "bad".into();
+    assert!(adx_agent_core::compat::from_value::<SharedFiles>(input).is_err());
 }

@@ -1,6 +1,6 @@
 # Deployment upgrades
 
-Ordinary deployment settings and generated service configuration accept optional extensions. Typed readers ignore unknown keys and rate-limit warnings by safe field path. Known invalid values, mixed profile and service modes, authorization constraints and artifact manifests remain subject to validation. Already shipped binaries can still require their matching configuration on rollback.
+Ordinary deployment settings and generated service configuration accept optional extensions. Typed readers ignore unknown keys and rate-limit warnings by safe field path. Known invalid values, mixed profile and service modes, authorization constraints and artifact manifests remain subject to validation. The top-level keys `service_overrides`, `internal_security`, `ingress_http_listen` and `unauthenticated_tenant` require a `profile`. Already shipped binaries can still require their matching configuration on rollback.
 
 `adxctl run` renders and supervises the services in the resolved Deployment
 using its configured executables and ordinary restart policy. An optional

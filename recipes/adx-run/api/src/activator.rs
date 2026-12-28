@@ -208,21 +208,19 @@ impl ActivatorClient {
                 bytes.extend_from_slice(&chunk);
             }
             if !status.is_success() {
-                return Err(
-                    adx_agent_core::compat::from_slice(&bytes).unwrap_or_else(|_| {
-                        // An Activator without this route answers with an empty 404 before any
-                        // handler runs. The request was not executed, which is a definite result
-                        // for a write as well.
-                        if status.as_u16() == 404 && bytes.is_empty() {
-                            return Error::Unavailable(
-                                "Activator does not support this operation".into(),
-                            );
-                        }
-                        uncertain(writes, "invalid Activator error response")
-                    }),
-                );
+                return Err(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                    // An Activator without this route answers with an empty 404 before any
+                    // handler runs. The request was not executed, which is a definite result
+                    // for a write as well.
+                    if status.as_u16() == 404 && bytes.is_empty() {
+                        return Error::Unavailable(
+                            "Activator does not support this operation".into(),
+                        );
+                    }
+                    uncertain(writes, "invalid Activator error response")
+                }));
             }
-            return adx_agent_core::compat::from_slice(&bytes)
+            return serde_json::from_slice(&bytes)
                 .map_err(|_| uncertain(writes, "invalid Activator response"));
         }
         Err(Error::Unavailable("Activator unavailable".into()))

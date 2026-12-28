@@ -30,8 +30,8 @@ pub(crate) enum SnapshotChange {
     Retire,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum SeedResult {
     Pending,
     Ready { snapshot_id: String },

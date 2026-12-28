@@ -165,7 +165,6 @@ pub struct WorkspaceApiConfig {
 /// External object storage durability. Deployment of the S3 service is external
 /// to AFS. Credentials remain in the process environment or an administrator file.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct DfsExternalBackendConfig {
     pub store_id: String,
     pub generation: String,

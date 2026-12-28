@@ -662,7 +662,7 @@ fn encode<T: Serialize>(v: &T) -> Result<String> {
         .map_err(|_| Error::Invalid("control record serialization failed".into()))
 }
 pub(crate) fn decode<T: for<'a> Deserialize<'a>>(v: &str) -> Result<T> {
-    adx_core::compat::from_str(v).map_err(|_| Error::Unavailable("corrupt control record".into()))
+    serde_json::from_str(v).map_err(|_| Error::Unavailable("corrupt control record".into()))
 }
 fn validate_result(r: &EnvironmentRecord) -> Result<()> {
     if r.state == EnvironmentState::Running && r.runtime.control_token_hash.is_none() {
@@ -1577,7 +1577,7 @@ fn legacy_deleted_capsule(id: &str, encoded: &str) -> Result<StoredEnvironment> 
     rename_assignment(&mut value["assignment"])?;
     rename_spec(&mut value["result"]["spec"])?;
     rename_assignment(&mut value["result"]["assignment"])?;
-    let record: StoredEnvironment = adx_core::compat::from_value(value)
+    let record: StoredEnvironment = serde_json::from_value(value)
         .map_err(|_| Error::Unavailable("corrupt legacy control record".into()))?;
     record
         .validate()

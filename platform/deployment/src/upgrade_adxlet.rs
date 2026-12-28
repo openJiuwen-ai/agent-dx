@@ -89,7 +89,7 @@ pub async fn request(root: &Path, command: Command) -> Result<Value> {
         stream.write_all(format!("{payload}\n").as_bytes()).await?;
         let mut bytes = Vec::new();
         stream.take(1024 * 1024).read_to_end(&mut bytes).await?;
-        Ok(adx_core::compat::from_slice(&bytes)?)
+        Ok(serde_json::from_slice(&bytes)?)
     })
     .await?
 }
@@ -293,7 +293,7 @@ impl Engine {
     pub(super) fn new(root: &Path, instance: &str, pod_uid: String, store: Store) -> Result<Self> {
         let path = root.join("upgrade-adxlet/task.json");
         let ledger = if path.try_exists()? {
-            match adx_core::compat::from_slice(&fs::read(&path)?) {
+            match serde_json::from_slice(&fs::read(&path)?) {
                 Ok(ledger) => ledger,
                 Err(error) => {
                     let quarantine =

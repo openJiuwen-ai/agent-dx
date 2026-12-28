@@ -715,13 +715,13 @@ mod tests {
                 "blob_digest":"b", "size":7, "future":42
             }]
         });
-        let plan: super::ImagePlan = adx_compat::from_value(wire.clone()).unwrap();
+        let plan: super::ImagePlan = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(plan.blobs[0].size, 7);
         let written = serde_json::to_value(plan).unwrap();
         assert!(written.get("future").is_none());
         assert!(written["blobs"][0].get("future").is_none());
         wire["blobs"][0]["size"] = "bad".into();
-        assert!(adx_compat::from_value::<super::ImagePlan>(wire).is_err());
+        assert!(serde_json::from_value::<super::ImagePlan>(wire).is_err());
     }
 
     #[test]

@@ -426,7 +426,7 @@ fn decode_status(bytes: &[u8]) -> Result<RuntimeStatus> {
     if bytes.len() > MAX_CONTROL_MESSAGE_BYTES {
         return Err(Error::Invalid("runtime status too large".into()));
     }
-    adx_core::compat::from_slice(bytes).map_err(|e| Error::Invalid(e.to_string()))
+    serde_json::from_slice(bytes).map_err(|e| Error::Invalid(e.to_string()))
 }
 #[tonic::async_trait]
 impl pb::runtime_control_service_server::RuntimeControlService for RuntimeControlHub {

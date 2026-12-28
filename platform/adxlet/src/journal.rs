@@ -129,7 +129,7 @@ impl JournalSink {
                 .map_err(unavailable)?;
             rows.map(|row| {
                 let (sequence,payload) = row.map_err(unavailable)?;
-                Ok((sequence, adx_core::compat::from_str(&payload).map_err(unavailable)?))
+                Ok((sequence, serde_json::from_str(&payload).map_err(unavailable)?))
             }).collect()
         }).await
     }
@@ -171,7 +171,7 @@ impl JournalSink {
                 rows.next().map_err(unavailable)?.map(|row| row.get::<_,String>(0)).transpose().map_err(unavailable)?
             };
             if let Some(previous) = previous {
-                let old: JournaledResult = adx_core::compat::from_str(&previous).map_err(unavailable)?;
+                let old: JournaledResult = serde_json::from_str(&previous).map_err(unavailable)?;
                 if old == record { return Ok(Durability::Journaled); }
                 if old.record != record.record && (old.assignment != record.assignment || !old.spec.matches_immutable_fields(&record.spec) || old.revision >= record.revision) {
                     return Err(Error::Conflict);

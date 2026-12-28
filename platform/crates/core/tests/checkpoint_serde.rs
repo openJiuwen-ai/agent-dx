@@ -29,7 +29,7 @@ fn rolling_upgrade_checkpoint_operations_keep_identity_and_revision() {
     // Earlier adx-run callers opt into the original strict helper.
     assert!(adx_core::reject_ignored_fields::<_, PrepareCheckpoint>(wire.clone()).is_err());
     assert_eq!(
-        adx_core::compat::from_value::<PrepareCheckpoint>(wire.clone())
+        serde_json::from_value::<PrepareCheckpoint>(wire.clone())
             .unwrap()
             .expected_revision,
         7

@@ -2492,6 +2492,13 @@ fn peer_disk_cache_is_opt_in_and_requires_an_isolated_bounded_directory() {
     assert_eq!(cache.capacity_bytes, 256 * 1024 * 1024);
     assert_eq!(cache.directory, std::path::Path::new("/srv/afs/peer-cache"));
     assert!(resolve(Role::Meta).is_err());
+    // An extension cannot introduce a resident cache or change the disk budget.
+    write_config(&path, format!("{base}resident_bytes=4194304\n")).unwrap();
+    let extended = resolve(Role::Node).unwrap().dfs_peer_cache.unwrap();
+    assert_eq!(
+        serde_json::to_value(extended).unwrap(),
+        serde_json::to_value(cache).unwrap()
+    );
     for bad in [
         base.replace("'/srv/afs/peer-cache'", "'relative'"),
         base.replace("'/srv/afs/peer-cache'", "'/'"),
@@ -2501,10 +2508,6 @@ fn peer_disk_cache_is_opt_in_and_requires_an_isolated_bounded_directory() {
         base.replace("'/srv/afs/peer-cache'", "'/mnt/afs/cache'"),
         base.replace("capacity_bytes=268435456", "capacity_bytes=0"),
         base.replace("capacity_bytes=268435456", "capacity_bytes=1099511627777"),
-        base.replace(
-            "capacity_bytes=268435456",
-            "capacity_bytes=268435456\nresident_bytes=4194304",
-        ),
     ] {
         write_config(&path, bad).unwrap();
         assert!(resolve(Role::Node).is_err());
@@ -3355,12 +3358,14 @@ fn unified_native_read_has_no_user_sync_async_switch() {
     let config = Config::resolve(Role::Node, Cli::default()).unwrap();
     let json = serde_json::to_value(&config).unwrap();
     assert!(json["dfs_read_pipeline"].get("enabled").is_none());
-    assert!(
-        serde_json::from_value::<afs::node::read::admission::ReadPipelineLimits>(
-            serde_json::json!({"enabled":false})
-        )
-        .is_err()
-    );
+    for enabled in [true, false] {
+        let limits: afs::node::read::admission::ReadPipelineLimits =
+            serde_json::from_value(serde_json::json!({"enabled":enabled})).unwrap();
+        assert_eq!(
+            serde_json::to_value(limits).unwrap(),
+            json["dfs_read_pipeline"]
+        );
+    }
 }
 
 #[test]

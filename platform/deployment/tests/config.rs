@@ -342,6 +342,28 @@ service_overrides:
 }
 
 #[test]
+fn full_configuration_rejects_profile_only_fields_but_accepts_hints() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("full.yaml");
+    std::fs::write(&path, format!("{MINIMAL_YAML}future_hint: true\n")).unwrap();
+    let config = Deployment::load(&path).unwrap();
+    assert!(serde_json::to_value(config)
+        .unwrap()
+        .get("future_hint")
+        .is_none());
+    for (key, value) in [
+        ("internal_security", "network"),
+        ("ingress_http_listen", "127.0.0.1:8080"),
+        ("unauthenticated_tenant", "tenant"),
+        ("service_overrides", "{}"),
+    ] {
+        std::fs::write(&path, format!("{MINIMAL_YAML}{key}: {value}\n")).unwrap();
+        let error = Deployment::load(&path).err().unwrap();
+        assert!(error.to_string().contains(key), "{error}");
+    }
+}
+
+#[test]
 fn profile_configuration_rejects_unknown_roles_and_full_service_lists() {
     let root = tempfile::tempdir().unwrap();
     for (name, body, expected) in [
