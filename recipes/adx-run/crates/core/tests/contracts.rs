@@ -38,7 +38,14 @@ fn legacy_receipt_without_retry_fields_deserializes_safely() {
         "lease_until_unix_ms": 2000,
         "forwarding_unix_ms": null
     });
+    let mut extended = legacy.clone();
+    extended["request"]["scope"]["futureHint"] = true.into();
     let receipt: adx_agent_core::affinity::Receipt = serde_json::from_value(legacy).unwrap();
+    let parsed: adx_agent_core::affinity::Receipt = serde_json::from_value(extended).unwrap();
+    assert_eq!(parsed.request.scope, receipt.request.scope);
+    let clean = serde_json::to_value(&parsed.request.scope).unwrap();
+    assert!(clean.get("futureHint").is_none());
+    assert_eq!(clean["affinity"], "S1");
     assert_eq!(receipt.attempt, 0);
     assert!(!receipt.unsent);
 }

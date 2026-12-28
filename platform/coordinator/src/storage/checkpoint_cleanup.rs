@@ -198,6 +198,7 @@ impl Session {
     /// Compare the full immutable task, not just the reusable Environment name.
     pub async fn finish_checkpoint_cleanup(&self, task: &CheckpointCleanup) -> Result<()> {
         task.validate()?;
+        let mut expected = encode(task)?;
         for _ in 0..ATTEMPTS {
             let [header_value] = self.store.fields([HEADER.into()]).await?;
             let mut header = self.header(&header_value)?;
@@ -209,7 +210,7 @@ impl Session {
                 if redis.call('HGET', KEYS[1], 'header') ~= ARGV[1] then return 0 end
                 local old = redis.call('HGET', KEYS[2], ARGV[3])
                 if not old then return 1 end
-                if old ~= ARGV[4] then return 2 end
+                if old ~= ARGV[4] then return old end
                 maintenance_remove(KEYS[2], ARGV[3])
                 redis.call('HSET', KEYS[1], 'header', ARGV[2]); return 1
             "#,
@@ -220,18 +221,29 @@ impl Session {
                 .arg(header_value.as_deref().ok_or(Error::Conflict)?)
                 .arg(encode(&header)?)
                 .arg(task.id())
-                .arg(encode(task)?);
+                .arg(&expected);
             let write = self
                 .store
                 .publication_write(self.epoch, vec![HEADER.into()])
                 .await;
-            let outcome = self.store.query::<u8>(command).await?;
+            let outcome = self.store.query::<redis::Value>(command).await?;
             // The lifecycle directory is unchanged; only release the header fence.
             write.finish(false, vec![]);
             match outcome {
-                1 => return Ok(()),
-                2 => return Err(Error::Conflict),
-                _ => (),
+                redis::Value::Int(1) => return Ok(()),
+                redis::Value::Int(0) => continue,
+                // Only a byte mismatch needs a typed comparison. The retry
+                // still fences on the complete record returned by Redis.
+                redis::Value::BulkString(raw) => {
+                    let current = String::from_utf8(raw).map_err(|_| {
+                        Error::Unavailable("invalid checkpoint cleanup record".into())
+                    })?;
+                    if decode::<CheckpointCleanup>(&current)? != *task {
+                        return Err(Error::Conflict);
+                    }
+                    expected = current;
+                }
+                _ => return Err(Error::Conflict),
             }
         }
         Err(Error::Unavailable(

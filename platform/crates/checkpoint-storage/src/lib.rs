@@ -300,7 +300,7 @@ impl CheckpointAccess for LocalCheckpointStore {
 /// Credential values are supplied by the deployment environment (AWS_*), never
 /// embedded into portable artifact records. Other stores implement CheckpointAccess.
 #[derive(serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StorageConfig {
     DistributedFs {
         alias: String,

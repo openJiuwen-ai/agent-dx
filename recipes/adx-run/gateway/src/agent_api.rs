@@ -947,9 +947,16 @@ mod tests {
             &error,
             Error::Invalid(message) if message.contains("49983") && message.contains("50090")
         ));
+        let extended = config("extra.json", r#"{"port":50090,"token_env":"T","extra":1}"#);
+        assert!(execd_access(
+            DEFAULT_EXECD_HTTP_PORT,
+            Some(&extended),
+            DEFAULT_EXECD_HTTP_PORT
+        )
+        .unwrap());
         for invalid in [
             config("malformed.json", "{\"port\":\"50090\"}"),
-            config("extra.json", r#"{"port":50090,"token_env":"T","extra":1}"#),
+            config("missing.json", r#"{"port":50090,"extra":1}"#),
             "/nonexistent/adx-run-environment-files.json".to_owned(),
         ] {
             assert!(matches!(

@@ -308,7 +308,6 @@ fn create_execution_error(status: Status) -> Status {
     }
 }
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ListCursor {
     after: String,
     query_digest: String,

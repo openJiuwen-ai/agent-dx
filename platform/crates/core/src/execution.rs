@@ -74,7 +74,6 @@ impl Rootfs {
 
 /// Creation attributes for a new Local bind source; existing directories are unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CreateOptions {
     pub uid: u32,
     pub gid: u32,
@@ -473,7 +472,6 @@ impl WorkloadProcess {
 
 /// Numeric identity configured in sandboxd's target OCI bundle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProcessUser {
     pub uid: u32,
     pub gid: u32,

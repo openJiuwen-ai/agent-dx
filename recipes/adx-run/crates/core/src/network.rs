@@ -2,7 +2,6 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct TemplateNetwork {
     pub egress: EgressRules<EgressRule>,
 }
@@ -14,7 +13,7 @@ impl TemplateNetwork {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, bound(deserialize = "Rule: Deserialize<'de>"))]
+#[serde(bound(deserialize = "Rule: Deserialize<'de>"))]
 pub struct EgressRules<Rule> {
     #[serde(default)]
     pub allow: Vec<Rule>,
@@ -44,7 +43,6 @@ impl<Rule> EgressRules<Rule> {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PlatformEgress {
     pub template_priority: Option<u32>,
     pub egress: Option<EgressRules<PlatformEgressRule>>,
@@ -74,7 +72,6 @@ impl PlatformEgress {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PlatformEgressRule {
     #[serde(flatten)]
     pub destination: EgressRule,
@@ -82,7 +79,6 @@ pub struct PlatformEgressRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct EgressRule {
     pub cidr: ipnet::Ipv4Net,
     pub protocol: EgressProtocol,
@@ -108,7 +104,6 @@ pub enum EgressProtocol {
     Icmp,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct PortRange {
     pub first: u16,
     pub last: u16,

@@ -46,7 +46,6 @@ impl Default for NydusConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct RegistryConfig {
     pub registry: String,
     /// Only enable for a trusted development Registry on an isolated network.

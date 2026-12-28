@@ -345,7 +345,11 @@ service_overrides:
 fn full_configuration_rejects_profile_only_fields_but_accepts_hints() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("full.yaml");
-    std::fs::write(&path, format!("{MINIMAL_YAML}future_hint: true\n")).unwrap();
+    std::fs::write(
+        &path,
+        format!("{MINIMAL_YAML}future_hint: ${{ADX_TEST_DEPLOYMENT_UNSET}}\n"),
+    )
+    .unwrap();
     let config = Deployment::load(&path).unwrap();
     assert!(serde_json::to_value(config)
         .unwrap()
@@ -1287,7 +1291,7 @@ fn legacy_packaged_bootstrap_upgrades_only_with_split_layout() {
 fn deployment_accepts_extensions_without_retaining_them() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("standalone.yaml");
-    let config = format!("schema_version: 1\nprofile: standalone\npackage_dir: {}\nfuture: 42\ntracing: {{sample: on}}\nruntime_profile:\n  rootfs: {{readonyl: true}}\n", root.path().display());
+    let config = format!("schema_version: 1\nprofile: standalone\npackage_dir: {}\nfuture: 42\ntracing: {{sample: '${{ADX_TEST_DEPLOYMENT_UNSET}}'}}\nruntime_profile:\n  rootfs: {{readonyl: true}}\n", root.path().display());
     std::fs::write(&path, config).unwrap();
     let deployment = Deployment::load(&path).unwrap();
     let output = serde_json::to_value(deployment).unwrap();

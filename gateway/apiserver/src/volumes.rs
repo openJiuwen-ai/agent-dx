@@ -7,15 +7,17 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use tonic::Status;
 
-pub(crate) fn parse_volume_spec(input: Value) -> Result<VolumeSpec, Status> {
-    // VolumeSource is internally tagged. Its variant is decoded from a buffer.
-    if input["source"].as_object().is_some_and(|source| {
-        source
-            .keys()
-            .any(|key| !matches!(key.as_str(), "type" | "storage_domain" | "path"))
-    }) {
-        return Err(Status::invalid_argument("invalid Volume definition"));
+pub(crate) fn filter_source(input: &mut Value) {
+    const SOURCE_FIELDS: &[&str] = &["type", "storage_domain", "path"];
+    // Serde buffers the tagged variant, so the outer observer cannot see its ignored keys.
+    if let Some(source) = input.get_mut("source").and_then(Value::as_object_mut) {
+        adx_core::compat::warn_unknown("VolumeSource", source.keys(), SOURCE_FIELDS);
+        source.retain(|key, _| SOURCE_FIELDS.contains(&key.as_str()));
     }
+}
+
+pub(crate) fn parse_volume_spec(mut input: Value) -> Result<VolumeSpec, Status> {
+    filter_source(&mut input);
     adx_core::compat::from_value(input)
         .map_err(|_| Status::invalid_argument("invalid Volume definition"))
 }
@@ -181,6 +183,9 @@ mod tests {
         let input = json!({"tenant_id":"t","id":"v",
             "source":{"type":"directory","storage_domain":"s","path":"p"}});
         let expected = parse_volume_spec(input.clone()).unwrap();
+        let mut invalid = input.clone();
+        invalid["source"]["type"] = "other".into();
+        assert!(parse_volume_spec(invalid).is_err());
         for pointer in ["", "/source"] {
             let mut wire = input.clone();
             wire.pointer_mut(pointer).unwrap()["future"] = true.into();
@@ -188,11 +193,7 @@ mod tests {
                 serde_json::from_value::<VolumeSpec>(wire.clone()).unwrap(),
                 expected
             );
-            if pointer == "/source" {
-                assert!(parse_volume_spec(wire).is_err());
-            } else {
-                assert_eq!(parse_volume_spec(wire).unwrap(), expected);
-            }
+            assert_eq!(parse_volume_spec(wire).unwrap(), expected);
         }
     }
 }

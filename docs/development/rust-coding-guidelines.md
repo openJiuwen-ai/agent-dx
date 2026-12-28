@@ -91,54 +91,56 @@ per minute, with at most 32 entries and 32 warnings per process per minute.
 Drop diagnostics on contention or saturation. A misspelled optional field
 can leave its default in effect, so check operator intent before deployment.
 
-### Closed contracts
+### What remains strict
 
-Validate known fields, including type, range, presence, duplicates, mutual
-exclusion and explicit nulls. Retain operation, version and enum checks.
-Justify each closed shape by the effect of dropping a constraint. A module
-name alone is insufficient. For example, E2B deployment hints, Console
-shared-file tuning and credential metadata can evolve while the known
-ingress sources, file limits and readable-scope check still apply.
+Start with a valid input and add one optional key without changing any known
+field. The old reader must produce the same effective configuration, decision
+or operation. Repeat this at each nested object. Test the reverse direction
+by omitting the key. Update the OpenAPI schema and test the actual reader.
+An existing negative test for an unknown key is not sufficient reason to
+close the object. A new `deny_unknown_fields` needs a concrete counterexample
+with a valid extension and a test showing why the whole shape must be closed.
 
-| Closed reader | What must stay explicit |
-| --- | --- |
-| TLS files, bootstrap credentials, provider and mock secret config, key issuance, SSH listener and grants, Console login, admin and tenant directory | A typo or obsolete credential source can change the authenticated principal, validity or trust roots. |
-| Policy, monitor, credential binding and injection objects, inline access, resolved access and upgrade grants | A lost match, destination, expiry or grant condition can authorize an unintended action. Monitor config contents belong to the monitor. |
-| Native, E2B and template network rules, baseline, data-plane policy, envd and Environment compatibility credentials | A dropped selector or authentication mode can expose traffic. |
-| Egress service, public listeners, routes, proxy and file-access config | Keep exposure and routing conditions explicit. Reject obsolete redirect CIDRs and credential directories. |
-| Host-path denials, process users, create permissions, image process and Jiuwenbox mappings, Console terminal profiles | Dropping a field can select another executable, user, permission or denied target. |
-| Storage domains, roots and mappings, mount and Volume sources and references | The backend, path, owner and exact volume identity govern which files become accessible. Ordinary volume metadata can evolve. |
-| Artifact manifest and components, checkpoint storage and reclaim variants, recovery proofs, snapshot registration, owner and change variants | A wrong artifact, target or proof affects replacement, restore or deletion. Registration hashes the input. Status replies and stored manifests can evolve. |
-| Administrator termination evidence, query filters, page cursors, alias rules and process maintenance | Preserve the exact target, session and scope of the operation. |
-| Execd synchronous process and file action arguments, local checkpoint socket deadlines, E2B image build instructions | Dropping an argument can lose a deadline, change traversal or skip a build step. |
-| Template publication | Reject reserved version, prewarm and image process overrides. Accept other optional extensions including nested resource and probe fields. |
+Preserve required fields, types, ranges, duplicates, explicit null handling,
+mutual exclusion and existing authorization checks. A new enum value, operation,
+protocol version or required constraint needs explicit support. Before enabling
+such behavior, the sender must know its peer can enforce it. For example, a new
+annotation on an upgrade grant is harmless. A new action must pass validation.
+A new network selector cannot be relied upon to restrict older peers.
 
-Test both extension acceptance and malformed known inputs. For example, a
-hint next to `oversubscription_file` must not change the selected file. Keep
-tests for profile-only keys in a full deployment, named constraints, redaction, repeated and distinct paths, bounded
-cardinality and YAML duplicate keys. Helm value schemas, environment
-variables, labels and opaque service payloads keep their own contracts.
+Reject a known conflict at the narrowest boundary. A deployment cannot combine
+full services with profile-only switches. A login must identify exactly one
+principal of the selected role. The platform sets template egress priority.
+Key creation cannot assign administrator privileges. A synchronous exec
+cannot switch the environment's identity through `user` or `uid`. Standalone
+Relay owns the endpoint, read timeout and internal endpoints. Embedded
+Relay gets its control socket from the host. Snapshot reference changes
+cannot mix owner identities or discard a revision on an unconditional
+operation. A quota termination cannot set a stop timeout. E2B cannot execute `preBuildSteps`. Other
+optional fields on these same objects are allowed. Execd uses only
+`timeoutSeconds` for a local checkpoint, even when a similar key is present.
+
+Inspect all conversions, including tagged variants, flattened fields, raw maps,
+retry comparisons and digests. Use effective arguments for retries. Redis
+compare-and-set operations must fence on the exact record inspected. Decoding
+and encoding a record before comparing bytes can lose an extension and simulate
+a concurrent modification. Do not persist an extra copy of the original record.
+Keep the existing epoch, revision, identity and conflict checks.
 
 ### AFS readers
 
-AFS uses its own operator TOML and plugin contracts. Classify each nested
-reader separately. A permissive JSON reader does not imply compatibility of
-binary metadata, device ABIs or protocol versions.
+Apply the same rule to operator TOML, nested HIXL and workspace settings,
+recognized connector options, credential files, jobs and shared descriptors.
+CLI flags still use the CLI parser. Ignoring a new configuration key cannot
+install a missing connector or provide a new transport. Validate the selected
+backend, device set, trust settings, directories, identities and bounds.
 
-| Reader | Handling and reason |
-| --- | --- |
-| `DfsExternalBackendConfig`, `DfsExternalCacheConfig`, `DfsPeerCacheConfig`, `ReadPipelineLimits`, `ReadDistributionConfig` | Ignore new tuning hints with bounded WARN. Keep known limits and type checks. |
-| Nydus `SeedRequest`, `WarmRequest`, `BlobRange`, `RegistrySource`, `ImagePlan` | Warn on public job inputs. Read stored plans with native Serde. Preserve range, digest and registry checks. |
-| OverlayBD `Request`, `ImageConfig`, `LayerConfig` | Read private socket requests and journals with native Serde. Warn on image configuration extensions. Keep required identity, layer and content checks. |
-| DFS `LazyFileSpec` and `LazyFillBinding` | Use native Serde and drop shared descriptor extensions on rewrite. Validate the binding before use. |
-| `FileConfig` | Reject unknown top-level operator TOML switches. A mistyped mount or durability switch must fail startup. |
-| `WorkspaceBindConfig`, `WorkspaceApiConfig`, `ManagementConfig` | Preserve explicit mount, listener, and administrative boundaries. |
-| `HixlConfig`, `HixlDeviceConfig` | Reject unsupported transport, retired tuning switches or device selections. |
-| `NydusConfig`, `OverlaybdConfig` | Warn on extensions to a recognized connector. Preserve the enabled flag, recovery choices and request limits. |
-| `ConnectorsConfig`, `RegistryConfig`, external chunk `Credentials` | Reject unavailable plugins, unknown registry trust settings and credential selectors. |
-| `UpdateWorkspaceQuota` | Reject unknown preconditions such as `epoch` with HTTP 400. Applying an unconditional change would violate the caller's expectation. |
-
-The strict `PersistedState` snapshot is compiled only in tests.
+Quota updates reject the delete operation's `epoch` precondition because the
+update has no conditional-write semantics. Other optional fields do not change
+the requested quota. The only remaining strict Serde snapshot, `PersistedState`,
+is compiled exclusively for tests of the versioned AFS metadata layout. These
+rules do not change binary formats, immutable file digests, device ABIs or
+protocol versions.
 
 ## CI evidence
 

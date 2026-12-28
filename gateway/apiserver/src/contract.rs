@@ -274,13 +274,13 @@ struct Mount {
     create_options: Option<adx_core::execution::CreateOptions>,
 }
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 struct PortRange {
     first: u32,
     last: u32,
 }
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 struct Peer {
     address: String,
     port: u32,
@@ -289,7 +289,7 @@ struct Peer {
     port_range: Option<PortRange>,
 }
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 struct Rule {
     action: String,
     direction: String,
@@ -300,7 +300,7 @@ struct Rule {
     priority: u32,
 }
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 struct Traffic {
     ingress_default_action: String,
     egress_default_action: String,
@@ -308,19 +308,19 @@ struct Traffic {
     mode: String,
 }
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 struct DnsRule {
     action: String,
     pattern: String,
 }
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 struct Dns {
     default_action: String,
     rules: Vec<DnsRule>,
 }
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 struct Network {
     block_network: bool,
     dns_blacklist: Vec<String>,
@@ -329,7 +329,7 @@ struct Network {
     dns: Option<Dns>,
 }
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 struct DataPlane {
     tunnel_security_mode: String,
     port_forward_security_mode: String,
@@ -419,11 +419,12 @@ pub fn delete_termination(
     let Some(object) = body.as_object() else {
         return Err(Status::invalid_argument("invalid termination body"));
     };
-    for key in object.keys() {
-        if !TERMINATION_FIELDS.contains(&key.as_str()) {
-            return Err(Status::invalid_argument(format!("unknown field {key}")));
-        }
+    if object.contains_key("timeoutSeconds") {
+        return Err(Status::invalid_argument(
+            "termination does not accept timeoutSeconds",
+        ));
     }
+    adx_core::compat::warn_unknown("QuotaTermination", object.keys(), &TERMINATION_FIELDS);
     let message = match body.get("message") {
         None | Some(Value::Null) => String::new(),
         Some(message) => {
@@ -444,11 +445,7 @@ pub fn delete_termination(
     let quota_object = quota
         .as_object()
         .ok_or_else(|| Status::invalid_argument("invalid quota evidence"))?;
-    for key in quota_object.keys() {
-        if !QUOTA_FIELDS.contains(&key.as_str()) {
-            return Err(Status::invalid_argument(format!("unknown field {key}")));
-        }
-    }
+    adx_core::compat::warn_unknown("QuotaEvidence", quota_object.keys(), &QUOTA_FIELDS);
     let host_path = quota_object
         .get("host_path")
         .and_then(Value::as_str)
@@ -721,8 +718,20 @@ pub(crate) fn network_policy(
     if !active(&value) {
         return Ok(None);
     }
+    // An extension on an empty policy must not activate schema v2.
+    let extension_only = value.as_object().is_some_and(|obj| {
+        !obj.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "blockNetwork" | "dnsBlacklist" | "schemaVersion" | "traffic" | "dns"
+            )
+        })
+    });
     let value: Network =
-        serde_json::from_value(value).map_err(|_| invalid("invalid network policy"))?;
+        adx_core::compat::from_value(value).map_err(|_| invalid("invalid network policy"))?;
+    if extension_only {
+        return Ok(None);
+    }
     if value.block_network && (!value.dns_blacklist.is_empty() || value.schema_version != 0) {
         return Err(invalid("legacy network policies cannot be combined"));
     }
@@ -817,6 +826,28 @@ fn security(value: &str) -> Result<adx_core::execution::DataPlaneSecurityMode, S
         _ => Err(invalid("invalid data-plane security mode")),
     }
 }
+// Seed registration predates server-side defaults. Preserve the original
+// representation of known fields, including the separately parsed subobjects.
+pub(crate) fn retain_seed_fields(body: &mut Value) -> serde_json::Result<()> {
+    use adx_core::compat::decode_known;
+    decode_known::<Create>(body)?;
+    if let Some(mounts) = body.get_mut("mounts").and_then(Value::as_array_mut) {
+        for mount in mounts {
+            decode_known::<Mount>(mount)?;
+        }
+    }
+    if body["rootfs"].is_object() {
+        decode_known::<Rootfs>(&mut body["rootfs"])?;
+    }
+    if body["network"].is_object() {
+        decode_known::<Network>(&mut body["network"])?;
+    }
+    if body["dataPlane"].is_object() {
+        decode_known::<DataPlane>(&mut body["dataPlane"])?;
+    }
+    Ok(())
+}
+
 pub fn create_spec(body: Value, caller: &pb::CallerContext) -> Result<pb::EnvironmentSpec, Status> {
     create_spec_with_environment(body, caller, None)
 }
@@ -1062,7 +1093,7 @@ pub fn create_spec_with_oversubscription(
         .collect::<Result<Vec<_>, _>>()?;
     let network = network_policy(r.network)?;
     let data_plane: DataPlane = if active(&r.data_plane) {
-        serde_json::from_value(r.data_plane)
+        adx_core::compat::from_value(r.data_plane)
             .map_err(|_| invalid("invalid data-plane security policy"))?
     } else {
         DataPlane::default()

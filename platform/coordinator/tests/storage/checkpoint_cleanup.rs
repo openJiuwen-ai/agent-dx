@@ -85,6 +85,17 @@ async fn local_cleanup_outbox_survives_restart_and_ack_is_payload_fenced() {
             .await,
         Err(Error::Conflict)
     );
+    let mut wire = serde_json::to_value(&tasks[0]).unwrap();
+    wire["artifacts"][0]["hint"] = true.into();
+    let client = redis::Client::open(rig.url.as_str()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let _: usize = redis::cmd("HSET")
+        .arg("adx:{test}:control:v1:checkpoint-cleanups")
+        .arg(tasks[0].id())
+        .arg(wire.to_string())
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     let second = db.begin(1).await.unwrap();
     assert_eq!(second.checkpoint_cleanups().await.unwrap(), tasks);
     assert_eq!(

@@ -437,10 +437,15 @@ mod tests {
             "mount_root":"/mnt/shared", "prefix":"adx/checkpoints"});
         assert!(serde_json::from_value::<crate::StorageConfig>(config.clone()).is_ok());
         assert!(serde_json::from_value::<crate::reclaim::ReclaimerConfig>(config.clone()).is_ok());
-        let mut invalid = config;
-        invalid["filesystem"] = serde_json::json!("juicefs");
-        assert!(serde_json::from_value::<crate::StorageConfig>(invalid.clone()).is_err());
-        assert!(serde_json::from_value::<crate::reclaim::ReclaimerConfig>(invalid).is_err());
+        let mut extended = config;
+        extended["filesystem"] = serde_json::json!("juicefs");
+        let storage = serde_json::from_value::<crate::StorageConfig>(extended.clone()).unwrap();
+        let reclaim =
+            serde_json::from_value::<crate::reclaim::ReclaimerConfig>(extended.clone()).unwrap();
+        assert_eq!(storage.shared_scope(), reclaim.shared_scope());
+        extended["mount_root"] = 3.into();
+        assert!(serde_json::from_value::<crate::StorageConfig>(extended.clone()).is_err());
+        assert!(serde_json::from_value::<crate::reclaim::ReclaimerConfig>(extended).is_err());
     }
 
     #[tokio::test]

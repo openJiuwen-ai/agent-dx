@@ -15,7 +15,7 @@ use std::{
 };
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ManagementConfig {
     pub token_file: Option<PathBuf>,
     pub advertised_endpoint: Option<String>,

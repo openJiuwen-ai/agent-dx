@@ -78,11 +78,38 @@ fn field_path(path: &Path<'_>) -> String {
                     safe_field(key)
                 } else {
                     match key.as_str() {
-                        "pressure" | "metrics" | "discovery" | "workspace_affinity"
-                        | "resource_source" | "runtime_profile" | "rootfs" | "bootstrap"
-                        | "services" | "tracing" | "process" | "resources" | "spec"
-                        | "lifecycle" | "service_pool" | "execution" | "template" | "pause"
-                        | "retention" | "source" => key,
+                        "pressure"
+                        | "metrics"
+                        | "discovery"
+                        | "workspace_affinity"
+                        | "resource_source"
+                        | "runtime_profile"
+                        | "rootfs"
+                        | "bootstrap"
+                        | "services"
+                        | "tracing"
+                        | "process"
+                        | "resources"
+                        | "spec"
+                        | "lifecycle"
+                        | "service_pool"
+                        | "execution"
+                        | "template"
+                        | "pause"
+                        | "retention"
+                        | "source"
+                        | "readinessProbe"
+                        | "healthcheckProbe"
+                        | "httpGet"
+                        | "access"
+                        | "inlinePolicy"
+                        | "rules"
+                        | "match"
+                        | "traffic"
+                        | "dns"
+                        | "peer"
+                        | "portRange"
+                        | "environmentPortRange" => key,
                         _ => "*",
                     }
                 });
@@ -107,10 +134,24 @@ fn field_path(path: &Path<'_>) -> String {
     }
 }
 
-fn report<T>(field: &str) {
+/// Apply the same bounded diagnostics to object readers that inspect keys
+/// directly, including MessagePack. Pass only static schema names as context.
+pub fn warn_unknown<'a>(
+    context: &'static str,
+    keys: impl Iterator<Item = &'a String>,
+    known: &[&str],
+) {
+    for key in keys
+        .filter(|key| !known.contains(&key.as_str()))
+        .take(MAX_FIELDS)
+    {
+        report(context, safe_field(key));
+    }
+}
+
+fn report(context: &'static str, field: &str) {
     // Never wait behind another request or hold the diagnostic lock during I/O.
     static WARNINGS: LazyLock<Mutex<Warnings>> = LazyLock::new(Default::default);
-    let context = std::any::type_name::<T>();
     let Ok(mut warnings) = WARNINGS.try_lock() else {
         return;
     };
@@ -136,13 +177,63 @@ fn report<T>(field: &str) {
 pub fn deserialize<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
     input: D,
 ) -> Result<T, D::Error> {
+    observe(input, |_| {})
+}
+
+fn observe<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    input: D,
+    mut ignored: impl FnMut(Path<'_>),
+) -> Result<T, D::Error> {
     let mut remaining = MAX_FIELDS;
     serde_ignored::deserialize(input, |path| {
         if remaining > 0 {
             remaining -= 1;
-            report::<T>(&field_path(&path));
+            report(std::any::type_name::<T>(), &field_path(&path));
         }
+        ignored(path);
     })
+}
+
+/// For cold paths that must also use the original JSON (e.g. a registration
+/// digest). Keep omitted defaults, aliases and application map keys intact.
+pub fn decode_known<T: DeserializeOwned>(input: &mut serde_json::Value) -> serde_json::Result<T> {
+    use serde_json::Value;
+    fn at<'a>(value: &'a mut Value, path: &Path<'_>) -> Option<&'a mut Value> {
+        match path {
+            Path::Root => Some(value),
+            Path::Map { parent, key } => at(value, parent)?.get_mut(key),
+            Path::Seq { parent, index } => at(value, parent)?.get_mut(*index),
+            Path::Some { parent }
+            | Path::NewtypeStruct { parent }
+            | Path::NewtypeVariant { parent } => at(value, parent),
+        }
+    }
+    let mut filtered = None;
+    let result = observe(&*input, |path| {
+        if let Path::Map { parent, key } = path {
+            let copy = filtered.get_or_insert_with(|| input.clone());
+            if let Some(object) = at(copy, parent).and_then(Value::as_object_mut) {
+                object.remove(&key);
+            }
+        }
+    })?;
+    if let Some(copy) = filtered {
+        *input = copy;
+    }
+    Ok(result)
+}
+
+/// A known input that is invalid for this operation, even when explicitly null.
+/// Use with `#[serde(default)]` so omission is valid. Never inspects the value.
+#[derive(Default)]
+pub struct Unsupported;
+
+impl<'de> Deserialize<'de> for Unsupported {
+    fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom(
+            "unsupported field for this operation",
+        ))
+    }
 }
 
 /// Adapter for framework extractors that invoke Serde directly.
@@ -218,6 +309,25 @@ mod tests {
         ] {
             assert!(from_str::<Record>(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn original_json_projection_preserves_aliases_and_maps_beyond_the_warn_budget() {
+        #[derive(Deserialize)]
+        struct Item {
+            #[serde(alias = "labels")]
+            _labels: std::collections::BTreeMap<String, String>,
+            _optional: Option<String>,
+        }
+        let original = json!([{"labels":{"a.b":"value","future":"app"}}]);
+        let mut input = original.clone();
+        for i in 0..=MAX_FIELDS {
+            input[0][format!("extension{i}")] = true.into();
+        }
+        decode_known::<Vec<Item>>(&mut input).unwrap();
+        assert_eq!(input, original);
+        input[0]["labels"] = false.into();
+        assert!(decode_known::<Vec<Item>>(&mut input).is_err());
     }
 
     #[test]

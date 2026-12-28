@@ -27,7 +27,7 @@ const DEFAULT_CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(600);
 
 // A misspelled deadline must not silently become the ten-minute default.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 struct CheckpointRequest {
     timeout_seconds: Option<u64>,
 }
@@ -215,7 +215,7 @@ async fn read_timeout(head: &str, stream: &mut UnixStream) -> io::Result<Option<
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "checkpoint body timeout"))??;
     let request: CheckpointRequest =
-        serde_json::from_slice(&body).map_err(|error| io::Error::other(error.to_string()))?;
+        adx_core::compat::from_slice(&body).map_err(|error| io::Error::other(error.to_string()))?;
     let Some(seconds) = request.timeout_seconds else {
         return Ok(Some(DEFAULT_CHECKPOINT_TIMEOUT));
     };

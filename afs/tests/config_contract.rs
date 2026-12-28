@@ -717,7 +717,7 @@ fn disabled_hixl_table_is_accepted_without_native_dependencies() {
 }
 
 #[test]
-fn hixl_rejects_removed_policy_keys_and_omits_them_from_output() {
+fn hixl_extensions_do_not_affect_known_settings_or_output() {
     let cfg = resolve_hixl_table("data_mode='grpc'", "reader_async_depth=2").unwrap();
     let printed = serde_json::to_value(&cfg).unwrap();
     assert_eq!(printed["hixl"]["reader_async_depth"], 2);
@@ -732,10 +732,14 @@ fn hixl_rejects_removed_policy_keys_and_omits_them_from_output() {
         ("ownerfs_buffered_writes", "false"),
     ] {
         assert!(printed["hixl"].get(key).is_none(), "{key}");
-        let error = resolve_hixl_table("data_mode='grpc'", &format!("{key}={value}")).unwrap_err();
-        assert!(
-            error.message().contains(&format!("unknown field `{key}`")),
-            "{error}"
+        let extended = resolve_hixl_table(
+            "data_mode='grpc'",
+            &format!("reader_async_depth=2\n{key}={value}"),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(extended.hixl).unwrap(),
+            printed["hixl"]
         );
     }
 }
@@ -812,13 +816,23 @@ fn resolve_hixl_table(prefix: &str, table: &str) -> afs_error::Result<Config> {
 }
 
 #[test]
-fn hixl_rejects_removed_ownerfs_read_sessions_per_lane_key() {
-    for value in ["true", "false"] {
-        let error = resolve_hixl_table("", &format!("ownerfs_read_sessions_per_lane={value}"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("unknown field"), "{error}");
-        assert!(error.contains("ownerfs_read_sessions_per_lane"), "{error}");
+fn hixl_ignores_unsupported_hints_without_changing_limits() {
+    let base = resolve_hixl_table("", "").unwrap();
+    for hint in [
+        "ownerfs_read_sessions_per_lane=true",
+        "ownerfs_read_sessions_per_lane=false",
+        "export_slots=32",
+        "window_byets=1024",
+        "ownerfs_window_bytes=16777216",
+        "ownerfs_max_inflight=1",
+        "ownerfs_host_budget_bytes=268435456",
+    ] {
+        let extended = resolve_hixl_table("", hint).unwrap();
+        assert_eq!(
+            serde_json::to_value(extended.hixl).unwrap(),
+            serde_json::to_value(&base.hixl).unwrap(),
+            "{hint}"
+        );
     }
 }
 
@@ -886,7 +900,7 @@ fn hixl_devices_contract_accepts_ordered_single_dual_and_multi_card_configuratio
 }
 
 #[test]
-fn hixl_devices_contract_rejects_legacy_keys_with_or_without_devices() {
+fn hixl_device_selection_ignores_extensions_with_or_without_devices() {
     for (field, legacy) in [
         ("device_id", "device_id=0"),
         ("engine_id", "engine_id='192.0.2.10:7920'"),
@@ -900,13 +914,10 @@ fn hixl_devices_contract_rejects_legacy_keys_with_or_without_devices() {
             "",
             "\n[[hixl.devices]]\ndevice_id=1\nengine_id='192.0.2.10:7921'",
         ] {
-            let error =
-                resolve_hixl_table("data_mode='grpc'", &format!("{legacy}{devices}")).unwrap_err();
-            let message = error.to_string();
-            assert!(
-                message.contains("unknown field") && message.contains(field),
-                "{message}"
-            );
+            let base = resolve_hixl_table("data_mode='grpc'", devices).unwrap();
+            let extended =
+                resolve_hixl_table("data_mode='grpc'", &format!("{legacy}{devices}")).unwrap();
+            assert_eq!(extended.hixl.devices, base.hixl.devices, "{field}");
         }
     }
 }
@@ -1363,23 +1374,23 @@ fn hixl_rejects_typed_values_outside_their_bounds_at_the_config_boundary() {
 }
 
 #[test]
-fn hixl_rejects_removed_window_bytes_even_at_the_fixed_size() {
+fn hixl_window_hints_do_not_change_the_fixed_window() {
+    let base = resolve_hixl_table("data_mode='grpc'", "").unwrap();
     for bytes in [0, 2_097_152, 4_194_304, 4_194_305] {
-        let error =
-            resolve_hixl_table("data_mode='grpc'", &format!("window_bytes={bytes}")).unwrap_err();
-        assert!(
-            error.message().contains("unknown field `window_bytes`"),
-            "{error}"
+        let extended =
+            resolve_hixl_table("data_mode='grpc'", &format!("window_bytes={bytes}")).unwrap();
+        assert_eq!(
+            serde_json::to_value(extended.hixl).unwrap(),
+            serde_json::to_value(&base.hixl).unwrap()
         );
     }
 }
 
 #[test]
-fn hixl_rejects_unbounded_pools_and_unknown_options() {
+fn hixl_rejects_unbounded_pools_and_invalid_devices() {
     for table in [
         "receive_slots=0",
         "receive_slots=4097",
-        "export_slots=32",
         "export_slots_per_session=0",
         "export_slots_per_session=513",
         "export_slots_per_session=9223372036854775807",
@@ -1387,11 +1398,6 @@ fn hixl_rejects_unbounded_pools_and_unknown_options() {
         "ownerfs_sessions_per_home=129",
         "transport='hccs-fabric'",
         "[[hixl.devices]]\ndevice_id=-1\nengine_id='192.0.2.10:7920'",
-        "window_byets=1024",
-        // Renamed to ownerfs_read_group_*; no alias is kept.
-        "ownerfs_window_bytes=16777216",
-        "ownerfs_max_inflight=1",
-        "ownerfs_host_budget_bytes=268435456",
     ] {
         assert!(resolve_hixl_table("", table).is_err(), "{table}");
     }
@@ -1677,18 +1683,36 @@ fn file_values_are_overridden_only_by_explicit_cli() {
     assert_eq!(cfg.grpc_listen.to_string(), "127.0.0.1:9901");
 }
 #[test]
-fn unknown_field_is_rejected() {
+fn toml_extensions_preserve_the_resolved_node_configuration() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("bad.toml");
-    write_config(&path, "fs_mdoe='all'").unwrap();
-    let cli = Cli::parse_from(["afs-node", "--config", path.to_str().unwrap()]);
-    assert!(
-        Config::resolve(Role::Node, cli)
-            .unwrap_err()
-            .to_string()
-            .contains("unknown field")
-    );
+    let path = dir.path().join("node.toml");
+    let resolve = |text: &str| {
+        write_config(&path, text).unwrap();
+        Config::resolve(
+            Role::Node,
+            Cli::parse_from(["afs-node", "--config", path.to_str().unwrap()]),
+        )
+        .map(|c| serde_json::to_value(c).unwrap())
+    };
+    let base = resolve("id='node-a'").unwrap();
+    for hint in [
+        "fs_mdoe='all'",
+        "experimental_native_workspace=false",
+        "[native_workspace]\ncontrol_dir='/tmp/native-control'",
+        "dfs_fuse_keep_cache=false",
+        "dfs_fuse_entry_ttl_ms=0",
+        "dfs_fuse_attr_ttl_ms=0",
+        "dfs_read_source_cache_ttl_ms=500",
+        "[management]\nfuture=true",
+        "[connectors]\nfuture={enabled=false}",
+        "[hixl]\nfuture=1",
+    ] {
+        let extended = resolve(&format!("id='node-a'\n{hint}")).unwrap();
+        assert_eq!(extended, base, "{hint}");
+    }
+    assert!(resolve("id=42").is_err());
 }
+
 #[test]
 fn invalid_limits_and_uncompiled_mode_fail() {
     let cli = Cli::parse_from(["afs-node", "--timeout-ms", "0"]);
@@ -2244,21 +2268,7 @@ fn volatile_meta_policy_defaults_to_false_and_cli_overrides_toml() {
 }
 
 #[test]
-fn removed_native_workspace_keys_are_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node.toml");
-    for text in [
-        "experimental_native_workspace=false\n",
-        "[native_workspace]\ncontrol_dir='/tmp/native-control'\n",
-    ] {
-        write_config(&path, text).unwrap();
-        let error = Config::resolve(
-            Role::Node,
-            Cli::parse_from(["afs-node", "--config", path.to_str().unwrap()]),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
+fn removed_native_workspace_cli_switch_is_rejected() {
     assert!(Cli::try_parse_from(["afs-node", "--experimental-native-workspace", "false"]).is_err());
 }
 
@@ -2658,27 +2668,7 @@ fn fuse_execution_and_dfs_cache_defaults_are_explicit() {
 }
 
 #[test]
-fn retired_dfs_fuse_cache_switches_are_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("node.toml");
-    for line in [
-        "dfs_fuse_keep_cache=false",
-        "dfs_fuse_entry_ttl_ms=0",
-        "dfs_fuse_attr_ttl_ms=0",
-    ] {
-        write_config(&path, format!("{line}\n")).unwrap();
-        assert!(
-            Config::resolve(
-                Role::Node,
-                Cli {
-                    config: Some(path.clone()),
-                    ..Cli::default()
-                },
-            )
-            .is_err(),
-            "retired file key accepted: {line}"
-        );
-    }
+fn retired_dfs_fuse_cache_cli_switches_are_rejected() {
     for flag in [
         "--dfs-fuse-keep-cache",
         "--dfs-fuse-entry-ttl-ms",
@@ -3351,21 +3341,8 @@ fn p2_r1_source_cache_limits_resolve_after_cli_overrides() {
 }
 
 #[test]
-fn p2_r1_replaced_source_cache_name_is_rejected_explicitly() {
+fn replaced_source_cache_cli_switch_is_rejected() {
     assert!(Cli::try_parse_from(["afs-node", "--dfs-read-source-cache-ttl-ms", "500"]).is_err());
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("old-source-cache.toml");
-    write_config(&path, "dfs_read_source_cache_ttl_ms=500\n").unwrap();
-    let error = Config::resolve(
-        Role::Node,
-        Cli {
-            config: Some(path),
-            ..Cli::default()
-        },
-    )
-    .unwrap_err();
-    assert_eq!(error.code(), afs_error::CONFIG_INVALID);
-    assert!(error.to_string().contains("dfs_read_source_cache_ttl_ms"));
 }
 
 #[test]

@@ -418,9 +418,15 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         let value: Value = serde_json::from_slice(response.body()).unwrap();
         serde_json::from_slice(&STANDARD.decode(value["data"].as_str().unwrap()).unwrap()).unwrap()
     };
+    let mut extended = input.clone();
+    extended["futureHint"] = true.into();
+    extended["environment"]["readinessProbe"]["httpGet"]["futureHint"] = 1.into();
+    extended["environment"]["mounts"][0]["futureHint"] = 2.into();
+    extended["volume"]["source"]["futureHint"] = 3.into();
+    extended["volume"]["create_options"]["futureHint"] = 4.into();
     let responses = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            send(fixture.api.clone(), "seed-test", input.to_string()),
+            send(fixture.api.clone(), "seed-test", extended.to_string()),
             send(replica, "seed-test", input.to_string()),
         )
     })
@@ -447,6 +453,12 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         assert_eq!(spec.execution.limits.cpu_millis, 2000);
         assert_eq!(spec.execution.limits.memory_bytes, 4096 << 20);
         let registered = fixture.state.native_preparation.lock().unwrap();
+        use sha2::{Digest, Sha256};
+        let legacy = Sha256::digest(serde_json::to_vec(&input).unwrap());
+        assert_eq!(
+            registered.as_ref().unwrap().name,
+            format!("adx-agent-{id}-{legacy:x}")
+        );
         assert_eq!(
             registered
                 .as_ref()
@@ -2167,7 +2179,7 @@ async fn legacy_e2b_resume_rejects_unsupported_options_before_recovery() {
         r#"{"memory":false}"#,
         r#"{"autoPause":true}"#,
         r#"{"timeout":86401}"#,
-        r#"{"unknown":true}"#,
+        r#"{"timeout":"slow"}"#,
     ] {
         let response = http::request(
             fixture.api.clone(),
@@ -2186,6 +2198,16 @@ async fn legacy_e2b_resume_rejects_unsupported_options_before_recovery() {
     }
     assert!(fixture.state.resume_requests.lock().unwrap().is_empty());
     assert!(fixture.state.control_updates.lock().unwrap().is_empty());
+    let response = http::request(
+        fixture.api.clone(),
+        "POST",
+        &format!("/sandboxes/{id}/resume"),
+        &headers,
+        r#"{"unknown":true}"#,
+    )
+    .await;
+    assert_eq!(response.status(), 201);
+    assert_eq!(fixture.state.resume_requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

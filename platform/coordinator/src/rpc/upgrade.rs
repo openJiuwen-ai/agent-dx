@@ -599,15 +599,17 @@ impl CoordinatorRpc {
                     "Coordinator handover in progress; operation not accepted".into(),
                 ));
             }
-            let owner = self.0.upgrade_lock.lock().await;
             if suffix == "tasks" {
-                return self.begin_upgrade(parse(body)?).await;
+                let request = parse(body)?;
+                let _owner = self.0.upgrade_lock.lock().await;
+                return self.begin_upgrade(request).await;
             }
             let (id, action) = suffix
                 .strip_prefix("tasks/")
                 .and_then(|s| s.split_once('/'))
                 .ok_or(Error::NotFound)?;
             let request: Action = parse(body)?;
+            let owner = self.0.upgrade_lock.lock().await;
             if request.task_id != id || request.operation_id.trim().is_empty() {
                 return Err(Error::Conflict);
             }

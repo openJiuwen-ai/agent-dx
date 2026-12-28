@@ -110,7 +110,7 @@ impl ArtifactReclaimer for FilesystemCheckpointStore {
     }
 }
 #[derive(Clone, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReclaimerConfig {
     S3 {
         alias: String,

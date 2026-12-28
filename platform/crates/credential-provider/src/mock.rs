@@ -14,7 +14,6 @@ use std::{
 /// One inlined secret. A non-readable secret models an authorization scope
 /// failure; a fixed `version` models versioned rotation.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MockSecret {
     pub value: String,
     #[serde(default = "default_true")]

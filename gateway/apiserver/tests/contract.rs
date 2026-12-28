@@ -8,6 +8,20 @@ fn caller() -> pb::CallerContext {
     }
 }
 #[test]
+fn network_extensions_do_not_activate_or_replace_policy() {
+    for policy in [json!({}), json!({"blockNetwork": true})] {
+        let mut input = json!({"image":"image", "network":policy, "dataPlane":{}});
+        let base = create_spec(input.clone(), &caller()).unwrap();
+        input["network"]["futureConstraint"] = true.into();
+        input["dataPlane"]["hint"] = 1.into();
+        let ext = create_spec(input.clone(), &caller()).unwrap();
+        assert_eq!(base.execution, ext.execution);
+        input["network"]["blockNetwork"] = "invalid".into();
+        assert!(create_spec(input, &caller()).is_err());
+    }
+}
+
+#[test]
 fn explicit_forever_pause_retention_is_accepted() {
     let result = create_spec(
         json!({"image":"image","idleTimeoutSeconds":30,"idleAction":"pause",
@@ -979,16 +993,12 @@ fn termination_reason_is_a_closed_enumeration() {
 }
 
 #[test]
-fn termination_rejects_unknown_fields() {
+fn termination_ignores_extensions_without_changing_quota_evidence() {
     let mut body = json!({"reason": "WorkspaceQuotaExceeded", "quota": quota_evidence()});
+    let expected = delete_termination(&body, &admin()).unwrap();
     body["hostPath"] = json!("/tmp/x");
-    let error = delete_termination(&body, &admin()).unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    let mut quota = quota_evidence();
-    quota["quota"] = json!(1);
-    let body = json!({"reason": "WorkspaceQuotaExceeded", "quota": quota});
-    let error = delete_termination(&body, &admin()).unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    body["quota"]["quota"] = json!(1);
+    assert_eq!(delete_termination(&body, &admin()).unwrap(), expected);
 }
 
 #[test]
@@ -1048,7 +1058,7 @@ fn create_carries_inline_access_configuration_for_administrators() {
     let spec = create_spec(
         json!({
             "image":"image",
-            "access":{"inlinePolicy":{"rules":[{
+            "access":{"revision":1, "inlinePolicy":{"hint":true,"rules":[{
                 "match":{
                     "scheme":"http","host":"reports.example.test","port":80,
                     "method":"POST","pathExact":"/v1/reports"
@@ -1117,7 +1127,7 @@ fn create_carries_inline_access_configuration_for_administrators() {
             {"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"one"}},
             {"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"two"}}
         ]}}),
-        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]},"revision":1}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","method":42}}]}}),
     ] {
         let error =
             create_spec(json!({"image":"image","access":access.clone()}), &admin()).unwrap_err();
@@ -1204,7 +1214,7 @@ fn ordinary_extensions_do_not_relax_policy_or_retention_checks() {
         .is_err());
     }
     for policy in [
-        json!({"futureConstraint":true}),
+        json!({"schemaVersion":3,"futureConstraint":true}),
         json!({"traffic":{"rules":[{"peer":{"futureConstraint":true}}]}}),
     ] {
         let body = json!({"image":"image","network":policy});

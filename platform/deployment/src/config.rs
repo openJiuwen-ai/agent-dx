@@ -521,7 +521,6 @@ impl Deployment {
         let bytes = fs::read(path)?;
         let mut value: Value = serde_saphyr::from_slice(&bytes)
             .map_err(|error| format!("invalid deployment YAML: {error}"))?;
-        map_string_values(&mut value, expand_environment_string)?;
         if value.get("profile").is_none() {
             for key in [
                 "service_overrides",
@@ -533,6 +532,29 @@ impl Deployment {
                     return Err(format!("{key} requires a profile").into());
                 }
             }
+        }
+        if value.get("profile").is_some() && value.get("services").is_some() {
+            return Err("profile and services are mutually exclusive".into());
+        }
+        if let Err(error) = map_string_values(&mut value, expand_environment_string) {
+            // A variable belonging only to a future setting need not exist yet.
+            // Retry with the original YAML so escaped dollars expand exactly once.
+            let mut original: Value = serde_saphyr::from_slice(&bytes)?;
+            if original.get("profile").is_some() {
+                adx_core::compat::decode_known::<ProfileDeployment>(&mut original)
+                    .map_err(|_| error)?;
+                // These partial overrides are raw JSON until the profile is merged.
+                if let Some(patch) = original.get_mut("tracing") {
+                    adx_core::compat::decode_known::<Option<Tracing>>(patch)?;
+                }
+                if let Some(patch) = original.get_mut("logging") {
+                    adx_core::compat::decode_known::<Option<crate::logging::Policy>>(patch)?;
+                }
+            } else {
+                adx_core::compat::decode_known::<Deployment>(&mut original).map_err(|_| error)?;
+            }
+            map_string_values(&mut original, expand_environment_string)?;
+            value = original;
         }
         // Preserve the distinction between an inherited profile default and an explicit bind.
         let root_only = value.get("profile").is_some()
@@ -552,9 +574,6 @@ impl Deployment {
                         .any(|key| fields.contains_key(*key))
                 });
         let mut deployment = if value.get("profile").is_some() {
-            if value.get("services").is_some() {
-                return Err("profile and services are mutually exclusive".into());
-            }
             let profile: ProfileDeployment = adx_core::compat::from_value(value)
                 .map_err(|error| format!("invalid profile configuration: {error}"))?;
             resolve_profile(profile)?

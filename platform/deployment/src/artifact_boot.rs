@@ -8,21 +8,18 @@ use serde::Deserialize;
 use std::{fs, path::Path};
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Entry {
     url: String,
     sha256: String,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Components {
     adxlet: Option<Entry>,
     relay: Option<Entry>,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Manifest {
     #[serde(default)]
     components: Components,
@@ -39,10 +36,12 @@ pub(crate) fn prepare(
             code: "ManifestRead",
             message: "artifact manifest unreadable",
         })?;
-        serde_saphyr::from_slice(&bytes).map_err(|_| ArtifactError {
-            code: "InvalidManifest",
-            message: "artifact manifest requires component URL and SHA-256 strings",
-        })?
+        serde_saphyr::from_slice::<adx_core::compat::Input<Manifest>>(&bytes)
+            .map_err(|_| ArtifactError {
+                code: "InvalidManifest",
+                message: "artifact manifest requires component URL and SHA-256 strings",
+            })?
+            .0
     } else {
         Manifest::default()
     };

@@ -167,7 +167,7 @@ pub fn is_exact_domain(host: &str) -> bool {
 /// wildcards). Omitted `method` and `path_exact` do not restrict that
 /// dimension; `path_exact` never includes a query string.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct EgressMatch {
     #[serde(default = "default_scheme")]
     pub scheme: String,
@@ -248,7 +248,7 @@ fn option_overlaps(left: &Option<String>, right: &Option<String>) -> bool {
 /// before forwarding. Omitting `set_request_headers` or passing an empty map
 /// leaves request headers unchanged.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct EgressRule {
     #[serde(rename = "match")]
     pub r#match: EgressMatch,
@@ -297,7 +297,7 @@ fn same_headers(left: &BTreeMap<String, String>, right: &BTreeMap<String, String
 /// An environment-private rule set. When explicitly present it carries
 /// 1..=100 rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct InlinePolicy {
     pub rules: Vec<EgressRule>,
 }
@@ -359,7 +359,8 @@ impl<'de> Deserialize<'de> for EnvironmentAccessConfig {
                 let mut seen = false;
                 while let Some(key) = map.next_key::<String>()? {
                     if key != "inlinePolicy" {
-                        return Err(de::Error::unknown_field(&key, &["inlinePolicy"]));
+                        map.next_value::<de::IgnoredAny>()?;
+                        continue;
                     }
                     if seen {
                         return Err(de::Error::duplicate_field("inlinePolicy"));
@@ -495,14 +496,22 @@ mod tests {
     }
 
     #[test]
-    fn old_or_unknown_shapes_are_rejected() {
+    fn optional_access_fields_drop_on_rewrite_but_known_fields_stay_typed() {
+        let value = serde_json::json!({"hint": 1, "inlinePolicy": {"hint": 2, "rules": [{
+            "name": "rule-1", "match": {"host": "api.example.com", "hint": 3}
+        }]}});
+        let parsed: EnvironmentAccessConfig = serde_json::from_value(value).unwrap();
+        parsed.validate().unwrap();
+        let clean = serde_json::to_value(&parsed).unwrap();
+        assert!(clean.get("hint").is_none());
+        assert!(clean["inlinePolicy"].get("hint").is_none());
+        let rule = &clean["inlinePolicy"]["rules"][0];
+        assert!(rule.get("name").is_none());
+        assert!(rule["match"].get("hint").is_none());
+        assert_eq!(rule["match"]["host"], "api.example.com");
         for value in [
-            serde_json::json!({"rules": []}),
+            serde_json::json!({"inlinePolicy":null}),
             serde_json::json!({"inlinePolicy": {"rules": [{"host": "api.example.com"}]}}),
-            serde_json::json!({"inlinePolicy": {"rules": [{
-                "name": "rule-1",
-                "match": {"host": "api.example.com"}
-            }]}}),
         ] {
             assert!(serde_json::from_value::<EnvironmentAccessConfig>(value).is_err());
         }

@@ -1,12 +1,37 @@
 use adx_agent_core::*;
 use adx_agent_store::*;
 use std::sync::Arc;
+// Simulate a newer writer without passing the extension through our typed encoder.
+async fn extend_record(
+    store: &dyn Repository,
+    key: &Key,
+    extend: impl FnOnce(&mut serde_json::Value),
+) {
+    let mut previous = store.get(key).await.unwrap().unwrap();
+    extend(&mut previous.value);
+    let transaction = Transaction::new(
+        vec![Check {
+            key: key.clone(),
+            expected: Some(previous.revision),
+        }],
+        vec![Put {
+            key: key.clone(),
+            record: Record::new(&previous.value).unwrap(),
+        }],
+    )
+    .unwrap();
+    assert!(store.commit(&transaction).await.unwrap());
+    assert!(!store.commit(&transaction).await.unwrap());
+}
+
 async fn exercise(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
+    let store = a.clone();
     let a = AgentState::new(a);
     let b = AgentState::new(b);
     let mut template: TemplateVersion = serde_json::from_value(serde_json::json!({
         "name":"agent", "version":"1", "image":"registry/agent:1", "isolation_runtime":"runsc",
-        "resources":{"cpu_millis":1000,"memory_mib":512}
+        "resources":{"cpu_millis":1000,"memory_mib":512},
+        "mounts":[{"type":"bind","host_path":"/mnt/sfs/shared","target":"/data","options":["ro"]}]
     }))
     .unwrap();
     a.publish("tenant", &adx_agent_core::TemplateDraft::from(&template))
@@ -21,6 +46,19 @@ async fn exercise(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
         .await
         .unwrap();
     assert_eq!(third.version, "3");
+    let key = Key::new("template", &["tenant", "agent", "1"]).unwrap();
+    extend_record(store.as_ref(), &key, |wire| {
+        wire["mounts"][0]["futureHint"] = true.into();
+    })
+    .await;
+    // A fresh reader must decode the persisted record even if the publisher cached it.
+    let reader = AgentState::new(store.clone());
+    let published = reader
+        .published_template("tenant", "agent", "1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(published.execution().mounts, template.mounts);
     assert_eq!(
         a.template("tenant", "agent", "1")
             .await
@@ -41,6 +79,11 @@ async fn exercise(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
     );
     let original = x.unwrap();
     assert_eq!(original, y.unwrap());
+    let binding = Key::new("binding", &["tenant", "agent", "version", "1", "env"]).unwrap();
+    extend_record(store.as_ref(), &binding, |wire| {
+        wire["current"]["futureHint"] = true.into();
+    })
+    .await;
     assert_eq!(a.binding(&scope).await.unwrap(), Some(original.clone()));
     let deleting = b.begin_delete(&scope).await.unwrap();
     assert_eq!(
@@ -48,6 +91,8 @@ async fn exercise(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
         original.current.environment_id
     );
     assert_eq!(deleting.phase, BindingPhase::Deleting);
+    let updated = store.get(&binding).await.unwrap().unwrap();
+    assert!(updated.value["current"].get("futureHint").is_none());
     assert!(matches!(
         a.create_binding(scope.clone()).await,
         Err(Error::Conflict(_))

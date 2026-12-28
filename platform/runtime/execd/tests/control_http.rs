@@ -574,14 +574,17 @@ async fn unix_checkpoint_validates_and_enforces_the_user_timeout() {
         r#"{"timeoutSeconds":0}"#,
         r#"{"timeoutSeconds":3601}"#,
         r#"{"timeoutSeconds":"slow"}"#,
-        r#"{"timeoutSeconds":1,"unexpected":true}"#,
-        r#"{"timeout_seconds":1}"#,
+        r#"{"timeoutSeconds":1,"timeoutSeconds":2}"#,
     ] {
         let response = local_checkpoint_with_body(socket.clone(), body).await;
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     }
     let started = tokio::time::Instant::now();
-    let response = local_checkpoint_with_body(socket.clone(), r#"{"timeoutSeconds":1}"#).await;
+    let response = local_checkpoint_with_body(
+        socket.clone(),
+        r#"{"timeoutSeconds":1,"unexpected":true,"timeout_seconds":3600}"#,
+    )
+    .await;
     assert!(response.starts_with("HTTP/1.1 504"), "{response}");
     assert!(started.elapsed() >= Duration::from_millis(900));
     assert!(started.elapsed() < Duration::from_secs(3));

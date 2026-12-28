@@ -40,7 +40,10 @@ struct Operation {
     assignment: pb::Assignment,
     expected: u64,
     kind: Kind,
-    body: Value,
+    timeout: u64,
+    retention: Option<adx_core::lifecycle::RetentionPolicy>,
+    snapshot: Option<(String, pb::SnapshotKind)>,
+    termination: Option<pb::Termination>,
     network: Option<pb::NetworkPolicy>,
 }
 struct OperationInput {
@@ -372,6 +375,9 @@ impl Operations {
         // other lifecycle commands use the gateway's request replay cache.
         let key =
             (kind != Kind::Stop).then(|| (caller.tenant_id.clone(), id.into(), request_id.into()));
+        // Compare only the arguments sent to the node. A retry may carry new hints.
+        let pause = (kind == Kind::Pause).then_some(retention);
+        let snapshot = (kind == Kind::Snapshot).then(|| (name.to_owned(), snapshot_kind));
         let make_operation = || -> Result<_, Status> {
             let expected = record
                 .last_operation
@@ -384,7 +390,10 @@ impl Operations {
                 })?,
                 expected,
                 kind,
-                body: body.clone(),
+                timeout: seconds,
+                retention: pause,
+                snapshot: snapshot.clone(),
+                termination: termination.clone(),
                 network: network.clone(),
             })))
         };
@@ -399,7 +408,10 @@ impl Operations {
         };
         let operation = operation.lock().await;
         if operation.kind != kind
-            || operation.body != body
+            || operation.timeout != seconds
+            || operation.retention != pause
+            || operation.snapshot != snapshot
+            || operation.termination != termination
             || operation.network != network
             || Some(&operation.assignment)
                 != owner

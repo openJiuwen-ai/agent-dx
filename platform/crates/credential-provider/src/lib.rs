@@ -113,7 +113,6 @@ pub trait CredentialProvider: Send + Sync {
 /// Deployment-owned provider registration. Provider authentication material
 /// belongs to this configuration, not to business requests.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     /// Registry name referenced by credential bindings.
     pub name: String,
@@ -409,10 +408,12 @@ mod tests {
                 .map(|s| s.value.as_str()),
             Some("token")
         );
-        let removed_fields = serde_json::from_str::<Vec<ProviderConfig>>(
+        let extended = serde_json::from_str::<Vec<ProviderConfig>>(
             r#"[{"name":"demo","backend":"mock","endpoint":"https://broker.internal","auth_token":"t"}]"#,
         );
-        assert!(removed_fields.is_err());
+        let extended = extended.unwrap();
+        assert_eq!(extended[0].backend, "mock");
+        assert!(extended[0].secrets.is_empty());
     }
 
     #[test]

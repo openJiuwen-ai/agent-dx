@@ -151,13 +151,11 @@ impl From<DfsReplicaFailurePolicy> for crate::dfs::ReplicaFailurePolicy {
 /// Administrator-enabled OwnerFs workspace bind mount entry.
 /// The name is a single first-level OwnerFs workspace under the mount root.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkspaceBindConfig {
     pub workspace: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkspaceApiConfig {
     pub listen: SocketAddr,
 }
@@ -678,7 +676,6 @@ impl Cli {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 /// TOML 输入层。拒绝未知字段，让拼错开关在启动时失败，而不是静默使用默认行为。
 struct FileConfig {
     #[serde(default)]

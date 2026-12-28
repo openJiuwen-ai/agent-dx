@@ -23,8 +23,10 @@ pub(super) struct Registration {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Build {
+    #[serde(default, rename = "preBuildSteps")]
+    _pre_build_steps: adx_core::compat::Unsupported,
     from_image: Option<String>,
     from_template: Option<String>,
     from_image_registry: Option<Value>,

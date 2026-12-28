@@ -25,9 +25,10 @@ The API Server ignores optional extensions on ordinary request objects,
 including nested process, probe and pause settings. It logs rate-limited
 warnings with sanitized field paths and drops the extensions when building
 typed requests. Known types, mutually exclusive settings and required
-fields still apply. Authorization, network restrictions, process identity,
-ownership and administrator termination evidence remain closed. Confirm
-support before relying on a new requirement.
+fields still apply. The server continues to check authorization, network rules,
+process identity, ownership and administrator termination evidence. Confirm
+support before relying on a new constraint. The server rejects unsupported
+operations, conflicting identities and known options in the wrong operation.
 
 `name` and `namespace` each accept at most 256 UTF-8 bytes and reject slash,
 backslash and control characters. Unicode, spaces and dots are accepted within
@@ -312,8 +313,9 @@ may not set different headers. `setRequestHeaders` is a case-insensitively
 unique map of header names to non-empty, non-whitespace printable ASCII values
 of at most 8192 bytes without newlines. Control headers such as `Host`,
 `Content-Length`, `Transfer-Encoding`, `Connection` and `Upgrade` are rejected.
-Unknown fields inside `access`, `inlinePolicy`, `match` and rules are rejected;
-`access: null` is invalid, and duplicate JSON object keys are rejected.
+Optional fields inside `access`, `inlinePolicy`, `match` and rules are ignored.
+The server rejects `access: null`, duplicate JSON object keys and invalid known
+matchers. Only supported selectors restrict the match.
 
 Configuring `access` requires an administrator API key. Callers without that
 permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the

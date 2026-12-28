@@ -299,8 +299,23 @@ impl<'de> Deserialize<'de> for TemplateDraft {
     fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         let mut reserved = None;
         let mut check = |path: serde_ignored::Path<'_>| {
-            if let serde_ignored::Path::Map {
-                parent: serde_ignored::Path::Root,
+            use serde_ignored::Path;
+            // Rule priority belongs to the platform policy, never the template.
+            if let Path::Map {
+                parent:
+                    Path::Seq {
+                        parent: Path::Map { key: list, .. },
+                        ..
+                    },
+                key,
+            } = &path
+            {
+                if key == "priority" && matches!(list.as_str(), "allow" | "deny") {
+                    reserved = Some(key.clone());
+                }
+            }
+            if let Path::Map {
+                parent: Path::Root,
                 key,
             } = path
             {

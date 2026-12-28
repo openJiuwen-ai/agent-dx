@@ -2419,7 +2419,6 @@ mod tests {
             ("timeout", serde_json::Value::Null),
             ("timeout", serde_json::json!(f64::MAX)),
             ("timeout", serde_json::json!(9.3e18)),
-            ("timeuot", serde_json::json!(1)),
             ("user", serde_json::json!("restricted")),
             ("uid", serde_json::json!(1000)),
         ] {
@@ -2466,7 +2465,7 @@ mod tests {
             serde_json::json!({
                 "command": "printf '%s' \"$VALUE\"; pwd; exit 7",
                 "working_dir": directory.path(), "env": {"VALUE": "alias-"},
-                "timeout": 2.0,
+                "timeout": 2.0, "timeuot": 0, "futureHint": true,
             }),
         )
         .await;

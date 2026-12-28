@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ConnectorsConfig {
     pub nydus: nydus::NydusConfig,
     #[cfg(all(target_os = "linux", feature = "overlaybd-connector"))]

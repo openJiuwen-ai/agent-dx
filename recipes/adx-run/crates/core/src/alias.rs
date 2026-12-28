@@ -144,7 +144,6 @@ pub fn version_shard(tenant: &str, template: &str, version: &str, id: &str) -> u
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub pattern: String,
     pub version: String,

@@ -125,13 +125,13 @@ fn check_origin(app: &App, headers: &HeaderMap) -> Result<(), Failure> {
 async fn login(
     State(app): State<Shared>,
     headers: HeaderMap,
-    input: Result<Json<LoginInput>, axum::extract::rejection::JsonRejection>,
+    input: Result<Json<Input<LoginInput>>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, Failure> {
     check_origin(&app, &headers)?;
-    if let Err(seconds) = app
-        .sessions
-        .admit_login(input.as_ref().ok().map(|v| &v.0), std::time::Instant::now())
-    {
+    if let Err(seconds) = app.sessions.admit_login(
+        input.as_ref().ok().map(|Json(Input(login))| login),
+        std::time::Instant::now(),
+    ) {
         let mut response = Failure(
             StatusCode::TOO_MANY_REQUESTS,
             "login_rate_limited",
@@ -150,7 +150,7 @@ async fn login(
             "身份或管理凭据无效",
         )
     };
-    let Json(input) = input.map_err(|_| invalid())?;
+    let Json(Input(input)) = input.map_err(|_| invalid())?;
     let (session, cookie) = app.sessions.login(&input).map_err(|err| match err {
         crate::session::LoginError::InvalidCredentials => invalid(),
         crate::session::LoginError::Capacity => Failure(
@@ -1065,7 +1065,6 @@ async fn put_alias(
     Ok(Json(value))
 }
 #[derive(Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct EnvironmentQuery {
     expected_generation: Option<String>,
     environment_id: Option<String>,
@@ -1477,7 +1476,6 @@ async fn file_route(
     Ok(response)
 }
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TerminalQuery {
     expected_generation: String,
     environment_id: String,

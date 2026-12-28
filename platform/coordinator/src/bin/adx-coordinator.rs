@@ -24,7 +24,6 @@ use std::future::Future;
 use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf, time::Duration};
 use tokio::sync::{oneshot, watch};
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Bootstrap {
     key_file: PathBuf,
     #[serde(flatten)]

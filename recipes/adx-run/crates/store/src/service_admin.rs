@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 const MAX_PAGE_TOKEN_LEN: usize = 16384;
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MemberPageCursor {
     scope: [String; 3],
     after: String,

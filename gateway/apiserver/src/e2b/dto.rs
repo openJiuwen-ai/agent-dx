@@ -72,7 +72,7 @@ pub struct SnapshotRequest {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct CreateNetwork {
     allow_public_traffic: Option<bool>,
     allow_out: Option<Vec<String>>,
@@ -88,7 +88,7 @@ struct CreateNetwork {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct NetworkUpdateRequest {
     allow_out: Option<Vec<String>>,
     deny_out: Option<Vec<String>>,
@@ -172,7 +172,7 @@ impl CreateRequest {
         let input: CreateNetwork = if self.network.is_null() {
             CreateNetwork::default()
         } else {
-            serde_json::from_value(self.network.clone())
+            adx_core::compat::from_value(self.network.clone())
                 .map_err(|_| ValidationError::invalid("invalid network configuration"))?
         };
         let has_egress = self.allow_internet_access.is_some()
@@ -482,14 +482,18 @@ mod tests {
     }
 
     #[test]
-    fn create_accepts_empty_network_and_rejects_unknown_network_fields() {
+    fn create_network_extensions_preserve_the_default_policy() {
         let request: CreateRequest = serde_json::from_value(json!({"network": {}})).unwrap();
         assert!(request.validate().is_ok());
 
         let request: CreateRequest =
             serde_json::from_value(json!({"network": {"unknown": true}})).unwrap();
+        assert!(request.validate().is_ok());
+        assert!(request.network_configuration().unwrap().0.is_none());
+        let invalid: CreateRequest =
+            serde_json::from_value(json!({"network":{"denyOut":true}})).unwrap();
         assert_eq!(
-            request.validate().unwrap_err().error_code,
+            invalid.validate().unwrap_err().error_code,
             "invalid_request"
         );
     }

@@ -50,7 +50,6 @@ impl CaptureInputs {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Declaration {
     version: u32,
     execution: String,
@@ -382,7 +381,9 @@ mod tests {
                 .map_err(|_| Error::Conflict)?
                 .validate("e", &reserved, h)
         };
-        let checked = verify(base.clone(), &holds).unwrap();
+        let mut extended = base.clone();
+        extended["hint"] = true.into();
+        let checked = verify(extended, &holds).unwrap();
         assert!(checked.keep_output());
         assert!(checked.validate_seal(&artifact(ONE, 1)).is_err());
         assert!(checked.validate_seal(&artifact(OUT, 1)).unwrap());

@@ -461,9 +461,11 @@ components:
             environmentId: {type: string}
     ExecArgs:
       type: object
+      not: {anyOf: [{required: [user]}, {required: [uid]}]}
       description: >-
-        Synchronous process arguments are validated before execution. Unknown fields,
-        invalid types (including a non-object args value) and unsupported timeout values
+        Synchronous process arguments are validated before execution. Ordinary
+        extensions are ignored. Identity overrides (user or uid), invalid types
+        (including a non-object args value) and unsupported timeout values
         return HTTP 400 with error_code=INVALID_ARGUMENT without starting the command.
         All supplied aliases are validated; selection keeps cmd before
         command, cwd before working_dir, and envs before env. Omitted or empty commands
@@ -501,7 +503,6 @@ components:
           description: Execution timeout in seconds; omitted waits without a command deadline. Zero is an immediate
             deadline. Must be finite, nonnegative and representable as an execution deadline; null, booleans and strings are rejected.
       required: []
-      additionalProperties: false
     StartArgs:
       type: object
       properties:
@@ -665,7 +666,6 @@ components:
           description: Create missing parents. False requires the parent to exist; strings and null are rejected.
       required:
       - path
-      additionalProperties: false
     FileReadArgs:
       type: object
       properties:
@@ -704,7 +704,6 @@ components:
       required:
       - path
       - data
-      additionalProperties: false
     FileWriteChunkArgs:
       type: object
       properties:
@@ -763,7 +762,6 @@ components:
           description: Listing levels including the root listing. Depth 1 lists only direct children; larger values descend into subdirectories up to that many levels. Explicit invalid values are rejected, not clamped.
       required:
       - path
-      additionalProperties: false
     FileSearchArgs:
       type: object
       properties:

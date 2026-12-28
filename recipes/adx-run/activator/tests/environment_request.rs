@@ -37,6 +37,7 @@ fn creates_with_platform_and_template_egress_in_one_network_policy() {
             {"cidr":"10.247.149.23/32","protocol":"tcp","ports":{"first":4000,"last":4000}}
         ]}}
     });
+    template["network"]["egress"]["allow"][0]["futureHint"] = json!(true);
     let draft: adx_agent_core::TemplateDraft = serde_json::from_value(template.clone()).unwrap();
     template["network"]["egress"]["allow"][0]["priority"] = json!(400);
     assert!(serde_json::from_value::<adx_agent_core::TemplateDraft>(template).is_err());

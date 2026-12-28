@@ -10,7 +10,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     PlatformAdmin,
@@ -26,11 +26,43 @@ pub struct SessionRecord {
     pub expires_at: u64,
 }
 #[derive(Deserialize)]
-#[serde(tag = "login_type", rename_all = "snake_case", deny_unknown_fields)]
+struct LoginFields {
+    login_type: Role,
+    #[serde(default, deserialize_with = "principal_id")]
+    admin_id: Option<String>,
+    #[serde(default, deserialize_with = "principal_id")]
+    tenant_id: Option<String>,
+    token: String,
+}
+
+// Omission selects the other role. An explicit null is not a principal.
+fn principal_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
 pub enum LoginInput {
     PlatformAdmin { admin_id: String, token: String },
     TenantAdmin { tenant_id: String, token: String },
 }
+
+impl<'de> Deserialize<'de> for LoginInput {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let input: LoginFields = adx_core::compat::object(input)?;
+        let token = input.token;
+        match (input.login_type, input.admin_id, input.tenant_id) {
+            (Role::PlatformAdmin, Some(admin_id), None) => {
+                Ok(Self::PlatformAdmin { admin_id, token })
+            }
+            (Role::TenantAdmin, None, Some(tenant_id)) => {
+                Ok(Self::TenantAdmin { tenant_id, token })
+            }
+            _ => Err(serde::de::Error::custom(
+                "login requires exactly one matching identity",
+            )),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum LoginError {
     InvalidCredentials,

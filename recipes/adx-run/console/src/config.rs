@@ -13,14 +13,12 @@ pub struct Ingress {
     pub connect_timeout_ms: u64,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Admin {
     pub admin_id: String,
     pub display_name: String,
     pub token_sha256: String,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Tenant {
     pub tenant_id: String,
     pub display_name: String,
