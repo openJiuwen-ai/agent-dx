@@ -282,20 +282,7 @@ impl Controller {
                 "prior capture outcome unconfirmed".into(),
             ));
         }
-        // Do not replace a protected handoff while Execd still expects its
-        // failure reply. The next reconciliation can finish that operation.
-        if let Some(previous) = crate::checkpoint::retained_workload(&self.record) {
-            if services
-                .cooperation
-                .workload_status(&self.record)
-                .await?
-                .is_some_and(|s| s.requested_checkpoint.as_deref() == Some(previous))
-            {
-                return Err(Error::Unavailable(
-                    "workload checkpoint reply pending".into(),
-                ));
-            }
-        }
+        self.check_capture_turn(services, id).await?;
         let path = services.store.begin_capture().await?;
         self.capture_preparation = Some((
             CompletedOperation {

@@ -327,6 +327,93 @@ impl Controller {
         self.update_idle();
         Ok(())
     }
+    fn control_stream(&self) -> Option<&crate::runtime_control::RuntimeControlClient> {
+        self.services
+            .runtime_control
+            .as_ref()
+            .filter(|c| c.uses_stream())
+    }
+
+    // Execd owns a single pending request until it receives the result,
+    // independent of whether capture was aborted, retained or committed.
+    pub(super) async fn check_capture_turn(
+        &mut self,
+        services: &crate::checkpoint::CheckpointServices,
+        id: &str,
+    ) -> Result<()> {
+        let status = match self.control_stream() {
+            Some(control) => {
+                // Read the pushed status, including a finish reply that raced the actor.
+                match control.pending_checkpoint(&self.record)? {
+                    Some(status) => status,
+                    // A newly registered slot has no previous request to protect.
+                    None if self.events.workload.is_none()
+                        && crate::checkpoint::retained_workload(&self.record).is_none()
+                        && control.disconnected_session(&self.record).is_none() =>
+                    {
+                        return Ok(());
+                    }
+                    None => {
+                        return Err(Error::Unavailable(
+                            "workload checkpoint status unknown".into(),
+                        ))
+                    }
+                }
+            }
+            // Only recheck a competing, unresolved request on polling backends.
+            // Execd may have accepted the result before the reply was lost.
+            _ if self
+                .events
+                .workload
+                .as_ref()
+                .is_some_and(|p| p.operation_id != id) =>
+            {
+                let Some(status) = services.cooperation.workload_status(&self.record).await? else {
+                    self.events.workload = None;
+                    return Ok(());
+                };
+                status
+            }
+            _ => return Ok(()),
+        };
+        if status.identity != crate::runtime_control::RuntimeControlClient::identity(&self.record) {
+            return Err(Error::Conflict);
+        }
+        if status
+            .requested_checkpoint
+            .as_deref()
+            .is_some_and(|pending| pending != id)
+        {
+            return Err(Error::Unavailable(
+                "workload checkpoint reply pending".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn workload_finished(&mut self) {
+        self.events.workload = None;
+    }
+
+    pub(super) async fn observe_workload(
+        &mut self,
+        services: &crate::checkpoint::CheckpointServices,
+    ) -> Result<Option<RuntimeStatus>> {
+        let status = services.cooperation.workload_status(&self.record).await?;
+        if let Some(status) = &status {
+            if status.identity
+                != crate::runtime_control::RuntimeControlClient::identity(&self.record)
+            {
+                return Err(Error::Conflict);
+            }
+            self.remember_workload(status);
+        } else if self.control_stream().is_none() {
+            // An empty poll confirms delivery. A missing stream observation cannot.
+            self.workload_finished();
+        }
+        Ok(status)
+    }
+
     fn remember_workload(&mut self, status: &RuntimeStatus) {
         let Some(operation_id) = status
             .requested_checkpoint
@@ -375,15 +462,12 @@ impl Controller {
             self.events.workload = None;
             return Ok(());
         }
-        // Read the latest pushed snapshot. A missing connection is not evidence
-        // that Execd has completed the operation, so retain the pending request.
-        let Some(status) = self
-            .services
-            .runtime_control
-            .as_ref()
-            .ok_or_else(|| Error::Unavailable("runtime control unavailable".into()))?
-            .pending_checkpoint(&self.record)?
-        else {
+        let Some(control) = self.control_stream() else {
+            // Polling backends reconcile on the next tick, not on stream deadlines.
+            return Ok(());
+        };
+        // A disconnect cannot confirm delivery. Keep the pending request.
+        let Some(status) = control.pending_checkpoint(&self.record)? else {
             self.control_disconnected();
             return Ok(());
         };
@@ -392,7 +476,6 @@ impl Controller {
             return Ok(());
         }
         if self.workload_checkpoint().await? {
-            self.events.workload = None;
             Ok(())
         } else {
             Err(Error::Unavailable(
