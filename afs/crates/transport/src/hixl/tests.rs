@@ -54,7 +54,7 @@ impl FakeBackend {
 
 impl NativeBackend for FakeBackend {
     #[cfg(feature = "hixl")]
-    fn start(_: &RuntimeOptions) -> Result<Self, NativeCallError> {
+    fn start(_: &RuntimeOptions) -> Result<Self, super::HixlError> {
         Ok(Self::default())
     }
 
@@ -1351,6 +1351,45 @@ fn uncertain_sync_read_quarantines_every_slot_on_both_planes() {
 
 #[test]
 #[cfg(feature = "hixl")]
+fn startup_fallback_requires_a_known_domain_and_clean_refusal() {
+    use super::StartupFallback;
+    let failure = |step, status| {
+        super::classify_start_failure(
+            step,
+            super::failed_start_error(
+                std::ptr::null_mut(),
+                status,
+                "same text regardless of domain".into(),
+            ),
+        )
+    };
+    for step in [0, 1, 2, 4, 5, 6, 9, 11, 12, u8::MAX] {
+        let error = failure(step, HIXL_UNSUPPORTED);
+        assert_eq!(error.kind, HixlErrorKind::NativeFailure, "step {step}");
+        assert_eq!(error.native_status, Some(HIXL_UNSUPPORTED));
+        assert_eq!(error.startup_fallback, None);
+    }
+    for (step, expected) in [
+        (3, StartupFallback::NoVisibleDevice),
+        (7, StartupFallback::VersionUnsupported),
+        (8, StartupFallback::TransportUnsupported),
+        (10, StartupFallback::EngineUnsupported),
+    ] {
+        let error = failure(step, HIXL_UNSUPPORTED);
+        assert_eq!(error.kind, HixlErrorKind::Unsupported);
+        assert_eq!(error.startup_fallback, Some(expected));
+        assert_eq!(
+            error.native_status,
+            (step == 10).then_some(HIXL_UNSUPPORTED)
+        );
+        for code in [1, super::HIXL_TIMEOUT, super::HIXL_RESOURCE_EXHAUSTED] {
+            assert_eq!(failure(step, code).startup_fallback, None);
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "hixl")]
 fn failed_start_error_retains_the_native_runtime() {
     let before = super::retained_start_count();
     let error = super::failed_start_error(
@@ -1360,6 +1399,9 @@ fn failed_start_error_retains_the_native_runtime() {
     );
     assert!(error.accepted, "a retained handle is never a safe refusal");
     assert_eq!(error.status, Some(HIXL_UNSUPPORTED));
+    let retained_error = super::classify_start_failure(3, error.clone());
+    assert_eq!(retained_error.kind, HixlErrorKind::ShutdownIncomplete);
+    assert_eq!(retained_error.startup_fallback, None);
     assert!(
         error
             .message

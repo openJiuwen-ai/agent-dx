@@ -6,7 +6,6 @@ use super::batch::{
 };
 use super::{
     FetchRequest, Fetched, OwnerHixlReader, ReadOutcome, WindowBytes, protocol_error, remaining,
-    unsupported_read,
 };
 use crate::config::DataMode;
 use crate::node::rpc::peer::{OwnerRuntime, root_access};
@@ -171,19 +170,19 @@ impl ReadTarget<'_> {
 pub(in crate::node::rpc::peer) enum WindowRead {
     /// Every requested byte, or a short count that stops at a recorded EOF.
     Done(usize),
-    /// The first `served` bytes came from windows; the caller reads the rest
-    /// through the original gRPC path.
-    Fallback { served: usize },
+    /// No body has been delivered; no Prepare was attempted for this window.
+    Fallback,
 }
 
 /// Per-Home session open registry. Absent for off mode, so every hook
 /// below leaves the original read path untouched.
 pub(in crate::node::rpc::peer) struct OwnerReadSession {
-    pub(super) reader: Arc<OwnerHixlReader>,
+    pub(in crate::node::rpc::peer) reader: Arc<OwnerHixlReader>,
     pub(super) home: String,
     opens: StdMutex<HashMap<Vec<u8>, Arc<OpenEntry>>>,
     batches: Arc<StdMutex<BatchStore>>,
     writers: StdMutex<std::collections::HashSet<Vec<u8>>>,
+    direct: StdMutex<std::collections::HashSet<Vec<u8>>>,
 }
 
 impl OwnerReadSession {
@@ -193,6 +192,7 @@ impl OwnerReadSession {
             home,
             opens: StdMutex::new(HashMap::new()),
             writers: StdMutex::default(),
+            direct: StdMutex::default(),
             batches: Arc::new(StdMutex::new(BatchStore::default())),
         }
     }
@@ -259,6 +259,12 @@ impl OwnerReadSession {
         if flags & libc::O_PATH != 0 || (direct && policy.mode != DataMode::Hixl) {
             return;
         }
+        if direct {
+            self.direct
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(handle.to_vec());
+        }
         let mode = flags & libc::O_ACCMODE;
         if matches!(mode, libc::O_WRONLY | libc::O_RDWR) {
             self.writers
@@ -290,7 +296,18 @@ impl OwnerReadSession {
         );
     }
 
+    pub(super) fn is_direct(&self, handle: &[u8]) -> bool {
+        self.direct
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(handle)
+    }
+
     pub(in crate::node::rpc::peer) fn released(&self, handle: &[u8]) {
+        self.direct
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(handle);
         self.writers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -399,7 +416,7 @@ impl OwnerReadSession {
         out: &mut ReadTarget<'_>,
     ) -> afs_error::Result<WindowRead> {
         let Some(entry) = self.opens().get(&file.handle).cloned() else {
-            return Ok(WindowRead::Fallback { served: 0 });
+            return Ok(WindowRead::Fallback);
         };
         if file.owner_session_id != grant.home_session_id {
             return Err(afs_error::Error::coded(
@@ -408,7 +425,7 @@ impl OwnerReadSession {
             ));
         }
         let Some(handle) = runtime.handle() else {
-            return Ok(WindowRead::Fallback { served: 0 });
+            return Ok(WindowRead::Fallback);
         };
         let deadline = self.reader.operation_deadline()?;
         let mut state = entry
@@ -424,8 +441,8 @@ impl OwnerReadSession {
             // A Commit with unknown outcome may still own a ticket on the
             // shared wire. In Auto, use a fresh Home READ without trying to
             // rotate that wire or cache bytes while the Commit may still land.
-            if !cache_allowed && self.reader.policy.mode == DataMode::Auto {
-                return self.fallback(&mut state, offset, 0, out.len());
+            if !cache_allowed {
+                return self.fallback(&mut state, offset, 0);
             }
         }
         if state
@@ -563,10 +580,9 @@ impl OwnerReadSession {
                             continue;
                         }
                     }
-                    Some(Ok(Ok(Fetched::Fallback))) if policy.mode == DataMode::Auto => {
-                        return self.fallback(&mut state, offset, served, out.len());
+                    Some(Ok(Ok(Fetched::Fallback))) => {
+                        return self.fallback(&mut state, offset, served);
                     }
-                    Some(Ok(Ok(Fetched::Fallback))) => return Err(unsupported_read()),
                     Some(Ok(Err(error))) => return Err(error),
                     Some(Err(error)) => {
                         return Err(afs_error::Error::coded(
@@ -602,6 +618,7 @@ impl OwnerReadSession {
                 client: client.clone(),
                 access: root_access(grant),
                 handle: file.handle.clone(),
+                direct: self.is_direct(&file.handle),
                 offset: cursor,
                 size,
                 deadline,
@@ -692,10 +709,9 @@ impl OwnerReadSession {
                         epoch,
                     });
                 }
-                Fetched::Fallback if policy.mode == DataMode::Auto => {
-                    return self.fallback(&mut state, offset, served, out.len());
+                Fetched::Fallback => {
+                    return self.fallback(&mut state, offset, served);
                 }
-                Fetched::Fallback => return Err(unsupported_read()),
             }
         }
         state.next_offset = offset.saturating_add(served as u64);
@@ -873,16 +889,24 @@ impl OwnerReadSession {
         state: &mut WindowState,
         offset: u64,
         served: usize,
-        requested: usize,
     ) -> afs_error::Result<WindowRead> {
-        state.next_offset = offset.saturating_add(requested as u64);
-        self.reader.count(ReadOutcome::Fallback);
-        if served > 0
-            && let Some(metrics) = &self.reader.owner_metrics
-        {
-            metrics.record_payload("client", "read", "hixl", served as u64);
+        *state = WindowState {
+            next_offset: offset,
+            ..WindowState::default()
+        };
+        // A cached prefix is private to this call, not a successful short READ.
+        // Only a recorded EOF can end a READ early; never splice a gRPC tail.
+        if served != 0 {
+            self.reader.count(ReadOutcome::PartialUnavailable);
+            self.reader
+                .event("read", ReadOutcome::PartialUnavailable.label());
+            return Err(afs_error::Error::coded(
+                afs_error::NODE_TRANSFER_UNAVAILABLE,
+                "OwnerFs HIXL could not dispatch the next read window before EOF",
+            ));
         }
-        Ok(WindowRead::Fallback { served })
+        self.reader.count(ReadOutcome::Fallback);
+        Ok(WindowRead::Fallback)
     }
 
     /// Prefetches the window after the current one as soon as the current one
@@ -952,6 +976,7 @@ impl OwnerReadSession {
             client: client.clone(),
             access: root_access(grant),
             handle: file.handle.clone(),
+            direct: self.is_direct(&file.handle),
             offset,
             size,
             deadline,

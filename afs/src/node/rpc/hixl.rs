@@ -4,6 +4,10 @@ use crate::node::data_plane::hixl::SlotChecksum;
 use afs_protocol::node_data::{HixlMemoryKind, HixlSlotChecksumAlgorithm, HixlTransport};
 use afs_transport::hixl::{EngineInfo, ReadTransport};
 
+/// Wire invariant: (write_id - 1) modulo this count is the exclusive client
+/// channel. Changing it requires a coordinated protocol update at both ends.
+pub(super) const WRITE_CHANNELS: usize = 4096;
+
 /// Maximum file records in one OwnerFs HIXL directory batch.
 pub(crate) const MAX_OWNER_HIXL_BATCH_FILES: u32 = 1024;
 

@@ -617,6 +617,21 @@ impl PeerBatchFile {
 }
 
 impl OwnerFsPeerExecutor {
+    /// Only the peer reaper may end this lifetime. It fences admission under
+    /// the same lock, so a delayed authorized write cannot recreate a token.
+    pub(crate) fn track_write_session(
+        &self,
+        peer: &str,
+        session: &str,
+    ) -> Result<std::sync::Weak<()>> {
+        let mut state = self.local.state.lock().map_err(|_| poisoned())?;
+        let key = (peer.to_owned(), session.to_owned());
+        if state.fenced_peer_sessions.contains(&key) {
+            return Err(stale("peer write session has been reaped"));
+        }
+        Ok(Arc::downgrade(state.write_sessions.entry(key).or_default()))
+    }
+
     pub(crate) fn delete_workspace(
         &self,
         peer: &str,
@@ -2923,7 +2938,12 @@ impl LocalOwnerFs {
     fn peer_handle_sessions(&self) -> Result<HashSet<(String, String)>> {
         let mut sessions = self.roots.cached_peer_sessions()?;
         let (files, directories) = {
-            let state = self.state.lock().map_err(|_| poisoned())?;
+            let mut state = self.state.lock().map_err(|_| poisoned())?;
+            // Failed admissions have no receipt and need no extra Meta lookup.
+            state
+                .write_sessions
+                .retain(|_, token| Arc::weak_count(token) != 0);
+            sessions.extend(state.write_sessions.keys().cloned());
             (
                 state.file_handles.values().cloned().collect::<Vec<_>>(),
                 state
@@ -2964,9 +2984,9 @@ impl LocalOwnerFs {
             .err();
         let files = {
             let mut state = self.state.lock().map_err(|_| poisoned())?;
-            state
-                .fenced_peer_sessions
-                .insert((node_id.to_owned(), session_id.to_owned()));
+            let key = (node_id.to_owned(), session_id.to_owned());
+            state.write_sessions.remove(&key);
+            state.fenced_peer_sessions.insert(key);
             state.dir_handles.retain(|_, open| match &open.handle {
                 OpenLocalDirectory::Local(local) => local.peer.as_ref().is_none_or(|scope| {
                     scope.node_id != node_id || scope.access.session_id != session_id
@@ -6952,6 +6972,9 @@ struct OwnerState {
     file_handles: HashMap<FileHandle, Arc<Mutex<OpenFileHandleSlot>>>,
     dir_handles: HashMap<DirectoryHandle, OpenDirectoryHandle>,
     fenced_peer_sessions: HashSet<(String, String)>,
+    // A holder may have closed all files and lost its cached grants but still
+    // own receipts. Include it in the same authoritative Meta session sweep.
+    write_sessions: HashMap<(String, String), Arc<()>>,
 }
 
 impl OwnerState {
@@ -6971,6 +6994,7 @@ impl OwnerState {
             file_handles: HashMap::new(),
             dir_handles: HashMap::new(),
             fenced_peer_sessions: HashSet::new(),
+            write_sessions: HashMap::new(),
         }
     }
 
@@ -13342,6 +13366,38 @@ mod tests {
             );
         }
         fs.release(&ctx, created.handle).unwrap();
+    }
+
+    #[test]
+    fn write_session_tracks_holder_without_handles_until_authoritative_fence() {
+        let (_temp, fs, _ctx) = fixture();
+        let local = fs.require_local().unwrap();
+        let executor = fs.peer_executor().unwrap();
+        let old = executor.track_write_session("node-b", "session-b").unwrap();
+        let again = executor.track_write_session("node-b", "session-b").unwrap();
+        let new = executor.track_write_session("node-b", "next").unwrap();
+        assert!(old.ptr_eq(&again));
+        // LocalMeta does not implement the authoritative lookup. Failure must
+        // not be interpreted as an absent session, even with no open handles.
+        assert!(fs.reap_expired_peer_sessions().is_err());
+        assert_eq!(old.strong_count(), 1);
+        assert!(
+            local
+                .peer_handle_sessions()
+                .unwrap()
+                .contains(&("node-b".into(), "session-b".into()))
+        );
+        assert_eq!(local.reap_peer_session("node-b", "session-b").unwrap(), 0);
+        assert_eq!(old.strong_count(), 0);
+        assert_eq!(again.strong_count(), 0);
+        assert_eq!(new.strong_count(), 1);
+        assert!(executor.track_write_session("node-b", "session-b").is_err());
+        assert!(
+            !local
+                .peer_handle_sessions()
+                .unwrap()
+                .contains(&("node-b".into(), "session-b".into()))
+        );
     }
 
     #[test]
