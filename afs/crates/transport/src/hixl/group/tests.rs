@@ -281,6 +281,18 @@ fn disabled_runtime_enforces_the_budget_before_reporting_unsupported() {
     };
     assert_eq!(error.phase, super::HixlPhase::Start);
     assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
+    assert_eq!(error.startup_fallback, None);
+
+    let result =
+        super::HixlRuntimeGroup::start(vec![options(6, 27006)], GroupHostBudget::default());
+    let Err(error) = result else {
+        panic!("a build without HIXL cannot create a runtime");
+    };
+    assert_eq!(
+        error.startup_fallback,
+        Some(crate::hixl::StartupFallback::FeatureMissing)
+    );
+    assert_eq!(error.native_status, None);
 }
 
 #[cfg(feature = "hixl")]
@@ -470,10 +482,9 @@ mod lifecycle {
             GroupHostBudget::default(),
             move |options| {
                 if options.device_id == 2 {
-                    return Err(HixlError::new(
+                    return Err(HixlError::unavailable(
                         HixlPhase::Initialize,
-                        HixlErrorKind::Unsupported,
-                        None,
+                        crate::hixl::StartupFallback::VersionUnsupported,
                         "second lane unavailable",
                     ));
                 }
@@ -490,6 +501,7 @@ mod lifecycle {
             Err(error) => error,
         };
         assert_eq!(error.kind, HixlErrorKind::ShutdownIncomplete);
+        assert_eq!(error.startup_fallback, None);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 

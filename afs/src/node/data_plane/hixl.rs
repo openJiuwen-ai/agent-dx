@@ -72,6 +72,9 @@ pub(crate) trait TransferRuntime: Send + Sync {
     fn info(&self) -> EngineInfo;
     fn infos(&self) -> Vec<EngineInfo>;
     fn lane_count(&self) -> usize;
+    fn lane_running(&self, index: usize) -> bool {
+        index < self.lane_count()
+    }
     fn lane(&self, lane: usize) -> Option<Arc<dyn TransferLane>>;
     fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError>;
     fn quarantine(&self) -> Result<(), HixlError>;
@@ -88,6 +91,11 @@ impl TransferRuntime for HixlRuntimeGroup {
 
     fn lane_count(&self) -> usize {
         self.len()
+    }
+
+    fn lane_running(&self, index: usize) -> bool {
+        self.lane(index)
+            .is_some_and(|lane| lane.status().state == afs_transport::hixl::RuntimeState::Running)
     }
 
     fn lane(&self, lane: usize) -> Option<Arc<dyn TransferLane>> {
