@@ -132,7 +132,7 @@ async fn populate(state: &AgentState, count: u32) {
 }
 
 fn input(i: usize) -> AdmissionRequest {
-    request("tenant", "prod", &format!("session-{i}"), "first", None)
+    request("tenant", "prod", &format!("affinity-{i}"), "first", None)
 }
 
 #[tokio::test]
@@ -472,8 +472,8 @@ async fn an_expired_wait_stops_the_retry_before_it_takes_a_free_slot() {
         "an elapsed budget must report a timeout, got {outcome:?}"
     );
     assert!(
-        state.session(&waiting.scope).await.unwrap().is_none(),
-        "a timed out request must not keep a session"
+        state.affinity(&waiting.scope).await.unwrap().is_none(),
+        "a timed out request must not keep a affinity"
     );
     // The member stays with its original holder.
     let member = pool
@@ -484,7 +484,7 @@ async fn an_expired_wait_stops_the_retry_before_it_takes_a_free_slot() {
         .1
         .clone();
     assert_eq!(member.running_requests, 1, "the holder keeps the only slot");
-    assert_eq!(member.sessions, 1, "the holder keeps the only session");
+    assert_eq!(member.affinities, 1, "the holder keeps the only affinity");
 }
 
 #[tokio::test]
@@ -519,8 +519,8 @@ async fn a_free_slot_found_after_the_wait_expired_cannot_be_taken() {
         "an elapsed budget must report a timeout, got {outcome:?}"
     );
     assert!(
-        state.session(&scope).await.unwrap().is_none(),
-        "a timed out request must not keep a session"
+        state.affinity(&scope).await.unwrap().is_none(),
+        "a timed out request must not keep a affinity"
     );
     let member = pool
         .state

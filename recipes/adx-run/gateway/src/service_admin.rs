@@ -1,7 +1,7 @@
 //! HTTP adapter for tenant-scoped service pool administration.
 use crate::{
     agent_api::{segment, AgentApi},
-    agent_response::{json_response, session_error_response},
+    agent_response::{affinity_error_response, json_response},
 };
 use adx_agent_api::{request::RequestContext, Error};
 use adx_agent_core::{
@@ -38,7 +38,7 @@ impl AgentApi {
             Err(Error::NotFound) => {
                 response_text(StatusCode::NOT_FOUND, "service pool object missing")
             }
-            Err(error) => session_error_response(error),
+            Err(error) => affinity_error_response(error),
         }
     }
 
@@ -68,11 +68,11 @@ impl AgentApi {
             let query = match action {
                 [] | [""] => PoolQueryKind::Status,
                 ["members"] => parse_page(query)?,
-                ["sessions", id] => PoolQueryKind::Session {
-                    session_id: segment(id)?,
+                ["affinities", id] => PoolQueryKind::Affinity {
+                    affinity_id: segment(id)?,
                 },
-                ["sessions", session, "requests", id] => PoolQueryKind::Receipt {
-                    session_id: segment(session)?,
+                ["affinities", affinity, "requests", id] => PoolQueryKind::Receipt {
+                    affinity_id: segment(affinity)?,
                     request_id: segment(id)?,
                 },
                 _ => return Err(Error::NotFound),
