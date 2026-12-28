@@ -19,7 +19,16 @@ pub(super) struct LaneSessions {
     wires: Vec<WireSlot>,
     // A request queued before a failed connect consumes that result instead
     // of initiating another connection as soon as it acquires the wire lock.
-    failed_at: Vec<std::sync::Mutex<Option<(String, Instant)>>>,
+    failures: std::sync::Mutex<Vec<Option<ConnectFailure>>>,
+}
+
+// Allow the first Home recovery probe (at least 4.5 s after a trip) to reconnect.
+const LANE_COOLDOWN: Duration = Duration::from_secs(4);
+
+struct ConnectFailure {
+    generation: String,
+    at: Instant,
+    streak: u8,
 }
 
 type Wire = Arc<HomeSession>;
@@ -64,7 +73,7 @@ impl LaneSessions {
     pub(super) fn new(count: usize) -> Self {
         Self {
             next: AtomicUsize::new(0),
-            failed_at: (0..count).map(|_| std::sync::Mutex::new(None)).collect(),
+            failures: std::sync::Mutex::new((0..count).map(|_| None).collect()),
             wires: (0..count).map(|_| Mutex::new(None)).collect(),
         }
     }
@@ -81,7 +90,9 @@ impl HomePool {
         purpose: LeaseUse<'_>,
     ) -> Option<(usize, tokio::sync::OwnedMutexGuard<HomeSlot>)> {
         let stride = self.lanes.wires.len();
-        if self.slots.len() == stride || matches!(purpose, LeaseUse::Write(None)) {
+        if self.slots.len() == stride
+            || matches!(purpose, LeaseUse::Write(None) | LeaseUse::ReadProbe)
+        {
             return None;
         }
         let lane = start % stride;
@@ -110,7 +121,7 @@ impl HomePool {
                     .write_window
                     .as_ref()
                     .is_some_and(|window| window.can_reuse(access, handle)),
-                LeaseUse::Write(None) => false,
+                LeaseUse::Write(None) | LeaseUse::ReadProbe => false,
             };
             if reusable {
                 return Some((index, slot));
@@ -135,6 +146,10 @@ impl OwnerHixlReader {
         pool: &HomePool,
         started_at: Option<Instant>,
     ) -> Result<LaneAdmission> {
+        // A queued warmup may have lost its generation while waiting for the wire.
+        if !pool.health().current(&access.home_session_id) {
+            return Ok(LaneAdmission::Unsupported);
+        }
         if let Some(active) = current.as_ref() {
             let has_leases_or_tickets = Arc::strong_count(active) > 1;
             // An authorization change does not reset the native lane or prove
@@ -173,15 +188,19 @@ impl OwnerHixlReader {
         if !self.native.lane_running(lane) {
             return Ok(LaneAdmission::ConnectFailed);
         }
-        let failed_at = || {
-            pool.lanes.failed_at[lane]
+        let failures = || {
+            pool.lanes
+                .failures
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        if let Some(start) = started_at
-            && failed_at()
-                .as_ref()
-                .is_some_and(|(id, at)| id == generation && *at >= start)
+        let multi_lane = pool.lanes.wires.len() > 1;
+        // The wire lock serializes retries. Expiry permits a real connect, not
+        // recovery; a successful probe on another lane changes nothing here.
+        if let Some(last) = &failures()[lane]
+            && last.generation == *generation
+            && (started_at.is_some_and(|start| last.at >= start)
+                || (multi_lane && last.streak >= 3 && last.at.elapsed() < LANE_COOLDOWN))
         {
             return Ok(LaneAdmission::ConnectFailed);
         }
@@ -193,8 +212,25 @@ impl OwnerHixlReader {
             };
             Some(token)
         };
-        let (result, outcome) = match self.establish(home, client, access, deadline, lane).await? {
+        let established = self.establish(home, client, access, deadline, lane).await?;
+        // Serialize publication with Meta rotation. A delayed warmup or probe
+        // owns a grant but must not install it in the replacement generation.
+        let mut state = pool.health();
+        if !state.current(generation) {
+            drop(state);
+            if let Establishment::Ready(session) = established {
+                drop(super::CloseUnpublished {
+                    session: Some(session),
+                    metrics: self.metrics.as_ref(),
+                });
+            }
+            return Ok(LaneAdmission::Unsupported);
+        }
+        let (result, outcome) = match established {
             Establishment::Ready(session) => {
+                if multi_lane {
+                    failures()[lane] = None;
+                }
                 *current = Some(session.clone());
                 (LaneAdmission::Ready(session), Outcome::Success)
             }
@@ -203,13 +239,33 @@ impl OwnerHixlReader {
                 (LaneAdmission::Unsupported, Outcome::Unsupported)
             }
             Establishment::ConnectFailed => {
-                *failed_at() = Some((generation.clone(), Instant::now()));
+                let mut failed = failures();
+                let streak = failed[lane]
+                    .as_ref()
+                    .filter(|last| last.generation == *generation)
+                    .map_or(1, |last| last.streak.saturating_add(1));
+                failed[lane] = Some(ConnectFailure {
+                    generation: generation.clone(),
+                    at: Instant::now(),
+                    streak,
+                });
+                // Negotiation refusal is Home-wide, but a native connect failure
+                // is evidence against Link only if no other lane remains viable.
+                let isolated = failed.iter().enumerate().any(|(index, failure)| {
+                    failure
+                        .as_ref()
+                        .is_none_or(|last| last.generation != *generation)
+                        && self.native.lane_running(index)
+                });
+                drop(failed);
                 self.event("link", "connect_failure");
+                if isolated {
+                    return Ok(LaneAdmission::ConnectFailed);
+                }
                 (LaneAdmission::ConnectFailed, Outcome::Failure)
             }
         };
         if let Some(token) = token {
-            let mut state = pool.health();
             let was_open = state.admit(generation, Scope::Link).is_some();
             state.finish(token, outcome, Instant::now());
             if was_open && state.admit(generation, Scope::Link).is_none() {
@@ -233,7 +289,6 @@ impl OwnerHixlReader {
             )
         })?;
         let lanes = &pool.lanes;
-        pool.health().activate(&access.home_session_id);
         if !pool.allow(&access.home_session_id, Scope::Link) {
             return Ok(false);
         }
@@ -264,6 +319,7 @@ impl OwnerHixlReader {
         let mut active = FuturesUnordered::new();
         active.extend(queued.by_ref().take(MAX_PREWARM_LANES).map(&warm_lane));
         let mut supported = true;
+        let mut connected = true;
         let mut first_error = None;
         while let Some((lane, result)) = active.next().await {
             match result {
@@ -271,7 +327,8 @@ impl OwnerHixlReader {
                 Ok(LaneAdmission::Draining) => {
                     first_error.get_or_insert_with(lane_draining);
                 }
-                Ok(LaneAdmission::Unsupported | LaneAdmission::ConnectFailed) => {
+                Ok(LaneAdmission::ConnectFailed) => connected = false,
+                Ok(LaneAdmission::Unsupported) => {
                     supported = false;
                 }
                 Err(error) => {
@@ -285,7 +342,7 @@ impl OwnerHixlReader {
                 active.push(warm_lane(next));
             }
         }
-        first_error.map_or(Ok(supported), Err)
+        first_error.map_or(Ok(supported && connected), Err)
     }
 
     // The caller has already acquired a permit from this Home's shared pool.

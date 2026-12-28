@@ -41,7 +41,7 @@ impl OwnerHixlReader {
         let purpose = if write {
             LeaseUse::Write(None)
         } else {
-            LeaseUse::Read
+            LeaseUse::ReadProbe
         };
         let lease = self
             .acquire_probe(home, client, access, deadline, purpose)

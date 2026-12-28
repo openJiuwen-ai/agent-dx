@@ -80,6 +80,7 @@ impl OwnerReadSession {
                 .homes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pools
                 .get(&self.home)
                 .cloned();
             if let Some(pool) = pool {
@@ -331,13 +332,20 @@ impl OwnerHixlReader {
         } else {
             ticket.current.mark_sent();
             let started = Instant::now();
-            let reply = write_rpc_with_retry(
+            let mut transport_failure = false;
+            let reply = write_rpc_with_retry_observing(
                 &ticket.lease.session.client,
                 &prepare,
                 request.deadline,
+                |error| transport_failure = super::prepare_transport_failure(error),
                 |mut client, command| async move { client.prepare_write_hixl(command).await },
             )
             .await;
+            // Only the final failed RPC counts, never each retry or an
+            // expired deadline before the first RPC was dispatched.
+            if reply.is_err() && transport_failure {
+                ticket.lease.complete_data(Outcome::Failure);
+            }
             match reply.and_then(|reply| validate_write_slots(&prepare, &reply, &remote, slots)) {
                 Ok(windows) => {
                     ticket.lease.session.record_home_activity(started);
@@ -361,7 +369,7 @@ impl OwnerHixlReader {
         .await;
         let (error, unknown) = match transfer {
             Ok(Ok(())) => {
-                ticket.lease.complete_data(Outcome::Success);
+                // DMA completion does not establish integrity at Home.
                 // Every retry carries the same Commit. Once an attempt is
                 // ambiguous, only Home's receipt or fence resolves the write.
                 // A successor can coexist with the current write's receipt.
@@ -392,6 +400,7 @@ impl OwnerHixlReader {
                 let reply = match reply {
                     Ok(reply) if reply.written <= length => reply,
                     Err(error) if !ambiguous => {
+                        ticket.complete_commit(Err(&error));
                         if write_was_not_executed(&error) {
                             ticket.resolved = true;
                             ticket.release_successor();
@@ -417,6 +426,7 @@ impl OwnerHixlReader {
                         ));
                     }
                 };
+                ticket.complete_commit(Ok(()));
                 ticket.lease.session.record_home_activity(started);
                 ticket.resolved = true;
                 if let Some(next) = reply.next_window {
@@ -746,6 +756,19 @@ impl PendingWrite {
         }
     }
 
+    // Direct Commit and recovered receipts settle the same lease token.
+    // File errors and unresolved writes provide no directional health sample.
+    fn complete_commit(&mut self, receipt: Result<(), &afs_error::Error>) {
+        let outcome = match receipt {
+            Ok(()) => Outcome::Success,
+            Err(error) if error.code() == afs_error::NODE_OWNER_WRITE_NOT_EXECUTED_CHECKSUM => {
+                Outcome::Failure
+            }
+            Err(_) => Outcome::Cancelled,
+        };
+        self.lease.complete_data(outcome);
+    }
+
     /// Only a typed receipt can establish execution or non-execution.
     async fn recover(
         &mut self,
@@ -797,6 +820,7 @@ impl PendingWrite {
             }
             _ => return Err(protocol_error("OwnerFs HIXL recovery has no valid receipt")),
         };
+        self.complete_commit(outcome.as_ref().map(|_| ()));
         self.resolved = true;
         // Home can return a successful write receipt even if releasing its
         // successor failed and left that record quarantined. Home only grants

@@ -101,7 +101,7 @@ HIXL 为 OwnerFs 提供可选的远端缓冲读写。只读快照按窗口渐进
 一起构建进程和模块。部署 HIXL 时，模块放在 `afs-node` 同目录，或用进程环境变量
 `AFS_HIXL_MODULE` 指定 `libafs_hixl.so` 的绝对路径。启用 Fabric 时，运行时从该主模块的同目录加载 `libafs_hixl_fabric.so`。请成套更新 Node 和原生模块（ABI v1）。启动后从 `/health` 的 `checks.hixl.lanes[].capabilities` 核对版本和实际分配器，回退原因见[启动探测与诊断](../docs/deployment/afs.md#hixl-启动探测与诊断)。
 `data_mode = "grpc" | "rdma" | "hixl" | "auto"` 选择节点间正文通道，控制面走 gRPC，默认使用 `"grpc"`。
-`hixl` 要求 `fs = "ownerfs"`、`hixl` feature 和至少一个 `[[hixl.devices]]`。`auto` 与 `hixl` 只使用管理员列出的设备，不扫描或默认选卡。启用 HIXL 须配置加密 mTLS、`cluster_nodes` 和 `[hixl].trusted_peers`，节点 ID 必须由 `cluster_nodes` 的 IP 推导。Home 仍逐次校验授权。
+`hixl` 要求 `fs = "ownerfs"`、`hixl` feature 和至少一个 `[[hixl.devices]]`。`auto` 与 `hixl` 只使用管理员列出的设备，不扫描或默认选卡。启用 HIXL 须配置加密 mTLS、`cluster_nodes` 和 `[hixl].trusted_peers`，节点 ID 必须由 `cluster_nodes` 的 IP 推导。`trusted_peers` 只授予共享窗口资格。对未列入本端名单的 Home，已获普通文件授权的请求直接走 gRPC；Home 仍逐次校验授权。
 
 `auto` 在启动时为 OwnerFs 选择首选通道。设备清单为空，或明确缺少可选依赖、本机不支持、ACL 成功报告零张可见设备且整组已安全清理时，才继续选择 RDMA 或 gRPC。查询失败不等于零设备；配置、认证、其他初始化错误和清理不完整均导致启动失败。显式 `hixl` 必须启动成功。HIXL 就绪后，两种入口都固定首选 HIXL，OwnerFs 不再初始化 RDMA；配置仍显示原值，DFS 独立选择，永不使用 HIXL。
 

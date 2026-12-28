@@ -24,6 +24,8 @@ pub mod owner_hixl;
 mod owner_hixl_adapter;
 #[cfg(feature = "ownerfs")]
 mod owner_unary;
+#[cfg(feature = "ownerfs")]
+mod owner_write_id;
 #[cfg(feature = "dfs")]
 mod read_admission;
 
@@ -885,22 +887,6 @@ fn owner_hixl_write_unsupported() -> afs_error::Error {
         afs_error::NODE_TRANSFER_UNSUPPORTED,
         "OwnerFs HIXL write is unsupported",
     )
-}
-
-#[cfg(feature = "ownerfs")]
-fn next_owner_write_id() -> PeerResult<String> {
-    // The holder session outlives all engine and transport instances.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |value| {
-        value.checked_add(1)
-    })
-    .map(|id| id.to_string())
-    .map_err(|_| {
-        PeerError::coded(
-            afs_error::NODE_TRANSFER_RESOURCE_EXHAUSTED,
-            "OwnerFiles write identity exhausted",
-        )
-    })
 }
 
 #[cfg(feature = "ownerfs")]
@@ -1912,11 +1898,15 @@ impl RemoteFiles for OwnerPeerClient {
         validate_length(data.len()).map_err(|error| error.0)?;
         let started = std::time::Instant::now();
         let result = (|| -> PeerResult<usize> {
-            let write_id = if !data.is_empty() && self.hixl_read_session().is_some() {
-                next_owner_write_id()?
-            } else {
-                String::new()
-            };
+            // Keep the lease across both transports and the receipt lookup.
+            // An unpublished cancellation consumes its sequence, not a Home record.
+            let channel = (!data.is_empty() && self.hixl_read_session().is_some())
+                .then(owner_write_id::acquire)
+                .transpose()?;
+            let write_id = channel
+                .as_ref()
+                .map(|c| c.id.to_string())
+                .unwrap_or_default();
             if let Some(written) =
                 self.try_hixl_write(grant, file, offset, data, options, &write_id)?
             {

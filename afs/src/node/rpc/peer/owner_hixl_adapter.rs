@@ -230,11 +230,7 @@ impl OwnerPeerClient {
     // file-wide and must forbid a cross-transport retry, not unrelated new
     // HIXL writes after recovery has released the original ticket.
     fn allow_grpc_write(&self, file: &RemoteFile) -> PeerResult<Option<usize>> {
-        if self.uncertain.contains(
-            &file.owner_node_id,
-            &file.owner_session_id,
-            &file.identity.0,
-        ) {
+        if self.uncertain.blocks_write(file) {
             return Err(PeerError::coded(
                 afs_error::NODE_OWNER_WRITE_UNKNOWN,
                 "OwnerFs previous write is unresolved",

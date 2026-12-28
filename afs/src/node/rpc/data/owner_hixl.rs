@@ -772,14 +772,20 @@ impl OwnerHixlService {
         let mut registry = self.lock_registry()?;
         registry.expire_sessions();
         self.quarantine_pending(&mut registry, false)?;
+        // Only a confirmed, complete fence is a capability refusal. A drain
+        // or incomplete quarantine must still fail closed, even on a retry.
+        if registry.draining {
+            return Err(unavailable());
+        }
+        if registry.runtime_quarantined
+            || (0..lanes.len()).all(|lane| registry.lane_quarantines.get(&lane) == Some(&true))
+        {
+            return Err(unsupported_status("all Home HIXL lanes are quarantined"));
+        }
         if registry.admission_frozen
-            || registry.draining
             || (0..lanes.len()).all(|lane| registry.lane_quarantines.contains_key(&lane))
         {
-            return Err(coded_status(
-                afs_error::NODE_TRANSFER_UNAVAILABLE,
-                "HIXL engine generation is quarantined or draining",
-            ));
+            return Err(unavailable());
         }
         if registry.sessions.values().filter(|s| !s.closed).count() >= MAX_OWNER_HIXL_SESSIONS {
             return Err(coded_status(

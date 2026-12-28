@@ -219,6 +219,10 @@ async fn changing_home_generation_drains_both_windows_before_closing_the_shared_
     let old_access = root_access(&route);
     route.home_session_id = "home-session-b".to_owned();
     let new_access = root_access(&route);
+    fixture
+        .reader
+        .observe_home("node-a", 2, &route.home_session_id)
+        .unwrap();
     let client = fixture.client.cloned_client().unwrap();
     let acquire = |access| {
         fixture.reader.acquire_for(
@@ -260,17 +264,14 @@ async fn changing_home_generation_drains_both_windows_before_closing_the_shared_
     assert_eq!(fixture.negotiations(), 2);
     drop(next);
 
-    let old_again = acquire(&old_access).await.unwrap().unwrap();
-    assert_eq!(
-        old_again.session.reply.home_session_id,
-        old_access.home_session_id
-    );
-    assert_ne!(old_again.session.reply.session_id, original);
-    assert_ne!(old_again.session.reply.session_id, next_id);
-    assert_eq!(operations(&fixture.registry, "close"), 2);
-    assert_eq!(fixture.negotiations(), 3);
+    // A stale caller is not a Meta update and cannot rotate the live wire back.
+    assert!(acquire(&old_access).await.unwrap().is_none());
+    let current = acquire(&new_access).await.unwrap().unwrap();
+    assert_eq!(current.session.reply.session_id, next_id);
+    assert_eq!(operations(&fixture.registry, "close"), 1);
+    assert_eq!(fixture.negotiations(), 2);
     assert_eq!(fixture.home_quarantines(), 0);
-    drop(old_again);
+    drop(current);
     assert_eq!(pool.permits.available_permits(), 2);
 }
 
@@ -314,6 +315,14 @@ async fn unknown_dma_replays_lost_release_without_unfencing_for_a_new_home_gener
     let mut route = grant();
     for generation in ["home-session-a", "home-session-b"] {
         route.home_session_id = generation.to_owned();
+        fixture
+            .reader
+            .observe_home(
+                "node-a",
+                if generation == "home-session-a" { 1 } else { 2 },
+                generation,
+            )
+            .unwrap();
         let error = fixture
             .reader
             .acquire_for(

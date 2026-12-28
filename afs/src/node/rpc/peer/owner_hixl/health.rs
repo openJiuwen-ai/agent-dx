@@ -54,6 +54,15 @@ impl Health {
         }
     }
 
+    /// Directly constructed clients can bind an empty pool on first use.
+    /// Ordinary reads, opens and warmups cannot replace an existing binding.
+    pub(super) fn bind_if_empty(&mut self, session: &str) -> bool {
+        if self.session.is_empty() && !session.is_empty() {
+            self.activate(session);
+        }
+        !session.is_empty() && self.current(session)
+    }
+
     pub(super) fn current(&self, session: &str) -> bool {
         self.session == session
     }

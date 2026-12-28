@@ -43,6 +43,17 @@ struct OwnerFilesFactory {
     hixl_trusted_peers: std::collections::HashSet<String>,
 }
 
+/// Window trust is narrower than ordinary file access. Once HIXL is selected,
+/// an ineligible Home uses gRPC directly, never Auto's RDMA selection.
+#[cfg(feature = "ownerfs")]
+fn home_mode(selected: rpc::peer::DataMode, trusted: bool) -> rpc::peer::DataMode {
+    if selected == rpc::peer::DataMode::Hixl && !trusted {
+        rpc::peer::DataMode::Grpc
+    } else {
+        selected
+    }
+}
+
 #[cfg(feature = "ownerfs")]
 impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
     fn prepare_root(
@@ -84,7 +95,18 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
         grant: &vfs::ownerfs::root::RootGrant,
     ) -> afs_error::Result<Arc<dyn vfs::ownerfs::remote::RemoteFiles>> {
         let home_node_id = grant.home_node_id.as_str();
-        let (uri, node_epoch) = self.meta.lookup_node_location(home_node_id)?;
+        let (uri, node_epoch, home_session) = self.meta.lookup_node_registration(home_node_id)?;
+        let trusted = self.hixl_trusted_peers.contains(home_node_id);
+        let hixl_reader = self.hixl_reader.as_ref().filter(|_| trusted);
+        if let Some(reader) = hixl_reader {
+            if home_session != grant.home_session_id {
+                return Err(afs_error::Error::coded(
+                    afs_error::NODE_OWNER_STALE_HANDLE,
+                    "OwnerFs Home registration changed",
+                ));
+            }
+            reader.observe_home(home_node_id, node_epoch, &home_session)?;
+        }
         let channels = bridge::block_on(
             &self.runtime,
             self.peers
@@ -94,19 +116,16 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
             &self.runtime,
             self.peers.long_wait_channel(home_node_id, node_epoch, &uri),
         )?;
+        let mode = home_mode(self.data_mode, trusted);
         let client = rpc::peer::OwnerPeerClient::from_channels(
             channels,
             bridge::SyncRuntime::Existing(self.runtime.clone()),
             Some(self.metrics.clone()),
         )
-        .with_data_transport(self.data_mode, self.rdma_device.clone(), self.timeout)
+        .with_data_transport(mode, self.rdma_device.clone(), self.timeout)
         .with_rdma_admission(self.rdma_admission.clone())
         .with_long_wait_channel(long_wait_channel);
-        let client = match self
-            .hixl_reader
-            .as_ref()
-            .filter(|_| self.hixl_trusted_peers.contains(home_node_id))
-        {
+        let client = match hixl_reader {
             Some(reader) => client.with_hixl(reader.clone(), home_node_id.to_owned()),
             None => client,
         };
@@ -1262,6 +1281,26 @@ mod tests {
     use super::*;
     use crate::config::{Cli, Role};
     use clap::Parser;
+
+    #[test]
+    fn hixl_trust_selects_each_home_without_reenabling_rdma() {
+        use rpc::peer::DataMode;
+
+        let (selected, device) =
+            super::super::hixl::owner_transport(DataMode::Auto, true, Some("ib0"));
+        assert_eq!(device, None);
+        for trusted in [false, true, false] {
+            let expected = if trusted {
+                DataMode::Hixl
+            } else {
+                DataMode::Grpc
+            };
+            assert_eq!(home_mode(selected, trusted), expected);
+        }
+        for mode in [DataMode::Auto, DataMode::Rdma, DataMode::Grpc] {
+            assert_eq!(home_mode(mode, false), mode);
+        }
+    }
 
     fn quota_cfg(dir: &std::path::Path) -> Config {
         let mut cfg = Config::resolve(Role::Node, Cli::parse_from(["afs-node"])).unwrap();

@@ -5,11 +5,11 @@ use super::{
     OwnerFilesHandler, OwnerWriteReply, OwnerWriteRequest, PresentedRootAccess, RemoteFile, Status,
     coded_status, error_to_status, presented_access, remote_file_for_handle, required_handle,
 };
+use crate::node::rpc::hixl::WRITE_CHANNELS as MAX_RECEIPTS;
 use afs_protocol::node_data::OwnerQueryWriteResultRequest;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
-const MAX_RECEIPTS: usize = 4096;
 const MAX_SESSIONS: usize = 1024;
 
 type Outcome = Result<u32, Status>;
@@ -22,14 +22,13 @@ struct Session {
     // The VFS holds the sole strong reference until authoritative fencing.
     // No timeout: a live process can still retry any retained write ID.
     lifetime: Option<Weak<()>>,
-    // Exact tombstones: sequence gaps can belong to other Homes or to a
-    // delayed operation. A single high-water mark would reject either one.
-    retired: BTreeMap<u64, [u64; 64]>,
-    full_pages: BTreeMap<u64, u64>,
-    records: BTreeMap<u64, Record>,
+    // At most one record per channel. A newer ID on this channel fences all
+    // older packets; other channels remain independently admissible.
+    records: HashMap<u64, Record>,
 }
 
 struct Record {
+    id: u64,
     fingerprint: blake3::Hash,
     outcome: Option<Outcome>,
 }
@@ -45,10 +44,6 @@ impl Record {
     }
 }
 
-// Bound sparse sequences as well as the live table. At most 2 MiB of bitmaps
-// per holder session. Exhaustion fails closed instead of forgetting old IDs.
-const MAX_RETIRED_PAGES: usize = 4096;
-
 impl Session {
     fn fenced(&self) -> bool {
         self.lifetime
@@ -60,61 +55,30 @@ impl Session {
         self.fenced() && self.records.values().all(|record| record.outcome.is_some())
     }
 
-    fn bit(id: u64) -> (u64, usize, u64) {
-        (id / 4096, ((id / 64) % 64) as usize, 1 << (id % 64))
-    }
-
-    fn retired(&self, id: u64) -> bool {
-        let (page, word, bit) = Self::bit(id);
-        self.retired
-            .get(&page)
-            .is_some_and(|bits| bits[word] & bit != 0)
-            || self
-                .full_pages
-                .range(..=page)
-                .next_back()
-                .is_some_and(|(_, &end)| end >= page)
-    }
-
-    fn make_room(&mut self) -> Result<(), Status> {
-        if self.records.len() < MAX_RECEIPTS {
-            return Ok(());
+    fn admit(&mut self, key: &WriteKey, fingerprint: blake3::Hash) -> Option<Outcome> {
+        let channel = key.channel();
+        if let Some(record) = self.records.get(&channel) {
+            if record.id == key.id {
+                return Some(record.replay(fingerprint));
+            }
+            if record.id > key.id {
+                return Some(Err(unknown()));
+            }
+            if record.outcome.is_none() {
+                // The previous sender may have stopped waiting before Home
+                // completed the write. Never evict that operation in flight.
+                return Some(Err(full()));
+            }
         }
-        let Some((&oldest, record)) = self.records.first_key_value() else {
-            return Err(full());
-        };
-        if record.outcome.is_none() {
-            return Err(full());
-        }
-        self.retire(oldest)?;
-        self.records.pop_first();
-        Ok(())
-    }
-
-    fn retire(&mut self, id: u64) -> Result<(), Status> {
-        let (page, word, bit) = Self::bit(id);
-        if self.retired.len() + self.full_pages.len() >= MAX_RETIRED_PAGES
-            && !self.retired.contains_key(&page)
-        {
-            return Err(full());
-        }
-        let bits = self.retired.entry(page).or_insert([0; 64]);
-        bits[word] |= bit;
-        if bits[word] != u64::MAX || !bits.iter().all(|&value| value == u64::MAX) {
-            return Ok(());
-        }
-        // Merge only completely retired pages. Page indices are at most u64::MAX / 4096.
-        self.retired.remove(&page);
-        let mut start = page;
-        if let Some((&left, &end)) = self.full_pages.range(..page).next_back()
-            && end + 1 == page
-        {
-            start = left;
-            self.full_pages.remove(&left);
-        }
-        let end = self.full_pages.remove(&(page + 1)).unwrap_or(page);
-        self.full_pages.insert(start, end);
-        Ok(())
+        self.records.insert(
+            channel,
+            Record {
+                id: key.id,
+                fingerprint,
+                outcome: None,
+            },
+        );
+        None
     }
 }
 
@@ -124,6 +88,10 @@ struct WriteKey {
 }
 
 impl WriteKey {
+    fn channel(&self) -> u64 {
+        (self.id - 1) % MAX_RECEIPTS as u64
+    }
+
     fn new(peer: &str, holder: &str, home: &str, id: &str) -> Result<Self, Status> {
         let id = sequence(id)?;
         Ok(Self {
@@ -193,7 +161,8 @@ impl WriteReceipts {
         let sessions = self.0.lock().map_err(|_| unknown())?;
         sessions
             .get(&key.session)
-            .and_then(|session| session.records.get(&key.id))
+            .and_then(|session| session.records.get(&key.channel()))
+            .filter(|record| record.id == key.id)
             .ok_or_else(unknown)?
             .replay(fingerprint)
     }
@@ -249,20 +218,9 @@ impl WriteReceipts {
             if session.fenced() {
                 return Err(unknown());
             }
-            if let Some(record) = session.records.get(&key.id) {
-                return record.replay(fingerprint);
+            if let Some(result) = session.admit(&key, fingerprint) {
+                return result;
             }
-            if session.retired(key.id) {
-                return Err(unknown());
-            }
-            session.make_room()?;
-            session.records.insert(
-                key.id,
-                Record {
-                    fingerprint,
-                    outcome: None,
-                },
-            );
         }
         drop(retired);
         // A panic leaves a pending record; neither cancellation nor an absent
@@ -271,7 +229,8 @@ impl WriteReceipts {
         let mut sessions = self.0.lock().map_err(|_| unknown())?;
         let record = sessions
             .get_mut(&key.session)
-            .and_then(|session| session.records.get_mut(&key.id))
+            .and_then(|session| session.records.get_mut(&key.channel()))
+            .filter(|record| record.id == key.id)
             .ok_or_else(unknown)?;
         record.outcome = Some(result.clone());
         result

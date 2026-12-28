@@ -98,6 +98,8 @@ pub struct OwnerHixlPolicy {
 #[derive(Clone, Copy)]
 enum LeaseUse<'a> {
     Read,
+    /// ProbeHixl cannot piggyback an ordinary read's pending Release.
+    ReadProbe,
     Write(Option<&'a OwnerHandle>),
 }
 
@@ -115,7 +117,7 @@ pub struct OwnerHixlReader {
     policy: OwnerHixlPolicy,
     timeout: Duration,
     budget: Arc<WindowBudget>,
-    homes: StdMutex<HashMap<String, Arc<HomePool>>>,
+    homes: StdMutex<HomeTable>,
     /// Homes with a background warm in flight; a second warm of one is skipped.
     warming: StdMutex<HashSet<String>>,
     probe_permits: tokio::sync::Semaphore,
@@ -144,6 +146,19 @@ impl UncertainWrites {
         })
     }
 
+    pub(super) fn blocks_write(&self, file: &super::RemoteFile) -> bool {
+        self.0.get().is_some_and(|files| {
+            files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .blocks_write(
+                    &file.owner_node_id,
+                    &file.owner_session_id,
+                    &file.identity.0,
+                )
+        })
+    }
+
     pub(super) fn mark(&self, file: &super::RemoteFile) {
         self.0
             .get_or_init(Default::default)
@@ -159,36 +174,69 @@ impl UncertainWrites {
 
 #[derive(Default)]
 struct UncertainFiles {
-    by_home: HashMap<String, HashMap<String, HashSet<Vec<u8>>>>,
+    by_home: HashMap<String, HomeFences>,
     count: usize,
-    all: bool,
+    bypass_cache: bool,
+}
+
+// Cache disablement is global; write conflicts are not. Keep compact keys
+// scoped to an authenticated Home. Exhaustion only fences that Home, never
+// unrelated nodes, and never silently forgets an unresolved append.
+#[derive(Default)]
+struct HomeFences {
+    files: HashSet<blake3::Hash>,
+    blocked_sessions: HashSet<blake3::Hash>,
+    saturated: bool,
+}
+
+impl HomeFences {
+    fn key(session: &str, identity: &[u8]) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&(session.len() as u64).to_le_bytes());
+        hash.update(session.as_bytes());
+        hash.update(identity);
+        hash.finalize()
+    }
+
+    fn blocks(&self, session: &str, identity: &[u8]) -> bool {
+        self.saturated
+            || (!self.blocked_sessions.is_empty()
+                && self
+                    .blocked_sessions
+                    .contains(&blake3::hash(session.as_bytes())))
+            || self.files.contains(&Self::key(session, identity))
+    }
 }
 
 impl UncertainFiles {
     fn contains(&self, home: &str, session: &str, identity: &[u8]) -> bool {
-        self.all
-            || self
-                .by_home
-                .get(home)
-                .and_then(|sessions| sessions.get(session))
-                .is_some_and(|ids| ids.contains(identity))
+        self.bypass_cache || self.blocks_write(home, session, identity)
+    }
+
+    fn blocks_write(&self, home: &str, session: &str, identity: &[u8]) -> bool {
+        self.by_home
+            .get(home)
+            .is_some_and(|scope| scope.blocks(session, identity))
     }
 
     fn mark(&mut self, home: &str, session: &str, identity: &[u8]) {
-        if self.contains(home, session, identity) {
+        if self.blocks_write(home, session, identity) {
             return;
         }
-        if self.count == MAX_UNCERTAIN_FILES || identity.is_empty() {
-            self.by_home.clear();
-            self.all = true;
+        self.count = self.count.saturating_add(1);
+        self.bypass_cache |= self.count > MAX_UNCERTAIN_FILES || identity.is_empty();
+        let scope = self.by_home.entry(home.to_owned()).or_default();
+        if scope.files.len() + scope.blocked_sessions.len() >= 2 * MAX_UNCERTAIN_FILES {
+            *scope = HomeFences {
+                saturated: true,
+                ..Default::default()
+            };
+        } else if identity.is_empty() {
+            scope
+                .blocked_sessions
+                .insert(blake3::hash(session.as_bytes()));
         } else {
-            self.by_home
-                .entry(home.to_owned())
-                .or_default()
-                .entry(session.to_owned())
-                .or_default()
-                .insert(identity.to_vec());
-            self.count += 1;
+            scope.files.insert(HomeFences::key(session, identity));
         }
     }
 }
@@ -260,7 +308,7 @@ impl OwnerHixlReader {
             budget: Arc::new(WindowBudget::new(policy.host_budget_bytes)),
             policy,
             timeout,
-            homes: StdMutex::new(HashMap::new()),
+            homes: StdMutex::default(),
             warming: StdMutex::new(HashSet::new()),
             probe_permits: tokio::sync::Semaphore::new(4),
             engines: StdMutex::new(HashMap::new()),
@@ -327,6 +375,39 @@ impl OwnerHixlReader {
         ))
     }
 
+    /// Only the factory's authenticated Meta lookup may replace a generation.
+    /// Remember one registration per trusted Home, independent of pool eviction.
+    pub(crate) fn observe_home(
+        &self,
+        home: &str,
+        epoch: u64,
+        session: &str,
+    ) -> afs_error::Result<()> {
+        let mut homes = self
+            .homes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if session.is_empty()
+            || epoch == 0
+            || homes
+                .registrations
+                .get(home)
+                .is_some_and(|(known, id)| epoch < *known || (epoch == *known && id != session))
+        {
+            return Err(afs_error::Error::coded(
+                afs_error::NODE_OWNER_STALE_HANDLE,
+                "stale HIXL Home registration",
+            ));
+        }
+        homes
+            .registrations
+            .insert(home.to_owned(), (epoch, session.to_owned()));
+        if let Some(pool) = homes.pools.get(home) {
+            pool.health().activate(session);
+        }
+        Ok(())
+    }
+
     /// Only an idle, unreferenced pool can be displaced under table pressure.
     /// Keep recent cooldowns and active recovery, not dormant failures forever.
     /// `None` means every pool is in use.
@@ -335,20 +416,25 @@ impl OwnerHixlReader {
             .homes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pool) = homes.get(home) {
+        if let Some(pool) = homes.pools.get(home) {
             return Some(pool.clone());
         }
-        if homes.len() >= MAX_OWNER_HIXL_HOMES {
-            homes.retain(|_, pool| Arc::strong_count(pool) > 1 || !pool.is_idle());
+        if homes.pools.len() >= MAX_OWNER_HIXL_HOMES {
+            homes
+                .pools
+                .retain(|_, pool| Arc::strong_count(pool) > 1 || !pool.is_idle());
         }
-        if homes.len() >= MAX_OWNER_HIXL_HOMES {
+        if homes.pools.len() >= MAX_OWNER_HIXL_HOMES {
             return None;
         }
         let pool = Arc::new(HomePool::new(
             self.policy.sessions_per_home,
             self.native.lane_count(),
         ));
-        homes.insert(home.to_owned(), pool.clone());
+        if let Some((_, generation)) = homes.registrations.get(home) {
+            pool.health().activate(generation);
+        }
+        homes.pools.insert(home.to_owned(), pool.clone());
         Some(pool)
     }
 
@@ -913,6 +999,11 @@ impl OwnerHixlReader {
         }
         self.observe(Operation::Prepare, started.elapsed(), result.is_ok());
         if let Err(error) = &result {
+            // Retries share one admission. A deadline before the first send
+            // has no transport evidence, nor does successful cleanup erase it.
+            if possibly_admitted && prepare_transport_failure(error) {
+                lease.complete_data(Outcome::Failure);
+            }
             lease.restore_prior_release(prior_release);
             // The lease stays held until cleanup finishes. A later request must
             // not close this session or reuse it while an export may still exist.
@@ -1098,6 +1189,12 @@ impl HomeSlot {
         }
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct HomeTable {
+    pools: HashMap<String, Arc<HomePool>>,
+    registrations: HashMap<String, (u64, String)>,
 }
 
 /// One Home's window admission slots and per-lane control sessions.
@@ -1404,6 +1501,15 @@ fn retries_prepare(error: &afs_error::Error) -> bool {
         afs_error::ErrorKind::Unavailable | afs_error::ErrorKind::DeadlineExceeded
     ) && error.code() != afs_error::NODE_TRANSFER_UNAVAILABLE
         && error.code() != afs_error::NODE_OWNER_GRANT_UNAVAILABLE
+}
+
+/// Retry eligibility is broader than evidence of a lost Prepare reply.
+/// In particular, a typed Home refusal is not a transport failure.
+fn prepare_transport_failure(error: &afs_error::Error) -> bool {
+    matches!(
+        error.code(),
+        afs_error::CLIENT_CONNECTION_UNAVAILABLE | afs_error::CLIENT_DEADLINE_EXCEEDED
+    ) || (error.code() == afs_error::CLIENT_REMOTE_STATUS && retries_prepare(error))
 }
 
 fn uncertain_prepare(error: &afs_error::Error) -> bool {

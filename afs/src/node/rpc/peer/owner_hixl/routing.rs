@@ -20,7 +20,7 @@ pub(super) enum Establishment {
 impl LeaseUse<'_> {
     pub(super) fn scope(self) -> Scope {
         match self {
-            Self::Read => Scope::Read,
+            Self::Read | Self::ReadProbe => Scope::Read,
             Self::Write(_) => Scope::Write,
         }
     }
@@ -39,8 +39,7 @@ impl Scope {
 impl HomePool {
     pub(super) fn allow(&self, generation: &str, scope: Scope) -> bool {
         let mut health = self.health();
-        health.activate(generation);
-        health.admit(generation, scope).is_some()
+        health.bind_if_empty(generation) && health.admit(generation, scope).is_some()
     }
 }
 
@@ -82,14 +81,14 @@ impl OwnerHixlReader {
         let mut reads = 0_usize;
         let mut writes = 0_usize;
         let mut probes = 0_usize;
-        for pool in homes.values() {
+        for pool in homes.pools.values() {
             let state = pool.health();
             reads += usize::from(state.paused(Scope::Read));
             writes += usize::from(state.paused(Scope::Write));
             probes += usize::from(pool.probe_active.load(Ordering::Acquire));
         }
         serde_json::json!({
-            "preferred_backend":"hixl", "tracked_homes":homes.len(),
+            "preferred_backend":"hixl", "tracked_homes":homes.pools.len(),
             "homes_with_paused_reads":reads, "homes_with_paused_writes":writes,
             "active_probes":probes,
         })
@@ -119,8 +118,8 @@ impl Drop for Scheduled {
 }
 
 impl OwnerReadSession {
-    /// Check before consulting OPEN, batch or read-ahead caches. A new grant
-    /// activates the generation; completions never activate old generations.
+    /// Check before consulting OPEN, batch or read-ahead caches. Only Meta can
+    /// replace a bound Home generation, never an old open or a late reply.
     pub(in crate::node::rpc::peer) fn bypass(
         &self,
         runtime: &OwnerRuntime,
@@ -139,7 +138,10 @@ impl OwnerReadSession {
         };
         let Some(at) = ({
             let mut state = pool.health();
-            state.activate(&grant.home_session_id);
+            if !state.bind_if_empty(&grant.home_session_id) {
+                self.reader.event(scope.label(), "bypass");
+                return true;
+            }
             state.retry_at(&grant.home_session_id, scope)
         }) else {
             return false;

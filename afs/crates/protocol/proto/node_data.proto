@@ -726,7 +726,8 @@ message OwnerWriteRequest {
   DataPlane plane = 6;
   bool kill_suidgid = 7;
   bytes data_checksum = 8;
-  // Positive decimal sequence scoped to the holder session, shared with HIXL.
+  // Positive decimal ID shared with HIXL. (id-1) % 4096 identifies a
+  // serialized holder channel; IDs increase within it, gaps are allowed.
   // Empty only on paths without cross-transport receipt recovery.
   string write_id = 9;
 }
@@ -965,6 +966,7 @@ message OwnerReleaseHixlReadReply {
 
 // The digest binds immutable source bytes and file parameters to this write.
 // Replays use the same authenticated session and write_id even for append.
+// Numeric write IDs follow OwnerWriteRequest's channel contract.
 message OwnerPrepareWriteHixlRequest {
   uint64 session_id = 1;
   string write_id = 2;

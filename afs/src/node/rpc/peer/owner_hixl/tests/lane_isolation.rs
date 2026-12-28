@@ -221,6 +221,84 @@ fn start_read(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_primary_connect_backs_off_without_pausing_the_healthy_lane() {
+    // Leave the last read's release parked: a probe must drain, not inherit it.
+    let (f, secondary) = dual_lane_fixture_with_park(Duration::from_secs(10)).await;
+    f.native.fail_connect.store(true, Ordering::SeqCst);
+    for _ in 0..10 {
+        let bytes = start_read(&f, 0).await.unwrap().unwrap();
+        assert_eq!(bytes, content()[..READ_BYTES]);
+    }
+    assert_eq!(f.grpc_reads(), 0);
+    assert_eq!(secondary.batches.load(Ordering::SeqCst), 10);
+    assert_eq!(f.connects(), 3);
+    let pool = f.reader.home_pool("node-a").unwrap();
+    assert!(!pool.health().blocked());
+
+    // A real probe on the secondary must not reset the primary's cooldown.
+    f.native.fail_connect.store(false, Ordering::SeqCst);
+    let client = f.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    f.reader
+        .probe(
+            "node-a",
+            &client,
+            &access,
+            false,
+            Instant::now() + f.reader.timeout,
+        )
+        .await
+        .unwrap();
+    let warm = || {
+        f.reader.warm_lanes(
+            "node-a",
+            &client,
+            &access,
+            Instant::now() + f.reader.timeout,
+        )
+    };
+    assert!(!warm().await.unwrap());
+    assert_eq!(f.connects(), 3);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(warm().await.unwrap());
+    assert_eq!(f.connects(), 4);
+    for _ in 0..2 {
+        let bytes = start_read(&f, 0).await.unwrap().unwrap();
+        assert_eq!(bytes, content()[..READ_BYTES]);
+    }
+    assert_eq!(f.native_read_batches(), 1);
+    assert_eq!(f.grpc_reads(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_lane_connect_failures_pause_home_until_data_probes_recover_reads() {
+    let (f, secondary) = dual_lane_fixture().await;
+    f.native.fail_connect.store(true, Ordering::SeqCst);
+    secondary.fail_connect.store(true, Ordering::SeqCst);
+    for _ in 0..5 {
+        let bytes = start_read(&f, 0).await.unwrap().unwrap();
+        assert_eq!(bytes, content()[..READ_BYTES]);
+    }
+    let pool = f.reader.home_pool("node-a").unwrap();
+    assert!(pool.health().paused(Scope::Read));
+    assert!(pool.health().paused(Scope::Write));
+    assert_eq!(f.grpc_reads(), 5);
+    secondary.fail_connect.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while pool.health().paused(Scope::Read) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(pool.health().paused(Scope::Write));
+    let bytes = start_read(&f, 0).await.unwrap().unwrap();
+    assert_eq!(bytes, content()[..READ_BYTES]);
+    assert_eq!(secondary.batches.load(Ordering::SeqCst), 3);
+    assert_eq!(f.grpc_reads(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frozen_window_leaves_another_window_on_its_lane_usable_without_renegotiation() {
     let fixture = fixture(lane_policy(), true).await;
     let pause = PauseFirstRead::new(&fixture.native);
@@ -742,6 +820,10 @@ async fn shared_reads_and_prewarm_cache_unsupported_negotiation_by_home_generati
 
     route.home_session_id = "home-session-b".to_owned();
     let new_access = root_access(&route);
+    fixture
+        .reader
+        .observe_home("node-a", 2, &route.home_session_id)
+        .unwrap();
     assert!(
         fixture
             .reader
@@ -825,6 +907,40 @@ impl Drop for ResumeConnect<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generation_change_during_prewarm_closes_the_unpublished_grant() {
+    let f = fixture(policy(DataMode::Hixl), true).await;
+    let reader = f.reader.clone();
+    let client = f.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    reader
+        .observe_home("node-a", 1, &access.home_session_id)
+        .unwrap();
+    f.native.hold_connect.store(true, Ordering::SeqCst);
+    let pause = ResumeConnect(&f.native.hold_connect);
+    let warm = tokio::spawn(async move {
+        reader
+            .warm_lanes("node-a", &client, &access, Instant::now() + reader.timeout)
+            .await
+    });
+    f.wait_until("old Home grant", |f| f.home.live_sessions_for_test() == 1)
+        .await;
+    f.reader.observe_home("node-a", 2, "new").unwrap();
+    drop(pause);
+    assert!(!warm.await.unwrap().unwrap());
+    f.wait_until("late warmup grant closed", |f| {
+        f.home.live_sessions_for_test() == 0
+    })
+    .await;
+    assert!(
+        f.reader
+            .home_pool("node-a")
+            .unwrap()
+            .health()
+            .current("new")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

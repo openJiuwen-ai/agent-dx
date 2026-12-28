@@ -32,6 +32,13 @@ use std::ffi::OsStr;
 use std::sync::atomic::AtomicUsize;
 use tokio_stream::wrappers::TcpListenerStream;
 
+#[path = "tests/review_outcomes.rs"]
+mod review_outcomes;
+#[path = "tests/review_routes.rs"]
+mod review_routes;
+#[path = "tests/review_scope.rs"]
+mod review_scope;
+
 #[path = "tests/lane_isolation.rs"]
 mod lane_isolation;
 
@@ -5138,7 +5145,7 @@ async fn historical_circuits_make_room_without_evicting_a_cooldown_or_probe() {
     }
     assert!(f.reader.home_pool("new-home").is_some());
     {
-        let homes = f.reader.homes.lock().unwrap();
+        let homes = &f.reader.homes.lock().unwrap().pools;
         assert!(homes.contains_key("old-0"));
         assert!(homes.contains_key("old-1"));
         assert!(!homes.contains_key("old-2"));

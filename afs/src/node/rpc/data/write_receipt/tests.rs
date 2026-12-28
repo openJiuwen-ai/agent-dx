@@ -103,15 +103,82 @@ fn sparse_out_of_order_ids_do_not_retire_unseen_writes() {
 }
 
 #[test]
-fn compacted_pages_preserve_holes_and_reject_every_retired_id() {
-    let mut session = Session::default();
-    for id in 4096..12288 {
-        session.retire(id).unwrap();
+fn sparse_channels_advance_across_arbitrary_holes_but_never_replay() {
+    let receipts = WriteReceipts::default();
+    let digest = blake3::hash(b"data");
+    // More distinct sparse pages than the old bitmap could ever retain.
+    for n in 0..=MAX_RECEIPTS * 3 {
+        let id = 1 + n * MAX_RECEIPTS;
+        receipts
+            .execute(key(&id.to_string()), digest, || Ok(2))
+            .unwrap();
     }
-    assert!(session.retired.is_empty());
-    assert!(!session.retired(4095));
-    assert!(!session.retired(12288));
-    assert!((4096..12288).all(|id| session.retired(id)));
+    assert_eq!(
+        receipts
+            .0
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+    assert_eq!(
+        outcome_code(receipts.execute(key("1"), digest, || unreachable!())),
+        afs_error::NODE_OWNER_WRITE_UNKNOWN
+    );
+    assert_eq!(
+        outcome_code(receipts.query(&key("1"), digest)),
+        afs_error::NODE_OWNER_WRITE_UNKNOWN
+    );
+    // An unrelated channel can arrive arbitrarily late.
+    assert_eq!(receipts.execute(key("2"), digest, || Ok(1)).unwrap(), 1);
+    assert_eq!(
+        receipts
+            .execute(key("2"), digest, || unreachable!())
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+#[ignore = "long regression: crosses the original 4096 sparse-page limit"]
+fn alternating_homes_outlive_the_old_receipt_limit() {
+    let receipts = WriteReceipts::default();
+    let digest = blake3::hash(b"append");
+    let first = key("1");
+    let second = WriteKey::new("peer", "holder-session", "other-home", "2").unwrap();
+    let mut writes = 0_u64;
+    for n in 0..8_392_710_u64 {
+        for (session, id) in [(first.session, n * 2 + 1), (second.session, n * 2 + 2)] {
+            receipts
+                .execute(WriteKey { session, id }, digest, || {
+                    writes += 1;
+                    Ok(1)
+                })
+                .unwrap();
+        }
+    }
+    assert_eq!(writes, 16_785_420);
+    let sessions = receipts.0.lock().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.values().all(|s| s.records.len() <= MAX_RECEIPTS));
+    eprintln!(
+        "writes={writes}, channels per Home={:?}",
+        sessions
+            .values()
+            .map(|s| s.records.len())
+            .collect::<Vec<_>>()
+    );
+    drop(sessions);
+    for old in [first, second] {
+        assert_eq!(
+            outcome_code(receipts.execute(old, digest, || unreachable!())),
+            afs_error::NODE_OWNER_WRITE_UNKNOWN
+        );
+    }
 }
 
 fn holder_key(index: usize) -> WriteKey {
