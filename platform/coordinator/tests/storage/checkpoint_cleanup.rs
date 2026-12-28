@@ -268,6 +268,7 @@ async fn cleanup_rejects_local_snapshot_source_and_execution_artifact_aliases() 
     register(&session, "node").await;
     let artifact = local_artifact("/checkpoints/local-alias", 1);
     let snapshot_task = CheckpointCleanup {
+        batch: 0,
         assignment: test_assignment("cleanup", 1),
         revision: 3,
         artifacts: vec![artifact.clone()],
@@ -328,6 +329,7 @@ async fn cleanup_rejects_local_snapshot_source_and_execution_artifact_aliases() 
 
     let execution_artifact = local_artifact("/checkpoints/local-input", 1);
     let execution_task = CheckpointCleanup {
+        batch: 0,
         assignment: test_assignment("cleanup", 1),
         revision: 3,
         artifacts: vec![execution_artifact.clone()],
@@ -388,6 +390,7 @@ async fn cleanup_rejects_execution_hold_alias() {
     session.commit(retired).await.unwrap();
 
     let task = CheckpointCleanup {
+        batch: 0,
         assignment: test_assignment("cleanup", 1),
         revision: 3,
         artifacts: vec![artifact],
@@ -475,4 +478,45 @@ async fn lost_local_node_does_not_expire_or_acknowledge_its_cleanup_responsibili
         .await
         .unwrap();
     assert_eq!(ttl, -1, "lost nodes cannot expire accepted cleanup work");
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn oversized_local_retirement_is_atomic_and_batches_survive_restart() {
+    let rig = common::Redis::new().await;
+    let db = rig.store().await;
+    let first = db.begin(1).await.unwrap();
+    register(&first, "node").await;
+    let mut live = create(&first, 1).await;
+    let mut inputs: Vec<_> = (0..1025)
+        .map(|i| local_artifact(&format!("/checkpoints/{i:04}"), 1))
+        .collect();
+    live.execution_artifacts.clone_from(&inputs);
+    live.revision += 1;
+    first.commit(live.clone()).await.unwrap();
+    let mut record = deleted(live);
+    record.execution_artifacts.clear();
+    first
+        .commit_with_cleanup(record.clone(), &inputs)
+        .await
+        .unwrap();
+    inputs.reverse();
+    first.commit_with_cleanup(record, &inputs).await.unwrap();
+    let tasks = first.checkpoint_cleanups().await.unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_ne!(tasks[0].id(), tasks[1].id());
+    assert_eq!(tasks[0].artifacts.len(), 1024);
+    assert_eq!(tasks[1].artifacts.len(), 1);
+    assert!(tasks
+        .iter()
+        .flat_map(|t| &t.artifacts)
+        .eq(inputs.iter().rev()));
+    first.finish_checkpoint_cleanup(&tasks[1]).await.unwrap();
+    let restarted = db.begin(1).await.unwrap();
+    assert_eq!(restarted.checkpoint_cleanups().await.unwrap(), tasks[..1]);
+    restarted
+        .finish_checkpoint_cleanup(&tasks[0])
+        .await
+        .unwrap();
+    assert!(restarted.checkpoint_cleanups().await.unwrap().is_empty());
 }

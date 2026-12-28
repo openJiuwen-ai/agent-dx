@@ -41,6 +41,20 @@ impl TryFrom<pb::ExecutionObservation> for ExecutionObservation {
     type Error = Error;
     fn try_from(v: pb::ExecutionObservation) -> Result<Self> {
         Ok(Self {
+            capture: v
+                .capture
+                .map(|c| -> Result<_> {
+                    if c.runtime_id.is_empty() || c.operation_id.is_empty() {
+                        return Err(Error::Invalid("invalid capture identity".into()));
+                    }
+                    Ok(Box::new(adx_core::observation::CaptureObservation {
+                        runtime_id: c.runtime_id,
+                        operation_id: c.operation_id,
+                        stopping: c.stopping,
+                        retained_input: c.retained_input.map(TryInto::try_into).transpose()?,
+                    }))
+                })
+                .transpose()?,
             interruption: v.interruption.map(TryInto::try_into).transpose()?,
             intent: if v.intent.is_empty() {
                 None
@@ -58,6 +72,14 @@ impl TryFrom<pb::ExecutionObservation> for ExecutionObservation {
 impl From<ExecutionObservation> for pb::ExecutionObservation {
     fn from(v: ExecutionObservation) -> Self {
         Self {
+            capture: v.capture.map(|c| {
+                Box::new(pb::CaptureObservation {
+                    runtime_id: c.runtime_id,
+                    operation_id: c.operation_id,
+                    stopping: c.stopping,
+                    retained_input: c.retained_input.map(Into::into),
+                })
+            }),
             interruption: v.interruption.map(Into::into),
             intent: v.intent.map_or("", OperationIntent::as_str).into(),
             create_stage: v.create_stage.map_or("", CreateStage::as_str).into(),

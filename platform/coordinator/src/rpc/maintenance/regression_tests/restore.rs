@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires isolated Redis"]
 async fn maintenance_restore_failure_preserves_page_tail_and_physical_gc() {
-    let (_redis, session) = fixture().await;
+    let (redis, session) = fixture().await;
     for index in 0..100 {
         let id = format!("restore-snapshot-{index:03}");
         let environment = format!("restore-{index:03}");
@@ -32,9 +32,7 @@ async fn maintenance_restore_failure_preserves_page_tail_and_physical_gc() {
     );
     publish_snapshot(&session, "garbage").await;
     session.delete_snapshot("garbage", "tenant").await.unwrap();
-    let guard = session
-        .hold_artifact_deletion_for_test(&artifact("restore-snapshot-000"))
-        .unwrap();
+    set_release_conflict(&redis, "restore-snapshot-000", true).await;
     assert!(matches!(
         rpc.collect_snapshots().await,
         Err(Error::Conflict)
@@ -56,7 +54,7 @@ async fn maintenance_restore_failure_preserves_page_tail_and_physical_gc() {
         removed, 1,
         "a release error prevented independent physical GC"
     );
-    drop(guard);
+    set_release_conflict(&redis, "restore-snapshot-000", false).await;
     for _ in 0..8 {
         rpc.collect_snapshots().await.unwrap();
     }
@@ -70,13 +68,11 @@ async fn maintenance_restore_failure_preserves_page_tail_and_physical_gc() {
 #[tokio::test]
 #[ignore = "requires isolated Redis"]
 async fn maintenance_orphan_restore_retries_after_retirement_error() {
-    let (_redis, session) = fixture().await;
+    let (redis, session) = fixture().await;
     let deleted = restore_deletion(&session, "error-input", "retiring").await;
     let rpc = rpc(&session).await;
     register_live(&rpc).await;
-    let guard = session
-        .hold_artifact_deletion_for_test(&artifact("error-input"))
-        .unwrap();
+    set_release_conflict(&redis, "error-input", true).await;
 
     assert!(matches!(
         rpc.commit(deleted, "boot".into()).await,
@@ -107,7 +103,7 @@ async fn maintenance_orphan_restore_retries_after_retirement_error() {
         .await
         .references
         .contains(&pin("retiring")));
-    drop(guard);
+    set_release_conflict(&redis, "error-input", false).await;
     for _ in 0..2 {
         rpc.collect_snapshots().await.unwrap();
     }

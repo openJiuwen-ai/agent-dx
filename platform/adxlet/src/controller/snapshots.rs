@@ -1,5 +1,7 @@
+use super::capture_inputs::CaptureInputs;
 use super::*;
 use crate::checkpoint::{SnapshotRequest, SnapshotResult};
+use crate::CaptureFailure;
 use adx_core::{
     snapshots::{snapshot_id, Snapshot, SnapshotState},
     LifecycleKind,
@@ -12,13 +14,14 @@ use std::{
 };
 use tokio::time::Instant;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum PublicationStage {
-    Captured,
-    CaptureRecorded,
-    Sealed,
-    HoldRecorded,
-    CatalogPublished,
+    Captured(crate::CapturePolicy),
+    CaptureRecorded(CaptureInputs),
+    ReadyToSeal(CaptureInputs),
+    Sealed(CaptureInputs),
+    HoldRecorded(CaptureInputs),
+    CatalogPublished(CaptureInputs),
     Completed,
 }
 
@@ -29,7 +32,6 @@ pub(super) struct SnapshotPublication {
     pub(super) request: SnapshotRequest,
     snapshot: Snapshot,
     staged: PathBuf,
-    retains_capture: bool,
     stage: PublicationStage,
 }
 
@@ -144,9 +146,10 @@ impl Controller {
                 size_bytes: 1,
             },
         )?;
-        self.services
+        let policy = self
+            .services
             .runtime
-            .checkpoint_supported(&self.record.spec.runtime_class)
+            .running_capture_policy(&self.record.spec.runtime_class, &self.record.runtime.id)
             .await?;
         snapshot.recovery_profile = tokio::time::timeout_at(
             deadline,
@@ -157,17 +160,14 @@ impl Controller {
         // Capture directly for the reusable Snapshot. It never owns an anonymous restore point.
         let staged = self
             .capture_directory(
-                services.store.as_ref(),
+                &services,
                 &request.operation_id,
                 request.expected_revision,
                 LifecycleKind::Snapshot,
             )
             .await?;
-        for reference in services.store.capture_references(&staged)? {
-            if !self.record.execution_artifacts.contains(&reference) {
-                self.record.execution_artifacts.push(reference);
-            }
-        }
+        self.reserve_running_inputs(&policy, services.store.as_ref(), &staged, false)
+            .await?;
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
         self.publish_snapshot_state(deadline).await?;
         let prepared = services
@@ -186,6 +186,7 @@ impl Controller {
                     self.cleanup(EgressTeardown::Terminal).await?;
                     self.transition(Event::Fail)?;
                 }
+                self.clear_capture();
                 self.record
                     .execution_artifacts
                     .retain(|a| a.size_bytes != 0);
@@ -212,14 +213,23 @@ impl Controller {
                 .cooperation
                 .resumed(&self.record, &request.operation_id)
                 .await
+                .map_err(CaptureFailure::Uncertain)
         })
         .await
         .unwrap_or_else(|_| {
-            Err(Error::Unavailable(format!(
+            Err(CaptureFailure::Uncertain(Error::Unavailable(format!(
                 "snapshot timed out during {phase}"
-            )))
+            ))))
         });
-        if let Err(error) = captured {
+        if let Err(failure) = captured {
+            let error = match failure {
+                CaptureFailure::NotStarted(error) => {
+                    self.abort_rejected_capture(&services, &request.operation_id, &staged)
+                        .await?;
+                    return Err(error);
+                }
+                CaptureFailure::Uncertain(error) => error,
+            };
             adx_observability::warn!(
                 environment_id = %self.record.spec.id,
                 operation_id = %request.operation_id,
@@ -227,7 +237,14 @@ impl Controller {
                 error = %error,
                 "Reusable snapshot step failed"
             );
-            // Outcome may be unknown: stop the writer before touching its files.
+            if matches!(policy, crate::CapturePolicy::DeclaredV1 { .. })
+                && !matches!(error, Error::ProbeFailed(_))
+            {
+                // A running capture may already have switched dependencies.
+                // The published reservation protects both outcomes.
+                return Err(error);
+            }
+            // Without a durable reservation, stop the writer before touching files.
             self.cleanup(EgressTeardown::Terminal).await?;
             self.transition(Event::Fail)?;
             self.sync().await?;
@@ -235,16 +252,13 @@ impl Controller {
             self.capture_preparation = None;
             return Err(error);
         }
-        let retains_capture = self
-            .services
-            .runtime
-            .retains_capture_files(&self.record.spec.runtime_class);
+        // Reading the runtime receipt is fallible. Retain the captured slot
+        // first so a transient read error can never trigger another capture.
         self.snapshot_publication = Some(SnapshotPublication {
             request,
             snapshot,
             staged,
-            retains_capture,
-            stage: PublicationStage::Captured,
+            stage: PublicationStage::Captured(policy),
         });
         self.finish_snapshot_publication(deadline).await
     }
@@ -275,30 +289,47 @@ impl Controller {
         };
         loop {
             match pending.stage {
-                PublicationStage::Captured => {
-                    // Firecracker may still use this capture as its incremental
-                    // base. Preserve the existing background-restore input too.
-                    if pending.retains_capture {
+                PublicationStage::Captured(policy) => {
+                    let inputs = self
+                        .capture_inputs(&policy, services.store.as_ref(), &pending.staged)
+                        .await
+                        .map_err(|error| step_error("capture-inputs", error))?;
+                    // Unknown drivers may keep captured files separately from the
+                    // sealed artifact. Preserve existing restore inputs too.
+                    if matches!(inputs, CaptureInputs::Keep) {
                         let captured = services.store.retain_staged(&pending.staged).await?;
                         let access = services.store.prepare_restore(&captured).await?;
                         self.hold_artifact(captured, access);
                     }
-                    self.record.revision =
-                        self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
-                    pending.stage = PublicationStage::CaptureRecorded;
+                    // A verified in-place shared capture is still protected by
+                    // exactly the reservation published before entering the runtime.
+                    // Nothing has changed until seal promotes the slot.
+                    if matches!(inputs, CaptureInputs::Declared { .. }) {
+                        pending.stage = PublicationStage::ReadyToSeal(inputs);
+                    } else {
+                        self.record.revision =
+                            self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+                        pending.stage = PublicationStage::CaptureRecorded(inputs);
+                    }
                 }
-                PublicationStage::CaptureRecorded => {
+                PublicationStage::CaptureRecorded(inputs) => {
                     self.publish_snapshot_state(deadline)
                         .await
                         .map_err(|error| step_error("capture-state-commit", error))?;
+                    pending.stage = PublicationStage::ReadyToSeal(inputs);
+                }
+                PublicationStage::ReadyToSeal(inputs) => {
                     pending.snapshot.artifact = services
                         .store
                         .seal(&pending.staged)
                         .await
                         .map_err(|error| step_error("seal-artifact", error))?;
-                    pending.stage = PublicationStage::Sealed;
+                    let deferred = inputs.validate_seal(&pending.snapshot.artifact)?;
+                    pending.snapshot.deferred_reclamation = deferred
+                        && pending.snapshot.kind == adx_core::snapshots::SnapshotKind::Regular;
+                    pending.stage = PublicationStage::Sealed(inputs);
                 }
-                PublicationStage::Sealed => {
+                PublicationStage::Sealed(inputs) => {
                     // Even a runtime that does not retain output needs a
                     // published temporary hold before catalog publication.
                     let access = services
@@ -307,11 +338,13 @@ impl Controller {
                         .await
                         .map_err(|error| step_error("prepare-artifact-hold", error))?;
                     self.hold_artifact(pending.snapshot.artifact.clone(), access);
+                    self.clear_capture();
+                    self.rotate_inputs(&inputs);
                     self.record.revision =
                         self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
-                    pending.stage = PublicationStage::HoldRecorded;
+                    pending.stage = PublicationStage::HoldRecorded(inputs);
                 }
-                PublicationStage::HoldRecorded => {
+                PublicationStage::HoldRecorded(inputs) => {
                     self.publish_snapshot_state(deadline)
                         .await
                         .map_err(|error| step_error("artifact-hold-commit", error))?;
@@ -323,17 +356,21 @@ impl Controller {
                     if let Some(history) = self.services.runtime.execd_history() {
                         history.retain_snapshot(&pending.snapshot);
                     }
-                    pending.snapshot = tokio::time::timeout_at(
+                    let published = tokio::time::timeout_at(
                         deadline,
                         catalog.publish(pending.snapshot.clone(), remaining),
                     )
                     .await
                     .map_err(|_| Error::Unavailable("snapshot publication timed out".into()))??;
-                    pending.stage = PublicationStage::CatalogPublished;
+                    if !published.matches_publication(&pending.snapshot) {
+                        return Err(Error::Conflict);
+                    }
+                    pending.snapshot = published;
+                    pending.stage = PublicationStage::CatalogPublished(inputs);
                 }
-                PublicationStage::CatalogPublished => {
+                PublicationStage::CatalogPublished(inputs) => {
                     services.store.committed(&pending.snapshot.artifact).await?;
-                    if !pending.retains_capture {
+                    if !inputs.keep_output() {
                         self.record.execution_artifacts.retain(|artifact| {
                             artifact != &pending.snapshot.artifact
                                 && artifact.location != pending.staged.to_string_lossy()
@@ -353,6 +390,9 @@ impl Controller {
                 PublicationStage::Completed => {
                     let environment = self.publish_snapshot_state(deadline).await?;
                     self.snapshot_publication = None;
+                    if pending.snapshot.state == SnapshotState::Deleting {
+                        return Err(Error::NotFound);
+                    }
                     return Ok(SnapshotResult {
                         snapshot: pending.snapshot,
                         environment,

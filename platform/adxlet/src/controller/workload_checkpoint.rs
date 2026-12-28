@@ -1,15 +1,99 @@
 //! Runtime-originated recovery points; serialized with all lifecycle work.
-use super::{Controller, EgressTeardown};
-use crate::Durability;
-use adx_core::{runtime::RuntimePhase, Error, Event, RestorePoint, Result};
+use super::{capture_inputs::CaptureInputs, Controller, EgressTeardown};
+use crate::{
+    checkpoint::{CheckpointAccess, CheckpointServices},
+    CaptureFailure, Durability,
+};
+use adx_core::{
+    runtime::{CheckpointPhase, RuntimePhase, RuntimeStatus},
+    Error, Event, RestorePoint, Result,
+};
 use std::{
     future::Future,
+    path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub(super) const DEFAULT_BACKEND_CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(600);
 
+// The failure acknowledgement can be lost after Execd has already rolled
+// back. Retry the reply without stopping this confirmed running execution.
+fn workload_aborted(status: &RuntimeStatus) -> bool {
+    status.phase == RuntimePhase::Running
+        && status.checkpoint.as_ref().is_some_and(|cp| {
+            cp.phase == CheckpointPhase::Aborted
+                && status.requested_checkpoint.as_ref() == Some(&cp.operation_id)
+        })
+}
+
 impl Controller {
+    // A resumed guest and the exact sealed input must agree on the same
+    // operation. A prior hold must never cover a different failed capture.
+    fn protected_handoff(&self, status: &RuntimeStatus) -> bool {
+        let Some(capture) = self
+            .record
+            .observation
+            .as_ref()
+            .and_then(|o| o.capture.as_ref())
+        else {
+            return false;
+        };
+        !capture.stopping
+            && capture.runtime_id == self.record.runtime.id
+            && status.phase == RuntimePhase::Running
+            && status.requested_checkpoint.as_ref() == Some(&capture.operation_id)
+            && status.checkpoint.as_ref().is_some_and(|cp| {
+                cp.phase == CheckpointPhase::Resumed && cp.operation_id == capture.operation_id
+            })
+            && capture
+                .retained_input
+                .as_ref()
+                .is_some_and(|a| a.size_bytes > 0 && self.record.execution_artifacts.contains(a))
+    }
+
+    async fn retain_workload_input(
+        &mut self,
+        store: &dyn CheckpointAccess,
+        staged: &Path,
+    ) -> Result<()> {
+        let artifact = store.retain_staged(staged).await?;
+        let access = store.prepare_restore(&artifact).await?;
+        let capture = self
+            .record
+            .observation
+            .as_mut()
+            .and_then(|o| o.capture.as_mut())
+            .ok_or(Error::Conflict)?;
+        capture.retained_input = Some(artifact.clone());
+        self.hold_artifact(artifact, access);
+        self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+        self.sync().await?;
+        Ok(())
+    }
+
+    // Stop a possibly active writer before releasing its reservation. A
+    // failed stop keeps the previously published hold for reconciliation.
+    async fn retire_unprotected_capture(
+        &mut self,
+        services: &CheckpointServices,
+        staged: &Path,
+        id: &str,
+        error: Error,
+    ) -> Result<bool> {
+        if let Error::ProbeFailed(failure) = &error {
+            self.record.failure = Some(failure.clone().into());
+        }
+        let _ = services
+            .cooperation
+            .finish_workload(&self.record, id, Some(error.to_string()))
+            .await;
+        self.cleanup(EgressTeardown::Terminal).await?;
+        self.transition(Event::Fail)?;
+        self.sync().await?;
+        services.store.discard_staged(staged).await?;
+        Err(error)
+    }
+
     /// Reconciliation must not replay a capture whose metadata never committed.
     pub(super) async fn reconcile_workload_checkpoint(&mut self) -> Result<()> {
         let Some(services) = self.services.checkpoint.clone() else {
@@ -21,6 +105,8 @@ impl Controller {
         if status.identity != crate::runtime_control::RuntimeControlClient::identity(&self.record) {
             return Err(Error::Conflict);
         }
+        let protected = self.protected_handoff(&status);
+        let aborted = workload_aborted(&status);
         let Some(id) = status.requested_checkpoint else {
             return Ok(());
         };
@@ -44,6 +130,9 @@ impl Controller {
                     Some("uncommitted checkpoint cannot be recovered".into()),
                 )
                 .await;
+            if aborted || protected || self.has_reservation() {
+                return Ok(());
+            }
             self.cleanup(EgressTeardown::Terminal).await?;
             self.transition(Event::Fail)?;
         }
@@ -72,6 +161,8 @@ impl Controller {
             .clone()
             .unwrap_or_default()
             .storage;
+        let protected = self.protected_handoff(&status);
+        let aborted = workload_aborted(&status);
         let Some(id) = status.requested_checkpoint else {
             return Ok(false);
         };
@@ -145,6 +236,12 @@ impl Controller {
                     Some("uncommitted checkpoint cannot be recovered".into()),
                 )
                 .await?;
+            if aborted {
+                return Err(Error::Unavailable("workload checkpoint aborted".into()));
+            }
+            if protected || self.has_reservation() {
+                return Err(Error::Unavailable("capture outcome unconfirmed".into()));
+            }
             self.cleanup(EgressTeardown::Terminal).await?;
             self.transition(Event::Fail)?;
             self.sync().await?;
@@ -152,21 +249,24 @@ impl Controller {
                 "uncommitted checkpoint execution retired".into(),
             ));
         }
-        if let Err(error) = before_deadline(
+        let policy = match before_deadline(
             deadline,
             "runtime capability check",
             self.services
                 .runtime
-                .checkpoint_supported(&self.record.spec.runtime_class),
+                .running_capture_policy(&self.record.spec.runtime_class, &self.record.runtime.id),
         )
         .await
         {
-            services
-                .cooperation
-                .finish_workload(&self.record, &id, Some(error.to_string()))
-                .await?;
-            return Err(error);
-        }
+            Ok(policy) => policy,
+            Err(error) => {
+                services
+                    .cooperation
+                    .finish_workload(&self.record, &id, Some(error.to_string()))
+                    .await?;
+                return Err(error);
+            }
+        };
         let recovery_profile =
             match before_deadline(deadline, "Execd archive", self.capture_profile(storage)).await {
                 Ok(profile) => profile,
@@ -182,7 +282,7 @@ impl Controller {
             deadline,
             "checkpoint allocation",
             self.capture_directory(
-                services.store.as_ref(),
+                &services,
                 &id,
                 self.capture_preparation
                     .as_ref()
@@ -201,17 +301,20 @@ impl Controller {
                 return Err(error);
             }
         };
-        for reference in services
-            .store
-            .capture_references(&staged)?
-            .into_iter()
-            .filter(|a| {
-                storage != adx_core::lifecycle::CheckpointStorage::Local || a.storage == "local"
-            })
+        if let Err(error) = self
+            .reserve_running_inputs(
+                &policy,
+                services.store.as_ref(),
+                &staged,
+                storage == adx_core::lifecycle::CheckpointStorage::Local,
+            )
+            .await
         {
-            if !self.record.execution_artifacts.contains(&reference) {
-                self.record.execution_artifacts.push(reference);
-            }
+            services
+                .cooperation
+                .finish_workload(&self.record, &id, Some(error.to_string()))
+                .await?;
+            return Err(error);
         }
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
         let reserved = before_deadline(deadline, "capture input reservation", self.sync()).await?;
@@ -242,6 +345,7 @@ impl Controller {
                 self.transition(Event::Fail)?;
                 self.sync().await?;
             }
+            self.clear_capture();
             self.record
                 .execution_artifacts
                 .retain(|a| a.size_bytes != 0);
@@ -253,17 +357,21 @@ impl Controller {
         self.capture_preparation = None;
         // Runtime-originated capture uses leave_running=true. It never retires routes,
         // releases admission, changes execution identity, or creates a reusable snapshot.
-        let backend_timeout = remaining_backend_timeout(deadline)?;
-        let capture = before_deadline(
-            deadline,
-            "sandboxd checkpoint",
-            self.services.runtime.checkpoint_running(
-                &self.record.runtime.id,
-                &staged,
-                backend_timeout,
-            ),
-        )
-        .await;
+        let capture = match remaining_backend_timeout(deadline) {
+            Ok(timeout) => {
+                before_deadline(
+                    deadline,
+                    "sandboxd checkpoint",
+                    self.services.runtime.checkpoint_running(
+                        &self.record.runtime.id,
+                        &staged,
+                        timeout,
+                    ),
+                )
+                .await
+            }
+            Err(error) => Err(CaptureFailure::NotStarted(error)),
+        };
         let capture = match capture {
             Ok(()) => {
                 before_deadline(
@@ -273,35 +381,60 @@ impl Controller {
                 )
                 .await
             }
-            Err(error) => Err(error),
+            Err(CaptureFailure::NotStarted(error)) => {
+                let abort = self.abort_rejected_capture(&services, &id, &staged).await;
+                let ack = services
+                    .cooperation
+                    .finish_workload(&self.record, &id, Some(error.to_string()))
+                    .await;
+                abort?;
+                ack?;
+                return Err(error);
+            }
+            Err(CaptureFailure::Uncertain(error)) => Err(error),
         };
         if let Err(error) = capture {
-            if let Error::ProbeFailed(failure) = &error {
-                self.record.failure = Some(failure.clone().into());
+            if matches!(policy, crate::CapturePolicy::DeclaredV1 { .. })
+                && !matches!(error, Error::ProbeFailed(_))
+            {
+                services
+                    .cooperation
+                    .finish_workload(&self.record, &id, Some(error.to_string()))
+                    .await?;
+                return Err(error);
             }
-            // Unknown backend outcomes do not authorize re-execution or a success ACK.
-            let _ = services
-                .cooperation
-                .finish_workload(&self.record, &id, Some(error.to_string()))
+            return self
+                .retire_unprotected_capture(&services, &staged, &id, error)
                 .await;
-            self.cleanup(EgressTeardown::Terminal).await?;
-            self.transition(Event::Fail)?;
-            self.sync().await?;
-            services.store.discard_staged(&staged).await?;
-            return Err(error);
         }
-        let retained = self
-            .services
-            .runtime
-            .retains_capture_files(&self.record.spec.runtime_class);
-        if retained {
-            let original = services.store.retain_staged(&staged).await?;
-            self.hold_artifact(
-                original.clone(),
-                services.store.prepare_restore(&original).await?,
-            );
-            self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
-            self.sync().await?;
+        let inputs = match self
+            .capture_inputs(&policy, services.store.as_ref(), &staged)
+            .await
+        {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                // The handoff succeeded. The runtime may already use this
+                // slot, but the receipt cannot authorize releasing any prior
+                // input or advertising a new recovery point.
+                if let Err(hold_error) = self
+                    .retain_workload_input(services.store.as_ref(), &staged)
+                    .await
+                {
+                    return self
+                        .retire_unprotected_capture(&services, &staged, &id, hold_error)
+                        .await;
+                }
+                services
+                    .cooperation
+                    .finish_workload(&self.record, &id, Some(error.to_string()))
+                    .await?;
+                return Err(error);
+            }
+        };
+        let retained = inputs.keep_output();
+        if matches!(inputs, CaptureInputs::Keep) {
+            self.retain_workload_input(services.store.as_ref(), &staged)
+                .await?;
         }
         let artifact = match before_deadline(
             deadline,
@@ -328,24 +461,31 @@ impl Controller {
                 return Err(error);
             }
         };
-        // Firecracker keeps a running capture's memory as its next incremental
-        // base. Pin the original local path before authoritative commit admits
-        // it to the cache. runsc does not retain its capture inputs.
-        if self
-            .services
-            .runtime
-            .retains_capture_files(&self.record.spec.runtime_class)
-        {
+        // Shared captures already have a published UUID reservation. Rotate
+        // in the same revision as promotion of the sealed execution input.
+        inputs.validate_seal(&artifact)?;
+        if retained {
             self.hold_artifact(
                 artifact.clone(),
                 services.store.prepare_restore(&artifact).await?,
             );
         }
+        self.clear_capture();
+        self.rotate_inputs(&inputs);
         self.record
             .execution_artifacts
             .retain(|a| a.size_bytes != 0);
         if let Some(previous) = self.record.checkpoint.take() {
-            self.obsolete_checkpoints.push(previous.artifact);
+            // Publishing the reservation registered the previous point with
+            // Coordinator. In-place captures have no node-private copy to
+            // release. The registry and execution holds protect all readers
+            // until publication of this revision, including on a lost reply.
+            if !matches!(inputs, CaptureInputs::Declared { .. })
+                || previous.artifact.storage != artifact.storage
+                || previous.artifact.scope != artifact.scope
+            {
+                self.obsolete_checkpoints.push(previous.artifact);
+            }
         }
         self.record.snapshot_source = None;
         self.record.checkpoint = Some(RestorePoint {
@@ -414,11 +554,11 @@ pub(super) fn remaining_backend_timeout(
     Ok(Duration::from_secs(seconds.max(1)))
 }
 
-async fn before_deadline<T>(
+async fn before_deadline<T, E: From<Error>>(
     deadline: Option<tokio::time::Instant>,
     stage: &str,
-    operation: impl Future<Output = Result<T>>,
-) -> Result<T> {
+    operation: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E> {
     match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline, operation)
             .await

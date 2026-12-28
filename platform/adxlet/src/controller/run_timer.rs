@@ -335,25 +335,9 @@ impl Controller {
                 if let (Some((operation, path)), Some(checkpoint)) =
                     (prepared, self.services.checkpoint.clone())
                 {
-                    let cleanup = async {
-                        checkpoint
-                            .cooperation
-                            .abort_unstarted(&self.record, &operation.id)
-                            .await?;
-                        let references = checkpoint.store.capture_references(&path)?;
-                        checkpoint.store.discard_staged(&path).await?;
-                        self.record.execution_artifacts.retain(|artifact| {
-                            !references
-                                .iter()
-                                .any(|reference| reference.aliases(artifact))
-                        });
-                        self.capture_preparation = None;
-                        self.record.revision =
-                            self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
-                        self.durability = None;
-                        self.sync().await.map(|_| ())
-                    }
-                    .await;
+                    let cleanup = self
+                        .abort_rejected_capture(&checkpoint, &operation.id, &path)
+                        .await;
                     self.trace_observation_error("run.timeout.abort", &cleanup);
                 }
             }

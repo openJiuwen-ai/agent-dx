@@ -1,5 +1,5 @@
 //! Optional node-owned permission ceiling for sandboxd network policies.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use adx_core::{
     execution::{
@@ -170,6 +170,54 @@ pub(crate) fn resolve_peer_alias(
     })
 }
 
+/// Check that Access peer CIDR mappings use exact domain names, non-empty
+/// IPv4 CIDR lists without `0.0.0.0/0`, and no conflicting DNS-equivalent keys.
+pub fn validate_access_peer_cidrs(cidrs: &BTreeMap<String, Vec<ipnet::Ipv4Net>>) -> Result<()> {
+    let mut normalized: BTreeMap<String, BTreeSet<ipnet::Ipv4Net>> = BTreeMap::new();
+    for (name, entries) in cidrs {
+        let host = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        if !adx_core::inline_access::is_exact_domain(&host) {
+            return Err(invalid("access peer CIDRs require exact domain names"));
+        }
+        if entries.is_empty() {
+            return Err(invalid(
+                "access peer CIDRs require at least one IPv4 CIDR per host",
+            ));
+        }
+        let canonical: BTreeSet<ipnet::Ipv4Net> = entries.iter().map(|cidr| cidr.trunc()).collect();
+        if canonical.iter().any(|cidr| cidr.prefix_len() == 0) {
+            return Err(invalid("access peer CIDRs must not include 0.0.0.0/0"));
+        }
+        if normalized
+            .insert(host, canonical.clone())
+            .is_some_and(|previous| previous != canonical)
+        {
+            return Err(invalid(
+                "equivalent access peer CIDR hosts have conflicting CIDRs",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_access_peer_cidrs(
+    cidrs: &BTreeMap<String, Vec<ipnet::Ipv4Net>>,
+    host: &str,
+) -> Vec<ipnet::Ipv4Net> {
+    let target = host.strip_suffix('.').unwrap_or(host);
+    let mut matched = BTreeSet::new();
+    for (name, entries) in cidrs {
+        if name
+            .strip_suffix('.')
+            .unwrap_or(name)
+            .eq_ignore_ascii_case(target)
+        {
+            matched.extend(entries.iter().map(|cidr| cidr.trunc()));
+        }
+    }
+    matched.into_iter().collect()
+}
+
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
@@ -328,6 +376,63 @@ mod tests {
             ]),
         };
         assert!(baseline.validate().is_err());
+    }
+
+    #[test]
+    fn access_peer_cidrs_validate_normalize_and_reject_invalid_entries() {
+        let valid = BTreeMap::from([
+            (
+                "Api.Example.Test.".into(),
+                vec![
+                    "192.0.2.15/24".parse().unwrap(),
+                    "192.0.2.10/32".parse().unwrap(),
+                ],
+            ),
+            (
+                "api.example.test".into(),
+                vec![
+                    "192.0.2.10/32".parse().unwrap(),
+                    "192.0.2.0/24".parse().unwrap(),
+                ],
+            ),
+        ]);
+        validate_access_peer_cidrs(&valid).unwrap();
+        assert_eq!(
+            resolve_access_peer_cidrs(&valid, "API.EXAMPLE.TEST"),
+            vec![
+                "192.0.2.0/24".parse().unwrap(),
+                "192.0.2.10/32".parse().unwrap(),
+            ]
+        );
+        for invalid in [
+            BTreeMap::from([("".into(), vec!["192.0.2.10/32".parse().unwrap()])]),
+            BTreeMap::from([(
+                "*.example.test".into(),
+                vec!["192.0.2.10/32".parse().unwrap()],
+            )]),
+            BTreeMap::from([("192.0.2.10".into(), vec!["192.0.2.10/32".parse().unwrap()])]),
+            BTreeMap::from([(
+                "api.example.test..".into(),
+                vec!["192.0.2.10/32".parse().unwrap()],
+            )]),
+            BTreeMap::from([("api.example.test".into(), vec![])]),
+            BTreeMap::from([(
+                "api.example.test".into(),
+                vec!["0.0.0.0/0".parse().unwrap()],
+            )]),
+            BTreeMap::from([
+                (
+                    "api.example.test".into(),
+                    vec!["192.0.2.10/32".parse().unwrap()],
+                ),
+                (
+                    "API.EXAMPLE.TEST.".into(),
+                    vec!["192.0.2.11/32".parse().unwrap()],
+                ),
+            ]),
+        ] {
+            assert!(validate_access_peer_cidrs(&invalid).is_err(), "{invalid:?}");
+        }
     }
 
     fn rule(cidr: &str, port: u32, priority: u32) -> NetworkRule {
