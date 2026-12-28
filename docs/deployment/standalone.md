@@ -220,6 +220,12 @@ SDK 中的 runtime 及资源数值应与已准备的 sandboxd 后端匹配。例
 
 Kubernetes 同样在 Pod 内运行进程，但部署与验收应使用独立的 [K8s 驱动](../../build/e2e/kubernetes/README.md)；其 namespace、镜像身份、用例结果与清理记录单独保存。
 
+## 未发布的中央创建预留
+
+普通中央 Create 失败后，Coordinator 在同实例的发布锁下核对持久化结果，接纳已经提交的结果，或在确认无结果且归属未变时撤销预留。读取、恢复或清理未完成时，沿用后台维护继续核对；仅写入节点 journal 的结果保留原创建期限和回复宽限内的发布机会。
+
+中央预留释放可能先于旧 Runtime 停止。旧 generation 无法恢复已撤销的归属，节点恢复对账后清理失去归属的执行。卷、快照及其他排他引用沿用各自的规则。
+
 ## Failed 记录保留
 
 Coordinator 服务配置 `failed_retention_seconds` 默认为 600 秒，必须大于零。终态 Failed 在保留期后自动清理。普通实例的路由和受管出站配置确认撤销后可提前归还预留，物理停止由既有对账继续确认。正在重启或恢复的实例沿用各自的生命周期。具体契约见 [Failed Environment GC](../testing/failed-environment-gc.md)。

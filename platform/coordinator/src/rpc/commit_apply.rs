@@ -15,7 +15,7 @@ struct RetiredApply {
     _environments: Vec<Arc<StoredEnvironment>>,
     _updates: Vec<(EnvironmentSpec, Option<EnvironmentRecord>)>,
     _deletions: Vec<lifecycle::RetiredDelete>,
-    _deadlines: Vec<Arc<(adx_core::Assignment, tokio::time::Instant)>>,
+    _deadlines: Vec<Arc<lifecycle::ReservationDeadline>>,
     _requests: Vec<Arc<BTreeSet<String>>>,
 }
 

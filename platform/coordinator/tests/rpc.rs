@@ -617,8 +617,37 @@ async fn lifecycle_rpc_scenario() {
     let mut frontend = pb::coordinator_service_client::CoordinatorServiceClient::new(
         channel(ma, "apiserver").await,
     );
+    manager.reconcile(vec![]).await.unwrap();
+    manager
+        .update_capacity(Resources::default(), Duration::from_secs(60))
+        .unwrap();
+    let id = "no-capacity-expiry";
+    let mut blocked = create(id);
+    blocked.create_timeout_seconds = 2;
+    assert_eq!(
+        frontend
+            .create_environment(blocked)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::DeadlineExceeded
+    );
+    assert!(backend.inventory().await.unwrap().is_empty());
+    assert_eq!(
+        session.get(id).await.unwrap_err(),
+        adx_core::Error::NotFound
+    );
+    let reserved = "adx_coordinator_node_reserved_cpu_millis{shard_id=\"0\",node_id=\"node\"}";
+    let after_failure = scrape_metrics(metrics_address).await;
+
+    manager
+        .update_capacity(spec(id).resources, Duration::from_secs(60))
+        .unwrap();
+    // A different ID must be schedulable before any maintenance sweep.
     let mut duplicate = frontend.clone();
     let mut request = create("first");
+    request.schedule_timeout_seconds = 1;
+    request.create_timeout_seconds = 4;
     let first_spec = request.spec.as_mut().unwrap();
     first_spec
         .scheduling
@@ -628,8 +657,11 @@ async fn lifecycle_rpc_scenario() {
         frontend.create_environment(request.clone()),
         duplicate.create_environment(request)
     );
-    let first = a.unwrap().into_inner();
+    let first = a
+        .expect("failed Create must release the reservation before the next Create")
+        .into_inner();
     let second = b.unwrap().into_inner();
+    assert!(after_failure.contains(&format!("{reserved} 0\n")));
     assert_eq!(
         u8::from(first.newly_created) + u8::from(second.newly_created),
         1

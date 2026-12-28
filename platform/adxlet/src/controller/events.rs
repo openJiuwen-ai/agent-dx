@@ -564,7 +564,7 @@ impl Controller {
                 }
             }
         } else if self.record.state == EnvironmentState::Failed {
-            self.tick().await?;
+            self.tick(false).await?;
         }
         // Correctness fuse: if the pressure signal subscription is ever
         // broken by a future refactor, an idle environment is still

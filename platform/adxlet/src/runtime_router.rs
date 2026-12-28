@@ -94,6 +94,27 @@ impl RuntimeRouter {
             .map(|r| r as &dyn RuntimeDriver)
             .ok_or(Error::NotFound)
     }
+
+    async fn remove_runtime(&self, id: &str, absent_from_startup_inventory: bool) -> Result<()> {
+        if let Some(runtime) = &self.jiuwenbox {
+            if runtime.owns(id).await? {
+                return runtime.remove(id).await;
+            }
+        }
+        if let Some(runtime) = &self.sandboxd {
+            if absent_from_startup_inventory {
+                runtime.remove_after_inventory_absence(id).await?;
+            } else {
+                runtime.remove(id).await?;
+            }
+        }
+        // Unknown execution IDs have no class yet. Fence a late Jiuwenbox
+        // start even when the fallback sandboxd backend was also configured.
+        if let Some(runtime) = &self.jiuwenbox {
+            runtime.remove(id).await?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -207,20 +228,10 @@ impl RuntimeDriver for RuntimeRouter {
         }
     }
     async fn remove(&self, id: &str) -> Result<()> {
-        if let Some(runtime) = &self.jiuwenbox {
-            if runtime.owns(id).await? {
-                return runtime.remove(id).await;
-            }
-        }
-        if let Some(runtime) = &self.sandboxd {
-            runtime.remove(id).await?;
-        }
-        // Unknown execution IDs have no class yet. Fence a late Jiuwenbox
-        // start even when the fallback sandboxd backend was also configured.
-        if let Some(runtime) = &self.jiuwenbox {
-            runtime.remove(id).await?;
-        }
-        Ok(())
+        self.remove_runtime(id, false).await
+    }
+    async fn remove_after_inventory_absence(&self, id: &str) -> Result<()> {
+        self.remove_runtime(id, true).await
     }
     async fn reconcile_inventory(
         &self,

@@ -44,6 +44,8 @@ services:
 
 旧 journal 在短回执过期或同名换代后遇到 NotFound/Conflict，必须查询 fresh assignment；只有旧归属明确撤销才ack/drop，当前identity或查询失败保留重试。丢弃obsolete条目不代表原提交成功。节点启动恢复同样以完整权威catalog为准，不以历史完整cleanup回执替代归属。
 
+启动或会话恢复时，普通已释放 Failed 记录可复用本轮完整 Sandboxd 清单的缺席结果，省去逐条重复的 List。仍有 OverlayBD 引用的记录在释放引用前重新核对后端。有待重试的清理、出现新执行迹象或需保留设备、卷及检查点保护时，继续走原后端清理流程。路由和出站撤销以及迟到执行的周期回收照常执行。
+
 GC 在 mTLS 模式下仅允许 Coordinator 服务身份调用受控删除；普通 API Server DELETE 的用户权限检查保持不变。network 模式遵循既有内部网络信任边界。
 
 ## 验证

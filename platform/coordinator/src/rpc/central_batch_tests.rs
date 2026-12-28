@@ -261,7 +261,7 @@ async fn actor_foreign_pending_path_returns_original_deadline_to_generic_driver(
     assert!(deadline.is_some());
     assert!(plan.is_none());
     let state = rpc.0.state.lock().await;
-    assert_eq!(state.scheduling_deadlines["ordinary"], deadline.unwrap());
+    assert_eq!(state.scheduling_deadlines["ordinary"], deadline);
     assert_eq!(state.scheduler.pending(0).unwrap(), 2);
 }
 
@@ -661,4 +661,157 @@ async fn live_expiry_runs_worker_filters_after_state_unlock_and_exact_cancellati
     let failure = adx_protocol::scheduling_failure(&error).unwrap();
     assert_eq!(failure.node_count, 1);
     assert_eq!(failure.rejections["unlocked_diagnostic_probe"], 1);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn failed_create_before_queue_submission_forgets_request_id() {
+    let (_redis, rpc) = fixture().await;
+    let abandoned = spec("failed-before-submit");
+    let mut state = rpc.0.state.lock().await;
+    state.lifecycle.requests.upsert(&abandoned.id, |ids| {
+        ids.insert("old-request".into());
+    });
+    state.set_recovery(true);
+    assert!(state.fail_ordinary_create(&abandoned).is_none());
+    assert!(state.lifecycle.requests.get(&abandoned.id).is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn terminal_queued_create_does_not_return_after_scheduler_recovery() {
+    let (_redis, rpc) = fixture().await;
+    let abandoned = spec("abandoned-queued");
+    let create = tokio::spawn({
+        let rpc = rpc.clone();
+        let spec = abandoned.clone();
+        async move {
+            rpc.create(
+                spec.into(),
+                Duration::from_secs(10),
+                adx_transport::deadline::Deadline::after(Duration::from_secs(12)).unwrap(),
+                None,
+                "terminal-create".into(),
+            )
+            .await
+        }
+    });
+    queued(&rpc, &abandoned.id, true).await;
+    let expired = spec("expired-live-request");
+    {
+        let mut state = rpc.0.state.lock().await;
+        state.scheduler.submit(expired.clone()).unwrap();
+        state.specs.insert(expired.id.clone(), expired.clone());
+        state
+            .scheduling_deadlines
+            .insert(expired.id.clone(), Some(tokio::time::Instant::now()));
+        state.set_recovery(true);
+    }
+    rpc.0.changed.notify_waiters();
+    assert!(tokio::time::timeout(Duration::from_secs(5), create)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    let state = rpc.0.recovered_state().await.unwrap();
+    assert!(!state.specs.contains_key(&abandoned.id));
+    assert_eq!(state.specs.get(&expired.id), Some(&expired));
+    assert!(state.scheduling_deadlines[&expired.id].is_some());
+    assert_eq!(state.scheduler.pending(0).unwrap(), 1);
+    assert!(!state.lifecycle.environments.contains_key(&abandoned.id));
+    assert!(!state.scheduling_deadlines.contains_key(&abandoned.id));
+    assert!(state.lifecycle.requests.get(&abandoned.id).is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn abandoned_assignment_is_withdrawn_after_recovery() {
+    let (_redis, rpc) = fixture().await;
+    register(&rpc, 10).await;
+    let abandoned = spec("abandoned-assignment");
+    {
+        let mut state = rpc.0.state.lock().await;
+        state.scheduler.submit(abandoned.clone()).unwrap();
+        state.specs.insert(abandoned.id.clone(), abandoned.clone());
+        assert!(state.drive().await.unwrap());
+        let nodes = std::mem::take(&mut state.nodes);
+        assert!(state.fail_ordinary_create(&abandoned).is_some());
+        state.nodes = nodes;
+        state.live.get_mut("node").unwrap().expired = true;
+        state.set_recovery(true);
+    }
+    let state = rpc.0.recovered_state().await.unwrap();
+    assert_eq!(state.scheduler.pending(0).unwrap(), 0);
+    let retained = state.lifecycle.environments.get(&abandoned.id).unwrap();
+    assert!(retained.resources_held());
+    let pending = state.lifecycle.deadlines.get(&abandoned.id).unwrap();
+    drop(state);
+    rpc.expire_central_reservation(&pending).await;
+    let state = rpc.0.state.lock().await;
+    assert!(!state.lifecycle.environments.contains_key(&abandoned.id));
+    assert!(!state
+        .scheduler
+        .snapshot()
+        .environments()
+        .contains_key(&abandoned.id));
+    assert!(!state.lifecycle.deadlines.contains_key(&abandoned.id));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn central_expiry_rotates_past_creates_holding_their_guards() {
+    let (_redis, rpc) = fixture().await;
+    register(&rpc, 8).await;
+    let specs: Vec<_> = (0..8)
+        .map(|index| spec(&format!("failed-{index}")))
+        .collect();
+    {
+        let mut state = rpc.0.state.lock().await;
+        for spec in &specs {
+            state.scheduler.submit(spec.clone()).unwrap();
+            state.specs.insert(spec.id.clone(), spec.clone());
+        }
+        state.drive().await.unwrap();
+        for spec in &specs {
+            assert!(state.fail_ordinary_create(spec).is_some());
+        }
+    }
+    let oldest: Vec<_> = rpc
+        .0
+        .lifecycle
+        .expired_central_reservations(tokio::time::Instant::now())
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(oldest.len(), 4);
+    let mut guards = Vec::new();
+    for id in &oldest {
+        guards.push(rpc.create_guard(format!("environment:{id}")).await);
+    }
+    rpc.expire_central_reservations().await;
+    assert!(specs
+        .iter()
+        .all(|spec| rpc.0.lifecycle.environments.contains_key(&spec.id)));
+    rpc.expire_central_reservations().await;
+    for spec in &specs {
+        assert_eq!(
+            rpc.0.lifecycle.environments.contains_key(&spec.id),
+            oldest.contains(&spec.id),
+            "a busy Create must not starve unrelated failed reservations"
+        );
+        assert_eq!(
+            rpc.0.lifecycle.deadlines.contains_key(&spec.id),
+            oldest.contains(&spec.id)
+        );
+    }
+    assert_eq!(
+        rpc.0
+            .state
+            .lock()
+            .await
+            .scheduler
+            .snapshot()
+            .environments()
+            .len(),
+        4
+    );
 }

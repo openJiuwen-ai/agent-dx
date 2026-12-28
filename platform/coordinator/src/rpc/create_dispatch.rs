@@ -1,4 +1,4 @@
-//! Dispatch an already validated central reservation without reacquiring scheduler state.
+//! Dispatch a validated central reservation through the lifecycle fast path.
 use super::*;
 
 pub(super) struct Plan {
@@ -7,6 +7,7 @@ pub(super) struct Plan {
     pub(super) session_id: String,
     pub(super) shared: Option<Arc<OnceCell<Channel>>>,
     pub(super) coordinator_epoch: u64,
+    pub(super) lifecycle_version: u64,
 }
 
 pub(super) fn prepare(owner: &Inner, state: &State, id: &str) -> Option<Plan> {
@@ -33,7 +34,24 @@ pub(super) fn prepare(owner: &Inner, state: &State, id: &str) -> Option<Plan> {
         session_id,
         shared,
         coordinator_epoch: state.session.epoch(),
+        lifecycle_version: state.lifecycle.version(),
     })
+}
+
+impl State {
+    pub(super) fn validate_live_central_dispatch(
+        &self,
+        assignment: &adx_core::Assignment,
+        session: &str,
+        timeout: Duration,
+    ) -> Result<bool> {
+        self.healthy()?;
+        self.lifecycle
+            .validate_pending_dispatch(assignment, session, || {
+                self.live_claimant(&assignment.node_id, session, timeout)
+                    .map_err(|_| Error::Unavailable("create owner session is not ready".into()))
+            })
+    }
 }
 
 impl CoordinatorRpc {
@@ -51,7 +69,19 @@ impl CoordinatorRpc {
             session_id,
             shared,
             coordinator_epoch,
+            lifecycle_version,
         } = plan;
+        let ordinary = create_recovery::ordinary_create(spec);
+        if !ordinary
+            && !self
+                .0
+                .lifecycle
+                .central_session_matches(&stored.assignment, Some(&session_id))
+        {
+            return Err(Status::unavailable(
+                "create assignment belongs to another node session",
+            ));
+        }
         let connect_timeout = self.0.timeout.min(create_deadline.remaining()?);
         let response_timeout =
             adx_transport::deadline::create_response_timeout(create_deadline.remaining()?);
@@ -110,11 +140,40 @@ impl CoordinatorRpc {
             coordinator_epoch,
         };
         let mut request = adx_observability::trace::inject(request);
-        let response_timeout =
+        let mut response_timeout =
             adx_transport::deadline::create_response_timeout(create_deadline.remaining()?);
         request.set_timeout(response_timeout);
         let mut client =
             pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel));
+        if ordinary {
+            let node_session = &request.get_ref().node_session_id;
+            let timeout = self.0.heartbeat_timeout;
+            let valid = self.0.lifecycle.try_validate_live_dispatch(
+                &stored.assignment,
+                node_session,
+                lifecycle_version,
+                timeout,
+            );
+            let valid = match valid {
+                Some(valid) => valid.map_err(status)?,
+                None => {
+                    // Node registration or recovery can clear the cached authority.
+                    let state = self.0.state.lock().await;
+                    if state.lifecycle.version() != lifecycle_version {
+                        return Ok(None);
+                    }
+                    state
+                        .validate_live_central_dispatch(&stored.assignment, node_session, timeout)
+                        .map_err(status)?
+                }
+            };
+            if !valid {
+                return Ok(None);
+            }
+            response_timeout =
+                adx_transport::deadline::create_response_timeout(create_deadline.remaining()?);
+            request.set_timeout(response_timeout);
+        }
         let create = client.create_environment(request);
         let result = if shared.is_some() {
             match tokio::time::timeout(response_timeout, create).await {
@@ -197,6 +256,15 @@ impl CoordinatorRpc {
             }
         } else if result.durability == pb::Durability::Journaled as i32 {
             result.directory_seed = None;
+            if ordinary {
+                // Give the worker its existing response grace to publish the journal.
+                self.0.lifecycle.mark_central_create_failed(
+                    &stored.assignment,
+                    Some(
+                        create_deadline.instant() + adx_transport::deadline::CREATE_RESPONSE_GRACE,
+                    ),
+                );
+            }
         } else {
             return Err(Status::unavailable("unknown result durability"));
         }
@@ -239,6 +307,17 @@ mod tests {
             "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
         }))
         .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
+        // A listening server without NodeService acknowledges arrival with Unimplemented.
+        let routes = crate::routes::RoutePublisher::new(session.clone(), Peers::network());
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(pb::route_service_server::RouteServiceServer::new(routes))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let channel = channel.connect().await.unwrap();
         let node = Node {
             id: "worker".into(),
             capacity: spec.resources,
@@ -250,7 +329,7 @@ mod tests {
         let saved = session
             .register_session(
                 node.clone(),
-                "127.0.0.1:1".into(),
+                address.clone(),
                 "127.0.0.1:2".into(),
                 Some(NodeSession {
                     id: "boot".into(),
@@ -272,15 +351,16 @@ mod tests {
                 last_seen: tokio::time::Instant::now(),
                 inspected: true,
                 report: pb::RegisterNodeRequest {
-                    node_address: "127.0.0.1:1".into(),
+                    node_address: address,
                     ..Default::default()
                 },
-                create_channel: Default::default(),
+                create_channel: Arc::new(OnceCell::new_with(Some(channel))),
             },
         );
         state.specs.insert(spec.id.clone(), spec.clone());
         state.scheduler.submit(spec.clone()).unwrap();
         state.drive().await.unwrap();
+        state.observe_live("worker");
         let plan = prepare(&rpc.0, &state, &spec.id).unwrap();
         assert_eq!(plan.stored.assignment.environment_id, spec.id);
         assert_eq!(plan.session_id, "boot");
@@ -296,5 +376,67 @@ mod tests {
         state.live.get_mut("worker").unwrap().session = "boot".into();
         state.live.get_mut("worker").unwrap().expired = true;
         assert!(prepare(&rpc.0, &state, &spec.id).is_none());
+        state.live.get_mut("worker").unwrap().expired = false;
+
+        let stats = ScheduleStats::default();
+        let deadline = adx_transport::deadline::Deadline::after(Duration::from_secs(5)).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            rpc.dispatch_prepared(&spec, plan, None, deadline, &stats),
+        )
+        .await
+        .expect("an unrelated State owner blocked the node RPC");
+        drop(state);
+        assert_eq!(result.unwrap_err().code(), tonic::Code::Unimplemented);
+        let mut state = rpc.0.state.lock().await;
+        let previous_version = prepare(&rpc.0, &state, &spec.id).unwrap();
+        state.set_recovery(true);
+        state.set_recovery(false);
+        state.observe_live("worker");
+        let previous_session = prepare(&rpc.0, &state, &spec.id).unwrap();
+        drop(state);
+        assert!(rpc
+            .dispatch_prepared(&spec, previous_version, None, deadline, &stats)
+            .await
+            .unwrap()
+            .is_none());
+
+        let mut state = rpc.0.state.lock().await;
+        state.lifecycle.revoke("worker");
+        state
+            .nodes
+            .get_mut("worker")
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .id = "new".into();
+        state.live.get_mut("worker").unwrap().session = "new".into();
+        state.observe_live("worker");
+        let replacement = prepare(&rpc.0, &state, &spec.id).unwrap();
+        drop(state);
+        for stale in [previous_session, replacement] {
+            let result = rpc
+                .dispatch_prepared(&spec, stale, None, deadline, &stats)
+                .await;
+            assert_eq!(result.unwrap_err().code(), tonic::Code::Unavailable);
+        }
+
+        let state = rpc.0.state.lock().await;
+        let local = prepare(&rpc.0, &state, &spec.id).unwrap();
+        state.lifecycle.deadlines.insert(
+            spec.id.clone(),
+            (
+                local.stored.assignment.clone(),
+                deadline.instant(),
+                lifecycle::ReservationKind::Local,
+            ),
+        );
+        drop(state);
+        let result = rpc
+            .dispatch_prepared(&spec, local, None, deadline, &stats)
+            .await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::Unimplemented);
+        server.abort();
     }
 }

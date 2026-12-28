@@ -33,11 +33,20 @@ def _without_afs_environment():
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def _history_fixture_stub(root):
-    # The partition tests replace cargo, so no signing tool is built.
-    script = Path(root) / "build/release/tests/execd_history.sh"
-    script.parent.mkdir(parents=True)
-    script.write_text("touch history-ran\n")
+def _platform_component_fixtures(root):
+    # These tests inspect Cargo commands without signing or generating certificates.
+    root = Path(root)
+    history = root / "build/release/tests/execd_history.sh"
+    history.parent.mkdir(parents=True)
+    history.write_text("touch history-ran\n")
+    certificates = root / "build/ci/rpc_certificates.py"
+    certificates.parent.mkdir(parents=True)
+    certificates.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "Path(sys.argv[1]).mkdir(parents=True)\n"
+        "Path('rpc-certificates-ran').touch()\n"
+    )
 
 
 def _test_suites_stub(repo):
@@ -119,7 +128,7 @@ class PipelineContracts(unittest.TestCase):
         }
         actual = []
         with tempfile.TemporaryDirectory() as tmp:
-            _history_fixture_stub(tmp)
+            _platform_component_fixtures(tmp)
             cargo = Path(tmp) / "cargo"
             cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
             cargo.chmod(0o755)
@@ -143,7 +152,7 @@ class PipelineContracts(unittest.TestCase):
 
     def test_process_heavy_component_tests_run_serially(self):
         with tempfile.TemporaryDirectory() as tmp:
-            _history_fixture_stub(tmp)
+            _platform_component_fixtures(tmp)
             cargo = Path(tmp) / "cargo"
             cargo.write_text('#!/bin/sh\nprintf "threads=%s\\n" "$RUST_TEST_THREADS"\n')
             cargo.chmod(0o755)
@@ -171,7 +180,7 @@ class PipelineContracts(unittest.TestCase):
 
     def test_platform_explicitly_runs_redis_lease_and_standby_suites(self):
         with tempfile.TemporaryDirectory() as tmp:
-            _history_fixture_stub(tmp)
+            _platform_component_fixtures(tmp)
             calls = Path(tmp) / "calls.jsonl"
             cargo = Path(tmp) / "cargo"
             cargo.write_text(
@@ -188,9 +197,21 @@ class PipelineContracts(unittest.TestCase):
             )
             commands = [json.loads(line) for line in calls.read_text().splitlines()]
             self.assertTrue((Path(tmp) / "history-ran").is_file())
+            self.assertTrue((Path(tmp) / "rpc-certificates-ran").is_file())
             self.assertTrue(any(
                 "rpc::recovery::tests::" in cmd and "--ignored" in cmd for cmd in commands
             ))
+            rpc_regressions = {
+                "network::create_retries_ready_delivery_and_lost_response_within_original_deadline",
+                "lifecycle_rpc_persists_before_execution_and_retries_only_the_result",
+            }
+            selected = [command for command in commands if rpc_regressions.intersection(command)]
+            self.assertEqual(len(selected), 1, commands)
+            command = selected[0]
+            self.assertTrue(rpc_regressions.issubset(command))
+            self.assertEqual(command[command.index("--test") + 1], "rpc")
+            self.assertIn("--ignored", command)
+            self.assertIn("--test-threads=1", command)
             for test in (
                 "assigned_reservation_carries_the_create_time_access_authority",
                 "first_publication_installs_the_access_authority_of_a_memory_reservation",

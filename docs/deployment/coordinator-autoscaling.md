@@ -191,6 +191,25 @@ includes pending recovery reservations; `status` alone does not determine
 capacity release. The response excludes execution environment variables and
 checkpoint credentials.
 
+The Coordinator cancels failed ordinary Create requests that are still queued
+during scheduler recovery. A short delivery failure can be retried with the same
+assignment within the original Create deadline. When Create terminates with a
+failure, the Coordinator attempts to withdraw its unpublished central assignment
+immediately, serialized with Commit for that Environment. It adopts a durable
+result if present or withdraws the same pending assignment after an authoritative
+miss. A busy publication lock or read failure defers withdrawal to a later pass.
+A result journaled only at the worker has the Create response window to publish
+before withdrawal is eligible.
+
+Withdrawal prevents the old assignment from publishing a result. The worker
+cleans up a retired execution when it reconciles against the authoritative
+catalog. The scheduling reservation can be released before physical cleanup,
+including while the original worker is offline. The worker removes any remaining
+execution when reconciliation resumes. Central recovery processes at most four
+failed reservations per pass, independently of node health maintenance.
+Local claims, volumes and snapshot restores have their own expiry and
+ownership checks.
+
 With `node_id`, `node.scheduling_paused` includes both operator and upgrade-task
 pauses. `administrative_pause` identifies an operator pause; `upgrading` can
 come from the persisted task pause or the worker. Both reasons can apply.

@@ -53,6 +53,7 @@ impl Adxlet {
                 record: check.record.clone(),
                 references: check.references.clone(),
                 recover: check.recover,
+                absent_from_startup_inventory: check.absent_from_startup_inventory,
             })
             .await?;
         if result != AuthorityResult::Retired {
@@ -78,6 +79,7 @@ impl Adxlet {
                         record: Some(record),
                         references: check.references,
                         recover: check.recover,
+                        absent_from_startup_inventory: false,
                     })
                     .await;
             }
@@ -338,6 +340,7 @@ impl Adxlet {
                         handle,
                         AuthorityCheck {
                             recover: false,
+                            absent_from_startup_inventory: false,
                             record,
                             references,
                         },

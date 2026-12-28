@@ -467,10 +467,14 @@ impl CoordinatorRpc {
                 failed_since_unix_seconds: None,
             };
             state.accept_stored_claim(record).map_err(status)?;
-            state
-                .lifecycle
-                .deadlines
-                .insert(spec.id.clone(), (assignment.clone(), deadline.instant()));
+            state.lifecycle.deadlines.insert(
+                spec.id.clone(),
+                (
+                    assignment.clone(),
+                    deadline.instant(),
+                    lifecycle::ReservationKind::Local,
+                ),
+            );
             let coordinator_epoch = state.session.epoch();
             drop(state);
             self.0.changed.notify_waiters();
@@ -603,7 +607,11 @@ impl CoordinatorRpc {
         if let Some(deadline) = deadline.filter(|_| matches!(outcome, ClaimOutcome::Owned(_))) {
             state.lifecycle.deadlines.insert_if_absent(
                 spec.id.clone(),
-                (record.assignment.clone(), deadline.instant()),
+                (
+                    record.assignment.clone(),
+                    deadline.instant(),
+                    lifecycle::ReservationKind::Local,
+                ),
             );
         }
         if matches!(outcome, ClaimOutcome::Owned(_)) {

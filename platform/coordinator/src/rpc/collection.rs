@@ -258,6 +258,7 @@ mod tests {
                 (
                     assignment,
                     tokio::time::Instant::now() + Duration::from_secs(3600),
+                    lifecycle::ReservationKind::Local,
                 ),
             );
             let requests = Arc::downgrade(&state.lifecycle.requests.get(&spec.id).unwrap());

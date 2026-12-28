@@ -198,7 +198,7 @@ fn admit(state: &mut State, ticket: &Ticket) -> Result<bool> {
     });
     state
         .scheduling_deadlines
-        .insert(spec.id.clone(), ticket.deadline);
+        .insert(spec.id.clone(), Some(ticket.deadline));
     state.specs.insert(spec.id.clone(), spec.clone());
     ticket.stats.submitted();
     Ok(true)
@@ -265,7 +265,7 @@ fn resolve(
             plan,
         )))));
     }
-    if state.scheduling_deadlines.get(id) != Some(&ticket.deadline)
+    if state.scheduling_deadlines.get(id) != Some(&Some(ticket.deadline))
         || state.specs.get(id) != Some(&ticket.spec)
         || state.claims_in_flight.contains_key(id)
         || state.scheduler.recovery_requests.contains(id)
@@ -434,7 +434,7 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
                             }
                             ticket.admissible()
                                 && specs.get(id) == Some(&ticket.spec)
-                                && scheduling_deadlines.get(id) == Some(&ticket.deadline)
+                                && scheduling_deadlines.get(id) == Some(&Some(ticket.deadline))
                                 && !claims_in_flight.contains_key(id)
                         })
                     });
@@ -444,6 +444,7 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
                             for assignment in round.assignments {
                                 pending.reserved.insert(assignment.environment_id.clone());
                                 if let Some(ticket) = pending.get(&assignment.environment_id) {
+                                    state.track_central_assignment(&assignment);
                                     state.remember_environment(fresh_reservation(
                                         ticket, assignment,
                                     ));

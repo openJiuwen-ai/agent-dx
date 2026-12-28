@@ -408,6 +408,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 }),
                 None => None,
             };
+            actual.strict_empty &= !actual.unknown && actual.environment.is_none();
         }
         Ok(Response::new(actual))
     }

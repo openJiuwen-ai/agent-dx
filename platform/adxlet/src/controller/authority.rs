@@ -1,10 +1,12 @@
 //! A periodic comparison owns only this controller's serial queue.
 use super::*;
+use std::sync::atomic::Ordering;
 
 pub(crate) struct AuthorityCheck {
     pub record: Option<EnvironmentRecord>,
     pub references: Option<Arc<CheckpointReferences>>,
     pub recover: bool,
+    pub absent_from_startup_inventory: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -236,7 +238,7 @@ impl Controller {
         }
         if comparison == AuthorityComparison::StaleCatalog {
             if recover_released_failed {
-                self.tick().await?;
+                self.tick(false).await?;
             } else if check.recover && !terminal(&self.record) {
                 self.reconcile(deferral, same_running_execution).await?;
             }
@@ -267,7 +269,12 @@ impl Controller {
                 self.retired = false;
                 self.durability = Some(Durability::Published);
             } else if self.failed_stop_pending || recover_released_failed {
-                self.tick().await?;
+                let absent = recover_released_failed
+                    && check.absent_from_startup_inventory
+                    && !self.held
+                    && !self.failed_stop_pending
+                    && !self.cleanup_pending.load(Ordering::Acquire);
+                self.tick(absent).await?;
             }
             if check.recover && !self.record.execution_artifacts.is_empty() {
                 self.reconcile(deferral, false).await?;
