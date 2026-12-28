@@ -101,9 +101,11 @@ here: its `ssh_address` / `ssh_identity` fields are accepted and unused.
    An established stream is never cut.
 4. **Nothing is auto-replayed.** `CreationDeferredError.retry_after_unix_ms`
    is the server's authoritative wait hint; retrying is explicit.
-5. **Fail-closed everywhere.** `plan()` replays the server's validation
+5. **Strict local validation.** `plan()` replays the server's validation
    rules locally, so an invalid configuration never produces a request;
-   unsupported capabilities raise instead of degrading.
+   unsupported capabilities raise instead of degrading. For `get_alias()` and
+   `put_alias()` responses, the SDK validates the revision and known version
+   and rule fields, and drops extra fields before a subsequent write.
 
 ## Security notes
 

@@ -558,6 +558,13 @@ class AliasConfig:
         }
 
 
+def _alias_response_entry(model: type[JsonCodec], item: Any) -> Any:
+    # A newer gateway may add fields. Keep local plan and write validation strict.
+    if isinstance(item, dict):
+        item = {key: item[key] for _, key, _ in model._JSON_FIELDS if key in item}
+    return model.from_json(item)
+
+
 @dataclass(frozen=True)
 class AliasSnapshot:
     """Read-side mirror of ``core::activator::AliasSnapshot``.
@@ -595,14 +602,14 @@ class AliasSnapshot:
         if raw_versions is None:
             versions: tuple[VersionWeight, ...] = ()
         elif isinstance(raw_versions, list):
-            versions = tuple(VersionWeight.from_json(item) for item in raw_versions)
+            versions = tuple(_alias_response_entry(VersionWeight, item) for item in raw_versions)
         else:
             raise PlanValidationError("alias.config.versions must be a list")
         raw_rules = config.get("rules")
         if raw_rules is None:
             rules: tuple[AliasRule, ...] = ()
         elif isinstance(raw_rules, list):
-            rules = tuple(AliasRule.from_json(item) for item in raw_rules)
+            rules = tuple(_alias_response_entry(AliasRule, item) for item in raw_rules)
         else:
             raise PlanValidationError("alias.config.rules must be a list")
         return cls(
