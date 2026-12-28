@@ -157,6 +157,7 @@ impl EnvironmentService {
 
     pub fn metrics(&self) -> String {
         let mut output = self.creation_metrics.render();
+        self.clients.render_oversubscription_metrics(&mut output);
         output.push_str(&self.clients.environment_directory_metrics());
         // Revision of the frame admission currently follows; 0 means no frame has
         // arrived yet, so the create gate is failing open.
@@ -200,7 +201,7 @@ impl EnvironmentService {
             input,
             caller,
             self.clients.config.runtime_profile.as_ref(),
-            self.clients.config.oversubscription.as_ref(),
+            self.clients.oversubscription().as_ref(),
         )?;
         let source = spec
             .execution

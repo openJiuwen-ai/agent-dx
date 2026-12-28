@@ -1,34 +1,59 @@
 //! Published identities may be replayed while their original response is in flight.
 use super::*;
 
-impl State {
-    /// A retry via another API Server can resolve a different soft preference
-    /// for the same Local mount. Keep the admitted choice and compare every
-    /// other field, including the tenant, mounts and hard placement rules.
-    pub(super) fn restore_pending_preference(&self, spec: &mut EnvironmentSpec, request_id: &str) {
+impl StoredEnvironment {
+    pub(super) fn normalize_create_retry(
+        &self,
+        retry: &mut EnvironmentSpec,
+        request_id: &str,
+    ) -> Option<&CreationSummary> {
         use adx_core::execution::{MountSource, StorageSource};
-        let Some(stored) = self.lifecycle.environments.get(&spec.id) else {
-            return;
-        };
-        if stored.result.is_none()
-            && !stored.invalidated
-            && stored.recovery.is_none()
-            && !request_id.is_empty()
-            && stored.spec.tenant_id == spec.tenant_id
-            && stored
-                .creation
-                .as_ref()
-                .is_some_and(|c| c.request_id == request_id)
-            && spec
-                .execution
-                .mounts
-                .iter()
-                .any(|mount| matches!(mount.source, MountSource::Inline(StorageSource::Local(_))))
+
+        let creation = self.creation.as_ref()?;
+        if self.invalidated
+            || self.recovery.is_some()
+            || request_id.is_empty()
+            || creation.request_id != request_id
+            || self.spec.tenant_id != retry.tenant_id
         {
-            spec.scheduling
-                .preferred_node
-                .clone_from(&stored.spec.scheduling.preferred_node);
+            return None;
         }
+        match &self.result {
+            None => {
+                // Replicas may pick different soft preferences for an inline Local mount.
+                if retry.execution.mounts.iter().any(|mount| {
+                    matches!(mount.source, MountSource::Inline(StorageSource::Local(_)))
+                }) {
+                    retry
+                        .scheduling
+                        .preferred_node
+                        .clone_from(&self.spec.scheduling.preferred_node);
+                }
+            }
+            // A LocalFirst owner can finish while a batch hands back its existing owner.
+            Some(record) if record.state == EnvironmentState::Running => {}
+            Some(_) => return None,
+        }
+        creation
+            .restore_admitted_resources(&self.spec, retry, request_id)
+            .then_some(creation)
+    }
+}
+
+impl State {
+    pub(super) fn normalize_create_retry(
+        &self,
+        retry: &mut EnvironmentSpec,
+        request_id: &str,
+    ) -> Option<CreationSummary> {
+        if let Some(stored) = self.lifecycle.environments.get(&retry.id) {
+            return stored.normalize_create_retry(retry, request_id).cloned();
+        }
+        let (spec, creation) = self.specs.0.get(&retry.id)?;
+        let creation = creation.as_deref()?;
+        creation
+            .restore_admitted_resources(spec, retry, request_id)
+            .then(|| creation.clone())
     }
 }
 
@@ -96,6 +121,30 @@ impl CoordinatorRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_resource_replay_uses_first_resources_for_same_identity() {
+        let mut admitted: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id":"pending","tenant_id":"tenant","image":"image","runtime_class":"runsc",
+            "priority":0,"resources":{"cpu_millis":500,"memory_bytes":128,"disk_bytes":0}
+        }))
+        .unwrap();
+        admitted.execution.limits.cpu_millis = 1000;
+        let mut retry = admitted.clone();
+        retry.resources.cpu_millis = 1000;
+        let mut creation = CreationSummary::new("request").unwrap();
+        assert!(!creation.restore_admitted_resources(&admitted, &mut retry, "other"));
+        retry.execution.limits.cpu_millis = 2000;
+        for result in [
+            crate::storage::CreationResult::Unsettled,
+            crate::storage::CreationResult::Success,
+        ] {
+            creation.result = result;
+            let mut replay = retry.clone();
+            creation.restore_admitted_resources(&admitted, &mut replay, "request");
+            assert_eq!(admitted, replay);
+        }
+    }
 
     async fn fixture() -> (
         cancellation_test_redis::Redis,

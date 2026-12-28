@@ -72,6 +72,9 @@ pub struct Config {
     /// An explicit object enables limit-derived requests; absence preserves caller requests.
     #[serde(default)]
     pub oversubscription: Option<Oversubscription>,
+    /// Optional Linux file source for the active policy, updated by filesystem events.
+    #[serde(default)]
+    pub oversubscription_file: Option<PathBuf>,
     #[serde(default)]
     pub e2b: Option<crate::e2b::Config>,
     #[serde(default)]

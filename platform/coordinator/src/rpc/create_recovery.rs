@@ -146,11 +146,17 @@ impl CoordinatorRpc {
                 return;
             }
         }
-        if state.lifecycle.environments.get(&spec.id).is_some_and(|e| {
-            e.result
-                .as_ref()
-                .is_some_and(|r| r.state == EnvironmentState::Running)
-        }) {
+        if state
+            .specs
+            .get(&spec.id)
+            .is_some_and(|current| current != spec)
+            || state.lifecycle.environments.get(&spec.id).is_some_and(|e| {
+                e.spec != *spec
+                    || e.result
+                        .as_ref()
+                        .is_some_and(|r| r.state == EnvironmentState::Running)
+            })
+        {
             return;
         }
         if state.scheduler.retire_claim(&spec.id).is_err() {
@@ -255,13 +261,16 @@ impl CoordinatorRpc {
             Err(Error::NotFound) => (),
             Err(error) => return Err(status(error)),
         }
-        if state
+        if let Some(pending) = state
             .lifecycle
             .environments
             .get(id)
-            .is_some_and(|e| e.assignment == *assignment && e.result.is_none())
+            .filter(|e| e.assignment == *assignment && e.result.is_none())
         {
             state.scheduler.retry(assignment).map_err(status)?;
+            state
+                .specs
+                .set_queued_creation(id, pending.creation.clone());
             state.lifecycle.environments.remove(id);
             state.lifecycle.deadlines.remove(id);
             self.0.changed.notify_waiters();

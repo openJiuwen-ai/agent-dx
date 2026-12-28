@@ -27,7 +27,7 @@ async fn fixture() -> (cancellation_test_redis::Redis, CoordinatorRpc) {
 fn admission(spec: EnvironmentSpec, timeout: Duration) -> Admission {
     Admission {
         spec,
-        request_id: "request".into(),
+        creation: CreationSummary::new("request").unwrap(),
         queue_timeout: timeout,
         deadline: adx_transport::deadline::Deadline::after(Duration::from_secs(5)).unwrap(),
         stats: Arc::new(ScheduleStats::default()),
@@ -197,6 +197,10 @@ async fn actor_cancellation_wakes_and_removes_unassigned_request() {
     let (_redis, rpc) = fixture().await;
     let request = submit(&rpc, spec("cancelled"), Duration::from_secs(4));
     queued(&rpc, "cancelled", true).await;
+    let mut other = spec("cancelled");
+    other.resources.cpu_millis += 1;
+    rpc.discard_unconfirmed(&other).await;
+    assert!(rpc.0.state.lock().await.specs.contains_key("cancelled"));
     request.abort();
     assert!(matches!(request.await, Err(error) if error.is_cancelled()));
     queued(&rpc, "cancelled", false).await;
