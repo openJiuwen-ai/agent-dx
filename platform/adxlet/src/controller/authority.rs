@@ -263,6 +263,7 @@ impl Controller {
             if comparison != AuthorityComparison::Published || self.retired {
                 self.discard_execution(check.references.as_deref()).await?;
                 self.record = record;
+                self.planned_termination = None;
                 self.held = false;
                 self.retired = false;
                 self.durability = Some(Durability::Published);

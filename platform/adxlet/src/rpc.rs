@@ -609,9 +609,18 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     .ok_or_else(|| Status::invalid_argument("recovery record required"))?
                     .try_into()
                     .map_err(status)?;
+                let restore_purpose = adx_core::runtime::RestorePurpose::try_from(
+                    pb::RestorePurpose::try_from(r.restore_purpose)
+                        .map_err(|_| Status::invalid_argument("invalid restore purpose"))?,
+                )
+                .map_err(status)?;
                 response(
                     self.manager
-                        .recover_environment_with_timeout(record, r.run_timeout_seconds)
+                        .recover_environment_with_purpose(
+                            record,
+                            r.run_timeout_seconds,
+                            restore_purpose,
+                        )
                         .await
                         .map_err(status)?,
                 )

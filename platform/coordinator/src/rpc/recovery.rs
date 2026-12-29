@@ -11,6 +11,19 @@ pub(super) fn now() -> Result<u64> {
         .map_err(|_| Error::Unavailable("system clock before epoch".into()))
 }
 
+/// Wake intents over an actual Pause checkpoint retain pause restore semantics;
+/// snapshot/clone sources and other recovery paths stay non-Pause.
+pub(super) fn recovery_restore_purpose(
+    stored: &StoredEnvironment,
+    record: &EnvironmentRecord,
+) -> adx_core::runtime::RestorePurpose {
+    if stored.resume.is_some() && record.checkpoint.is_some() {
+        adx_core::runtime::RestorePurpose::Pause
+    } else {
+        adx_core::runtime::RestorePurpose::Other
+    }
+}
+
 pub(super) fn checkpoint_spec(
     stored: &StoredEnvironment,
     checkpoint: Option<&adx_core::RestorePoint>,
@@ -319,27 +332,32 @@ impl CoordinatorRpc {
                     {
                         return None;
                     }
+                    let result = record.result.clone()?;
                     Some((
                         node.clone(),
-                        record.result.clone()?,
+                        result.clone(),
                         record
                             .resume
                             .as_ref()
                             .and_then(|intent| intent.run_timeout_seconds),
+                        recovery_restore_purpose(&record, &result),
                     ))
                 })
                 .collect()
         };
-        let results = stream::iter(work.into_iter().map(|(node, record, timeout)| {
-            self.recover_record(
-                node,
-                record,
-                timeout,
-                self.0.timeout,
-                false,
-                coordinator_epoch,
-            )
-        }))
+        let results = stream::iter(work.into_iter().map(
+            |(node, record, timeout, restore_purpose)| {
+                self.recover_record(
+                    node,
+                    record,
+                    timeout,
+                    self.0.timeout,
+                    false,
+                    coordinator_epoch,
+                    restore_purpose,
+                )
+            },
+        ))
         .buffer_unordered(4)
         .collect::<Vec<_>>()
         .await;
@@ -368,6 +386,7 @@ impl CoordinatorRpc {
         timeout: Duration,
         require_running: bool,
         coordinator_epoch: u64,
+        restore_purpose: adx_core::runtime::RestorePurpose,
     ) -> RpcFuture<'_, EnvironmentRecord> {
         Box::pin(async move {
             let assignment = record.assignment.clone();
@@ -389,6 +408,7 @@ impl CoordinatorRpc {
                         record: Some(record.try_into()?),
                         node_session_id: session.clone(),
                         coordinator_epoch,
+                        restore_purpose: pb::RestorePurpose::from(restore_purpose) as i32,
                     })
                     .await
                     .map_err(adx_protocol::dependency_status)?
@@ -482,6 +502,34 @@ mod tests {
         assert_eq!(
             scheduler.recovery_candidate(&rejected).unwrap().as_deref(),
             Some("target")
+        );
+    }
+
+    #[test]
+    fn recovery_restore_purpose_requires_wake_intent_and_pause_checkpoint() {
+        let (mut stored, point, _) = fixture();
+        let mut record = stored.effective_record();
+        record.checkpoint = Some(point);
+        stored.result = Some(record.clone());
+        assert_eq!(
+            recovery_restore_purpose(&stored, &record),
+            adx_core::runtime::RestorePurpose::Other
+        );
+        stored.resume = Some(
+            serde_json::from_value(serde_json::json!({
+                "operation_id": "wake-1",
+                "local_rejected": false
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            recovery_restore_purpose(&stored, &record),
+            adx_core::runtime::RestorePurpose::Pause
+        );
+        record.checkpoint = None;
+        assert_eq!(
+            recovery_restore_purpose(&stored, &record),
+            adx_core::runtime::RestorePurpose::Other
         );
     }
 

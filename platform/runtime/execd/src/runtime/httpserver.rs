@@ -27,13 +27,14 @@ use super::upload_part::{Append, UploadPart};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, SeekFrom, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -115,7 +116,25 @@ impl CopyStats {
 }
 
 pub(crate) async fn bind(port: u16) -> std::io::Result<TcpListener> {
-    TcpListener::bind(("0.0.0.0", port)).await
+    bind_with_reuse(SocketAddr::from(([0, 0, 0, 0], port))).await
+}
+
+async fn bind_with_reuse(address: SocketAddr) -> std::io::Result<TcpListener> {
+    for attempt in 0..20 {
+        let socket = match address {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        socket.set_reuseaddr(true)?;
+        match socket.bind(address) {
+            Ok(()) => return socket.listen(1024),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempt + 1 < 20 => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
 }
 
 #[derive(Clone, Debug)]
@@ -209,7 +228,7 @@ impl HttpServerControl {
                 }
                 let listener = match listener {
                     Some(listener) => listener,
-                    None => TcpListener::bind(address).await?,
+                    None => bind_with_reuse(address).await?,
                 };
                 if let Some(inner) = inner.upgrade() {
                     if inner.generation.load(Ordering::Acquire) == generation {
@@ -539,7 +558,7 @@ async fn handle_one_request(
 
 async fn control_response(method: &str, path: &str, body: &[u8]) -> CachedResponse {
     use adx_core::{
-        runtime::{AbortCheckpoint, FinishWorkloadCheckpoint, PrepareCheckpoint},
+        runtime::{AbortCheckpoint, BeginTermination, FinishWorkloadCheckpoint, PrepareCheckpoint},
         Error,
     };
     let Some(controller) = super::control::current() else {
@@ -566,13 +585,20 @@ async fn control_response(method: &str, path: &str, body: &[u8]) -> CachedRespon
             match serde_json::from_slice::<AbortCheckpoint>(body) {
                 Ok(request) => {
                     controller
-                        .abort_unstarted(
+                        .abort_unstarted_with_deadline(
                             &request.operation_id,
                             &request.identity,
                             request.expected_revision,
+                            request.abort_deadline_unix_millis,
                         )
                         .await
                 }
+                Err(error) => Err(Error::Invalid(error.to_string())),
+            }
+        }
+        ("POST", "/control/v1/termination/begin") => {
+            match serde_json::from_slice::<BeginTermination>(body) {
+                Ok(request) => controller.begin_termination(request).await,
                 Err(error) => Err(Error::Invalid(error.to_string())),
             }
         }

@@ -34,6 +34,8 @@ from .validation import (
     validate_create_options,
     validate_identifier,
     validate_lifecycle,
+    validate_lifecycle_hook,
+    validate_lifecycle_hooks,
     validate_mount_options,
     validate_relative_path,
     validate_template_ref,
@@ -274,22 +276,128 @@ class VolumeSpec:
 
 
 @dataclass(frozen=True)
+class LifecycleHook:
+    """One pause/resume hook with Template's exec command and timeout shape."""
+
+    command: tuple[str, ...]
+    timeout_seconds: int
+
+    def __post_init__(self) -> None:
+        if isinstance(self.command, list):
+            object.__setattr__(self, "command", tuple(self.command))
+
+    @classmethod
+    def from_json(cls, data: Any, name: str = "hook") -> "LifecycleHook":
+        if not isinstance(data, dict):
+            raise PlanValidationError(f"{name} must be a JSON object")
+        if set(data) != {"exec", "timeout_seconds"}:
+            raise PlanValidationError(f"{name} requires only exec and timeout_seconds")
+        exec_spec = data["exec"]
+        if not isinstance(exec_spec, dict):
+            raise PlanValidationError(f"{name}.exec must be a JSON object")
+        if set(exec_spec) != {"command"}:
+            raise PlanValidationError(f"{name}.exec requires only command")
+        command = exec_spec["command"]
+        if not isinstance(command, list) or not all(isinstance(item, str) for item in command):
+            raise PlanValidationError(f"{name}.exec.command must be a list of strings")
+        return cls(
+            command=tuple(command),
+            timeout_seconds=_integer(data, "timeout_seconds", name),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "exec": {"command": list(self.command)},
+            "timeout_seconds": self.timeout_seconds,
+        }
+
+    def validate(self) -> None:
+        validate_lifecycle_hook(self, "hook")
+
+
+@dataclass(frozen=True)
+class LifecycleHooks:
+    """Optional pre-pause/post-resume hook pair using Template's snake_case keys."""
+
+    pre_pause: LifecycleHook | None = None
+    post_resume: LifecycleHook | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("pre_pause", "post_resume"):
+            value = getattr(self, name)
+            if isinstance(value, Mapping):
+                hook = LifecycleHook.from_json(value, name)
+                object.__setattr__(self, name, hook)
+
+    @classmethod
+    def from_json(cls, data: Any) -> "LifecycleHooks":
+        if not isinstance(data, dict):
+            raise PlanValidationError("lifecycle.hooks must be a JSON object")
+        unknown = sorted(set(data) - {"pre_pause", "post_resume"})
+        if unknown:
+            raise PlanValidationError(f"lifecycle.hooks has unknown field(s): {', '.join(unknown)}")
+
+        def parse(name: str) -> LifecycleHook | None:
+            value = data.get(name)
+            if value is None:
+                return None
+            return LifecycleHook.from_json(value, name)
+
+        return cls(pre_pause=parse("pre_pause"), post_resume=parse("post_resume"))
+
+    def is_empty(self) -> bool:
+        return self.pre_pause is None and self.post_resume is None
+
+    def to_json(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        if self.pre_pause is not None:
+            result["pre_pause"] = self.pre_pause.to_json()
+        if self.post_resume is not None:
+            result["post_resume"] = self.post_resume.to_json()
+        return result
+
+    def validate(self) -> None:
+        validate_lifecycle_hooks(self)
+
+
+@dataclass(frozen=True)
 class LifecyclePolicy:
     """Idle reclamation settings forwarded to the Sandbox lifecycle API."""
 
     idle_timeout_seconds: int = 0
     idle_action: str = "delete"  # "delete" | "pause"
     pause: "PausePolicy | None" = None
+    hooks: LifecycleHooks | None = None
+    termination_grace_period_seconds: int = 0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.hooks, Mapping):
+            object.__setattr__(self, "hooks", LifecycleHooks.from_json(self.hooks))
 
     @classmethod
     def from_json(cls, data: Any) -> "LifecyclePolicy":
         if not isinstance(data, dict):
             raise PlanValidationError("lifecycle must be a JSON object")
+        allowed = {
+            "idle_timeout_seconds",
+            "idle_action",
+            "pause",
+            "hooks",
+            "termination_grace_period_seconds",
+        }
+        unknown = sorted(set(data) - allowed)
+        if unknown:
+            raise PlanValidationError(f"lifecycle has unknown field(s): {', '.join(unknown)}")
         pause = data.get("pause")
+        hooks = data.get("hooks")
         return cls(
             idle_timeout_seconds=_integer_or_default(0)(data, "idle_timeout_seconds", "lifecycle"),
             idle_action=_enum(("delete", "pause"), "delete")(data, "idle_action", "lifecycle"),
             pause=None if pause is None else PausePolicy.from_json(pause),
+            hooks=None if hooks is None else LifecycleHooks.from_json(hooks),
+            termination_grace_period_seconds=_integer_or_default(0)(
+                data, "termination_grace_period_seconds", "lifecycle"
+            ),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -299,10 +407,20 @@ class LifecyclePolicy:
         }
         if self.pause is not None:
             result["pause"] = self.pause.to_json()
+        if self.hooks is not None:
+            result["hooks"] = self.hooks.to_json()
+        if self.termination_grace_period_seconds != 0:
+            result["termination_grace_period_seconds"] = self.termination_grace_period_seconds
         return result
 
     def is_default(self) -> bool:
-        return self.idle_timeout_seconds == 0 and self.idle_action == "delete" and self.pause is None
+        if self.idle_timeout_seconds != 0:
+            return False
+        if self.idle_action != "delete":
+            return False
+        if self.pause is not None or self.hooks is not None:
+            return False
+        return self.termination_grace_period_seconds == 0
 
     def validate(self) -> None:
         validate_lifecycle(self)
