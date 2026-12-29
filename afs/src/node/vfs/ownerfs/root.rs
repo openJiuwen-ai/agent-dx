@@ -8,6 +8,8 @@
 //! 启动必须先核对 Meta 的 pending/active 状态、本机 catalog 与物理目录，
 //! 才能把根放进热路径。目录存在或预留成功都不构成访问授权。
 
+mod workspace_init;
+
 use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
@@ -761,6 +763,7 @@ pub struct RootManager {
     /// 磁盘硬配额门禁设置；启动时一次性注入，默认关闭（测试/未配置）。
     /// `enforced` 时创建流程必须通过 `quota` 门禁才能激活。
     quota: RwLock<QuotaSettings>,
+    jiuwenswarm_source: Option<std::path::PathBuf>,
     control_valid: AtomicBool,
     roots: RwLock<HashMap<RootId, Arc<LocalRoot>>>,
     /// 启动第一轮 `list_owner_roots` 拿到的权威快照（含各根的
@@ -1318,6 +1321,7 @@ impl RootManager {
             disk,
             catalog,
             quota: RwLock::new(QuotaSettings::default()),
+            jiuwenswarm_source: None,
             control_valid: AtomicBool::new(true),
             roots: RwLock::new(HashMap::new()),
             startup_locations: RwLock::new(HashMap::new()),
@@ -1328,6 +1332,7 @@ impl RootManager {
             tombstones: Mutex::new(TombstoneReclaim::default()),
         };
         manager.reconcile_on_startup()?;
+        manager.recover_workspace_init()?;
         Ok(manager)
     }
 
@@ -1666,9 +1671,19 @@ impl RootManager {
         // 无法重试，空目录还会被启动扫描纳管成幽灵 workspace（§5.6）。
         let name = OsString::from_vec(params.name.clone());
         match self.activate_prepared(name.clone(), &prepared) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if self.jiuwenswarm_source.is_some() {
+                    self.finish_workspace_init(
+                        reservation.epoch,
+                        prepared.quota_limit_bytes().is_some(),
+                        prepared.data_dir(),
+                        &metadata,
+                    );
+                }
+                Ok(())
+            }
             Err(error) if error.code() == afs_error::META_OWNER_QUOTA_CAPACITY => {
-                self.compensate_activation_capacity_rejection(&prepared, &name);
+                self.compensate_activation_capacity_rejection(&prepared, &name, &metadata);
                 Err(error)
             }
             Err(error) => Err(error),
@@ -1763,11 +1778,10 @@ impl RootManager {
         }
         // Native names map every generation of one workspace to the same
         // directory, so a same-name create may find its predecessor on disk.
-        // Only a predecessor recorded by an earlier Create preparation proves
-        // that directory is this workspace's own (AFS created it and never
-        // activated it); an adopted record — or none at all — means the
-        // directory holds business data that a create must never take over.
-        let prior_create_preparation = local_record.as_ref().is_some_and(|record| !record.adopted);
+        // Without initialization, a prior Create record allows in-place reuse.
+        // A seeded tree instead requires its per-generation marker below.
+        let prior_create_preparation = self.jiuwenswarm_source.is_none()
+            && local_record.as_ref().is_some_and(|record| !record.adopted);
         if let Some(record) = &local_record
             && record.epoch < reservation.epoch
         {
@@ -1788,11 +1802,15 @@ impl RootManager {
                     "conflicting local catalog record already exists",
                 ));
             }
+            // Never reuse an earlier seed with the new request's identity or
+            // template. Without a matching marker the existing-data guard applies.
+            if !adopted && !record.adopted && self.jiuwenswarm_source.is_some() {
+                self.reclaim_initialized_root(record.epoch, &data_dir)?;
+            }
             self.retire_fenced_root(record)?;
             local_record = None;
         }
-        // 容量拒绝补偿需要知道目录是否为本次准备所建：只有自建的空目录
-        // 可在回滚中移除（adopt 与复用目录承载存量数据）。
+        // 容量拒绝补偿只回收本次创建的目录，绝不删除纳管或复用的存量数据。
         let mut created_now = false;
         if let Some(record) = local_record {
             // Same-epoch reuse: adoption and create mint byte-identical intents,
@@ -1843,8 +1861,17 @@ impl RootManager {
                 self.enforce_quota_gate(&data_dir, reservation.epoch, quota_limit, true)?;
             }
         } else {
-            match mode {
-                PrepareMode::Create(params) => {
+            match (mode, self.jiuwenswarm_source.as_deref()) {
+                (PrepareMode::Create(params), Some(source))
+                    if self
+                        .disk
+                        .metadata(&data_dir)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    self.initialize_workspace(reservation, params, &data_dir, quota_limit, source)?;
+                    created_now = true;
+                }
+                (PrepareMode::Create(params), _) => {
                     // Keep the directory owner-readable while opening the durability
                     // handle. The requested final mode may be 000, and LocalFs opens
                     // directories with O_RDONLY.
@@ -1927,7 +1954,7 @@ impl RootManager {
                         return Err(error);
                     }
                 }
-                PrepareMode::Adopt => {
+                (PrepareMode::Adopt, _) => {
                     if !self.disk.metadata(&data_dir)?.is_dir() {
                         return Err(invalid_grant("adopted workspace directory is missing"));
                     }
@@ -1978,7 +2005,12 @@ impl RootManager {
                 local_prepare_id: local_prepare_id.clone(),
                 adopted,
             };
-            self.catalog.persist_prepared_root(&record)?;
+            if let Err(error) = self.catalog.persist_prepared_root(&record) {
+                if created_now && self.jiuwenswarm_source.is_some() {
+                    self.rollback_initialized_root(reservation, &data_dir);
+                }
+                return Err(error);
+            }
         }
         Ok(PreparedRoot::new(
             reservation.clone(),
@@ -2383,20 +2415,31 @@ impl RootManager {
     /// 写入 catalog 并悬挂预留。不补偿会留下"目录已记账而 Meta 无根"的
     /// 隐形记账状态与同会话无法重试的悬挂预留。与其他激活错误（回复丢失
     /// 的网络歧义，交由启动 reconcile 收口）不同，这里必须当场收口：
-    /// 摘账（strip+zero）→ 撤销预留 → 清掉 prepared 记录；仅在 Create
-    /// 本次自建目录时一并移除目录（复用目录承载存量数据，绝不删除，原地
-    /// 保留等待重试/纳管），防止孤儿空目录被启动扫描纳管成幽灵
-    /// workspace。补偿步失败只告警不吞并原始错误：残留的限额账目不会影响
+    /// 撤销预留、清掉 prepared 记录并摘账。仅移除本次自建空目录或标记
+    /// 确认属于同一预留的初始化目录，复用的存量目录保留等待重试/纳管。
+    /// 补偿步失败只告警不吞并原始错误：残留的限额账目不会影响
     /// 任何 workspace 的写入（目录已无 projid，不再记账），但也**没有自动
     /// 回收机制**。需要收敛时由运维在该卷上手工枚举 project quota 并清零。
-    fn compensate_activation_capacity_rejection(&self, prepared: &PreparedRoot, name: &OsStr) {
+    fn compensate_activation_capacity_rejection(
+        &self,
+        prepared: &PreparedRoot,
+        name: &OsStr,
+        metadata: &std::fs::Metadata,
+    ) {
         let reservation = prepared.reservation();
-        if let Err(release_error) = self.release_workspace_quota(
-            &reservation.id,
-            prepared.data_dir(),
-            reservation.epoch,
-            true,
-        ) {
+        // A seeded tree is released only after its private marker is verified
+        // and the tree has been moved out of the native namespace.
+        let initialized = self.jiuwenswarm_source.is_some()
+            && (prepared.created_now() || self.may_have_init_marker(prepared, metadata));
+        if !initialized
+            && prepared.quota_limit_bytes().is_some()
+            && let Err(release_error) = self.release_workspace_quota(
+                &reservation.id,
+                prepared.data_dir(),
+                reservation.epoch,
+                true,
+            )
+        {
             afs_logging::warn!("ownerfs.quota.capacity_rollback_release_failed";
                 "root_id" => ?reservation.id,
                 "data_dir" => ?prepared.data_dir(),
@@ -2419,6 +2462,8 @@ impl RootManager {
             afs_logging::warn!("ownerfs.quota.capacity_rollback_record_failed";
                 "root_id" => ?reservation.id,
                 "record_error" => record_error.to_string());
+        } else if initialized {
+            self.rollback_initialized_root(reservation, prepared.data_dir());
         } else if prepared.created_now() {
             // 走 LocalFs 原语并 fsync 根目录（m5），与门禁失败的回滚同构。
             if let Err(remove_error) = self.disk.remove_dir(prepared.data_dir()) {
@@ -6581,6 +6626,518 @@ mod tests {
             rights: vec![RootRight::Lookup, RootRight::Read, RootRight::Write],
             fencing_token: "fence-1".into(),
         }
+    }
+
+    fn write_workspace_seed(source: &std::path::Path, asset: &str) {
+        use std::fs;
+        fs::create_dir_all(source.join("config")).unwrap();
+        fs::write(source.join("config/agentos-user-template.yaml"), "user").unwrap();
+        fs::write(source.join("config/agentos-user-template.env"), "user env").unwrap();
+        fs::create_dir_all(source.join("agent/workspace")).unwrap();
+        fs::write(source.join("agent/workspace/seed"), asset).unwrap();
+    }
+
+    fn workspace_init_manager(
+        temp: &tempfile::TempDir,
+        source: &std::path::Path,
+        meta: Arc<RecoveryMeta>,
+    ) -> (RootManager, RootCreateParams) {
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let mut manager = RootManager::new("node-a".into(), "old-session".into(), meta, disk);
+        manager.jiuwenswarm_source = Some(source.to_owned());
+        let owner = std::fs::metadata(temp.path()).unwrap();
+        let params = RootCreateParams {
+            name: b"job".to_vec(),
+            uid: owner.uid(),
+            gid: owner.gid(),
+            mode: 0o700,
+            quota_limit_bytes: None,
+        };
+        (manager, params)
+    }
+
+    #[test]
+    fn workspace_init_is_atomic_before_activation_and_never_replays() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let template = tempfile::tempdir().unwrap();
+        let source = template.path().join(".jiuwenswarm");
+        let meta = Arc::new(RecoveryMeta::default());
+        let (manager, mut params) = workspace_init_manager(&temp, &source, meta.clone());
+        params.mode = 0o750;
+        let create = || {
+            let reservation = manager.reserve_workspace(OsStr::new("job"))?;
+            manager.prepare_owner_root("node-a", &reservation, &params)
+        };
+        let job = temp.path().join("job");
+        let check_failed = || {
+            let error = create().unwrap_err();
+            assert_eq!(error.code(), afs_error::IO_OTHER);
+            assert!(error.message().contains("workspace init"), "{error}");
+            assert!(!job.exists());
+            assert!(meta.0.lock().unwrap().pending.is_none());
+            assert!(meta.0.lock().unwrap().active.is_none());
+            assert!(manager.catalog.scan_roots().unwrap().is_empty());
+            assert_eq!(
+                fs::read_dir(temp.path().join(".ownerfs-init"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        };
+        check_failed();
+        let config = source.join("config");
+        let assets = source.join("agent/workspace");
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(config.join("config.yaml"), "service").unwrap();
+        fs::write(config.join(".env"), "service env").unwrap();
+        check_failed();
+        let env = config.join("agentos-user-template.env");
+        fs::write(&env, b"user env").unwrap();
+        check_failed();
+        fs::remove_file(&env).unwrap();
+        fs::write(config.join("agentos-user-template.yaml"), b"user").unwrap();
+        check_failed();
+        fs::create_dir(&env).unwrap();
+        check_failed();
+        fs::remove_dir(&env).unwrap();
+        fs::write(&env, b"user env").unwrap();
+        fs::remove_dir(&assets).unwrap();
+        check_failed();
+        fs::write(&assets, b"not a directory").unwrap();
+        check_failed();
+        fs::remove_file(&assets).unwrap();
+        fs::create_dir(&assets).unwrap();
+        fs::write(assets.join("seed"), "original").unwrap();
+        fs::create_dir(assets.join("empty")).unwrap();
+        fs::set_permissions(assets.join("seed"), fs::Permissions::from_mode(0o6751)).unwrap();
+        fs::write(assets.join(".hidden"), b"test-default").unwrap();
+        symlink(assets.join("seed"), assets.join("escape")).unwrap();
+        check_failed();
+        fs::remove_file(assets.join("escape")).unwrap();
+        meta.0.lock().unwrap().fail_activate_capacity = true;
+        assert_eq!(
+            create().unwrap_err().code(),
+            afs_error::META_OWNER_QUOTA_CAPACITY
+        );
+        assert!(!job.exists());
+        meta.0.lock().unwrap().fail_activate_capacity = false;
+        let reservation = manager.reserve_workspace(OsStr::new("job")).unwrap();
+        manager
+            .prepare_owner_root("node-a", &reservation, &params)
+            .unwrap();
+        let copied = job.join(".jiuwenswarm/agent/workspace");
+        assert!(copied.join("empty").is_dir());
+        assert_eq!(fs::read(copied.join(".hidden")).unwrap(), b"test-default");
+        let seed = copied.join("seed");
+        assert_eq!(fs::read(&seed).unwrap(), b"original");
+        let attrs = fs::metadata(&seed).unwrap();
+        assert_eq!(attrs.mode() & 0o7777, 0o751);
+        assert_eq!((attrs.uid(), attrs.gid()), (params.uid, params.gid));
+        fs::write(&seed, b"user data").unwrap();
+        assert_eq!(
+            manager
+                .prepare_owner_root("node-a", &reservation, &params)
+                .unwrap_err()
+                .code(),
+            afs_error::IO_ALREADY_EXISTS
+        );
+        let disk = manager.disk.clone();
+        drop(manager);
+        let restarted = RootManager::new("node-a".into(), "new-session".into(), meta, disk);
+        assert_eq!(restarted.cached_local_roots().unwrap().len(), 1);
+        assert_eq!(fs::read(seed).unwrap(), b"user data");
+    }
+
+    #[test]
+    fn workspace_init_copies_only_user_seeds_and_workspace_assets() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let template = tempfile::tempdir().unwrap();
+        let source = template.path().join(".jiuwenswarm");
+        let config = source.join("config");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("config.yaml"), b"service").unwrap();
+        fs::write(config.join(".env"), b"service env").unwrap();
+        fs::write(config.join("config.lock"), b"ignore").unwrap();
+        fs::write(source.join("unrelated"), b"ignore").unwrap();
+        let empty_dirs = [
+            "agent/sessions",
+            "agent/.checkpoint",
+            "agent/.logs",
+            ".agent_teams/agent_groups/built_in",
+            ".agent_teams/agent_groups/local",
+        ];
+        for name in empty_dirs {
+            fs::create_dir_all(source.join(name)).unwrap();
+            fs::write(source.join(name).join("private"), b"ignore").unwrap();
+        }
+        write_workspace_seed(&source, "keep");
+        let (manager, params) =
+            workspace_init_manager(&temp, &source, Arc::new(RecoveryMeta::default()));
+        let reservation = manager.reserve_workspace(OsStr::new("job")).unwrap();
+        manager
+            .prepare_owner_root("node-a", &reservation, &params)
+            .unwrap();
+
+        let workspace = temp.path().join("job/.jiuwenswarm");
+        let copied = workspace.join("config");
+        assert_eq!(
+            fs::read(workspace.join("agent/workspace/seed")).unwrap(),
+            b"keep"
+        );
+        assert!(!workspace.join("unrelated").exists());
+        assert_eq!(fs::read_dir(&copied).unwrap().count(), 2);
+        for name in empty_dirs {
+            let path = workspace.join(name);
+            assert!(fs::read_dir(&path).unwrap().next().is_none());
+            let attr = fs::metadata(path).unwrap();
+            assert_eq!(attr.mode() & 0o777, 0o700);
+            assert_eq!((attr.uid(), attr.gid()), (params.uid, params.gid));
+        }
+        for (suffix, target, user, service) in [
+            ("yaml", "config.yaml", "user", "service"),
+            ("env", ".env", "user env", "service env"),
+        ] {
+            let seed = format!("agentos-user-template.{suffix}");
+            assert_eq!(fs::read_to_string(copied.join(target)).unwrap(), user);
+            let attrs = fs::metadata(copied.join(target)).unwrap();
+            assert_eq!(attrs.mode() & 0o777, 0o600);
+            assert_eq!((attrs.uid(), attrs.gid()), (params.uid, params.gid));
+            assert!(!copied.join(&seed).exists());
+            assert_eq!(fs::read_to_string(config.join(seed)).unwrap(), user);
+            assert_eq!(fs::read_to_string(config.join(target)).unwrap(), service);
+        }
+    }
+
+    fn prepare_workspace_seed(
+        temp: &tempfile::TempDir,
+        source: &tempfile::TempDir,
+        meta: Arc<RecoveryMeta>,
+    ) -> (RootManager, PreparedRoot, RootCreateParams) {
+        write_workspace_seed(source.path(), "old");
+        let (manager, params) = workspace_init_manager(temp, source.path(), meta);
+        let reservation = manager.reserve_workspace(OsStr::new("job")).unwrap();
+        let prepared = manager
+            .prepare_local_root(&reservation, PrepareMode::Create(&params))
+            .unwrap();
+        (manager, prepared, params)
+    }
+
+    #[test]
+    fn workspace_init_capacity_rollback_keeps_a_replacement_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let (manager, prepared, _) =
+            prepare_workspace_seed(&temp, &source, Arc::new(RecoveryMeta::default()));
+        let name = OsStr::new("job");
+        let root = temp.path().join(name);
+        std::fs::rename(&root, temp.path().join(".original")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("existing"), "user data").unwrap();
+
+        manager.compensate_activation_capacity_rejection(
+            &prepared,
+            name,
+            &std::fs::metadata(&root).unwrap(),
+        );
+
+        assert_eq!(std::fs::read(root.join("existing")).unwrap(), b"user data");
+    }
+
+    #[test]
+    fn workspace_init_capacity_rejection_on_same_reservation_reclaims_only_seeded_tree() {
+        for reused in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            let meta = Arc::new(RecoveryMeta::default());
+            let root = temp.path().join("job");
+            if reused {
+                std::fs::create_dir(&root).unwrap();
+            }
+            let (manager, prepared, params) = prepare_workspace_seed(&temp, &source, meta.clone());
+            let reservation = prepared.reservation();
+            meta.0.lock().unwrap().fail_activate_capacity = true;
+            let error = manager
+                .prepare_owner_root("node-a", reservation, &params)
+                .unwrap_err();
+            assert_eq!(error.code(), afs_error::META_OWNER_QUOTA_CAPACITY);
+            assert_eq!(root.exists(), reused);
+            assert!(manager.catalog.scan_roots().unwrap().is_empty());
+            if !reused {
+                let mut staging = std::fs::read_dir(temp.path().join(".ownerfs-init")).unwrap();
+                assert!(staging.next().is_none());
+            }
+
+            meta.0.lock().unwrap().fail_activate_capacity = false;
+            let retry = manager.reserve_workspace(OsStr::new("job")).unwrap();
+            manager
+                .prepare_owner_root("node-a", &retry, &params)
+                .unwrap();
+            assert_eq!(root.join(".jiuwenswarm").exists(), !reused);
+        }
+    }
+
+    #[test]
+    fn workspace_init_new_epoch_rebuilds_only_its_own_preparation() {
+        use std::fs;
+
+        for replaced in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let meta = Arc::new(RecoveryMeta::default());
+            let source = tempfile::tempdir().unwrap();
+            let (manager, prepared, mut params) =
+                prepare_workspace_seed(&temp, &source, meta.clone());
+            let old = prepared.reservation();
+            meta.abort_root(old).unwrap();
+            let name = OsStr::new("job");
+            let root = temp.path().join(name);
+            let owner = fs::metadata(temp.path()).unwrap();
+            if replaced {
+                fs::rename(&root, temp.path().join(".original")).unwrap();
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join("existing"), "user data").unwrap();
+            }
+            fs::write(source.path().join("agent/workspace/seed"), "new").unwrap();
+            let mut next = manager.reserve_workspace(name).unwrap();
+            next.epoch = old.epoch + 1;
+            meta.0.lock().unwrap().pending = Some(next.clone());
+            if owner.uid() == 0 {
+                params.uid = 10222;
+                params.gid = 10222;
+            }
+            let result = manager.prepare_owner_root("node-a", &next, &params);
+            if replaced {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    afs_error::IO_DIRECTORY_NOT_EMPTY
+                );
+                assert_eq!(fs::read(root.join("existing")).unwrap(), b"user data");
+                assert_eq!(fs::metadata(root).unwrap().uid(), owner.uid());
+            } else {
+                result.unwrap();
+                let seed = root.join(".jiuwenswarm/agent/workspace/seed");
+                assert_eq!(fs::read(&seed).unwrap(), b"new");
+                let attrs = fs::metadata(seed).unwrap();
+                assert_eq!((attrs.uid(), attrs.gid()), (params.uid, params.gid));
+                assert_eq!(
+                    fs::read_dir(temp.path().join(".ownerfs-init"))
+                        .unwrap()
+                        .count(),
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_init_recovery_releases_only_confirmed_quota() {
+        let Ok(dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        for (stage, expected) in [("create-224", 1 << 20), ("charged-224", 0)] {
+            let temp = tempfile::tempdir_in(&dir).unwrap();
+            let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+            let parent = StoragePath::new(".ownerfs-init").unwrap();
+            disk.mkdir(&parent, 0o700).unwrap();
+            let path = parent.join_component(OsStr::new(stage)).unwrap();
+            disk.mkdir(&path, 0o700).unwrap();
+            let projid = quota::projid_from_epoch(224).unwrap();
+            let _cleanup = GatedQuotaCleanup {
+                volume: temp.path().into(),
+                dir: temp.path().join(path.as_path()),
+                projid,
+            };
+            if expected == 0 {
+                quota::apply_project(&temp.path().join(path.as_path()), projid).unwrap();
+            }
+            quota::set_limit(temp.path(), projid, 1 << 20).unwrap();
+            let _manager = RootManager::new(
+                "node-a".into(),
+                "old-session".into(),
+                Arc::new(RecoveryMeta::default()),
+                disk,
+            );
+            assert_eq!(
+                quota::read_state(temp.path(), projid).unwrap().limit_bytes,
+                expected,
+                "{stage}"
+            );
+            assert!(!temp.path().join(path.as_path()).exists());
+        }
+    }
+
+    #[test]
+    fn workspace_init_restart_distinguishes_uncommitted_and_active_trees() {
+        use std::fs;
+
+        for cut in [
+            "rename",
+            "catalog",
+            "cancelled",
+            "replaced",
+            "isolated",
+            "remote-active",
+            "remote-isolated",
+            "lost-reply",
+            "active-with-residue",
+            "unknown-residue",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            write_workspace_seed(source.path(), "seed");
+            let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+            let meta = Arc::new(RecoveryMeta::default());
+            let open = || {
+                let mut manager = RootManager::new(
+                    "node-a".into(),
+                    "old-session".into(),
+                    meta.clone(),
+                    disk.clone(),
+                );
+                manager.jiuwenswarm_source = Some(source.path().to_owned());
+                manager
+            };
+            let manager = open();
+            let name = OsStr::new("my-job");
+            let root = temp.path().join(name);
+            let owner = fs::metadata(temp.path()).unwrap();
+            let params = RootCreateParams {
+                name: name.as_bytes().to_vec(),
+                uid: owner.uid(),
+                gid: owner.gid(),
+                mode: 0o700,
+                quota_limit_bytes: None,
+            };
+            let reservation = manager.reserve_workspace(name).unwrap();
+            if matches!(cut, "lost-reply" | "active-with-residue") {
+                meta.0.lock().unwrap().lose_activate_reply = true;
+                manager
+                    .prepare_owner_root("node-a", &reservation, &params)
+                    .unwrap_err();
+            } else if cut == "catalog" {
+                manager
+                    .prepare_local_root(&reservation, PrepareMode::Create(&params))
+                    .unwrap();
+            } else {
+                let target = root_data_dir(name, reservation.epoch).unwrap();
+                manager
+                    .initialize_workspace(&reservation, &params, &target, None, source.path())
+                    .unwrap();
+                if cut == "cancelled" {
+                    meta.abort_root(&reservation).unwrap();
+                } else if matches!(cut, "isolated" | "remote-isolated") {
+                    let marker = fs::read_dir(temp.path().join(".ownerfs-init"))
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .path();
+                    fs::rename(&root, marker.join("tree")).unwrap();
+                } else if cut == "replaced" {
+                    fs::rename(&root, temp.path().join(".saved")).unwrap();
+                    fs::create_dir(&root).unwrap();
+                    fs::write(root.join("existing"), "user data").unwrap();
+                }
+            }
+            if matches!(cut, "remote-active" | "remote-isolated") {
+                meta.abort_root(&reservation).unwrap();
+                meta.0.lock().unwrap().active = Some(RootLocation {
+                    id: reservation.id.clone(),
+                    epoch: reservation.epoch + 1,
+                    home_node_id: "node-b".into(),
+                    home_session_id: "session-b".into(),
+                    quota_limit_bytes: None,
+                });
+            }
+            if matches!(cut, "active-with-residue" | "unknown-residue") {
+                let marker = fs::read_dir(temp.path().join(".ownerfs-init"))
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                let held = marker.join("tree");
+                fs::create_dir(&held).unwrap();
+                fs::write(held.join("existing"), "keep").unwrap();
+                drop(manager);
+                let restarted = open();
+                assert_eq!(
+                    restarted.cached_local_roots().unwrap().len(),
+                    usize::from(cut == "active-with-residue")
+                );
+                assert_eq!(fs::read(held.join("existing")).unwrap(), b"keep");
+                assert!(root.join(".jiuwenswarm/agent/workspace/seed").exists());
+                continue;
+            }
+            drop(manager);
+            let restarted = open();
+            assert_eq!(
+                fs::read_dir(temp.path().join(".ownerfs-init"))
+                    .unwrap()
+                    .count(),
+                0,
+                "{cut}"
+            );
+            match cut {
+                "lost-reply" => {
+                    assert_eq!(restarted.cached_local_roots().unwrap().len(), 1);
+                    assert!(root.join(".jiuwenswarm/agent/workspace/seed").exists());
+                }
+                "replaced" => assert_eq!(fs::read(root.join("existing")).unwrap(), b"user data"),
+                _ => {
+                    assert!(!root.exists(), "{cut}");
+                    assert_eq!(restarted.adopt_pre_existing_roots().adopted, 0);
+                    let remote = meta.0.lock().unwrap().active.take();
+                    let mut retry = restarted.reserve_workspace(name).unwrap();
+                    if cut.starts_with("remote-") {
+                        let remote = remote.unwrap();
+                        assert_eq!(remote.home_node_id, "node-b");
+                        retry.epoch = remote.epoch + 1;
+                        meta.0.lock().unwrap().pending = Some(retry.clone());
+                    }
+                    restarted
+                        .prepare_owner_root("node-a", &retry, &params)
+                        .unwrap();
+                    assert!(root.join(".jiuwenswarm/agent/workspace/seed").exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_init_restart_discards_only_unpublished_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let id = root_id_from_name(OsStr::new("job")).unwrap();
+        let reservation = meta.reserve_root(&id, "old-intent", false).unwrap();
+        let staging = StoragePath::new(".ownerfs-init").unwrap();
+        disk.mkdir(&staging, 0o700).unwrap();
+        let partial = staging
+            .join_component(OsStr::new(&format!("create-{}", reservation.epoch)))
+            .unwrap();
+        let unknown = staging.join_component(OsStr::new("quota-224")).unwrap();
+        disk.mkdir(&unknown, 0o700).unwrap();
+        disk.mkdir(&partial, 0o700).unwrap();
+        std::fs::write(
+            temp.path().join(partial.as_path()).join("partial"),
+            "partial",
+        )
+        .unwrap();
+        std::fs::create_dir(temp.path().join("existing")).unwrap();
+        let mut manager =
+            RootManager::new("node-a".into(), "old-session".into(), meta, disk.clone());
+        manager.jiuwenswarm_source = Some("/absent".into());
+        assert!(disk.metadata(&partial).is_err());
+        assert!(disk.metadata(&unknown).unwrap().is_dir());
+        assert_eq!(manager.adopt_pre_existing_roots().adopted, 1);
+        assert!(!temp.path().join("job").exists());
+        assert!(temp.path().join("existing").is_dir());
     }
 
     #[test]
