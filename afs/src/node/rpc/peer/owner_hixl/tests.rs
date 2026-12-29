@@ -70,12 +70,14 @@ struct MemoryReader {
     connects: AtomicUsize,
     disconnects: AtomicUsize,
     fail_disconnect: AtomicBool,
+    disconnect_gate: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
     hold_read: AtomicBool,
     hold_read_at: AtomicUsize,
     read_started: tokio::sync::Notify,
     read_gate: (StdMutex<()>, std::sync::Condvar),
     reads_started: AtomicUsize,
     read_deadlines: StdMutex<Vec<Instant>>,
+    submit_timeout: AtomicBool,
     unknown_read: AtomicBool,
     unknown_write: AtomicBool,
     hold_write: AtomicBool,
@@ -85,6 +87,19 @@ struct MemoryReader {
 }
 
 impl MemoryReader {
+    // A synchronous first transfer may time out inside SDK connection setup.
+    // The bridge only knows that it entered TransferSync, not whether DMA began.
+    fn check_submit(&self, phase: HixlPhase) -> Result<(), HixlError> {
+        if self.submit_timeout.swap(false, Ordering::SeqCst) {
+            return Err(HixlError {
+                native_status: Some(103_901),
+                read_may_be_in_flight: true,
+                ..native_error(phase, HixlErrorKind::DeadlineExceeded, "transfer timeout")
+            });
+        }
+        Ok(())
+    }
+
     async fn wait_started(&self, count: usize) -> Result<(), tokio::time::error::Elapsed> {
         tokio::time::timeout(Duration::from_secs(3), async {
             while self.reads_started.load(Ordering::SeqCst) < count {
@@ -105,6 +120,10 @@ impl TransferLane for MemoryReader {
     fn disconnect(&self, peer: &str, _deadline: Instant) -> Result<(), HixlError> {
         assert_eq!(peer, self.peer_engine);
         self.disconnects.fetch_add(1, Ordering::SeqCst);
+        let gate = self.disconnect_gate.lock().unwrap().take();
+        if let Some(resume) = gate {
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
         if self.fail_disconnect.load(Ordering::SeqCst) {
             return Err(native_error(
                 HixlPhase::Disconnect,
@@ -154,6 +173,7 @@ impl TransferLane for MemoryReader {
         self.read_deadlines.lock().unwrap().push(deadline);
         let ordinal = self.reads_started.fetch_add(1, Ordering::SeqCst) + 1;
         self.read_started.notify_one();
+        self.check_submit(HixlPhase::SubmitRead)?;
         if self.hold_read_at.load(Ordering::SeqCst) == ordinal {
             let guard = self.read_gate.0.lock().unwrap();
             let (_guard, timeout) = self
@@ -230,6 +250,7 @@ impl TransferLane for MemoryReader {
     ) -> Result<(), HixlError> {
         assert_eq!(peer, self.peer_engine);
         self.writes.fetch_add(1, Ordering::SeqCst);
+        self.check_submit(HixlPhase::WriteBatch)?;
         while self.hold_write.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -677,12 +698,14 @@ fn memory_reader(
         connects: AtomicUsize::new(0),
         disconnects: AtomicUsize::new(0),
         fail_disconnect: AtomicBool::new(false),
+        disconnect_gate: StdMutex::default(),
         hold_read: AtomicBool::new(false),
         hold_read_at: AtomicUsize::new(0),
         read_started: tokio::sync::Notify::new(),
         read_gate: Default::default(),
         reads_started: AtomicUsize::new(0),
         read_deadlines: StdMutex::default(),
+        submit_timeout: AtomicBool::new(false),
         unknown_read: AtomicBool::new(false),
         unknown_write: AtomicBool::new(false),
         hold_write: AtomicBool::new(false),
@@ -3861,6 +3884,10 @@ async fn writer_without_home_hixl_declines_before_prepare() {
 }
 
 async fn ub_fixture(domain: u64) -> Fixture {
+    ub_fixture_with_policy(domain, DataMode::Hixl, None).await
+}
+
+async fn ub_fixture_with_policy(domain: u64, mode: DataMode, loss: Option<CommitLoss>) -> Fixture {
     use afs_transport::hixl::ReadTransport;
 
     let mut home_info = engine(HOME_ENGINE, 7, SLOT);
@@ -3872,15 +3899,92 @@ async fn ub_fixture(domain: u64) -> Fixture {
     let exports = Arc::new(MemoryExports::with_info(home_info, 8));
     let native = memory_reader(exports.clone(), reader_info, HOME_ENGINE);
     fixture_with_runtime(
-        policy(DataMode::Hixl),
+        policy(mode),
         true,
         MemorySource::new(content(), 2 * SLOT),
         (exports.clone(), native.clone()),
         (exports, Arc::new(MemoryRuntime(native))),
         RELEASE_PARK,
-        None,
+        loss,
     )
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ub_ctp_first_read_timeout_after_dispatch_does_not_retry_over_grpc() {
+    let f = ub_fixture_with_policy(7, DataMode::Auto, None).await;
+    f.native.submit_timeout.store(true, Ordering::SeqCst);
+    let error = f.read_error("file", 0, 1000).await;
+    assert_eq!(error.code(), afs_error::IO_TIMEOUT);
+    f.wait_until("Home quarantine", |f| f.home_quarantines() == 1)
+        .await;
+    assert_eq!(f.native.reads_started.load(Ordering::SeqCst), 1);
+    assert_eq!(f.grpc_reads(), 0);
+    assert!(f.exports.active() > 0);
+    assert_eq!(f.native.quarantines.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ub_ctp_first_append_timeout_after_dispatch_never_commits_or_replays() {
+    let loss = CommitLoss::default();
+    let commits = loss.requests.clone();
+    let f = ub_fixture_with_policy(7, DataMode::Auto, Some(loss)).await;
+    f.native.submit_timeout.store(true, Ordering::SeqCst);
+    let error = f
+        .with_open(libc::O_WRONLY | libc::O_APPEND, |peer, file| {
+            peer.write(&grant(), &file, FILE_BYTES as u64, b"once")
+                .unwrap_err()
+        })
+        .await;
+    assert_eq!(
+        error.code(),
+        afs_error::NODE_OWNER_WRITE_NOT_EXECUTED_TIMEOUT
+    );
+    assert_eq!(f.native_writes(), 1);
+    assert!(commits.lock().unwrap().is_empty());
+    assert_eq!(f.handler.grpc_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(*f.source.data.lock().unwrap(), content());
+    assert_eq!(f.native.quarantines.load(Ordering::SeqCst), 1);
+    assert_eq!(f.home_quarantines(), 1);
+    assert_eq!(f.exports.active(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ub_ctp_generation_change_is_rejected_before_active_link_reuse() {
+    let f = ub_fixture(7).await;
+    let client = f.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let lease = f
+        .reader
+        .acquire("node-a", &client, &access, deadline)
+        .await
+        .unwrap()
+        .unwrap();
+    // A fresh negotiation may advertise a new generation at the same address.
+    // The active link is indexed by lane and address, not by generation.
+    let mut changed = lease.session.reply.clone();
+    changed.lanes[0].engine_generation += 1;
+    let error = f
+        .reader
+        .admit_negotiated("node-a", &changed, &access, deadline, 0, Some(&client))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), afs_error::NODE_TRANSFER_DRAIN_INCOMPLETE);
+    let original = &lease.session.reply;
+    let reused = f
+        .reader
+        .admit_negotiated("node-a", original, &access, deadline, 0, Some(&client))
+        .await
+        .unwrap();
+    assert!(reused);
+    assert_eq!(f.connects(), 1);
+    assert_eq!(f.native_read_batches(), 0);
+    drop(lease);
+    f.reader.drain_links(deadline).await.unwrap();
+    f.home.drain_until(deadline).await.unwrap();
+    assert_eq!(f.native.disconnects.load(Ordering::SeqCst), 1);
+    assert_eq!(f.home_quarantines(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3912,6 +4016,35 @@ async fn ub_ctp_idle_warm_waits_for_disconnect_in_either_shutdown_order() {
         assert_eq!(f.native.disconnects.load(Ordering::SeqCst), 1);
         assert_eq!(f.home_quarantines(), 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ub_ctp_late_disconnect_keeps_home_pinned_until_the_owner_returns() {
+    let f = ub_fixture(7).await;
+    let (resume, gate) = std::sync::mpsc::channel();
+    *f.native.disconnect_gate.lock().unwrap() = Some(gate);
+    f.with_client(|client| client.warm(&grant())).await;
+    f.wait_until("UB link established", |f| f.connects() == 1)
+        .await;
+
+    // An SDK close can outlive the caller's budget. A timeout must neither
+    // synthesize a Disconnected receipt nor abandon the real owner's result.
+    let error = f.reader.drain_links(Instant::now()).await.unwrap_err();
+    assert_eq!(error.code(), afs_error::NODE_TRANSFER_DRAIN_INCOMPLETE);
+    f.wait_until("native disconnect entered", |f| {
+        f.native.disconnects.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(f.exports.active(), 0);
+    assert!(f.home.drain(Duration::ZERO).await.is_err());
+    assert_eq!(f.home_quarantines(), 1);
+
+    resume.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    f.reader.drain_links(deadline).await.unwrap();
+    f.home.drain_until(deadline).await.unwrap();
+    assert_eq!(f.native.disconnects.load(Ordering::SeqCst), 1);
+    assert_eq!(f.home_quarantines(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

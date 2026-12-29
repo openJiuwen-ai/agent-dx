@@ -1,7 +1,10 @@
 use super::test_support::{MemoryExports, MemorySource, OPEN_HANDLE, memory_home};
 use super::*;
 use crate::node::rpc::hixl::HIXL_PROTOCOL_VERSION;
-use afs_protocol::node_data::{HixlSlotChecksumAlgorithm, OwnerHandle, RootAccess};
+use afs_protocol::node_data::{
+    HixlSlotChecksumAlgorithm, OwnerHandle, OwnerHixlLinkRequest, RootAccess,
+    owner_hixl_link_request::Action,
+};
 use std::sync::atomic::Ordering;
 
 const SLOT: usize = 4096;
@@ -2109,10 +2112,10 @@ fn ub_ctp_refuses_mixed_peers_before_creating_a_session() {
     );
 }
 
-#[tokio::test]
-async fn ub_ctp_idle_grant_does_not_prove_reader_disconnect() {
-    use afs_protocol::node_data::{OwnerHixlLinkRequest, owner_hixl_link_request::Action};
-    let mut info = crate::node::rpc::hixl::test_support::engine("127.0.0.1:7930", 7, SLOT);
+async fn pinned_ub_link(
+    generation: u64,
+) -> (OwnerHixlService, Arc<MemoryExports>, OwnerHixlLinkRequest) {
+    let mut info = crate::node::rpc::hixl::test_support::engine("127.0.0.1:7930", generation, SLOT);
     info.transport = afs_transport::hixl::ReadTransport::UbCtp;
     info.hccs_domain_id = Some(7);
     let exports = Arc::new(MemoryExports::with_info(info, 4));
@@ -2128,15 +2131,42 @@ async fn ub_ctp_idle_grant_does_not_prove_reader_disconnect() {
         action: Action::Pin as i32,
         session_id: reply.session_id,
         lane_id: 0,
-        engine_generation: 7,
+        engine_generation: generation,
         home_session_id: reply.home_session_id,
     };
     service
         .control_link("node-b".into(), link.clone())
         .await
         .unwrap();
-    service.expire_drained_sessions_for_test();
     link.action = Action::Disconnected as i32;
+    (service, exports, link)
+}
+
+#[tokio::test]
+async fn ub_ctp_generation_rejects_a_late_disconnect_after_session_id_reuse() {
+    let (old, _, stale) = pinned_ub_link(7).await;
+    let (new, exports, current) = pinned_ub_link(8).await;
+    // Both Home registries allocated the same first session. Only the engine
+    // generation distinguishes these receipts for the same peer and lane.
+    assert_eq!(stale.session_id, current.session_id);
+    assert_eq!(stale.home_session_id, current.home_session_id);
+    let error = new
+        .control_link("node-b".into(), stale.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    // A rejected receipt must not consume the new pin or affect the old one.
+    new.control_link("node-b".into(), current).await.unwrap();
+    old.control_link("node-b".into(), stale).await.unwrap();
+    new.drain(Duration::ZERO).await.unwrap();
+    old.drain(Duration::ZERO).await.unwrap();
+    assert_eq!(exports.quarantines.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn ub_ctp_idle_grant_does_not_prove_reader_disconnect() {
+    let (service, exports, mut link) = pinned_ub_link(7).await;
+    service.expire_drained_sessions_for_test();
     assert!(
         service
             .control_link("node-c".into(), link.clone())
