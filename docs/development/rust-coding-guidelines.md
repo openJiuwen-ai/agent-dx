@@ -127,17 +127,19 @@ Select exactly one mount source and reject known options for a different
 checkpoint backend. Use effective arguments for retries, including equivalent
 listener settings.
 
-Compute idempotency digests from the fields that define the requested
-operation before applying runtime defaults. Parse embedded JSON with the
-same duplicate-key checks as the outer request. Formatting and ignored
-fields must not affect the digest.
+Follow each operation's retry contract. For snapshot preparation, callers
+reuse the preparation UUID and request body. Parse an embedded `rootfs` JSON
+object with the same duplicate-key checks as the outer request. Compute the
+registration digest over the complete parsed JSON before typed decoding,
+tenant injection or runtime defaults. Exclude only
+`registration_deadline_unix_ms` and `environment.access`. A reader can ignore
+a field during execution while still including it in the digest. Adding or
+removing it on retry changes the input.
 
-Adding a field to a request type must not automatically make it part of
-the digest. Validate a new hint but exclude it from the digest if it does
-not change execution. Test both registration orders with a reader that
-ignores the hint and one that recognizes it. Cover omission, a value,
-`null` when allowed, and an invalid type. If a field changes execution,
-keep conflict checks and confirm receiver support before relying on it.
+When adding a field, test the same request on both versions in both
+registration orders and after rollback. Run separate cases with the field
+absent, present and, when allowed, null. Check invalid types on the reader
+that recognizes the field. Confirm support before relying on new behavior.
 
 Redis compare-and-set operations must fence on the exact record inspected. Decoding
 and encoding a record before comparing bytes can lose an extension and simulate

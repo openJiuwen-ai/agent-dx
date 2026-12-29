@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use tonic::Status;
 
-pub(crate) fn filter_source(input: &mut Value) {
+fn filter_source(input: &mut Value) {
     const SOURCE_FIELDS: &[&str] = &["type", "storage_domain", "path"];
     // Serde buffers the tagged variant, so the outer observer cannot see its ignored keys.
     if let Some(source) = input.get_mut("source").and_then(Value::as_object_mut) {

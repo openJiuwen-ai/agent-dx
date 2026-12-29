@@ -803,11 +803,12 @@ paths:
       operationId: prepareSnapshot
       summary: Ensure a fixed asynchronous Golden preparation
       description: |
-        Replay the same UUID and input after transport ambiguity. The caller supplies an anonymous seed.
+        Replay the same UUID and request body after transport ambiguity. The caller supplies an anonymous seed.
+        Registration uses the complete parsed JSON, including fields ignored during execution.
+        Only registration_deadline_unix_ms and environment.access are excluded.
+        A different valid input under the same UUID returns HTTP 409.
         A rootfs object and a string encoding the same JSON object are equivalent for retries.
-        Both forms reject duplicate keys. Changing a seed field that contributes to the
-        registration digest under the same UUID returns HTTP 409. The digest excludes
-        registration_deadline_unix_ms and environment.access.
+        Both forms reject duplicate keys.
       parameters:
         - name: preparationId
           in: path

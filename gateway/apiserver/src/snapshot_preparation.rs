@@ -76,7 +76,7 @@ pub(crate) enum SeedResult {
     Failed,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct Input {
     environment: Value,
     volume: Value,
@@ -200,12 +200,21 @@ impl EnvironmentService {
         // values, and the registration name must not derive from them.
         if let Some(environment) = input.get_mut("environment").and_then(Value::as_object_mut) {
             environment.remove("access");
+            if let Some(parsed) = environment
+                .get("rootfs")
+                .and_then(Value::as_str)
+                .and_then(crate::contract::embedded_rootfs)
+            {
+                let rootfs = parsed.map_err(|_| Status::invalid_argument("invalid rootfs"))?;
+                environment.insert("rootfs".into(), rootfs);
+            }
         }
-        // Hash only the two seed fields. Extension metadata must not create
-        // a second registration when another API Server handles the retry.
-        let mut input: Input = adx_core::compat::from_value(input)
+        // Hash the complete request before typed decoding. Replicas can recognize
+        // different fields and apply different runtime defaults to the same input.
+        let bytes = serde_json::to_vec(&input)
             .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
-        crate::contract::retain_seed_fields(&mut input.environment)
+        let registration = format!("adx-agent-{id}-{:x}", Sha256::digest(bytes));
+        let mut input: Input = adx_core::compat::from_value(input)
             .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
         let volume_id = format!("adx-agent-seed-{id}");
         let volume_obj = input
@@ -216,17 +225,8 @@ impl EnvironmentService {
             return Err(Status::invalid_argument("invalid seed Volume definition"));
         }
         volume_obj.insert("tenant_id".into(), Value::String(caller.tenant_id.clone()));
-        crate::volumes::filter_source(&mut input.volume);
-        let seed_volume: adx_core::volumes::VolumeSpec =
-            adx_core::compat::decode_known(&mut input.volume)
-                .map_err(|_| Status::invalid_argument("invalid seed Volume definition"))?;
-        // Only the caller supplies the tenant. It was never part of the digest.
-        if let Some(volume) = input.volume.as_object_mut() {
-            volume.remove("tenant_id");
-        }
-        let bytes = serde_json::to_vec(&input)
-            .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
-        let registration = format!("adx-agent-{id}-{:x}", Sha256::digest(bytes));
+        let seed_volume = crate::volumes::parse_volume_spec(input.volume)
+            .map_err(|_| Status::invalid_argument("invalid seed Volume definition"))?;
         if seed_volume.id != volume_id
             || seed_volume.access_mode != adx_core::volumes::AccessMode::Exclusive
             || !seed_volume.create_if_missing
@@ -404,27 +404,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn seed_string_and_object_use_the_same_known_fields() {
-        let expected = json!({"type":"s3","storageInfo":{"bucket":"b","object":"a,b/c"}});
+    fn seed_string_preserves_all_members_including_nested_extensions() {
         for raw in [
             r#" { "type":"s3", "storageInfo": { "object":"a,b\u002fc", "bucket":"b" } } "#,
             r#"{"hint":[1,{"k":"}, "}],"storageInfo":{"bucket":"b","extra":null,"object":"a,b/c"},"type":"s3","flag":true}"#,
         ] {
-            let mut environment = json!({"rootfs":raw});
-            crate::contract::retain_seed_fields(&mut environment).unwrap();
-            assert_eq!(environment["rootfs"], expected);
+            let parsed = crate::contract::embedded_rootfs(raw).unwrap().unwrap();
+            assert_eq!(parsed, serde_json::from_str::<Value>(raw).unwrap());
         }
     }
 
     #[test]
     fn seed_string_distinguishes_image_names_from_invalid_objects() {
-        let mut image = json!({"rootfs":"repo/app:1"});
-        crate::contract::retain_seed_fields(&mut image).unwrap();
-        assert_eq!(image["rootfs"], "repo/app:1");
-        for invalid in [r#"{"readonly":"true"}"#, "{broken"] {
-            let mut environment = json!({"rootfs":invalid});
-            assert!(crate::contract::retain_seed_fields(&mut environment).is_err());
-        }
+        assert!(crate::contract::embedded_rootfs("repo/app:1").is_none());
+        assert!(crate::contract::embedded_rootfs("{broken")
+            .unwrap()
+            .is_err());
     }
 
     #[test]

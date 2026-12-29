@@ -602,7 +602,7 @@ fn validate_rootfs_object(
     Ok(())
 }
 
-fn embedded_rootfs(value: &str) -> Option<serde_json::Result<Value>> {
+pub(crate) fn embedded_rootfs(value: &str) -> Option<serde_json::Result<Value>> {
     value
         .trim_start()
         .starts_with('{')
@@ -832,31 +832,6 @@ fn security(value: &str) -> Result<adx_core::execution::DataPlaneSecurityMode, S
         "tls-token" => Ok(adx_core::execution::DataPlaneSecurityMode::TlsToken),
         _ => Err(invalid("invalid data-plane security mode")),
     }
-}
-// Keep only supported seed inputs. Runtime defaults can differ across replicas
-// and must not enter the registration digest.
-pub(crate) fn retain_seed_fields(body: &mut Value) -> serde_json::Result<()> {
-    use adx_core::compat::decode_known;
-    decode_known::<Create>(body)?;
-    if let Some(mounts) = body.get_mut("mounts").and_then(Value::as_array_mut) {
-        for mount in mounts {
-            decode_known::<Mount>(mount)?;
-        }
-    }
-    // Hash and execute the same object, regardless of how the caller encoded it.
-    if let Some(parsed) = body["rootfs"].as_str().and_then(embedded_rootfs) {
-        body["rootfs"] = parsed?;
-    }
-    if body["rootfs"].is_object() {
-        decode_known::<Rootfs>(&mut body["rootfs"])?;
-    }
-    if body["network"].is_object() {
-        decode_known::<Network>(&mut body["network"])?;
-    }
-    if body["dataPlane"].is_object() {
-        decode_known::<DataPlane>(&mut body["dataPlane"])?;
-    }
-    Ok(())
 }
 
 pub fn create_spec(body: Value, caller: &pb::CallerContext) -> Result<pb::EnvironmentSpec, Status> {

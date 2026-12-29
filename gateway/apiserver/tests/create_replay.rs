@@ -420,44 +420,26 @@ async fn pending_pause_replays_only_equivalent_parameters_after_lost_replies() {
 
 #[tokio::test]
 async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_ready() {
+    // Concurrent registrations with and without an embedded rootfs.
     check_seed_replay(None, None).await;
-    let readonly = json!({"readonly":true});
-    // Concurrent replicas may receive different encodings of the same input.
-    check_seed_replay(
-        Some((
-            readonly.clone(),
-            json!(r#"{ "readonly": true, "futureHint": 1 }"#),
-        )),
-        None,
-    )
-    .await;
-    for (original, extended) in [
-        (
-            readonly.clone(),
-            json!(r#"{"readonly": true , "zHint": 1}"#),
-        ),
-        (
-            readonly.clone(),
-            json!(r#"{"futureHint": 1, "readonly": true}"#),
-        ),
-        (readonly, json!({"readonly":true,"futureHint":1})),
-        (json!({}), json!("{\n  \"futureHint\": 1\n}")),
-        (
-            json!({"readonly":true,"runtime":"runsc"}),
-            json!("{\n\t\"runtime\": \"runsc\",\n\t\"futureHint\": 1,\n\t\"readonly\": true\n}"),
-        ),
+    check_seed_replay(Some(r#"{ "readonly": true }"#), None).await;
+
+    // Both representations carry the same fields, including any extensions.
+    for raw in [
+        r#"{"readonly":true}"#,
+        r#"{"readonly": true , "zHint": 1}"#,
+        r#"{"displayHint": 1, "readonly": true}"#,
+        r#"{"displayHint": null, "readonly": true}"#,
+        "{\n  \"futureHint\": 1\n}",
+        "{\n\t\"runtime\": \"runsc\",\n\t\"futureHint\": 1,\n\t\"readonly\": true\n}",
     ] {
-        for extra_first in [false, true] {
-            check_seed_replay(
-                Some((original.clone(), extended.clone())),
-                Some(extra_first),
-            )
-            .await;
+        for string_first in [false, true] {
+            check_seed_replay(Some(raw), Some(string_first)).await;
         }
     }
 }
 
-async fn check_seed_replay(rootfs: Option<(Value, Value)>, extra_first: Option<bool>) {
+async fn check_seed_replay(rootfs: Option<&str>, string_first: Option<bool>) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let fixture =
         Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;
@@ -476,7 +458,7 @@ async fn check_seed_replay(rootfs: Option<(Value, Value)>, extra_first: Option<b
     let mut config = fixture.clients.config.clone();
     config.oversubscription.as_mut().unwrap().cpu = 2.0;
     let replica = Api::new(Clients::new(config).unwrap()).unwrap();
-    *fixture.state.native_initial_lookups.lock().unwrap() = extra_first
+    *fixture.state.native_initial_lookups.lock().unwrap() = string_first
         .is_none()
         .then(|| Arc::new(tokio::sync::Barrier::new(2)));
     let send = |api, key: &str, body: String| {
@@ -500,29 +482,36 @@ async fn check_seed_replay(rootfs: Option<(Value, Value)>, extra_first: Option<b
         let value: Value = serde_json::from_slice(response.body()).unwrap();
         serde_json::from_slice(&STANDARD.decode(value["data"].as_str().unwrap()).unwrap()).unwrap()
     };
-    let mut extended = input.clone();
-    if let Some((original, future)) = rootfs {
-        input["environment"]["rootfs"] = original;
-        extended["environment"]["rootfs"] = future;
+    if string_first.is_some() {
+        input["futureHint"] = true.into();
+        input["environment"]["readinessProbe"]["httpGet"]["futureHint"] = 1.into();
+        input["environment"]["mounts"][0]["futureHint"] = 2.into();
+        input["volume"]["source"]["futureHint"] = 3.into();
+        input["volume"]["create_options"]["futureHint"] = 4.into();
     }
-    if extra_first.is_some() {
-        // Neither the registration deadline nor inline access identifies the seed.
-        extended["registration_deadline_unix_ms"] = json!(4_102_444_800_000_u64);
-        extended["environment"]["access"] =
-            json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]}});
+    let mut replay = input.clone();
+    if let Some(raw) = rootfs {
+        input["environment"]["rootfs"] = serde_json::from_str(raw).unwrap();
+        replay["environment"]["rootfs"] = json!(raw);
     }
-    extended["futureHint"] = true.into();
-    extended["environment"]["readinessProbe"]["httpGet"]["futureHint"] = 1.into();
-    extended["environment"]["mounts"][0]["futureHint"] = 2.into();
-    extended["volume"]["source"]["futureHint"] = 3.into();
-    extended["volume"]["create_options"]["futureHint"] = 4.into();
+    // Only the deadline and inline access are outside the registration digest.
+    replay["registration_deadline_unix_ms"] = json!(4_102_444_800_000_u64);
+    replay["environment"]["access"] =
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]}});
+    let object = input.to_string();
+    let string = replay.to_string();
+    let (first, second, request, equivalent) = if string_first == Some(false) {
+        (replica, fixture.api.clone(), object, string)
+    } else {
+        (fixture.api.clone(), replica, string, object)
+    };
     let responses = tokio::time::timeout(Duration::from_secs(5), async {
-        let extra = send(fixture.api.clone(), "seed-test", extended.to_string());
-        let original = send(replica, "seed-test", input.to_string());
-        match extra_first {
-            Some(true) => (extra.await, original.await),
-            Some(false) => (original.await, extra.await),
-            None => tokio::join!(extra, original),
+        let original = send(first.clone(), "seed-test", request.clone());
+        let retry = send(second.clone(), "seed-test", request.clone());
+        if string_first.is_none() {
+            tokio::join!(original, retry)
+        } else {
+            (original.await, retry.await)
         }
     })
     .await
@@ -550,6 +539,7 @@ async fn check_seed_replay(rootfs: Option<(Value, Value)>, extra_first: Option<b
         assert_eq!(spec.execution.limits.memory_bytes, 4096 << 20);
         let registered = fixture.state.native_preparation.lock().unwrap();
         use sha2::{Digest, Sha256};
+        // A reader that recognizes different fields must compute this same registration.
         let digest = Sha256::digest(serde_json::to_vec(&input).unwrap());
         assert_eq!(
             registered.as_ref().unwrap().name,
@@ -583,15 +573,19 @@ async fn check_seed_replay(rootfs: Option<(Value, Value)>, extra_first: Option<b
         view.snapshot_available = true;
         view.snapshot_id = "snapshot-ready".into();
     }
-    let response = send(fixture.api.clone(), "seed-test", input.to_string()).await;
-    assert_eq!(response.status(), 200);
-    assert_eq!(
-        decode(response),
-        json!({"status":"ready","snapshot_id":"snapshot-ready"})
-    );
-    let retry = send(fixture.api.clone(), "seed-test", extended.to_string()).await;
-    assert_eq!(retry.status(), 200);
-    assert_eq!(decode(retry)["snapshot_id"], "snapshot-ready");
+    // Retry on the other replica and roll back to the first without changing the body.
+    for (api, body) in [
+        (second, request.clone()),
+        (first, request),
+        (fixture.api.clone(), equivalent),
+    ] {
+        let response = send(api, "seed-test", body).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            decode(response),
+            json!({"status":"ready","snapshot_id":"snapshot-ready"})
+        );
+    }
     if input["environment"]["rootfs"]["readonly"] == true {
         // A client may also switch from a formatted string to compact JSON.
         let mut compact = input.clone();
@@ -599,9 +593,10 @@ async fn check_seed_replay(rootfs: Option<(Value, Value)>, extra_first: Option<b
         let retry = send(fixture.api.clone(), "seed-test", compact.to_string()).await;
         assert_eq!(retry.status(), 200);
         assert_eq!(decode(retry)["snapshot_id"], "snapshot-ready");
-        if extra_first.is_none() {
-            // A duplicate ending in the registered value must fail before replay.
+        if string_first.is_none() {
+            // Invalid types and duplicate keys must fail before replay.
             for raw in [
+                r#"{"readonly":"true"}"#,
                 r#"{"readonly":false,"readonly":true}"#,
                 r#"{"readonly":"bad","readonly":true}"#,
             ] {
@@ -623,22 +618,20 @@ async fn check_seed_replay(rootfs: Option<(Value, Value)>, extra_first: Option<b
             409
         );
     }
-    let mut changed_volume = input.clone();
-    changed_volume["volume"]["source"]["path"] = json!("test/workspaces/golden-seeds/b");
-    assert_eq!(
-        send(fixture.api.clone(), "seed-test", changed_volume.to_string())
-            .await
-            .status(),
-        409
-    );
-    let mut changed = input.clone();
-    changed["environment"]["cpu"] = json!(4000);
-    assert_eq!(
-        send(fixture.api.clone(), "seed-test", changed.to_string())
-            .await
-            .status(),
-        409
-    );
+    let mut hint = input.clone();
+    if hint.as_object_mut().unwrap().remove("futureHint").is_none() {
+        hint["futureHint"] = true.into();
+    }
+    let mut volume = input.clone();
+    volume["volume"]["source"]["path"] = json!("test/workspaces/golden-seeds/b");
+    let mut cpu = input.clone();
+    cpu["environment"]["cpu"] = json!(4000);
+    let mut image = input.clone();
+    image["environment"]["image"] = json!("repo/dm:2");
+    for changed in [hint, volume, cpu, image] {
+        let response = send(fixture.api.clone(), "seed-test", changed.to_string()).await;
+        assert_eq!(response.status(), 409);
+    }
     assert_eq!(
         send(fixture.api.clone(), "other-seed", input.to_string())
             .await
