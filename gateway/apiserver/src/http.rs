@@ -151,7 +151,8 @@ impl Api {
             trace::traceparent_header(request.headers().get("traceparent")),
             header(&request, "tracestate"),
             correlation,
-        );
+        )
+        .with_request_correlation_headers(request.headers());
         let trace_id_header = if trace.is_recording() {
             trace.trace_id()
         } else {
@@ -173,6 +174,7 @@ impl Api {
         };
         let _ = request_context.inject(request.headers_mut());
         let request_id = request_context.request_id;
+        trace.attribute("request.id", request_id.clone());
         let context = trace.scope(trace::traceparent).unwrap_or_default();
         let mut response = trace
             .run(async {

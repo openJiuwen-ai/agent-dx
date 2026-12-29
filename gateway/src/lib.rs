@@ -7,3 +7,6 @@ pub mod common;
 pub mod config;
 pub mod ingress;
 pub mod node;
+
+#[cfg(test)]
+mod test_support;
