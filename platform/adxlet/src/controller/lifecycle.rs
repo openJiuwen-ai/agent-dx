@@ -226,7 +226,13 @@ impl Controller {
         kind: LifecycleKind,
     ) -> Result<bool> {
         validate_operation(id, revision)?;
-        if let Some(pending) = &self.snapshot_publication {
+        // Reload can retire an uncertain writer and use the last confirmed
+        // checkpoint. Keep its inputs protected through the actual stop.
+        if let Some(pending) = self
+            .snapshot_publication
+            .as_ref()
+            .filter(|p| kind != LifecycleKind::Reload || !p.awaiting_confirmation())
+        {
             let request = &pending.request;
             return if request.operation_id == id
                 && request.expected_revision == revision

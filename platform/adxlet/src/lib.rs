@@ -181,7 +181,7 @@ pub enum CapturePolicy {
 
 /// Only a definitive rejection before capture permits rolling back a
 /// prepared guest. Transport errors and timeouts are always uncertain.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum CaptureFailure {
     NotStarted(Error),
     Uncertain(Error),
@@ -313,6 +313,15 @@ pub trait RuntimeDriver: Send + Sync {
         _timeout: Duration,
     ) -> Result<()> {
         Err(Error::Invalid("runtime does not support checkpoint".into()))
+    }
+    /// Look up the original reply after caller cancellation. An absent reply
+    /// never authorizes another capture or publication of the staged files.
+    async fn running_capture_reply(
+        &self,
+        _runtime_id: &str,
+        _path: &std::path::Path,
+    ) -> Option<CaptureResult> {
+        None
     }
     /// Capture a local recovery point while keeping the same execution alive.
     async fn checkpoint_running(

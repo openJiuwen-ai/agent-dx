@@ -53,6 +53,7 @@ struct Server {
     list_unavailable: Arc<std::sync::atomic::AtomicBool>,
     wait_pending: bool,
     retry_reserved: Arc<Mutex<Vec<String>>>,
+    gate_checkpoint: bool,
     reject_capture: Arc<Mutex<Option<Status>>>,
 }
 impl Default for Server {
@@ -88,6 +89,7 @@ impl Default for Server {
             list_unavailable: Arc::default(),
             wait_pending: false,
             retry_reserved: Arc::default(),
+            gate_checkpoint: false,
             reject_capture: Arc::default(),
         }
     }
@@ -250,6 +252,10 @@ impl sandbox_service_server::SandboxService for Server {
             .lock()
             .unwrap()
             .push(format!("checkpoint:leave_running={}", r.leave_running));
+        if self.gate_checkpoint {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+        }
         if let Some(status) = self.reject_capture.lock().unwrap().take() {
             return Err(status);
         }
@@ -2177,6 +2183,75 @@ async fn node_startup_waits_when_sandboxd_socket_appears_late() {
         .unwrap()
         .unwrap();
     server.abort();
+}
+
+#[tokio::test]
+async fn cancelled_capture_waiter_can_only_recover_its_own_wire_reply() {
+    for code in [
+        None,
+        Some(tonic::Code::FailedPrecondition),
+        Some(tonic::Code::DeadlineExceeded),
+    ] {
+        let server = Server {
+            gate_checkpoint: true,
+            ..Server::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        adapter
+            .start((&spec()).into(), "i-1", 1, &[])
+            .await
+            .unwrap();
+        server.entered.acquire().await.unwrap().forget();
+        if let Some(code) = code {
+            let mut status = Status::new(code, "preflight rejected");
+            status
+                .metadata_mut()
+                .insert("x-checkpoint-outcome", "not-started-v1".parse().unwrap());
+            *server.reject_capture.lock().unwrap() = Some(status);
+        }
+        let output = tempfile::tempdir().unwrap();
+        {
+            let capture = adapter.checkpoint_running("i-1", output.path(), Duration::from_secs(60));
+            tokio::pin!(capture);
+            tokio::select! {
+                result = &mut capture => panic!("returned before release: {result:?}"),
+                entered = server.entered.acquire() => entered.unwrap().forget(),
+            }
+        }
+        server.release.add_permits(1);
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            adapter.running_capture_reply("i-1", output.path()),
+        )
+        .await
+        .unwrap();
+        match code {
+            None => assert!(matches!(reply, Some(Ok(())))),
+            Some(tonic::Code::FailedPrecondition) => assert!(matches!(
+                reply,
+                Some(Err(adxlet::CaptureFailure::NotStarted(_)))
+            )),
+            _ => assert!(reply.is_none()),
+        }
+        assert!(adapter
+            .running_capture_reply("i-2", output.path())
+            .await
+            .is_none());
+        assert!(adapter
+            .running_capture_reply("i-1", &output.path().join("other"))
+            .await
+            .is_none());
+        assert_eq!(
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("checkpoint:"))
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]

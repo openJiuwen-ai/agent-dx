@@ -96,6 +96,8 @@ enum StartState {
     Idle,
     Started(IpAddr),
     Settled,
+    // One terminal reply per execution. The RPC task can outlive its waiter.
+    CaptureReply(PathBuf, CaptureResult),
     Failed,
     UncertainStart,
     // Checkpoint may still be executing after its transport failed.
@@ -2051,6 +2053,13 @@ impl RuntimeDriver for Sandboxd {
                 CaptureFailure::NotStarted(error) | CaptureFailure::Uncertain(error) => error,
             })
     }
+    async fn running_capture_reply(&self, runtime_id: &str, path: &Path) -> Option<CaptureResult> {
+        let state = self.cell(runtime_id).lock_owned().await;
+        match &*state {
+            StartState::CaptureReply(output, result) if output == path => Some(result.clone()),
+            _ => None,
+        }
+    }
     async fn checkpoint_running(
         &self,
         runtime_id: &str,
@@ -2350,6 +2359,7 @@ impl Sandboxd {
             snapshot_type: "Full".into(),
         };
         let deadline = tokio::time::Instant::now() + duration;
+        let output = path.to_owned();
         let request = move |remaining: Duration| {
             let mut body = capture.clone();
             body.timeout_seconds = body.timeout_seconds.min(
@@ -2392,7 +2402,11 @@ impl Sandboxd {
             }
             match result {
                 Ok(_) => {
-                    *state = StartState::Settled;
+                    *state = if leave_running {
+                        StartState::CaptureReply(output, Ok(()))
+                    } else {
+                        StartState::Settled
+                    };
                     Ok(())
                 }
                 Err(error) => {
@@ -2408,8 +2422,9 @@ impl Sandboxd {
                             .map(|v| v.as_bytes())
                             .eq([b"not-started-v1".as_slice()])
                     {
-                        *state = StartState::Settled;
-                        return Err(CaptureFailure::NotStarted(unavailable(error)));
+                        let rejected = Err(CaptureFailure::NotStarted(unavailable(error)));
+                        *state = StartState::CaptureReply(output, rejected.clone());
+                        return rejected;
                     }
                     if !leave_running
                         && matches!(
