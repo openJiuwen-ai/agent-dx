@@ -851,6 +851,16 @@ async fn lost_snapshot_reply_is_not_a_version_conflict_or_a_second_capture() {
         ..request
     };
     assert!(matches!(h.snapshot(next).await, Err(Error::Unavailable(_))));
+    assert!(matches!(
+        h.pause(pause(reserved.revision)).await,
+        Err(Error::Unavailable(_))
+    ));
+    // Reach the independent driver's normal network capability check.
+    assert!(matches!(
+        h.update_network_policy(None, "network".into(), reserved.revision)
+            .await,
+        Err(Error::Invalid(_))
+    ));
     assert_eq!(
         h.sync().await.unwrap().record.execution_artifacts,
         reserved.execution_artifacts
@@ -951,9 +961,10 @@ async fn a_late_reply_must_match_the_original_reservation() {
         let reserved = h.sync().await.unwrap().record;
         let slot = &reserved.execution_artifacts[0];
         let staged = temp.path().join(&slot.location);
+        let reply = |result| Some((reserved.runtime.id.clone(), staged.clone(), result));
         if rejected {
             *backend.late_reply.lock().unwrap() =
-                Some(Err(adxlet::CaptureFailure::NotStarted(Error::Conflict)));
+                reply(Err(adxlet::CaptureFailure::NotStarted(Error::Conflict)));
             *backend.fail_abort.lock().unwrap() = true;
             assert!(matches!(
                 h.snapshot(request.clone()).await,
@@ -976,7 +987,7 @@ async fn a_late_reply_must_match_the_original_reservation() {
             assert!(backend.snapshots.lock().unwrap().is_empty());
         } else {
             std::fs::write(staged.join("memory"), b"actual saved memory").unwrap();
-            *backend.late_reply.lock().unwrap() = Some(Ok(()));
+            *backend.late_reply.lock().unwrap() = reply(Ok(()));
             // A late success still has to pass the ordinary dependency checks.
             assert!(matches!(
                 h.snapshot(request.clone()).await,

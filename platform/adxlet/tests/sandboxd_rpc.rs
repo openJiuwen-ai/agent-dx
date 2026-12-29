@@ -2197,6 +2197,7 @@ async fn cancelled_capture_waiter_can_only_recover_its_own_wire_reply() {
             ..Server::default()
         };
         let (adapter, _harness) = connect(server.clone()).await;
+        let adapter = adxlet::runtime_router::RuntimeRouter::new(Some(adapter), None).unwrap();
         adapter
             .start((&spec()).into(), "i-1", 1, &[])
             .await

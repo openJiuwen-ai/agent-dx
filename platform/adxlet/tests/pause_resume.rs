@@ -96,7 +96,7 @@ struct Backend {
     workload_deadline_unix_millis: Mutex<Option<u64>>,
     workload_checkpoint_timeouts: Mutex<Vec<Duration>>,
     fail_workload_checkpoint: Mutex<bool>,
-    late_reply: Mutex<Option<adxlet::CaptureResult>>,
+    late_reply: Mutex<Option<(String, std::path::PathBuf, adxlet::CaptureResult)>>,
     reject_running_capture: Mutex<bool>,
     workload_phase: Mutex<Option<adx_core::runtime::CheckpointPhase>>,
     background_restore: Mutex<bool>,
@@ -257,8 +257,13 @@ impl RuntimeDriver for Backend {
         }
         Ok(())
     }
-    async fn running_capture_reply(&self, _: &str, _: &Path) -> Option<adxlet::CaptureResult> {
-        self.late_reply.lock().unwrap().clone()
+    async fn running_capture_reply(&self, id: &str, path: &Path) -> Option<adxlet::CaptureResult> {
+        self.late_reply
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(owner, dir, _)| owner == id && dir == path)
+            .map(|(_, _, result)| result.clone())
     }
     async fn checkpoint_running(
         &self,
