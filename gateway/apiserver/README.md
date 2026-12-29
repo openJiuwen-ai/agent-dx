@@ -170,10 +170,13 @@ memory limits default to 1000 millicores and 2048 MiB; disk defaults to zero.
 Native snapshot preparations use the same conversion and reuse the first
 registered resources for the same tenant, preparation UUID and input.
 For snapshot preparation, a `rootfs` object and a string encoding the same
-JSON object share one registration. Whitespace, member order, equivalent
-escapes and ignored fields do not affect retries. Changing a known value
-such as `readonly` under the same UUID still returns HTTP 409. Plain image
-names remain strings.
+JSON object share one registration. Both forms reject duplicate keys with
+HTTP 400. Whitespace, member order, equivalent escapes and ignored fields
+do not affect retries. Plain image names remain strings.
+
+Changing a seed parameter such as `readonly` under the same UUID returns
+HTTP 409. The digest excludes `registration_deadline_unix_ms`, which limits
+first registration, and `environment.access`, which seeds never inherit.
 
 Servers that hashed the original JSON string can disagree with this digest.
 Finish retries for those string-based registrations before switching digest

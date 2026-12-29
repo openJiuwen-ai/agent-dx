@@ -239,6 +239,7 @@ fn rootfs_overlay_rejects_ambiguous_or_incomplete_sources_before_rpc() {
         "object":"base.erofs"
     });
     for body in [
+        json!({"image":"image:v1","rootfs":r#"{"readonly":false,"readonly":true}"#}),
         json!({"rootfs":{"runtime":""}}),
         json!({"rootfs":{"runtime":false}}),
         json!({"rootfs":{"readonly":"true"}}),

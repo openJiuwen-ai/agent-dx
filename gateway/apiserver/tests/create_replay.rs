@@ -505,6 +505,12 @@ async fn check_seed_replay(rootfs: Option<(Value, Value)>, extra_first: Option<b
         input["environment"]["rootfs"] = original;
         extended["environment"]["rootfs"] = future;
     }
+    if extra_first.is_some() {
+        // Neither the registration deadline nor inline access identifies the seed.
+        extended["registration_deadline_unix_ms"] = json!(4_102_444_800_000_u64);
+        extended["environment"]["access"] =
+            json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]}});
+    }
     extended["futureHint"] = true.into();
     extended["environment"]["readinessProbe"]["httpGet"]["futureHint"] = 1.into();
     extended["environment"]["mounts"][0]["futureHint"] = 2.into();
@@ -537,6 +543,7 @@ async fn check_seed_replay(rootfs: Option<(Value, Value)>, extra_first: Option<b
         let request = &requests[0];
         assert_eq!(request.preparation_id, id);
         let spec: adx_core::EnvironmentSpec = request.spec.clone().unwrap().try_into().unwrap();
+        assert!(spec.access.is_none());
         assert!([500, 1000].contains(&spec.resources.cpu_millis));
         assert_eq!(spec.resources.memory_bytes, 2048 << 20);
         assert_eq!(spec.execution.limits.cpu_millis, 2000);
@@ -592,6 +599,21 @@ async fn check_seed_replay(rootfs: Option<(Value, Value)>, extra_first: Option<b
         let retry = send(fixture.api.clone(), "seed-test", compact.to_string()).await;
         assert_eq!(retry.status(), 200);
         assert_eq!(decode(retry)["snapshot_id"], "snapshot-ready");
+        if extra_first.is_none() {
+            // A duplicate ending in the registered value must fail before replay.
+            for raw in [
+                r#"{"readonly":false,"readonly":true}"#,
+                r#"{"readonly":"bad","readonly":true}"#,
+            ] {
+                compact["environment"]["rootfs"] = json!(raw);
+                let embedded = compact.to_string();
+                let direct = embedded.replace(&json!(raw).to_string(), raw);
+                for body in [direct, embedded] {
+                    let response = send(fixture.api.clone(), "seed-test", body).await;
+                    assert_eq!(response.status(), 400);
+                }
+            }
+        }
         let mut changed = input.clone();
         changed["environment"]["rootfs"]["readonly"] = false.into();
         assert_eq!(

@@ -33,6 +33,7 @@ Read the skill for the task at hand. Follow the applicable `AGENTS.md` and use t
   - Check SDK–API Server requests and responses and the SDK–Execd Tunnel protocol.
   - For persisted records and internal messages shared across versions, accept additive optional fields, including in nested types. Give new fields a compatible default when absent and omit them on write when older readers require it. Older writers may drop unknown fields on rewrite. Do not add generic unknown-field storage or forwarding.
   - Use today's valid input as the baseline. Keep all known fields unchanged, add an optional field at any depth, and verify the same behavior. Also test the new reader with the field absent. Senders must confirm support before depending on a new requirement.
+  - When adding a field, decide whether it changes the requested operation. Validate non-semantic hints but exclude them from idempotency comparisons and digests. Test retries with either version registering first.
   - Test both directions of version skew. Cover configuration expansion and defaults, takeover, restart, retry, a typed rewrite and reread, and invalid known fields. Compare Redis conditional writes against the bytes actually inspected.
   - Avoid aliases and migrations for unpublished prototypes.
 - Follow the [unknown field rules](docs/development/rust-coding-guidelines.md#unknown-field-handling) for configuration, public requests, internal protocols and stored records.

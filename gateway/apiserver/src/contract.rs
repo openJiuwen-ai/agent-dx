@@ -606,7 +606,7 @@ fn embedded_rootfs(value: &str) -> Option<serde_json::Result<Value>> {
     value
         .trim_start()
         .starts_with('{')
-        .then(|| serde_json::from_str(value))
+        .then(|| crate::http::parse_json_body(value.as_bytes()))
 }
 
 fn rootfs(value: Value, top_level_image: &str) -> Result<Rootfs, Status> {
