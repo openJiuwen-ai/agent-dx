@@ -833,15 +833,19 @@ fn security(value: &str) -> Result<adx_core::execution::DataPlaneSecurityMode, S
         _ => Err(invalid("invalid data-plane security mode")),
     }
 }
-// Seed registration predates server-side defaults. Preserve the original
-// representation of known fields, including the separately parsed subobjects.
-pub(crate) fn retain_seed_fields(body: &mut Value) -> serde_json::Result<Option<(String, String)>> {
+// Keep only supported seed inputs. Runtime defaults can differ across replicas
+// and must not enter the registration digest.
+pub(crate) fn retain_seed_fields(body: &mut Value) -> serde_json::Result<()> {
     use adx_core::compat::decode_known;
     decode_known::<Create>(body)?;
     if let Some(mounts) = body.get_mut("mounts").and_then(Value::as_array_mut) {
         for mount in mounts {
             decode_known::<Mount>(mount)?;
         }
+    }
+    // Hash and execute the same object, regardless of how the caller encoded it.
+    if let Some(parsed) = body["rootfs"].as_str().and_then(embedded_rootfs) {
+        body["rootfs"] = parsed?;
     }
     if body["rootfs"].is_object() {
         decode_known::<Rootfs>(&mut body["rootfs"])?;
@@ -852,82 +856,7 @@ pub(crate) fn retain_seed_fields(body: &mut Value) -> serde_json::Result<Option<
     if body["dataPlane"].is_object() {
         decode_known::<DataPlane>(&mut body["dataPlane"])?;
     }
-    if let Some(raw) = body["rootfs"].as_str() {
-        if let Some(parsed) = embedded_rootfs(raw) {
-            let mut root = parsed?;
-            decode_known::<Rootfs>(&mut root)?;
-            return Ok(Some((seed_rootfs(raw, &root)?, root.to_string())));
-        }
-    }
-    Ok(None)
-}
-
-// Old servers hashed the JSON string verbatim. Copy retained members from
-// the validated input, including spacing, order and escapes. Serde finds
-// token boundaries even when a string or nested extension contains commas.
-fn seed_rootfs(raw: &str, known: &Value) -> serde_json::Result<String> {
-    use serde::de::Error as _;
-    use serde_json::{value::RawValue, Deserializer};
-
-    fn take<'a, T: Deserialize<'a>>(rest: &mut &'a str) -> serde_json::Result<T> {
-        let mut tokens = Deserializer::from_str(rest).into_iter::<T>();
-        let value = tokens
-            .next()
-            .ok_or_else(|| serde_json::Error::custom("missing rootfs member"))??;
-        *rest = &rest[tokens.byte_offset()..];
-        Ok(value)
-    }
-
-    let (prefix, mut rest) = raw
-        .split_once('{')
-        .ok_or_else(|| serde_json::Error::custom("invalid rootfs object"))?;
-    if rest.trim_start().starts_with('}') {
-        return Ok(raw.to_owned());
-    }
-    let mut out = format!("{prefix}{{");
-    // Keep the first indentation across skipped members. It can be empty
-    // after '{' even when the serializer adds a space after each comma.
-    let mut indent = None;
-    let mut trailing = None;
-    while !rest.trim_start().starts_with('}') {
-        rest = rest.trim_start().strip_prefix(',').unwrap_or(rest);
-        let start = rest.trim_start();
-        let leading = indent.get_or_insert(&rest[..rest.len() - start.len()]);
-        let key: String = take(&mut rest)?;
-        rest = rest
-            .trim_start()
-            .strip_prefix(':')
-            .ok_or_else(|| serde_json::Error::custom("invalid rootfs member"))?
-            .trim_start();
-        let header = &start[..start.len() - rest.len()];
-        let value: &RawValue = take(&mut rest)?;
-        if let Some(field) = known.get(&key) {
-            if let Some(space) = trailing {
-                out.push_str(space);
-                out.push(',');
-            }
-            out.push_str(leading);
-            indent = None;
-            out.push_str(header);
-            if field.is_object() {
-                out.push_str(&seed_rootfs(value.get(), field)?);
-            } else {
-                out.push_str(value.get());
-            }
-            trailing = Some(&rest[..rest.len() - rest.trim_start().len()]);
-        }
-    }
-    // A pretty serializer prints an empty object as {}. Drop indentation
-    // from removed members, including the newline before the closing brace.
-    if let Some(space) = trailing {
-        if rest.starts_with('}') {
-            out.push_str(space);
-        }
-    } else {
-        rest = rest.trim_start();
-    }
-    out.push_str(rest);
-    Ok(out)
+    Ok(())
 }
 
 pub fn create_spec(body: Value, caller: &pb::CallerContext) -> Result<pb::EnvironmentSpec, Status> {

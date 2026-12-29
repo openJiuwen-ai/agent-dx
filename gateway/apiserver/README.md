@@ -169,13 +169,15 @@ conversion. Runtime limits remain unchanged. With neither supplied, CPU and
 memory limits default to 1000 millicores and 2048 MiB; disk defaults to zero.
 Native snapshot preparations use the same conversion and reuse the first
 registered resources for the same tenant, preparation UUID and input.
-For a JSON string in `rootfs`, keep the original field order, escapes and
-spacing on retries across upgrades and rollbacks. Use the same serializer
-when adding optional fields. Registration retains the spelling of supported
-members and removes extensions together with their separators. An object
-with only extensions becomes `{}`, even with pretty printing. An originally
-empty object keeps its exact spelling. A stored digest alone cannot recover
-a different layout of the original request.
+For snapshot preparation, a `rootfs` object and a string encoding the same
+JSON object share one registration. Whitespace, member order, equivalent
+escapes and ignored fields do not affect retries. Changing a known value
+such as `readonly` under the same UUID still returns HTTP 409. Plain image
+names remain strings.
+
+Servers that hashed the original JSON string can disagree with this digest.
+Finish retries for those string-based registrations before switching digest
+formats in either direction.
 
 A queued or Pending create with the same tenant, Environment ID and nonempty request ID
 keeps its first admitted requests and limits, including after a ratio change.

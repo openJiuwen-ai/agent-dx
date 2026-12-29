@@ -802,7 +802,10 @@ paths:
       tags: [Snapshots]
       operationId: prepareSnapshot
       summary: Ensure a fixed asynchronous Golden preparation
-      description: Replay the same UUID and input after transport ambiguity. The caller supplies an anonymous seed.
+      description: |
+        Replay the same UUID and input after transport ambiguity. The caller supplies an anonymous seed.
+        A rootfs object and a string encoding the same JSON object are equivalent for retries.
+        Changing a known field under the same UUID conflicts with the existing registration.
       parameters:
         - name: preparationId
           in: path

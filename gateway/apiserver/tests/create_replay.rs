@@ -420,57 +420,44 @@ async fn pending_pause_replays_only_equivalent_parameters_after_lost_replies() {
 
 #[tokio::test]
 async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_ready() {
-    for rootfs in [
+    check_seed_replay(None, None).await;
+    let readonly = json!({"readonly":true});
+    // Concurrent replicas may receive different encodings of the same input.
+    check_seed_replay(
+        Some((
+            readonly.clone(),
+            json!(r#"{ "readonly": true, "futureHint": 1 }"#),
+        )),
         None,
-        Some((
-            r#"{"readonly":true}"#,
-            r#"{"readonly":true,"futureHint":1}"#,
-        )),
-        Some((
-            r#"{ "readonly": true }"#,
-            r#"{ "readonly": true, "futureHint": 1 }"#,
-        )),
-    ] {
-        check_seed_replay(rootfs, None).await;
-    }
-    // Both registration orders must produce the legacy digest checked below.
-    // Python's default separators put a space after commas but none after '{'.
-    for pair in [
+    )
+    .await;
+    for (original, extended) in [
         (
-            r#"{"readonly": true}"#,
-            r#"{"futureHint": 1, "readonly": true}"#,
+            readonly.clone(),
+            json!(r#"{"readonly": true , "zHint": 1}"#),
         ),
-        ("{}", "{\n  \"futureHint\": 1\n}"),
+        (
+            readonly.clone(),
+            json!(r#"{"futureHint": 1, "readonly": true}"#),
+        ),
+        (readonly, json!({"readonly":true,"futureHint":1})),
+        (json!({}), json!("{\n  \"futureHint\": 1\n}")),
+        (
+            json!({"readonly":true,"runtime":"runsc"}),
+            json!("{\n\t\"runtime\": \"runsc\",\n\t\"futureHint\": 1,\n\t\"readonly\": true\n}"),
+        ),
     ] {
         for extra_first in [false, true] {
-            check_seed_replay(Some(pair), Some(extra_first)).await;
-        }
-    }
-    // Vary the member position independently of the serializer's whitespace.
-    for (first, next, colon, end) in [
-        ("", ",", ":", ""),
-        ("", ", ", ": ", ""),
-        ("\n  ", ",\n  ", ": ", "\n"),
-        ("\n\t", ",\n\t", ": ", "\n"),
-    ] {
-        let fields = [
-            format!(r#""readonly"{colon}true"#),
-            format!(r#""runtime"{colon}"runsc""#),
-        ];
-        let object = |items: &[String]| format!("{{{first}{}{end}}}", items.join(next));
-        let original = object(&fields);
-        for index in 0..=fields.len() {
-            let mut extended = fields.to_vec();
-            extended.insert(index, format!(r#""futureHint"{colon}1"#));
-            let extended = object(&extended);
-            for extra_first in [false, true] {
-                check_seed_replay(Some((&original, &extended)), Some(extra_first)).await;
-            }
+            check_seed_replay(
+                Some((original.clone(), extended.clone())),
+                Some(extra_first),
+            )
+            .await;
         }
     }
 }
 
-async fn check_seed_replay(rootfs: Option<(&str, &str)>, extra_first: Option<bool>) {
+async fn check_seed_replay(rootfs: Option<(Value, Value)>, extra_first: Option<bool>) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let fixture =
         Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;
@@ -515,8 +502,8 @@ async fn check_seed_replay(rootfs: Option<(&str, &str)>, extra_first: Option<boo
     };
     let mut extended = input.clone();
     if let Some((original, future)) = rootfs {
-        input["environment"]["rootfs"] = json!(original);
-        extended["environment"]["rootfs"] = json!(future);
+        input["environment"]["rootfs"] = original;
+        extended["environment"]["rootfs"] = future;
     }
     extended["futureHint"] = true.into();
     extended["environment"]["readinessProbe"]["httpGet"]["futureHint"] = 1.into();
@@ -556,10 +543,10 @@ async fn check_seed_replay(rootfs: Option<(&str, &str)>, extra_first: Option<boo
         assert_eq!(spec.execution.limits.memory_bytes, 4096 << 20);
         let registered = fixture.state.native_preparation.lock().unwrap();
         use sha2::{Digest, Sha256};
-        let legacy = Sha256::digest(serde_json::to_vec(&input).unwrap());
+        let digest = Sha256::digest(serde_json::to_vec(&input).unwrap());
         assert_eq!(
             registered.as_ref().unwrap().name,
-            format!("adx-agent-{id}-{legacy:x}")
+            format!("adx-agent-{id}-{digest:x}")
         );
         assert_eq!(
             registered
@@ -595,39 +582,20 @@ async fn check_seed_replay(rootfs: Option<(&str, &str)>, extra_first: Option<boo
         decode(response),
         json!({"status":"ready","snapshot_id":"snapshot-ready"})
     );
-    if extra_first.is_some() {
-        let retry = send(fixture.api.clone(), "seed-test", extended.to_string()).await;
+    let retry = send(fixture.api.clone(), "seed-test", extended.to_string()).await;
+    assert_eq!(retry.status(), 200);
+    assert_eq!(decode(retry)["snapshot_id"], "snapshot-ready");
+    if input["environment"]["rootfs"]["readonly"] == true {
+        // A client may also switch from a formatted string to compact JSON.
+        let mut compact = input.clone();
+        compact["environment"]["rootfs"] = json!(input["environment"]["rootfs"].to_string());
+        let retry = send(fixture.api.clone(), "seed-test", compact.to_string()).await;
         assert_eq!(retry.status(), 200);
         assert_eq!(decode(retry)["snapshot_id"], "snapshot-ready");
-    } else if rootfs.is_some() {
-        // Simulate a registration from the old raw-string writer and the compact writer.
-        use sha2::{Digest, Sha256};
-        for raw in [r#"{ "readonly": true }"#, r#"{"readonly":true}"#] {
-            let mut old = input.clone();
-            old["environment"]["rootfs"] = json!(raw);
-            let hash = Sha256::digest(serde_json::to_vec(&old).unwrap());
-            fixture
-                .state
-                .native_preparation
-                .lock()
-                .unwrap()
-                .as_mut()
-                .unwrap()
-                .name = format!("adx-agent-{id}-{hash:x}");
-            let mut retry = old.clone();
-            retry["environment"]["rootfs"] = json!(r#"{ "readonly": true, "futureHint": 1 }"#);
-            for body in [old, retry] {
-                assert_eq!(
-                    send(fixture.api.clone(), "seed-test", body.to_string())
-                        .await
-                        .status(),
-                    200
-                );
-            }
-        }
-        extended["environment"]["rootfs"] = json!(r#"{ "readonly": false, "futureHint": 1 }"#);
+        let mut changed = input.clone();
+        changed["environment"]["rootfs"]["readonly"] = false.into();
         assert_eq!(
-            send(fixture.api.clone(), "seed-test", extended.to_string())
+            send(fixture.api.clone(), "seed-test", changed.to_string())
                 .await
                 .status(),
             409

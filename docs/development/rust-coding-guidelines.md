@@ -124,9 +124,11 @@ Inspect all conversions, including tagged variants, flattened fields, raw maps,
 retry comparisons and digests. Unknown options must not require environment
 variables. Check partial profile overrides against the merged configuration.
 Select exactly one mount source and reject known options for a different
-checkpoint backend. Use effective arguments for retries, including embedded
-JSON and equivalent listener settings. Redis
-compare-and-set operations must fence on the exact record inspected. Decoding
+checkpoint backend. Use effective arguments for retries, including equivalent
+listener settings. Compute idempotency digests from supported input fields
+before applying runtime defaults. Parse embedded JSON first so formatting
+and ignored fields do not change the digest. Redis compare-and-set
+operations must fence on the exact record inspected. Decoding
 and encoding a record before comparing bytes can lose an extension and simulate
 a concurrent modification. Do not persist an extra copy of the original record.
 Keep the existing epoch, revision, identity and conflict checks.
