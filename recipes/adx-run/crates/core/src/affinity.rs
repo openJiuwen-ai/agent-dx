@@ -7,7 +7,6 @@ pub const AFFINITY_TTL_HEADER: &str = "x-adx-affinity-ttl-seconds";
 pub const DEFAULT_AFFINITY_TTL_SECONDS: u32 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AffinityScope {
     pub tenant: String,
     pub template: String,

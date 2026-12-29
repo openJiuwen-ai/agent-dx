@@ -21,9 +21,14 @@ Commands/files use Ingress → Relay → EXECD. See
 [placement](../../../docs/testing/http-node-placement.md) and
 [node lifecycle](../../../docs/testing/node-lifecycle.md).
 
-Create requests accept and ignore unknown top-level fields for caller
-compatibility; those fields do not configure the runtime. Declared fields and
-nested objects retain their documented types and constraints.
+The API Server ignores optional extensions on ordinary request objects,
+including nested process, probe and pause settings. It logs rate-limited
+warnings with sanitized field paths and drops the extensions when building
+typed requests. Known types, mutually exclusive settings and required
+fields still apply. The server continues to check authorization, network rules,
+process identity, ownership and administrator termination evidence. Confirm
+support before relying on a new constraint. The server rejects unsupported
+operations, conflicting identities and known options in the wrong operation.
 
 `name` and `namespace` each accept at most 256 UTF-8 bytes and reject slash,
 backslash and control characters. Unicode, spaces and dots are accepted within
@@ -107,6 +112,13 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 | Reload latest recovery point | `POST /api/environment/v1/environments/{environmentID}/reload` | none | `{"success":true}` after a new backend execution reaches Running and is published |
 | Replace network policy | `PUT /api/environment/v1/environments/{environmentID}/network` | complete network policy, or `{}` to clear it | `{"success":true}` after sandboxd accepts the replacement and the operation is published |
 | Instance details | `GET /api/instances?instance_id=<environmentID>` | none | one-element array of the caller-visible instance view |
+
+For network replacement, send the policy directly, for example
+`{"blockNetwork":true}`. Only an explicit `{}` clears the policy. An empty
+body, `null`, or an object with no recognized policy fields (including
+the Create wrapper `{"network":{"blockNetwork":true}}`) returns HTTP 400
+without changing the policy or revision. A valid policy can include optional
+extensions.
 
 Instance queries by ID read published metadata. A missing or unsynchronized API
 directory triggers a read-only Coordinator lookup; both paths enforce tenant
@@ -308,8 +320,9 @@ may not set different headers. `setRequestHeaders` is a case-insensitively
 unique map of header names to non-empty, non-whitespace printable ASCII values
 of at most 8192 bytes without newlines. Control headers such as `Host`,
 `Content-Length`, `Transfer-Encoding`, `Connection` and `Upgrade` are rejected.
-Unknown fields inside `access`, `inlinePolicy`, `match` and rules are rejected;
-`access: null` is invalid, and duplicate JSON object keys are rejected.
+Optional fields inside `access`, `inlinePolicy`, `match` and rules are ignored.
+The server rejects `access: null`, duplicate JSON object keys and invalid known
+matchers. Only supported selectors restrict the match.
 
 Configuring `access` requires an administrator API key. Callers without that
 permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the

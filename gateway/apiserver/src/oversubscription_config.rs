@@ -45,7 +45,6 @@ mod linux {
     use tokio::io::{unix::AsyncFd, Interest};
 
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct PolicyFile<'a> {
         #[serde(borrow)]
         oversubscription: &'a RawValue,
@@ -59,7 +58,7 @@ mod linux {
                 "expected an oversubscription JSON object",
             ));
         }
-        let file: PolicyFile<'_> = serde_json::from_slice(contents)?;
+        let file: PolicyFile<'_> = adx_core::compat::from_slice(contents)?;
         let policy = file.oversubscription.get();
         if policy != "null" && !policy.starts_with('{') {
             return Err(io::Error::new(
@@ -67,7 +66,7 @@ mod linux {
                 "oversubscription must be an object or null",
             ));
         }
-        let current: Option<Oversubscription> = serde_json::from_str(policy)?;
+        let current: Option<Oversubscription> = adx_core::compat::from_str(policy)?;
         if let Some(ratios) = current {
             ratios
                 .validate()

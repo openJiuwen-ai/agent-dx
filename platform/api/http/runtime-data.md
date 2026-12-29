@@ -43,7 +43,7 @@ Ingress 校验 API Key 与归属，Relay 核对运行时绑定，再转发给 Ex
 
 `file.list` 与 mkdir 的 `path` 必须是非空字符串且不含 NUL；合法的相对路径和带空格路径仍可使用。
 显式 `depth` 必须是 1–64 的整数，显式 `recursive` 必须是布尔值；null、字符串、错误类型、越界值
-和未声明字段返回 HTTP 400 与 `error_code: INVALID_ARGUMENT`，不访问文件系统，不静默改成默认值。
+均返回 HTTP 400 与 `error_code: INVALID_ARGUMENT`，不访问文件系统。普通扩展字段不影响已知参数。
 mkdir 的默认递归行为保留；非递归模式父目录缺失时失败，并发创建同一目录只将实际创建者标记为 created。
 非递归创建要求使用支持 recursive=false 的 Runtime。
 
@@ -86,7 +86,7 @@ SDK `commands.run` 的默认／长等待路径和后台命令使用 `process.sta
 
 `process.exec.timeout` 是执行预算，省略无限等待，零立即到期。
 `process.exec` 及其同步执行别名在启动进程前校验参数。`args` 省略时使用空对象，
-显式提供时必须为对象；未知参数、错误类型、负数或不能表示为执行期限的 timeout
+显式提供时必须为对象。普通扩展参数会被忽略。执行身份由环境决定。指定 `user`、`uid`、错误类型、负数或不能表示为执行期限的 timeout
 返回 HTTP 400，不启动命令。错误信息指出对应字段；包括 `args` 本身类型错误在内的参数校验失败均使用
 `error_code=INVALID_ARGUMENT`。所有显式提供的别名均须通过校验，不能以另一个
 有效别名掩盖错误。保留现有别名选取顺序：`cmd`／`command`、`cwd`／`working_dir`、

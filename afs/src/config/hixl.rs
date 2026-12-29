@@ -38,7 +38,6 @@ pub enum HixlLinkPriority {
 
 /// One HIXL lane's device identity and administrator-managed endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct HixlDeviceConfig {
     pub device_id: i32,
     #[serde(default, deserialize_with = "explicit_engine_id")]
@@ -69,7 +68,7 @@ pub enum HixlFabricMemUnfold {
 
 /// Fixed Host-memory pools and the administrator-managed HIXL device set.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct HixlConfig {
     pub transport: HixlTransport,
     pub link_priority: Option<HixlLinkPriority>,

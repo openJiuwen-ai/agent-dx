@@ -2,7 +2,7 @@ use data_plane_gateway::ingress::environment_files::{ExecdAccess, FileAccessConf
 use http::Request;
 
 #[test]
-fn execd_access_validates_token_and_rejects_legacy_directory_fields() {
+fn execd_access_validates_token_and_ignores_directory_hints() {
     assert!(ExecdAccess::new(0, "execd-private".into()).is_err());
     assert!(ExecdAccess::new(50090, "".into()).is_err());
     assert!(ExecdAccess::new(50090, "bad token\n".into()).is_err());
@@ -18,7 +18,9 @@ fn execd_access_validates_token_and_rejects_legacy_directory_fields() {
         "directory": {"url": "https://apiserver:8888", "allow_http": false},
         "api_key_envs": {"example": "ADX_PLATFORM_TENANT_API_KEY"}
     });
-    assert!(serde_json::from_value::<FileAccessConfig>(legacy_json).is_err());
+    let extended = serde_json::from_value::<FileAccessConfig>(legacy_json).unwrap();
+    assert_eq!(extended.port, 50090);
+    assert_eq!(extended.token_env, "ADX_EXECD_HTTP_TOKEN");
 
     let valid_json = serde_json::json!({
         "port": 50090,

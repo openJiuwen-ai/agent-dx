@@ -151,8 +151,8 @@ pub async fn publish_version(
                 kind: "invalid_version",
             })?;
         }
-        let draft: adx_agent_core::TemplateDraft =
-            serde_json::from_value(draft).map_err(|_| UpstreamError {
+        let draft: adx_agent_core::TemplateDraft = adx_agent_core::compat::from_value(draft)
+            .map_err(|_| UpstreamError {
                 status: StatusCode::BAD_REQUEST,
                 kind: "invalid_template",
             })?;
@@ -192,7 +192,6 @@ pub async fn publish_version(
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AliasInput {
     pub seed: String,
     pub versions: Vec<adx_agent_core::alias::VersionWeight>,

@@ -10,7 +10,6 @@ use adx_core::{
 };
 
 #[derive(Clone, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NetworkBaseline {
     /// Deny-by-default policy describing the maximum permitted traffic.
     pub policy: NetworkPolicy,

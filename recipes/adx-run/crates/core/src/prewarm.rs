@@ -8,7 +8,6 @@ pub const GOLDEN_PHASE: &str = "GOLDEN_PHASE";
 pub const TEMPLATE_HANDOFF_VERSION: &str = "3";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PrewarmRecipe {
     pub snapshot_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,7 +119,6 @@ pub enum SnapshotPreparation {
 
 /// Fixed and sanitized execution input, captured in the publication transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SeedExecution {
     pub execution: crate::environment::ExecutionSpec,
     pub volume: crate::volumes::VolumeSpec,

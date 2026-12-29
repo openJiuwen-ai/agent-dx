@@ -13,7 +13,9 @@ fn publish_draft_rejects_a_caller_supplied_prewarm_recipe() {
     for enabled in [false, true] {
         input["auto_prepare_snapshot"] = json!(enabled);
         let error = serde_json::from_value::<TemplateDraft>(input.clone()).unwrap_err();
-        assert!(error.to_string().contains("unknown field `prewarm_recipe`"));
+        assert!(error
+            .to_string()
+            .contains("reserved template field `prewarm_recipe`"));
     }
 }
 

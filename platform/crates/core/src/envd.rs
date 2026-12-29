@@ -73,7 +73,6 @@ pub fn is_gateway_ingress_rule(rule: &crate::execution::NetworkRule) -> bool {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EnvdServiceConfig {
     pub version: String,
     #[serde(default)]

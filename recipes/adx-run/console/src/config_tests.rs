@@ -84,7 +84,9 @@ fn config_rejects_public_origin_path_and_unbounded_resource_limits() {
 
 #[test]
 fn tenant_directory_supports_agent_management() {
-    let parsed: ConsoleConfig = serde_json::from_value(config()).unwrap();
+    let mut input = config();
+    input["tenants"][0]["hint"] = true.into();
+    let parsed: ConsoleConfig = adx_core::compat::from_value(input).unwrap();
     parsed.validate().unwrap();
     assert_eq!(parsed.tenants[0].tenant_id, "std");
 }

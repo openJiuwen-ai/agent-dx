@@ -13,6 +13,42 @@ fn key(name: &str) -> String {
     format!("admin-rotation-{name}-012345678901234567890123456789")
 }
 
+#[tokio::test]
+#[ignore = "requires isolated Redis"]
+async fn rolling_upgrade_credential_comparisons_use_the_inspected_record() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    let mut tenant = admin();
+    tenant.administrator = false;
+    tenant.tenant_id = "tenant".into();
+    let raw = key("tenant");
+    let id = digest(&raw).unwrap();
+    session.bootstrap_credential(&raw, &tenant).await.unwrap();
+    let client = redis::Client::open(rig.url.as_str()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let mut wire = serde_json::to_value(&tenant).unwrap();
+    wire["hint"] = true.into();
+    let _: usize = redis::cmd("HSET")
+        .arg("adx:{test}:control:v1:credentials")
+        .arg(&id)
+        .arg(wire.to_string())
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let next = rig.store().await.begin(1).await.unwrap();
+    next.reconcile_administrators(&[(key("new"), admin())])
+        .await
+        .unwrap();
+    next.bootstrap_credential(&raw, &tenant).await.unwrap();
+    assert_eq!(
+        next.bootstrap_credential(&raw, &admin()).await,
+        Err(Error::Conflict)
+    );
+    next.revoke_credential(&id).await.unwrap();
+    next.bootstrap_credential(&raw, &tenant).await.unwrap();
+    assert!(matches!(next.credential(&id).await, Err(Error::NotFound)));
+}
+
 #[test]
 fn legacy_credential_json_deserializes_without_metadata_or_key_material() {
     let credential: Credential = serde_json::from_str(

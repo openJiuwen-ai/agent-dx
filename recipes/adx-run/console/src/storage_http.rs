@@ -86,7 +86,7 @@ pub async fn context(
                 .map_err(|_| "mount_resolution_failed")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mapping = serde_json::from_slice(
+    let mapping = adx_agent_core::compat::from_slice(
         &tokio::fs::read(path)
             .await
             .map_err(|_| "shared_storage_unavailable")?,

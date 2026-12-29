@@ -2073,8 +2073,7 @@ async fn quota_update_endpoint_validates_the_request_and_reports_missing_quota()
         .request("PUT", "/v1/workspaces/quota2/quota", json!({}))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    // epoch 等未实现字段不得被静默丢弃（M8：deny_unknown_fields → 400，
-    // 防止调用方误以为 CAS 语义已生效）。
+    // epoch is a known delete precondition. Quota writes do not support CAS.
     let (status, _) = fixture
         .request(
             "PUT",
@@ -2083,12 +2082,12 @@ async fn quota_update_endpoint_validates_the_request_and_reports_missing_quota()
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    // 未纳管配额 → 404 not_found。
+    // An ordinary extension still reaches the same unmanaged workspace.
     let (status, error) = fixture
         .request(
             "PUT",
             "/v1/workspaces/quota2/quota",
-            json!({"limit_bytes":1048576}),
+            json!({"limit_bytes":1048576,"hint":true}),
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);

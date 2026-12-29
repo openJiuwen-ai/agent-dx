@@ -14,7 +14,6 @@ pub enum MountType {
 
 /// Ownership and permissions applied only when a Local source directory is created.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CreateOptions {
     pub uid: u32,
     pub gid: u32,
@@ -39,7 +38,6 @@ impl CreateOptions {
 
 /// Agent templates currently expose Local bind mounts; Platform also supports other sources.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Mount {
     #[serde(rename = "type")]
     pub kind: MountType,

@@ -65,17 +65,19 @@ impl Session {
                 "at least one administrator key required".into(),
             ));
         }
-        let current = self.list_credentials().await?;
-        let mut expected = BTreeMap::new();
+        // Lua compares bytes. Re-encoding a typed credential would drop
+        // extensions and report a concurrent change even on an idle store.
+        let expected = self.credential_records().await?;
         let mut removed = Vec::new();
-        for (id, credential) in current {
-            if desired.contains_key(&id) && !credential.administrator {
+        for (id, raw) in &expected {
+            let credential: Credential = decode(raw)?;
+            credential.validate()?;
+            if desired.contains_key(id) && !credential.administrator {
                 return Err(Error::Conflict);
             }
-            if credential.administrator && !desired.contains_key(&id) {
+            if credential.administrator && !desired.contains_key(id) {
                 removed.push(id.clone());
             }
-            expected.insert(id, encode(&credential)?);
         }
         let [header_value] = self.store.fields([HEADER.into()]).await?;
         self.header(&header_value)?;
@@ -123,7 +125,7 @@ impl Session {
         }
     }
 
-    pub async fn list_credentials(&self) -> Result<BTreeMap<String, Credential>> {
+    async fn credential_records(&self) -> Result<BTreeMap<String, String>> {
         let [header_value] = self.store.fields([HEADER.into()]).await?;
         self.header(&header_value)?;
         let expected_header = self.epoch.to_string();
@@ -132,8 +134,12 @@ impl Session {
             .arg(2).arg(&self.store.key).arg(format!("{}:credentials", self.store.key))
             .arg(expected_header);
         let values: Option<BTreeMap<String, String>> = self.store.query(command).await?;
-        values
-            .ok_or(Error::Conflict)?
+        values.ok_or(Error::Conflict)
+    }
+
+    pub async fn list_credentials(&self) -> Result<BTreeMap<String, Credential>> {
+        self.credential_records()
+            .await?
             .into_iter()
             .map(|(id, value)| {
                 let credential: Credential = decode(&value)?;
@@ -152,18 +158,14 @@ impl Session {
         let expected_header = self.epoch.to_string();
         // Compare the inspected opaque record as well as the Coordinator header.
         // Administrator bootstrap credentials are managed by deployment config.
-        let credential = match self.credential(id).await {
-            Ok(c) if c.administrator => {
+        let encoded = match self.credential_record(id).await {
+            Ok((c, _)) if c.administrator => {
                 return Err(Error::Invalid("only tenant keys can be revoked".into()))
             }
-            Ok(c) => Some(c),
-            Err(Error::NotFound) => None,
+            Ok((_, raw)) => raw,
+            Err(Error::NotFound) => String::new(),
             Err(e) => return Err(e),
         };
-        let encoded = credential
-            .map(|c| serde_json::to_string(&c))
-            .transpose()
-            .map_err(|_| Error::Invalid("credential encoding failed".into()))?;
         let mut command = redis::cmd("EVAL");
         command
             .arg(
@@ -183,7 +185,7 @@ impl Session {
             .arg(format!("{}:revoked-credentials", self.store.key))
             .arg(expected_header)
             .arg(id)
-            .arg(encoded.unwrap_or_default());
+            .arg(encoded);
         let accepted: u64 = self.store.query(command).await?;
         if accepted != 1 {
             return Err(Error::Conflict);

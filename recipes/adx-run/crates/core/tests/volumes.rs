@@ -6,8 +6,8 @@ fn template_renders_stable_volume_definitions_and_references_without_host_paths(
     let template: TemplateVersion = serde_json::from_value(json!({
         "name":"app","version":"1","image":"image","isolation_runtime":"runc",
         "resources":{"cpu_millis":1000,"memory_mib":128},
-        "volumes":[{"id":"workspace-${user}","source":{"type":"directory","storage_domain":"sfs","path":"workspaces/tenant/${user}"},"create_if_missing":true}],
-        "mounts":[{"type":"bind","volume_id":"workspace-${user}","target":"/workspace","options":["rw"]}]
+        "volumes":[{"id":"workspace-${user}","source":{"type":"directory","hint":1,"storage_domain":"sfs","path":"workspaces/tenant/${user}"},"create_if_missing":true}],
+        "mounts":[{"type":"bind","hint":2,"volume_id":"workspace-${user}","target":"/workspace","options":["rw"]}]
     })).unwrap();
     template.validate().unwrap();
     let parameters = [("user".into(), "alice".into())].into();
@@ -17,6 +17,8 @@ fn template_renders_stable_volume_definitions_and_references_without_host_paths(
     assert_eq!(value[0]["access_mode"], "shared");
     assert_eq!(value[0]["source"]["path"], "workspaces/tenant/alice");
     let mounts = serde_json::to_value(template.render_mounts(&parameters).unwrap()).unwrap();
+    assert!(value[0]["source"].get("hint").is_none());
+    assert!(mounts[0].get("hint").is_none());
     assert_eq!(mounts[0]["volume_id"], "workspace-alice");
     assert!(mounts[0].get("host_path").is_none());
 }

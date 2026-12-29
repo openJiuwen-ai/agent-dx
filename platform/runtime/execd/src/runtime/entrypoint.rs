@@ -18,7 +18,6 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ProcessSpec {
     version: u32,
     args: Vec<String>,
@@ -496,7 +495,7 @@ fn read_specs(
             path.display()
         )
     })?;
-    let spec: ProcessSpec = serde_json::from_str(&content)
+    let spec: ProcessSpec = adx_core::compat::from_str(&content)
         .map_err(|error| format!("invalid image process config {}: {error}", path.display()))?;
     if spec.version != CONFIG_VERSION {
         return Err(format!(

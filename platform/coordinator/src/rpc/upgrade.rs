@@ -62,7 +62,6 @@ struct Begin {
     target_image: String,
     #[serde(default)]
     scoped_registration: bool,
-    #[serde(deserialize_with = "adx_core::reject_ignored_fields")]
     nodes: Vec<UpgradeNode>,
 }
 #[derive(Clone, Default, Deserialize)]
@@ -108,7 +107,8 @@ impl Action {
 }
 
 fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value).map_err(|_| Error::Invalid("invalid upgrade request".into()))
+    adx_core::compat::from_value(value)
+        .map_err(|_| Error::Invalid("invalid upgrade request".into()))
 }
 
 fn require_bootstrap_session(
@@ -599,15 +599,17 @@ impl CoordinatorRpc {
                     "Coordinator handover in progress; operation not accepted".into(),
                 ));
             }
-            let owner = self.0.upgrade_lock.lock().await;
             if suffix == "tasks" {
-                return self.begin_upgrade(parse(body)?).await;
+                let request = parse(body)?;
+                let _owner = self.0.upgrade_lock.lock().await;
+                return self.begin_upgrade(request).await;
             }
             let (id, action) = suffix
                 .strip_prefix("tasks/")
                 .and_then(|s| s.split_once('/'))
                 .ok_or(Error::NotFound)?;
             let request: Action = parse(body)?;
+            let owner = self.0.upgrade_lock.lock().await;
             if request.task_id != id || request.operation_id.trim().is_empty() {
                 return Err(Error::Conflict);
             }

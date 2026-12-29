@@ -60,6 +60,9 @@ mod tests {
         source.validate().unwrap();
         assert_eq!(source.length, 42);
         assert_eq!(source.binding.payload, vec![1]);
+        let rewritten = serde_json::to_value(&source).unwrap();
+        assert!(rewritten.get("future").is_none());
+        assert!(rewritten["binding"].get("future").is_none());
         source.binding.kind.clear();
         assert!(source.validate().is_err());
     }

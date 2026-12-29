@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 
 /// Protocol configuration; template names and bindings belong to the platform directory.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Config {
     pub domain: String,
     pub envd_version: String,
@@ -131,9 +131,16 @@ mod tests {
             "envdIngressSources":["10.0.0.2"]});
         let config: Config = serde_json::from_value(settings.clone()).unwrap();
         assert!(config.validate(Some(&profile())).is_ok());
-        let mut legacy = settings;
-        legacy["gatewayEnvdAuth"] = json!(true);
-        assert!(serde_json::from_value::<Config>(legacy).is_err());
+        // The removed switch cannot change gateway authentication or relax its ACL.
+        for value in [true, false] {
+            let mut legacy = settings.clone();
+            legacy["gatewayEnvdAuth"] = json!(value);
+            let mut parsed: Config = adx_core::compat::from_value(legacy).unwrap();
+            assert_eq!(parsed.envd_ingress_sources, config.envd_ingress_sources);
+            assert!(parsed.validate(Some(&profile())).is_ok());
+            parsed.envd_ingress_sources.clear();
+            assert!(parsed.validate(Some(&profile())).is_err());
+        }
     }
 
     #[test]

@@ -337,6 +337,8 @@ fn decode(values: Vec<Option<String>>) -> Result<CoordinatorEndpoint> {
     struct Header {
         epoch: u64,
     }
+    // This projection intentionally skips the rest of the control header.
+    // Coordinator diagnoses extensions when reading the complete record.
     let header: Header = serde_json::from_str(values[1].as_deref().ok_or(Error::NotFound)?)
         .map_err(|_| Error::Unavailable("invalid discovery epoch".into()))?;
     if endpoint.epoch != header.epoch {

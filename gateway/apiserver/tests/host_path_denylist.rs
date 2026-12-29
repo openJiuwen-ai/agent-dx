@@ -828,7 +828,7 @@ async fn the_administrator_api_adds_overwrites_lists_and_removes_entries() {
 }
 
 #[tokio::test]
-async fn the_administrator_api_rejects_tenants_bad_paths_and_unknown_fields() {
+async fn the_administrator_api_rejects_tenants_bad_paths_and_invalid_types() {
     let fixture = AdminFixture::new().await;
     for (method, body) in [
         ("GET", ""),
@@ -862,7 +862,7 @@ async fn the_administrator_api_rejects_tenants_bad_paths_and_unknown_fields() {
             "POST",
             "/api/admin/v1/host-path-denylist",
             ADMIN_KEY,
-            &json!({"path": "/mnt/workspaces", "unexpected": true}).to_string(),
+            &json!({"path": "/mnt/workspaces", "comment": true}).to_string(),
         )
         .await;
     assert_eq!(status, 400, "{payload}");
@@ -915,7 +915,8 @@ async fn admin_api_stores_and_lists_caller_supplied_denial() {
                 "path": "/mnt/workspaces/tenant-a",
                 "reason": "workspace quota exceeded",
                 "comment": "private note",
-                "denial": denial
+                "unexpected": true,
+                "denial": {"code":denial["code"], "message":denial["message"], "extra":1}
             })
             .to_string(),
         )
@@ -938,7 +939,7 @@ async fn admin_api_rejects_invalid_denial_and_old_coordinator_drops_detail() {
         json!({"code": "WorkspaceQuotaExceeded"}),
         json!({"code": "WorkspaceQuotaExceeded", "message": ""}),
         json!({"code": "WorkspaceQuotaExceeded", "message": "bad\nmessage"}),
-        json!({"code": "WorkspaceQuotaExceeded", "message": "ok", "extra": 1}),
+        json!({"code": "WorkspaceQuotaExceeded", "message": 1}),
     ] {
         let (status, body) = fixture
             .call(

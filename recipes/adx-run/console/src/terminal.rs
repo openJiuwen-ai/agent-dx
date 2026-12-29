@@ -35,7 +35,6 @@ impl HelperDecoder {
 }
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Profile {
     pub tenant: String,
     pub template: String,

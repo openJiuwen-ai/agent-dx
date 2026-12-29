@@ -176,6 +176,7 @@ dependencies = [
  "percent-encoding",
  "prost 0.13.5",
  "reqwest 0.13.5",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -204,14 +205,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "adx-core"
+name = "adx-compat"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_ignored",
  "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "adx-core"
+version = "0.1.0"
+dependencies = [
+ "adx-compat",
+ "serde",
+ "serde_ignored",
+ "serde_json",
  "sha2 0.10.9",
  "thiserror 1.0.69",
+ "uuid",
 ]
 
 [[package]]
@@ -273,6 +286,7 @@ dependencies = [
 name = "adx-process"
 version = "0.1.0"
 dependencies = [
+ "adx-compat",
  "clap",
  "libc",
  "serde",

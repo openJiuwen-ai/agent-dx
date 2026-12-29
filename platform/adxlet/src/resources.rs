@@ -32,8 +32,7 @@ pub struct Observation {
     pub devices: Vec<Device>,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone)]
 pub enum ResourceSource {
     File {
         path: PathBuf,
@@ -46,6 +45,54 @@ pub enum ResourceSource {
         disk_path: PathBuf,
         valid_for_seconds: u64,
     },
+}
+
+// Reading the fields before dispatching on kind preserves extension warnings
+// and keeps settings belonging to a different source mutually exclusive.
+#[derive(Deserialize)]
+struct ResourceSettings {
+    kind: String,
+    #[serde(default, deserialize_with = "supplied")]
+    path: Option<PathBuf>,
+    #[serde(default, deserialize_with = "supplied")]
+    socket: Option<PathBuf>,
+    #[serde(default, deserialize_with = "supplied")]
+    disk_path: Option<PathBuf>,
+    #[serde(default, deserialize_with = "supplied")]
+    valid_for_seconds: Option<u64>,
+}
+
+// Omission is permitted. An explicit null must not bypass variant checks.
+fn supplied<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+impl<'de> Deserialize<'de> for ResourceSource {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        let value: ResourceSettings = adx_core::compat::object(input)?;
+        match (
+            value.kind.as_str(),
+            value.path,
+            value.socket,
+            value.disk_path,
+            value.valid_for_seconds,
+        ) {
+            ("file", Some(path), None, None, None) => Ok(Self::File { path }),
+            ("sandboxd", None, Some(socket), None, Some(valid_for_seconds)) => Ok(Self::Sandboxd {
+                socket,
+                valid_for_seconds,
+            }),
+            ("auto", None, None, Some(disk_path), Some(valid_for_seconds)) => Ok(Self::Auto {
+                disk_path,
+                valid_for_seconds,
+            }),
+            _ => Err(serde::de::Error::custom(
+                "invalid or conflicting resource source settings",
+            )),
+        }
+    }
 }
 impl ResourceSource {
     pub async fn sample(&self, timeout: Duration) -> Result<(Observation, Duration)> {
@@ -408,7 +455,7 @@ impl PressureResources {
     }
 }
 #[derive(Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct PressurePolicy {
     pub memory_high_percent: u8,
     pub memory_low_percent: u8,
