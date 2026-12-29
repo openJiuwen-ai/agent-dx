@@ -727,6 +727,12 @@ impl ReadPlan {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PeerOp {
+    Connect,
+    Disconnect,
+}
+
 /// The only fakeable boundary in unit tests: every implementation below this
 /// trait represents the external CANN/HIXL/ACL side of the transport.
 #[cfg(any(feature = "hixl", test))]
@@ -736,8 +742,7 @@ trait NativeBackend: Send + 'static {
     where
         Self: Sized;
     fn hccs_domain_id(&self) -> Option<u64>;
-    fn connect(&mut self, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError>;
-    fn disconnect(&mut self, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError>;
+    fn peer_op(&mut self, op: PeerOp, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError>;
     fn reserve_export(
         &mut self,
         slot_id: u64,
@@ -954,7 +959,7 @@ impl<B: NativeBackend> RuntimeCore<B> {
             return Ok(());
         }
         let timeout_ms = deadline_timeout_ms(deadline, HixlPhase::Connect)?;
-        if let Err(error) = self.backend.connect(peer, timeout_ms) {
+        if let Err(error) = self.backend.peer_op(PeerOp::Connect, peer, timeout_ms) {
             if error.accepted || error.status == Some(HIXL_QUARANTINED) {
                 self.quarantine_generation();
                 return Err(HixlError::new(
@@ -991,7 +996,7 @@ impl<B: NativeBackend> RuntimeCore<B> {
         }
         let timeout_ms =
             deadline_timeout_ms(deadline, phase).inspect_err(|_| self.quarantine_generation())?;
-        if let Err(error) = self.backend.disconnect(peer, timeout_ms) {
+        if let Err(error) = self.backend.peer_op(PeerOp::Disconnect, peer, timeout_ms) {
             self.quarantine_generation();
             return Err(HixlError::new(
                 phase,
@@ -1792,12 +1797,8 @@ fn map_native_error(
 
 #[cfg(feature = "hixl")]
 enum Command {
-    Connect {
-        peer: String,
-        deadline: Instant,
-        reply: SyncSender<Result<(), HixlError>>,
-    },
-    Disconnect {
+    Peer {
+        op: PeerOp,
         peer: String,
         deadline: Instant,
         reply: SyncSender<Result<(), HixlError>>,
@@ -1992,54 +1993,46 @@ impl HixlRuntime {
     }
 
     pub fn connect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError> {
-        #[cfg(not(feature = "hixl"))]
-        {
-            let _ = (peer, deadline);
-            Err(HixlError::unsupported(
-                HixlPhase::Connect,
-                "afs-transport was built without the hixl feature",
-            ))
-        }
-        #[cfg(feature = "hixl")]
-        {
-            let (reply, receiver) = mpsc::sync_channel(1);
-            self.send(
-                Command::Connect {
-                    peer: peer.to_owned(),
-                    deadline,
-                    reply,
-                },
-                HixlPhase::Connect,
-            )?;
-            recv_reply(receiver, HixlPhase::Connect)
-        }
+        self.peer_op(PeerOp::Connect, peer, deadline)
     }
 
     /// Closes one UB CTP link after earlier owner commands. Missing peers succeed.
     /// An expired deadline or failed native close quarantines the generation.
     pub fn disconnect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError> {
+        self.peer_op(PeerOp::Disconnect, peer, deadline)
+    }
+
+    fn peer_op(&self, op: PeerOp, peer: &str, deadline: Instant) -> Result<(), HixlError> {
+        let phase = match op {
+            PeerOp::Connect => HixlPhase::Connect,
+            PeerOp::Disconnect => HixlPhase::Disconnect,
+        };
         #[cfg(not(feature = "hixl"))]
         {
             let _ = (peer, deadline);
             Err(HixlError::unsupported(
-                HixlPhase::Disconnect,
+                phase,
                 "afs-transport was built without the hixl feature",
             ))
         }
         #[cfg(feature = "hixl")]
         {
             let (reply, receiver) = mpsc::sync_channel(1);
-            // Like slot release, closing an admitted link must survive queue pressure
-            // and wait for the owner's verdict even if the deadline elapses.
-            self.release_slots(
-                Command::Disconnect {
-                    peer: peer.to_owned(),
-                    deadline,
-                    reply,
-                },
-                receiver,
-                HixlPhase::Disconnect,
-            )
+            let command = Command::Peer {
+                op,
+                peer: peer.to_owned(),
+                deadline,
+                reply,
+            };
+            match op {
+                PeerOp::Connect => {
+                    self.send(command, phase)?;
+                    recv_reply(receiver, phase)
+                }
+                // Closing an admitted link must survive queue pressure and wait for
+                // the owner's verdict even if the deadline elapses.
+                PeerOp::Disconnect => self.release_slots(command, receiver, phase),
+            }
         }
     }
 
@@ -2449,22 +2442,16 @@ fn owner_loop<B: NativeBackend>(
     let mut pipeline = async_reads::ReadPipeline::new(core.options.reader_async_depth);
     while let Some(command) = pipeline.next(&mut core, &receiver, &status) {
         let should_stop = match command {
-            Command::Connect {
+            Command::Peer {
+                op,
                 peer,
                 deadline,
                 reply,
             } => {
-                let result = core.connect(&peer, deadline);
-                update_status(&status, core.status());
-                let _ = reply.send(result);
-                false
-            }
-            Command::Disconnect {
-                peer,
-                deadline,
-                reply,
-            } => {
-                let result = core.disconnect(&peer, deadline);
+                let result = match op {
+                    PeerOp::Connect => core.connect(&peer, deadline),
+                    PeerOp::Disconnect => core.disconnect(&peer, deadline),
+                };
                 update_status(&status, core.status());
                 let _ = reply.send(result);
                 false
@@ -2888,32 +2875,18 @@ impl NativeBackend for RealNative {
         self.hccs_domain_id
     }
 
-    fn connect(&mut self, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError> {
+    fn peer_op(&mut self, op: PeerOp, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError> {
         let peer = native_peer(peer)?;
         let handle = self.handle.ok_or_else(native_not_initialized)?;
         let mut error = ErrorBuffer::default();
-        // SAFETY: the handle, NUL-terminated peer, and writable error buffer are live;
-        // the owner thread has exclusive access to the native engine.
-        let status = unsafe {
-            (self.api.afs_hixl_connect)(
-                handle.as_ptr(),
-                peer.as_ptr(),
-                timeout_ms,
-                error.ptr(),
-                ERR_BYTES,
-            )
+        let call = match op {
+            PeerOp::Connect => self.api.afs_hixl_connect,
+            PeerOp::Disconnect => self.api.afs_hixl_disconnect,
         };
-        error.check_status(status, false)
-    }
-
-    fn disconnect(&mut self, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError> {
-        let peer = native_peer(peer)?;
-        let handle = self.handle.ok_or_else(native_not_initialized)?;
-        let mut error = ErrorBuffer::default();
-        // SAFETY: the ACL owner exclusively holds the engine and the peer and
-        // writable error buffer remain live throughout this synchronous call.
+        // SAFETY: both synchronous calls use the owner thread's exclusive engine
+        // handle and borrow the live NUL-terminated peer and writable error buffer.
         let status = unsafe {
-            (self.api.afs_hixl_disconnect)(
+            call(
                 handle.as_ptr(),
                 peer.as_ptr(),
                 timeout_ms,
