@@ -48,6 +48,7 @@ pub(super) fn health(node: &Node) -> CheckResult {
 
 fn actual_mode(status: &RuntimeStatus) -> &'static str {
     match status.transport {
+        ReadTransport::AutoDirect => "unresolved",
         ReadTransport::Roce if status.relay_hbm_budget_bytes != 0 => "roce_relay",
         ReadTransport::Roce => "roce_direct",
         ReadTransport::UbCtp => "ub_ctp_direct",
@@ -133,11 +134,20 @@ fn hixl_check(
             let engine_id = info
                 .map(|info| info.engine_id.as_str())
                 .or_else(|| device.map(|device| device.engine_id.as_str()));
+            let listener = device.and_then(|device| {
+                if config.transport == crate::config::HixlTransport::Auto {
+                    lane_status
+                        .filter(|s| s.transport == ReadTransport::Roce)
+                        .and_then(|_| config.listener_candidate(device))
+                } else {
+                    device.device_listen_port
+                }
+            });
             let mut lane = json!({
                 "lane_id": index,
                 "capabilities": startup.lane_capabilities(index),
                 "device_id": device.map(|device| device.device_id),
-                "device_listen_port": device.and_then(|device| device.device_listen_port),
+                "device_listen_port": listener,
                 "engine_id": engine_id,
                 "engine_generation": info.map(|info| info.generation),
                 "state": state,
@@ -179,6 +189,14 @@ fn hixl_check(
         "receive_slots_in_use": status.map_or(0, |status| status.receive_slots_in_use),
         "export_slots_in_use": status.map_or(0, |status| status.export_slots_in_use)
     });
+    if config.transport == crate::config::HixlTransport::Auto {
+        body["auto_selection_reason"] = json!(status.and_then(|status| match status.transport {
+            ReadTransport::HccsFabric => Some("fabric_single_protocol_only"),
+            ReadTransport::Roce => Some("soc_roce"),
+            ReadTransport::UbCtp => Some("soc_ub_ctp"),
+            ReadTransport::AutoDirect | ReadTransport::Hccs => None,
+        }));
+    }
     set_topology(&mut body, status, None, config.transport);
     CheckResult {
         configured,
@@ -451,6 +469,64 @@ mod hixl_health_tests {
         assert_eq!(check.body["lanes"][0]["actual_mode"], "hccs_fabric");
         assert_eq!(check.body["lanes"][0]["internal_protocol_version"], 1);
         assert_eq!(check.body["lanes"][0]["relay_hbm_budget_bytes"], 0);
+    }
+
+    #[test]
+    fn auto_transport_reports_only_the_selected_mode_and_effective_listener() {
+        for (transport, mode, reason, port) in [
+            (ReadTransport::Roce, "roce_direct", "soc_roce", Some(17920)),
+            (ReadTransport::UbCtp, "ub_ctp_direct", "soc_ub_ctp", None),
+            (
+                ReadTransport::HccsFabric,
+                "hccs_fabric",
+                "fabric_single_protocol_only",
+                None,
+            ),
+        ] {
+            let config = HixlConfig {
+                transport: HixlTransport::Auto,
+                fabric_mem: transport.is_fabric_mem(),
+                devices: vec![HixlDeviceConfig {
+                    device_id: 3,
+                    engine_id: "192.0.2.10:7920".into(),
+                    device_listen_port: None,
+                }],
+                ..Default::default()
+            };
+            let status = RuntimeStatus {
+                transport,
+                relay_hbm_budget_bytes: 0,
+                hccs_domain_id: (transport != ReadTransport::Roce).then_some(0),
+                ..hccs_status()
+            };
+            let check = hixl_check(
+                &config,
+                DataMode::Auto,
+                true,
+                Some(&status),
+                &HixlStartup::default(),
+                &[],
+                std::slice::from_ref(&status),
+            );
+            assert_eq!(check.body["transport"], "auto");
+            assert_eq!(check.body["actual_mode"], mode);
+            assert_eq!(check.body["auto_selection_reason"], reason);
+            assert_eq!(
+                check.body["lanes"][0]["device_listen_port"],
+                serde_json::json!(port)
+            );
+            let off = hixl_check(
+                &config,
+                DataMode::Auto,
+                true,
+                None,
+                &HixlStartup::default(),
+                &[],
+                &[],
+            );
+            assert!(off.body["auto_selection_reason"].is_null());
+            assert!(off.body["actual_mode"].is_null());
+        }
     }
 
     #[test]

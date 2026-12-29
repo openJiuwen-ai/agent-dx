@@ -506,6 +506,96 @@ mod lifecycle {
     }
 
     #[test]
+    fn auto_direct_rolls_back_different_resolved_transports_in_either_order() {
+        for first_is_ub in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let lanes = [0, 1].map(|id| RuntimeOptions {
+                transport: ReadTransport::AutoDirect,
+                ..options(id, ReadTransport::Roce)
+            });
+            let result = HixlRuntimeGroup::start_with(
+                lanes.into(),
+                GroupHostBudget::default(),
+                |mut lane| {
+                    let ub = (lane.device_id == 0) == first_is_ub;
+                    lane.transport = if ub {
+                        ReadTransport::UbCtp
+                    } else {
+                        ReadTransport::Roce
+                    };
+                    Ok(fake_runtime(
+                        &lane,
+                        ub.then_some(0),
+                        None,
+                        Arc::clone(&calls),
+                    ))
+                },
+            );
+            let Err(error) = result else {
+                panic!("mixed direct lanes started")
+            };
+            assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[test]
+    fn auto_lane_conflict_cannot_be_masked_by_a_later_fallback() {
+        for (first, cleanup_fails) in [
+            (ReadTransport::Roce, false),
+            (ReadTransport::UbCtp, false),
+            (ReadTransport::UbCtp, true),
+        ] {
+            let mut starts = 0;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let lanes = [0, 1, 2].map(|id| RuntimeOptions {
+                transport: ReadTransport::AutoDirect,
+                ..options(id, ReadTransport::Roce)
+            });
+            let result = HixlRuntimeGroup::start_with(
+                lanes.into(),
+                GroupHostBudget::default(),
+                |mut lane| {
+                    starts += 1;
+                    let domain = match lane.device_id {
+                        0 => {
+                            lane.transport = first;
+                            (first == ReadTransport::UbCtp).then_some(7)
+                        }
+                        1 => {
+                            lane.transport = ReadTransport::UbCtp;
+                            Some(8)
+                        }
+                        _ => {
+                            return Err(HixlError::unavailable(
+                                HixlPhase::Initialize,
+                                crate::hixl::StartupFallback::TransportUnsupported,
+                                "unsupported third device",
+                            ));
+                        }
+                    };
+                    let failure = (cleanup_fails && lane.device_id == 1)
+                        .then(|| shutdown_error("second lane did not drain"));
+                    Ok(fake_runtime(&lane, domain, failure, Arc::clone(&calls)))
+                },
+            );
+            let Err(error) = result else {
+                panic!("accepted conflicting lanes");
+            };
+            let expected = if cleanup_fails {
+                HixlErrorKind::ShutdownIncomplete
+            } else {
+                HixlErrorKind::InvalidArgument
+            };
+            assert_eq!(error.kind, expected);
+            assert_eq!(error.phase, HixlPhase::Start);
+            assert_eq!(error.startup_fallback, None);
+            assert_eq!(starts, 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[test]
     fn hccs_domain_mismatch_cleans_all_started_lanes() {
         let calls = Arc::new(AtomicUsize::new(0));
         let closure_calls = Arc::clone(&calls);
@@ -577,7 +667,8 @@ mod lifecycle {
                 };
                 assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
             }
-            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            let started = if domains[0].is_none() { 1 } else { 2 };
+            assert_eq!(calls.load(Ordering::SeqCst), started);
         }
     }
 

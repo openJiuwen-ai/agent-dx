@@ -198,29 +198,30 @@ impl HixlRuntimeGroup {
         let mut lanes = Vec::with_capacity(options.len());
         for options in options {
             let device = options.device_id;
-            match start_lane(options) {
-                Ok(lane) => lanes.push(lane),
+            let lane = match start_lane(options) {
+                Ok(lane) => lane,
                 Err(mut error) => {
                     error.message = format!("device {device}: {}", error.message);
                     return Err(rollback_start(&lanes, error));
                 }
+            };
+            // Include this lane in rollback and reject conflicts before a later
+            // capability refusal can turn a configuration error into fallback.
+            let transport = lane.info.transport;
+            let domain = lane.info.hccs_domain_id;
+            lanes.push(lane);
+            let first = &lanes[0].info;
+            if transport != first.transport {
+                let error = group_option_error("HIXL lanes selected different direct transports");
+                return Err(rollback_start(&lanes, start_phase(error)));
             }
-        }
-        if lanes[0].info().transport.requires_super_pod_id() {
-            let expected_domain = lanes[0].info().hccs_domain_id;
-            if expected_domain.is_none()
-                || lanes
-                    .iter()
-                    .skip(1)
-                    .any(|lane| lane.info().hccs_domain_id != expected_domain)
+            if transport.requires_super_pod_id()
+                && (domain.is_none() || domain != first.hccs_domain_id)
             {
-                let error = HixlError::new(
-                    HixlPhase::Start,
-                    HixlErrorKind::InvalidArgument,
-                    None,
+                let error = group_option_error(
                     "HCCS and UB CTP lanes must report the same verified super-pod ID",
                 );
-                return Err(rollback_start(&lanes, error));
+                return Err(rollback_start(&lanes, start_phase(error)));
             }
         }
         Ok(Arc::new(Self { lanes }))

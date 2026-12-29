@@ -100,6 +100,8 @@ uint32_t sync_status = 0;
 size_t sync_calls = 0;
 size_t finalizations = 0;
 size_t feature_probes = 0;
+size_t soc_calls = 0;
+int32_t expected_soc_device = -1;
 size_t engine_init_calls = 0;
 size_t acl_init_calls = 0;
 size_t count_calls = 0;
@@ -273,7 +275,11 @@ extern "C" aclError aclrtSetCurrentContext(aclrtContext) {
     return acl_failure_step == 6 ? collision : ACL_SUCCESS;
 }
 extern "C" aclError aclrtDestroyContext(aclrtContext) { return ACL_SUCCESS; }
-extern "C" const char *aclrtGetSocName() { return soc_name; }
+extern "C" const char *aclrtGetSocName() {
+    ++soc_calls;
+    if (expected_soc_device >= 0) { assert(last_bound == expected_soc_device); }
+    return soc_name;
+}
 extern "C" aclError aclrtGetDeviceInfo(uint32_t, aclrtDevAttr attr, int64_t *value) {
     assert(attr == ACL_DEV_ATTR_SUPER_POD_ID);
     if (fail_domain) { return domain_error; }
@@ -845,6 +851,82 @@ int main(int argc, char **argv) {
     std::strcpy(injected.hixl, "9.2.0");
     injected.auto_connect = AFS_HIXL_CAP_SUPPORTED;
     injected.client_server_comm = AFS_HIXL_CAP_SUPPORTED;
+    if (scenario.rfind("auto-", 0) == 0) {
+        assert(afs_hixl_module_abi_version() == 1);
+        visible_devices = 4;
+        expected_soc_device = 3;
+        uint32_t selected = 99;
+        actual_domain = 99;
+        const auto start = [&](uint32_t reply, uint32_t *out) {
+            return afs_hixl_start_auto_direct_v1(3, "127.0.0.1:7920", 27666, reply_length, 2, 1,
+                                                 reply, out, &caps, &actual_domain, &runtime, error, sizeof(error));
+        };
+        if (scenario == "auto-invalid") {
+            assert(start(2, &selected) == hixl::PARAM_INVALID && !selected);
+            assert(start(0, nullptr) == hixl::PARAM_INVALID);
+            assert(!acl_init_calls && !runtime && !actual_domain);
+            return 0;
+        }
+        if (scenario == "auto-unknown") {
+            for (const char *bad : {"", "Unknown", "Ascend910", "Ascend910BB", "Ascend910_93910", "Ascend9500",
+                                    static_cast<const char *>(nullptr)}) {
+                soc_name = bad;
+                selected = 99;
+                const bool missing = !bad || !*bad;
+                assert(start(0, &selected) == (missing ? hixl::FAILED : hixl::UNSUPPORTED));
+                assert(caps.reserved[0] == (missing ? AFS_HIXL_STEP_UNKNOWN : AFS_HIXL_STEP_UNSUPPORTED_SOC));
+                assert(!selected && !runtime && !actual_domain && !engine_init_calls && !registrations);
+                assert(acl_finalize_calls == acl_init_calls && device_resets[3] == acl_init_calls);
+            }
+            return 0;
+        }
+        ub_ctp_mode = scenario.rfind("auto-a5", 0) == 0;
+        soc_name = ub_ctp_mode ? "Ascend950DT_9574" :
+                   scenario.rfind("auto-a2", 0) == 0 ? "Ascend910B2" : "Ascend910_9382";
+        expected_listen_port = ub_ctp_mode ? 0 : 27666;
+        check_reply_pages = scenario.find("-reply") != std::string::npos;
+        fail_host_initialize = scenario.find("-initialize") != std::string::npos;
+        fail_domain = scenario == "auto-a5-domain";
+        if (scenario == "auto-a5-conflict") { assert(setenv("HCCL_INTRA_ROCE_ENABLE", "1", 1) == 0); }
+        if (scenario == "auto-a5-reply-rollback") { fail_host_alloc_at = 1; }
+        ub_null_handle = scenario == "auto-a5-register";
+        const auto status = start(check_reply_pages, &selected);
+        assert(acl_init_calls == 1 && count_calls == 1 && bind_calls == 1 && soc_calls == 1);
+        assert(std::strcmp(caps.soc, soc_name) == 0 && !caps.allocator && !fabric_opens);
+        if (status != hixl::SUCCESS) { assert(!selected && !actual_domain); }
+        if (scenario == "auto-a5-conflict" || fail_domain) {
+            assert(status == (fail_domain ? static_cast<uint32_t>(domain_error) : static_cast<uint32_t>(hixl::PARAM_INVALID)));
+            assert(caps.reserved[0] == (fail_domain ? AFS_HIXL_STEP_DOMAIN_LOOKUP : AFS_HIXL_STEP_UNKNOWN));
+            assert(!engine_init_calls && !runtime && acl_finalize_calls == 1 && device_resets[3] == 1);
+            return 0;
+        }
+        assert(engine_init_calls == 1);
+        if (fail_host_initialize || ub_null_handle) {
+            assert(status == hixl::FAILED && registrations == (ub_null_handle ? 2U : 0U));
+            assert(caps.reserved[0] == (ub_null_handle ? AFS_HIXL_STEP_ALLOCATION_REGISTRATION :
+                                                        AFS_HIXL_STEP_ENGINE_INITIALIZE));
+            if (ub_ctp_mode) {
+                assert(runtime && afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+                assert(!finalizations && !acl_finalize_calls && !ub_deregistrations);
+            } else {
+                assert(!runtime && acl_finalize_calls == 1);
+            }
+            return 0;
+        }
+        if (fail_host_alloc_at) {
+            assert(status != hixl::SUCCESS && !runtime && caps.reserved[0] == AFS_HIXL_STEP_ALLOCATION_REGISTRATION);
+            assert(ub_deregistrations == 2 && page_frees == 2 && registered_addresses.empty());
+        } else {
+            assert(status == hixl::SUCCESS && runtime && !caps.reserved[0]);
+            assert(selected == (ub_ctp_mode ? 4U : 1U) && actual_domain == (ub_ctp_mode ? 7U : 0U));
+            assert(registrations == 3 && allocations == (check_reply_pages ? 1U : 3U));
+            assert(page_attempts == (check_reply_pages ? 2U : 0U));
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+            afs_hixl_destroy(runtime);
+        }
+        assert(!allocations && page_frees == page_attempts && finalizations == 1 && acl_finalize_calls == 1);
+        return 0;
+    }
     if (scenario.rfind("startup-acl-", 0) == 0) {
         const bool retained = scenario == "startup-acl-zero-cleanup";
         const unsigned step = retained ? 3 : std::stoul(scenario.substr(std::strlen("startup-acl-")));

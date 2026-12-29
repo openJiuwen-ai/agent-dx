@@ -468,7 +468,11 @@ OwnerFs 继续通过 `RemoteFiles` 和 `OwnerPeerClient` 访问 Home。HIXL 客�
 尚未退役的槽。提交前超时会关掉 Commit 入口。Close 校验 peer、会话编号和 Home 代际，
 重启前的 Close 无法关闭同号新会话。
 
-HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。同一超节点内的 A5 可通过 UB CTP（`transport = "ub-ctp"`）在普通 Host 窗口之间直传，两端须显式选择 UB CTP，关闭中转池和 FabricMem；`auto` 不推断设备型号或链路。Home 排空窗口后还须等待访问端确认断链；超时则隔离资源。设备工作线程默认对每批 READ 或 WRITE 调用一次 `TransferSync`。
+HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport` 为 `"hccs"` 或 `"auto"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。同一超节点内的 A5 可通过 UB CTP（`transport = "ub-ctp"`）在普通 Host 窗口之间直传，两端均须关闭中转池和 FabricMem。
+
+`transport = "auto"` 只在启动时为指定设备选择单一协议，不扫描其他设备。普通 Host 按 SoC 选择 Device RoCE（A2 Ascend910B、受支持的 A3）或 UB CTP（A5 Ascend950）；FabricMem 只沿用同域 A3 HCCS，不混用 RoCE。组内各 lane 的实际协议须一致，HCCS 和 UB CTP 还须同域。OwnerFs HIXL v1 只协商具体协议，不传 `auto`；协议、域和窗口配置匹配时可与固定模式互通。保留启动探测和显式 `Connect`，不注入 `LocalCommRes` 1.3，不启用 `AutoConnect`，建链失败不换协议重试。
+
+Home 排空窗口后还须等待访问端确认断链；超时则隔离资源。设备工作线程默认对每批 READ 或 WRITE 调用一次 `TransferSync`。
 
 直传 Reader 可在每条 lane 上独立限制异步 READ 的在途批数。`reader_async_depth` 为 0 时保持同步；非零时 ACL owner 线程调用 `TransferAsync`，随后在同一线程通过 `GetTransferStatus` 轮询。仅一批在途时，轮询间让出 CPU；多批在途且没有可立即处理的命令时，按最早截止时间与 20 μs 的较小值请求等待。队首没有暂存命令时，新命令可提前唤醒等待；已有暂存命令时不得绕过它。实际唤醒时刻受系统调度影响。每一批都保留自己的描述符、接收槽和截止时间，可乱序完成。只有 SDK 确认完成后，才将接收槽交给调用方复制与校验。等待方离开时，由 owner 回收已完成但无人接收的槽。提交结果不确定、轮询失败或到期仍在途时隔离该代资源，不复用可能仍有 DMA 的窗口。写入与断链须等待在途 READ 收尾。异步深度不改变预读窗口策略、对端协商或线协议。
 

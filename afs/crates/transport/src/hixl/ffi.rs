@@ -161,7 +161,26 @@ bridge_api! { ReplyReceiveApi;
     ) -> u32;
 }
 
-bridge_api! { Api with async_read: AsyncReadApi with reply_receives: ReplyReceiveApi;
+// Optional ABI 1 extension. Fixed modes still work with modules without this symbol.
+bridge_api! { AutoDirectApi;
+    fn afs_hixl_start_auto_direct_v1(
+        device_id: i32,
+        engine_id: *const c_char,
+        roce_listen_port: u32,
+        window_bytes: usize,
+        receive_slots: usize,
+        export_slots: usize,
+        reply_receives: u32,
+        out_transport: *mut u32,
+        out_capabilities: *mut Capabilities,
+        out_hccs_domain_id: *mut u64,
+        out: *mut *mut c_void,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> u32;
+}
+
+bridge_api! { Api with async_read: AsyncReadApi with reply_receives: ReplyReceiveApi with auto_direct: AutoDirectApi;
     fn afs_hixl_start_v1(
         device_id: i32,
         engine_id: *const c_char,
@@ -428,21 +447,96 @@ mod tests {
         assert_eq!(options.max_transfer_count_per_batch, u32::MAX);
     }
 
+    // Only the version, auto-start and cleanup entry points are called.
+    const BASE_MODULE: &str = concat!(
+        "unsigned afs_hixl_module_abi_version(void) { return 1; }\n",
+        "void afs_hixl_start_v1(void) {} void afs_hixl_connect(void) {}\n",
+        "void afs_hixl_disconnect(void) {} void afs_hixl_reserve_export(void) {}\n",
+        "void afs_hixl_release_export(void) {} void afs_hixl_read_sync_batch(void) {}\n",
+        "void afs_hixl_write_batch(void) {} void afs_hixl_release_receives(void) {}\n",
+        "unsigned afs_hixl_shutdown(void *h, char *err, __SIZE_TYPE__ n) { return 0; }\n",
+        "void afs_hixl_destroy(void *h) {}\n",
+    );
+
+    #[test]
+    fn auto_direct_abi_requires_the_extension_and_a_concrete_direct_result() {
+        use crate::hixl::{ReadTransport, RealNative, RuntimeCore, RuntimeOptions};
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = super::super::RETAINED_START_TEST.lock().unwrap();
+        let extension = r#"
+            #include <stddef.h>
+            #include <stdint.h>
+            unsigned afs_hixl_start_auto_direct_v1(int32_t device, const char *engine,
+                uint32_t port, size_t window, size_t receives, size_t exports, uint32_t reply,
+                uint32_t *transport, void *caps, uint64_t *domain, void **out, char *err, size_t n) {
+                static int runtime;
+                if (port != 17920 || window != 4194304 || receives != 2 || exports != 3 || reply != 1)
+                    return 103900;
+                *transport = device;
+                *domain = 0;
+                *out = &runtime;
+                return 0;
+            }
+        "#;
+        for present in [false, true] {
+            let path = temp.path().join(format!("auto-{present}.so"));
+            let source = BASE_MODULE.to_owned() + if present { extension } else { "" };
+            compile(&path, &source, &[]);
+            // Match the loader's process lifetime, including quarantined handles.
+            let loaded = Box::leak(Box::new(load(path).unwrap()));
+            let api = loaded.api.as_ref().unwrap();
+            for (code, expected) in [
+                (1, Some(ReadTransport::Roce)),
+                (4, Some(ReadTransport::UbCtp)),
+                (3, None),
+            ] {
+                let options = RuntimeOptions {
+                    device_id: code,
+                    transport: ReadTransport::AutoDirect,
+                    reader_shared_slots: true,
+                    device_listen_port: Some(17920),
+                    receive_slots: 2,
+                    export_slots: 3,
+                    ..RuntimeOptions::default()
+                };
+                let result = RuntimeCore::new_with_generation(
+                    |opts| RealNative::start_with_api(opts, api),
+                    options,
+                    42,
+                );
+                if let Some(transport) = expected.filter(|_| present) {
+                    let mut core = result.unwrap();
+                    assert_eq!(core.info().transport, transport);
+                    assert_eq!(core.info().hccs_domain_id, (code == 4).then_some(0));
+                    assert_eq!(
+                        core.options.device_listen_port,
+                        (code == 1).then_some(17920)
+                    );
+                    core.shutdown().unwrap();
+                } else {
+                    let Err(error) = result else {
+                        panic!("unexpected auto startup")
+                    };
+                    assert_eq!(error.startup_fallback, None);
+                    assert_eq!(
+                        error.kind,
+                        if present {
+                            HixlErrorKind::ShutdownIncomplete
+                        } else {
+                            HixlErrorKind::NativeFailure
+                        }
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn async_read_requires_both_symbols_without_changing_abi_one() {
         let temp = tempfile::tempdir().unwrap();
-        // Only the version probe is called; the remaining stubs test symbol resolution.
-        let base = concat!(
-            "unsigned afs_hixl_module_abi_version(void) { return 1; }\n",
-            "void afs_hixl_start_v1(void) {} void afs_hixl_connect(void) {}\n",
-            "void afs_hixl_disconnect(void) {} void afs_hixl_reserve_export(void) {}\n",
-            "void afs_hixl_release_export(void) {} void afs_hixl_read_sync_batch(void) {}\n",
-            "void afs_hixl_write_batch(void) {} void afs_hixl_release_receives(void) {}\n",
-            "void afs_hixl_shutdown(void) {} void afs_hixl_destroy(void) {}\n",
-        );
         for (submit, poll) in [(false, false), (true, false), (false, true), (true, true)] {
             let module = temp.path().join(format!("read-{submit}-{poll}.so"));
-            let mut source = base.to_owned();
+            let mut source = BASE_MODULE.to_owned();
             if submit {
                 source.push_str("void afs_hixl_submit_read(void) {}\n");
             }
@@ -454,6 +548,7 @@ mod tests {
             let api = loaded.api.as_ref().unwrap();
             assert_eq!(api.supports_async_read(), submit && poll);
             assert!(api.reply_receives.is_none());
+            assert!(api.auto_direct.is_none());
             if !(submit && poll) {
                 let error = api.async_read().err().unwrap();
                 assert!(!error.accepted);

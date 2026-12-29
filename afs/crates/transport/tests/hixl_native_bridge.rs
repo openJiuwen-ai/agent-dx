@@ -136,6 +136,20 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         }
     }
     for scenario in [
+        "auto-invalid",
+        "auto-unknown",
+        "auto-a2",
+        "auto-a2-reply",
+        "auto-a3",
+        "auto-a3-reply",
+        "auto-a5",
+        "auto-a5-reply",
+        "auto-a5-conflict",
+        "auto-a5-domain",
+        "auto-a5-reply-rollback",
+        "auto-a5-register",
+        "auto-a5-initialize",
+        "auto-a3-initialize",
         "sdk-floor",
         "sdk-floor-cleanup-failure",
         "reply-sdk-floor",

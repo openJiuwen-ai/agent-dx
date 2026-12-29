@@ -761,13 +761,43 @@ uint32_t disconnect_peers(Runtime *runtime, char *error, size_t error_len) {
     return kSuccess;
 }
 
+bool is_a3_soc(const char *soc) {
+    // These are the A3 SoCs recognized by the paired HIXL generation.
+    static const std::set<std::string> a3_socs = {
+        "Ascend910_9391", "Ascend910_9381", "Ascend910_9392", "Ascend910_9382",
+        "Ascend910_9372", "Ascend910_9362"};
+    return a3_socs.find(soc) != a3_socs.end();
+}
+
+bool is_910b_soc(const char *soc) {
+    constexpr char family[] = "Ascend910B";
+    constexpr size_t length = sizeof(family) - 1;
+    return std::strncmp(soc, family, length) == 0 &&
+           (soc[length] == '\0' || (soc[length] >= '0' && soc[length] <= '9'));
+}
+
+bool is_950_soc(const char *soc) {
+    constexpr char family[] = "Ascend950";
+    constexpr size_t length = sizeof(family) - 1;
+    return std::strncmp(soc, family, length) == 0 && !(soc[length] >= '0' && soc[length] <= '9');
+}
+
+bool valid_ub_environment(char *error, size_t error_len) {
+    const char *intra_roce = std::getenv("HCCL_INTRA_ROCE_ENABLE");
+    if (intra_roce != nullptr && std::strcmp(intra_roce, "0") != 0) {
+        write_error(error, error_len, "UB CTP conflicts with HCCL_INTRA_ROCE_ENABLE; unset it or set 0");
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 extern "C" uint32_t afs_hixl_module_abi_version(void) {
     return AFS_HIXL_ABI_VERSION;
 }
 
-static uint32_t start_hixl(bool reply_receives,
+static uint32_t start_hixl(uint32_t reply_receives,
                            int32_t device_id,
                            const char *engine_id,
                            uint32_t device_listen_port,
@@ -775,6 +805,7 @@ static uint32_t start_hixl(bool reply_receives,
                            size_t receive_slots,
                            size_t export_slots,
                            uint32_t transport,
+                           uint32_t *out_auto_transport,
                            size_t buffer_pool_count,
                            size_t buffer_pool_size_mib,
                            const afs_hixl_fabric_options_t *fabric_options,
@@ -793,7 +824,9 @@ static uint32_t start_hixl(bool reply_receives,
     if (out_hccs_domain_id != nullptr) {
         *out_hccs_domain_id = 0;
     }
-    const bool ub_ctp = transport == AFS_HIXL_TRANSPORT_UB_CTP;
+    const bool auto_direct = out_auto_transport != nullptr;
+    if (auto_direct) { *out_auto_transport = 0; }
+    bool ub_ctp = transport == AFS_HIXL_TRANSPORT_UB_CTP;
     if ((ub_ctp && (device_listen_port != 0 || buffer_pool_count != 0 || link_priority > AFS_HIXL_LINK_PEER2PEER)) ||
         (!ub_ctp && link_priority != AFS_HIXL_LINK_DEFAULT)) {
         write_error(error, error_len, "invalid HIXL UB CTP pool, listener or link priority");
@@ -804,12 +837,12 @@ static uint32_t start_hixl(bool reply_receives,
     const bool relay = buffer_pool_count != 0 && buffer_pool_size_mib != 0;
     if (out_capabilities == nullptr || out_runtime == nullptr || out_hccs_domain_id == nullptr ||
         device_id < 0 || engine_id == nullptr || engine_id[0] == '\0' ||
-        device_listen_port > std::numeric_limits<uint16_t>::max() ||
+        reply_receives > 1 || device_listen_port > std::numeric_limits<uint16_t>::max() ||
         window_bytes == 0 || window_bytes > kMaxWindowBytes || receive_slots == 0 || export_slots == 0 ||
         receive_slots > kMaxHostSlotsPerPool || export_slots > kMaxHostSlotsPerPool ||
         receive_slots > std::numeric_limits<size_t>::max() - export_slots ||
         (receive_slots + export_slots) > std::numeric_limits<size_t>::max() / window_bytes ||
-        (transport != AFS_HIXL_TRANSPORT_ROCE && !hccs && !ub_ctp) ||
+        (!auto_direct && transport != AFS_HIXL_TRANSPORT_ROCE && !hccs && !ub_ctp) ||
         (reply_receives && fabric) ||
         ((buffer_pool_count == 0) != (buffer_pool_size_mib == 0)) ||
         (transport == AFS_HIXL_TRANSPORT_HCCS && !relay) || (fabric && relay) ||
@@ -831,11 +864,7 @@ static uint32_t start_hixl(bool reply_receives,
         return kResourceExhausted;
     }
     if (ub_ctp) {
-        const char *intra_roce = std::getenv("HCCL_INTRA_ROCE_ENABLE");
-        if (intra_roce != nullptr && std::strcmp(intra_roce, "0") != 0) {
-            write_error(error, error_len, "UB CTP conflicts with HCCL_INTRA_ROCE_ENABLE; unset it or set 0");
-            return kParamInvalid;
-        }
+        if (!valid_ub_environment(error, error_len)) { return kParamInvalid; }
     } else if (hccs) {
         const char *inter_hccs_disable = std::getenv("HCCL_INTER_HCCS_DISABLE");
         if (inter_hccs_disable != nullptr && std::strcmp(inter_hccs_disable, "FALSE") != 0) {
@@ -869,7 +898,6 @@ static uint32_t start_hixl(bool reply_receives,
         runtime->device_id = device_id;
         runtime->relay = relay;
         runtime->fabric = fabric;
-        runtime->ub_ctp = ub_ctp;
         runtime->window_bytes = window_bytes;
         runtime->receive.resize(receive_slots);
         runtime->exports.resize(export_slots);
@@ -897,36 +925,43 @@ static uint32_t start_hixl(bool reply_receives,
         if (soc && strnlen(soc, sizeof(caps.soc)) < sizeof(caps.soc)) {
             std::snprintf(caps.soc, sizeof(caps.soc), "%s", soc);
         }
-        if ((ub_ctp || hccs) && caps.soc[0] == '\0') {
+        if ((auto_direct || ub_ctp || hccs) && caps.soc[0] == '\0') {
             write_error(error, error_len, "aclrtGetSocName did not return a valid device family");
             cleanup_failed_start(holder, out_runtime);
             return kFailed;
         }
+        if (auto_direct) {
+            // Select on the bound device, before creating an engine or registering Host memory.
+            ub_ctp = is_950_soc(caps.soc);
+            if (ub_ctp) {
+                device_listen_port = 0;
+                if (!valid_ub_environment(error, error_len)) {
+                    cleanup_failed_start(holder, out_runtime);
+                    return kParamInvalid;
+                }
+            } else if (!is_910b_soc(caps.soc) && !is_a3_soc(caps.soc)) {
+                step = AFS_HIXL_STEP_UNSUPPORTED_SOC;
+                write_error(error, error_len, "automatic HIXL direct transport requires Ascend910B, supported A3 or Ascend950");
+                cleanup_failed_start(holder, out_runtime);
+                return kUnsupported;
+            }
+        }
+        runtime->ub_ctp = ub_ctp;
         if (ub_ctp) {
             std::fprintf(stderr, "AFS_HIXL_UB_CTP device=%d soc=%s\n", device_id,
                          soc != nullptr && *soc != '\0' ? soc : "unknown");
-            constexpr char family[] = "Ascend950";
-            constexpr size_t length = sizeof(family) - 1;
-            if (soc == nullptr || std::strncmp(soc, family, length) != 0 ||
-                (soc[length] >= '0' && soc[length] <= '9')) {
+            if (!is_950_soc(caps.soc)) {
                 step = AFS_HIXL_STEP_UNSUPPORTED_SOC;
                 write_error(error, error_len, "UB CTP requires an Ascend950 series device");
                 cleanup_failed_start(holder, out_runtime);
                 return kUnsupported;
             }
         }
-        if (hccs) {
-            // These are the A3 SoCs recognized by the paired HIXL generation.
-            // Unknown devices fail before engine/HBM initialization.
-            static const std::set<std::string> a3_socs = {
-                "Ascend910_9391", "Ascend910_9381", "Ascend910_9392", "Ascend910_9382",
-                "Ascend910_9372", "Ascend910_9362"};
-            if (soc == nullptr || a3_socs.find(soc) == a3_socs.end()) {
-                step = AFS_HIXL_STEP_UNSUPPORTED_SOC;
-                write_error(error, error_len, "HCCS requires a supported A3 device");
-                cleanup_failed_start(holder, out_runtime);
-                return kUnsupported;
-            }
+        if (hccs && !is_a3_soc(caps.soc)) {
+            step = AFS_HIXL_STEP_UNSUPPORTED_SOC;
+            write_error(error, error_len, "HCCS requires a supported A3 device");
+            cleanup_failed_start(holder, out_runtime);
+            return kUnsupported;
         }
         if (hccs || ub_ctp) {
             int64_t domain = -1;
@@ -1060,6 +1095,9 @@ static uint32_t start_hixl(bool reply_receives,
         step = AFS_HIXL_STEP_UNKNOWN;
         *out_runtime = runtime;
         *out_hccs_domain_id = runtime->hccs_domain_id;
+        if (auto_direct) {
+            *out_auto_transport = ub_ctp ? AFS_HIXL_TRANSPORT_UB_CTP : AFS_HIXL_TRANSPORT_ROCE;
+        }
         holder.release();
         return kSuccess;
     } catch (const std::bad_alloc &) {
@@ -1098,7 +1136,7 @@ extern "C" uint32_t afs_hixl_start_v1(int32_t device_id,
                                       char *error,
                                       size_t error_len) {
     return start_hixl(false, device_id, engine_id, device_listen_port, window_bytes, receive_slots, export_slots,
-                      transport, buffer_pool_count, buffer_pool_size_mib, fabric_options, link_priority,
+                      transport, nullptr, buffer_pool_count, buffer_pool_size_mib, fabric_options, link_priority,
                       out_capabilities, out_hccs_domain_id, out_runtime, error, error_len);
 }
 
@@ -1119,7 +1157,26 @@ extern "C" uint32_t afs_hixl_start_reply_receives_v1(int32_t device_id,
                                                      char *error,
                                                      size_t error_len) {
     return start_hixl(true, device_id, engine_id, device_listen_port, window_bytes, receive_slots, export_slots,
-                      transport, buffer_pool_count, buffer_pool_size_mib, fabric_options, link_priority,
+                      transport, nullptr, buffer_pool_count, buffer_pool_size_mib, fabric_options, link_priority,
+                      out_capabilities, out_hccs_domain_id, out_runtime, error, error_len);
+}
+
+extern "C" uint32_t afs_hixl_start_auto_direct_v1(int32_t device_id,
+                                                  const char *engine_id,
+                                                  uint32_t roce_listen_port,
+                                                  size_t window_bytes,
+                                                  size_t receive_slots,
+                                                  size_t export_slots,
+                                                  uint32_t reply_receives,
+                                                  uint32_t *out_transport,
+                                                  afs_hixl_capabilities_t *out_capabilities,
+                                                  uint64_t *out_hccs_domain_id,
+                                                  void **out_runtime,
+                                                  char *error,
+                                                  size_t error_len) {
+    // Transport 0 is invalid without the required auto-selection output.
+    return start_hixl(reply_receives, device_id, engine_id, roce_listen_port, window_bytes, receive_slots,
+                      export_slots, 0, out_transport, 0, 0, nullptr, AFS_HIXL_LINK_DEFAULT,
                       out_capabilities, out_hccs_domain_id, out_runtime, error, error_len);
 }
 

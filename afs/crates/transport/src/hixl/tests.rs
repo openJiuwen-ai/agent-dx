@@ -54,7 +54,7 @@ impl FakeBackend {
 
 impl NativeBackend for FakeBackend {
     #[cfg(feature = "hixl")]
-    fn start(_: &RuntimeOptions) -> Result<Self, super::HixlError> {
+    fn start(_: &mut RuntimeOptions) -> Result<Self, super::HixlError> {
         Ok(Self::default())
     }
 
@@ -496,6 +496,23 @@ fn runtime_core_preserves_max_device_listen_port() {
     opts.device_listen_port = Some(u16::MAX);
     let core = RuntimeCore::new(FakeBackend::default(), opts).unwrap();
     assert_eq!(core.options.device_listen_port, Some(u16::MAX));
+}
+
+#[test]
+fn auto_direct_rejects_unresolved_startup_and_relay_options() {
+    let options = RuntimeOptions {
+        transport: super::ReadTransport::AutoDirect,
+        device_listen_port: Some(17920),
+        ..options()
+    };
+    assert!(RuntimeCore::new(FakeBackend::default(), options.clone()).is_err());
+    assert!(
+        validate_options(&RuntimeOptions {
+            buffer_pool: true,
+            ..options
+        })
+        .is_err()
+    );
 }
 
 #[test]
@@ -1391,6 +1408,7 @@ fn startup_fallback_requires_a_known_domain_and_clean_refusal() {
 #[test]
 #[cfg(feature = "hixl")]
 fn failed_start_error_retains_the_native_runtime() {
+    let _guard = super::RETAINED_START_TEST.lock().unwrap();
     let before = super::retained_start_count();
     let error = super::failed_start_error(
         std::ptr::without_provenance_mut::<std::ffi::c_void>(0x2000),
