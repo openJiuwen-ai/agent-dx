@@ -782,6 +782,35 @@ bool is_950_soc(const char *soc) {
     return std::strncmp(soc, family, length) == 0 && !(soc[length] >= '0' && soc[length] <= '9');
 }
 
+// LocalCommRes describes the resource format, not an AutoConnect or performance switch.
+// The same policy applies after either fixed or automatic UB CTP selection.
+// Only the tested SDK/driver combination qualifies. Package metadata can be absent
+// on a minimal installation, but it must never contradict the loaded libraries.
+bool use_ub_local_comm_res(const afs_hixl_capabilities_t &caps) {
+    return caps.client_server_comm == AFS_HIXL_CAP_SUPPORTED &&
+           std::strcmp(caps.soc, "Ascend950DT_9582") == 0 &&
+           std::strcmp(caps.hdk, "25.1.rc3.2") == 0 &&
+           std::strcmp(caps.cann_runtime, "9.3.0") == 0 &&
+           (!caps.hixl[0] || std::strcmp(caps.hixl, "9.3.0") == 0 || std::strcmp(caps.hixl, "9.3.0.P257") == 0) &&
+           afs_hixl_capabilities::verified_ub_libraries();
+}
+
+void configure_ub_ctp(std::map<hixl::AscendString, hixl::AscendString> &options,
+                      const afs_hixl_capabilities_t &caps, uint32_t link_priority) {
+    std::string json = R"({"comm_resource_config.protocol_desc":["ub_ctp:device"])";
+    if (link_priority != AFS_HIXL_LINK_DEFAULT) {
+        json += R"(,"comm_resource_config.link_priority":")";
+        json += link_priority == AFS_HIXL_LINK_PEER2NET ? "PEER2NET" : "PEER2PEER";
+        json += '"';
+    }
+    json += '}';
+    options.emplace(hixl::AscendString(hixl::OPTION_GLOBAL_RESOURCE_CONFIG), hixl::AscendString(json.c_str()));
+    if (use_ub_local_comm_res(caps)) {
+        options.emplace(hixl::AscendString("LocalCommRes"), hixl::AscendString(R"({"version":"1.3"})"));
+        std::fprintf(stderr, "AFS_HIXL_LOCAL_COMM_RES version=1.3 transport=ub_ctp\n");
+    }
+}
+
 bool valid_ub_environment(char *error, size_t error_len) {
     const char *intra_roce = std::getenv("HCCL_INTRA_ROCE_ENABLE");
     if (intra_roce != nullptr && std::strcmp(intra_roce, "0") != 0) {
@@ -1029,15 +1058,7 @@ static uint32_t start_hixl(uint32_t reply_receives,
         } else {
             options.emplace(hixl::AscendString(hixl::OPTION_BUFFER_POOL), hixl::AscendString("0:0"));
             if (ub_ctp) {
-                std::string json = R"({"comm_resource_config.protocol_desc":["ub_ctp:device"])";
-                if (link_priority != AFS_HIXL_LINK_DEFAULT) {
-                    json += R"(,"comm_resource_config.link_priority":")";
-                    json += link_priority == AFS_HIXL_LINK_PEER2NET ? "PEER2NET" : "PEER2PEER";
-                    json += '"';
-                }
-                json += '}';
-                options.emplace(hixl::AscendString(hixl::OPTION_GLOBAL_RESOURCE_CONFIG),
-                                hixl::AscendString(json.c_str()));
+                configure_ub_ctp(options, caps, link_priority);
             } else if (device_listen_port == 0) {
                 options.emplace(hixl::AscendString(hixl::OPTION_GLOBAL_RESOURCE_CONFIG),
                                 hixl::AscendString("{\"comm_resource_config.protocol_desc\":[\"roce:device\"]}"));

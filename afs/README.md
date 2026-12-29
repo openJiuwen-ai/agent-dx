@@ -118,6 +118,8 @@ DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
 每条 lane 的导出槽数仍为 `export_slots_per_session × ownerfs_sessions_per_home`（默认 `32 × 8 = 256`），接收槽独立配置。一个 32 MiB 满读组使用八个 4 MiB 槽，窗口预算不等于实际可并发的满读组数。
 `data_mode = "auto"` 不改变默认 RoCE。仅显式设置 `[hixl].transport = "auto"`（可配 `data_mode = "auto"` 或 `"hixl"`）才在启动时选定单一协议。普通 Host 按指定设备的 SoC 选择 Device RoCE（A2 Ascend910B、受支持的 A3）或同域 UB CTP（A5 Ascend950）；`fabric_mem = true` 只选同域 A3 HCCS FabricMem。自动选择不支持中转池、显式 `device_listen_port` 或 `link_priority`，不跨域混用协议。见[双端配置与排障](../docs/deployment/afs.md#hixl-双端配置与排障)。
 
+固定或自动选中 UB CTP 后，原生模块仅对[已验证的 A5 软件组合](../docs/deployment/afs.md#hixl-双端配置与排障)声明 `LocalCommRes={"version":"1.3"}`，端点仍由 SDK 生成。不能确认时省略该参数，不改变显式建链、启动失败处理或其他传输模式。无需新增配置。
+
 每张卡都使用一个 `[[hixl.devices]]` 条目，最多 16 项，每项只需填写 `device_id`。引擎端口默认为 `[hixl].engine_base_port`（默认 `20000`）加 `device_id`，超出端口范围时拒绝配置。引擎 IP 可用 `[hixl].engine_ip` 指定；省略时使用 `advertise_endpoint` 中的字面 IP，仅在未配置 `advertise_endpoint` 时使用 `grpc_listen` 的 IP。启用 HIXL 时，通配监听地址不能作为引擎 IP；关闭时无需为未使用的卡配置可达 IP。每项可用 `engine_id` 覆盖完整引擎地址。Fabric 和 UB CTP 仅使用引擎地址，不支持独立的 SDK 监听端口。其他模式下单卡与多卡使用同一规则：SDK 监听端口默认在引擎端口上加 `10000`，若结果超过 `65535` 则改为减 `10000`；仅固定模式可逐卡覆盖该端口。端口冲突会被拒绝。共用参数放在 `[hixl]` 下、首个设备条目之前。
 所有 HIXL 模式的本地接收槽和导出槽均固定为每槽 4 MiB。每条 lane 默认使用 256 个接收槽和 `32 × 8` 个导出槽，合计 2 GiB；启用中转池时另计默认 64 MiB HBM/lane。节点启动前检查全部 lane 的 Host 窗口总量，默认上限为 16 GiB。仅 A3 FabricMem 将每条 lane 的接收池和导出池容量分别向上取整到 1 GiB 的整数倍，按取整后的大小分配、注册并计入 Host 预算，填充空间不增加可用槽数。每条 lane 分配普通 Host 接收槽和导出槽时，优先选择 NPU 的 PCI NUMA 节点。无法确定 PCI 节点时，才用 `sched_getaffinity` 读取实际分配槽的 owner 线程允许使用的 CPU；只有非空掩码中的每个 CPU 都能确认属于同一个 NUMA 节点时，才用该节点。没有可信节点、已有非默认内存策略或无法设置优先策略时，沿用原策略。
 

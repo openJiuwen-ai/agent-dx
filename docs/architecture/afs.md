@@ -470,7 +470,9 @@ OwnerFs 继续通过 `RemoteFiles` 和 `OwnerPeerClient` 访问 Home。HIXL 客�
 
 HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport` 为 `"hccs"` 或 `"auto"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。同一超节点内的 A5 可通过 UB CTP（`transport = "ub-ctp"`）在普通 Host 窗口之间直传，两端均须关闭中转池和 FabricMem。
 
-`transport = "auto"` 只在启动时为指定设备选择单一协议，不扫描其他设备。普通 Host 按 SoC 选择 Device RoCE（A2 Ascend910B、受支持的 A3）或 UB CTP（A5 Ascend950）；FabricMem 只沿用同域 A3 HCCS，不混用 RoCE。组内各 lane 的实际协议须一致，HCCS 和 UB CTP 还须同域。OwnerFs HIXL v1 只协商具体协议，不传 `auto`；协议、域和窗口配置匹配时可与固定模式互通。保留启动探测和显式 `Connect`，不注入 `LocalCommRes` 1.3，不启用 `AutoConnect`，建链失败不换协议重试。
+`transport = "auto"` 只在启动时为指定设备选择单一协议，不扫描其他设备。普通 Host 按 SoC 选择 Device RoCE（A2 Ascend910B、受支持的 A3）或 UB CTP（A5 Ascend950）；FabricMem 只沿用同域 A3 HCCS，不混用 RoCE。组内各 lane 的实际协议须一致，HCCS 和 UB CTP 还须同域。OwnerFs HIXL v1 只协商具体协议，不传 `auto`；协议、域和窗口配置匹配时可与固定模式互通。保留启动探测和显式 `Connect`，不启用 `AutoConnect`，建链失败不换协议重试。
+
+固定与自动选择共用同一条 UB CTP 初始化路径。仅在本地能力及已加载的 HIXL/Hcomm 库组合通过核对时，显式声明 `LocalCommRes` 1.3。该版本描述本地通信资源，不是 OwnerFs 协议或模块 ABI 版本；不写入协商消息，不替代 `protocol_desc`。身份未知时仍使用原有参数。
 
 Home 排空窗口后还须等待访问端确认断链；超时则隔离资源。设备工作线程默认对每批 READ 或 WRITE 调用一次 `TransferSync`。
 

@@ -235,6 +235,8 @@ dfs_write_buffer_idle_bytes = 134217728
 # Ordinary Host requires ABI 1 afs_hixl_start_auto_direct_v1: A2 Ascend910B and
 # supported A3 use Device RoCE (derived port); same-pod A5 Ascend950 uses UB CTP
 # (no separate listener). fabric_mem = true selects only same-pod A3 HCCS FabricMem.
+# Fixed and auto-selected UB CTP use the same SDK resource format policy.
+# LocalCommRes 1.3 is only declared for a verified SDK pair; it is not a TOML key.
 # transport = "ub-ctp" # fixed A5 Ascend950, same super-pod, no pool or FabricMem
 # link_priority = "PEER2PEER" # fixed UB CTP only: PEER2PEER or PEER2NET (requires HIXL 9.3.0 with link_priority support)
 # Do not set device_listen_port or fabric_mem_*; use the matching libafs_hixl.so.

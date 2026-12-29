@@ -1582,6 +1582,10 @@ native 清理和 C/C++ 退出处理器，阻塞耗尽预算时以 `124` 退出�
 
 UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设备。Node 启动时检查本地设备的超节点 ID，跨节点协商时拒绝缺失或不匹配的 ID。两端均须使用与 Node 配套的 `libafs_hixl.so`，保留 mTLS、`cluster_nodes` 和 `trusted_peers`，省略 `device_listen_port` 和 `fabric_mem_*`。`HCCL_INTRA_ROCE_ENABLE` 须缺省或为 `0`。
 
+**UB CTP 本地通信资源**：`transport = "ub-ctp"` 和自动选中的 UB CTP 共用以下规则，不需要额外 TOML。只有设备为 `Ascend950DT_9582`、HDK 为 `25.1.rc3.2`、Runtime 为 `9.3.0`、同库 `CLIENT_SERVER_COMM` 明确支持，并且实际加载的 HIXL 和 Hcomm 与[已验证的 ARM64 9.3.0.P257 库指纹](../../afs/crates/transport/native/hixl_capabilities.cc)同时匹配时，才传 `LocalCommRes={"version":"1.3"}`。HIXL 包版本若可查，须为 `9.3.0` 或 `9.3.0.P257`。这是单一组合的验证范围，不是所有 UB CTP 部署的版本门槛。
+
+原生模块按进程缓存库核对结果。无法确认映射与文件身份、无法读取 `/proc/self/maps` 或可选的 `libcrypto.so.3` 摘要接口不可用时，省略该参数；原有 SDK 版本下限和启动检查仍有效。启动日志 `AFS_HIXL_LOCAL_COMM_RES version=1.3 transport=ub_ctp` 仅表明已准备该参数，不证明引擎初始化成功。两端独立决定是否传入，均保留 `ub_ctp:device`、`BufferPool=0:0` 和显式建链。初始化失败时不移除选项重试。回退前排空并停止 Node，再换回之前验证过的配套模块。
+
 `link_priority` 仅用于固定的 `transport = "ub-ctp"`，可省略或设为 `PEER2NET`、`PEER2PEER`。显式配置时，部署方须确认实际加载的 HIXL 9.3.0 系列 SDK 支持该选项，Node 不检测此能力。健康检查的 `ub_super_pod_id` 表示硬件域，`configured_link_priority` 仅表示本地配置偏好。首选链路不可用时，SDK 可选择其他链路，实际选路以 SDK 匹配日志为准。切换前排空并停止两端 Node，同步更新二进制、模块和配置。
 
 两种 HCCS 模式均要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。两端须匹配链路、内存模式、中转池开关，以及启用中转池时的 `buffer_pool_count` 和 `buffer_pool_size_mib`。启动后用 Node 健康状态核对实际窗口内存模式。
