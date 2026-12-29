@@ -60,6 +60,7 @@ pub(super) fn require_checkpoint(
             }
         }
     }
+    let runsc = required.remove("ADX_RECOVERY_RUNTIME_runsc");
     if policy.required_node.is_empty() {
         policy.required_node.push(LabelSelector::default());
     }
@@ -85,6 +86,24 @@ pub(super) fn require_checkpoint(
         }
     }
     policy.required_node.extend(extra);
+    // Both Execd alternatives still require the captured runsc. A replay
+    // already carries one of these predicates in each selector.
+    if let Some(digest) = runsc {
+        let installed = predicate(crate::storage::runsc_history_label(&digest), "1".into());
+        let default = predicate("ADX_RECOVERY_RUNTIME_runsc".into(), digest);
+        let mut historical = Vec::new();
+        for selector in &mut policy.required_node {
+            if selector.expressions.contains(&default) || selector.expressions.contains(&installed)
+            {
+                continue;
+            }
+            let mut other = selector.clone();
+            other.expressions.push(installed.clone());
+            historical.push(other);
+            selector.expressions.push(default.clone());
+        }
+        policy.required_node.extend(historical);
+    }
 }
 
 fn checkpoint_placement(
@@ -536,6 +555,10 @@ mod tests {
         }
         target.labels.insert("NODE_ID".into(), "source".into());
         assert!(!request.scheduling.matches_node(&target.labels));
+        point
+            .recovery_profile
+            .retain(|key, _| key == "ADX_RECOVERY_RUNTIME_runsc");
+        assert!(checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).is_err());
         point.recovery_profile.clear();
         assert!(checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).is_err());
         point = fixture().1;
@@ -715,6 +738,59 @@ mod tests {
             .labels
             .insert("ADX_RECOVERY_HOST".into(), "different-host".into());
         assert!(request.scheduling.matches_node(&target.labels));
+    }
+
+    #[test]
+    fn historical_runsc_must_match_at_placement_and_commit() {
+        let (stored, point, node) = fixture();
+        let request = checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).unwrap();
+        let mut target = StoredNode {
+            process_maintenance: None,
+            retirement: None,
+            last_incident_id: None,
+            node,
+            shard_id: 0,
+            address: "127.0.0.1:1".into(),
+            proxy_address: "127.0.0.1:2".into(),
+            session: None,
+            scheduling_paused: false,
+            checkpoint_scopes: ["backend".into()].into(),
+            checkpoint_gc_fenced: false,
+            upgrade_pause: None,
+        };
+        let check = |candidate: &StoredNode, accepted| {
+            assert_eq!(
+                request.scheduling.matches_node(&candidate.node.labels),
+                accepted
+            );
+            assert_eq!(
+                crate::storage::validate_checkpoint_target(&stored.spec, &point, candidate).is_ok(),
+                accepted
+            );
+        };
+        check(&target, true);
+        let label = format!(
+            "ADX_RUNSC_{}",
+            point.recovery_profile["ADX_RECOVERY_RUNTIME_runsc"]
+        );
+        target
+            .node
+            .labels
+            .insert("ADX_RECOVERY_RUNTIME_runsc".into(), "a".repeat(64));
+        check(&target, false);
+        target.node.labels.insert(label.clone(), "0".into());
+        check(&target, false);
+        target.node.labels.insert(label, "1".into());
+        check(&target, true);
+        for key in [
+            "ADX_RECOVERY_ROOTFS_SHA256",
+            "ADX_CHECKPOINT_SCOPE",
+            "ADX_CHECKPOINT_STORAGE",
+        ] {
+            let saved = target.node.labels.remove(key).unwrap();
+            check(&target, false);
+            target.node.labels.insert(key.into(), saved);
+        }
     }
 
     async fn report_recovery_target(state: &mut State) {

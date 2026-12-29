@@ -6,10 +6,12 @@
   bootstrap mounts and managed-file paths are adapted by the control plane to
   the published sandboxd protocol.
 - Source path: `api/runtime/v1/sandbox-api.proto`
-- License: Apache-2.0; source and license copied verbatim.
+- License: Apache-2.0. The license is copied verbatim.
 
 Adxlet generates its client from the additive protocol pinned in
 `source.json.client_protocol` (inclusionAI/sandboxd at `60d51bea62e5`).
+The client adds runsc digests to select a version at start, report it in status and metadata, and list installed versions. `upstream_sha256` identifies the original protocol and `sha256` covers this client copy. Publish a matching sandboxd and gVisor through the runtime build before deploying the new chart. Keep historical gVisor bundles in `runsc-history.json` for existing checkpoints.
+
 The client also reads `RuntimeInfo.checkpoint_input_policy` to negotiate the [capture dependency contract](../../docs/testing/snapshot-storage.md). An older inventory cannot opt a snapshot into deferred reclamation. Drain older dual-view executions before deploying the new contract.
 An advertised `RuntimeInfo.supports_host_path_creation` delegates Local bind
 creation on start and restore. Older servers keep the Adxlet leaf-only path.

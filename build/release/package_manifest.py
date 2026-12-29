@@ -33,6 +33,10 @@ GVISOR_BINARIES = (
     "gvisor-bin/runsc-fd-parking",
     "gvisor-bin/runsc-metric-server",
 )
+RUNSC_HISTORY = {
+    "x86_64-unknown-linux-gnu": ("akernel.3", "akernel.4"),
+    "aarch64-unknown-linux-gnu": ("akernel.4",),
+}
 SANDBOXD_DEPLOYMENT_FILES = (
     "sandboxd.service",
     "sandboxd.toml",
@@ -62,6 +66,13 @@ ENVD_PROVENANCE_FILES = {
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def gvisor_binaries(target, profile):
+    history = RUNSC_HISTORY.get(target, ()) if profile == "release" else ()
+    return GVISOR_BINARIES + tuple(
+        f"history/{version}/{name}" for version in history for name in GVISOR_BINARIES
+    )
 
 
 def verify(directory: Path, *, enforce_host_architecture: bool = False) -> dict:
@@ -102,7 +113,8 @@ def verify(directory: Path, *, enforce_host_architecture: bool = False) -> dict:
         f"etc/examples/sandboxd/{name}" for name in SANDBOXD_DEPLOYMENT_FILES
     )
     backend_files.add("lib/sandboxd_preflight.py")
-    backend_files.update(backend_prefix + name for name in GVISOR_BINARIES)
+    gvisor_files = gvisor_binaries(target, manifest.get("profile"))
+    backend_files.update(backend_prefix + name for name in gvisor_files)
     if with_sandboxd:
         required.update(backend_files)
         required.add("third_party/sandboxd/source.json")
@@ -168,7 +180,7 @@ def verify(directory: Path, *, enforce_host_architecture: bool = False) -> dict:
             raise ValueError("sandboxd revision or target mismatch")
         if backend["files"] != {name: files[backend_prefix + name] for name in SANDBOXD_BINARIES}:
             raise ValueError("sandboxd file hashes differ from backend manifest")
-        for name in (*SANDBOXD_BINARIES, *GVISOR_BINARIES):
+        for name in (*SANDBOXD_BINARIES, *gvisor_files):
             with (root / backend_prefix / name).open("rb") as binary:
                 header = binary.read(20)
             if header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != machine:

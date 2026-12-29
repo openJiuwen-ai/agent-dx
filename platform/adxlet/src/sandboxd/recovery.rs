@@ -38,6 +38,16 @@ pub(super) fn restore_error(rootfs: Option<&Rootfs>, error: Error) -> Error {
     error
 }
 
+pub(super) const RUNSC: &str = "ADX_RECOVERY_RUNTIME_runsc";
+
+pub(super) fn select<'a>(installed: &[String], requested: Option<&'a str>) -> Result<&'a str> {
+    requested
+        .filter(|digest| installed.iter().any(|v| v == digest))
+        .ok_or_else(|| {
+            Error::Unavailable("checkpoint runsc version is missing or unavailable".into())
+        })
+}
+
 pub(super) fn profiles(
     rootfs: Option<&RuntimeRootfsIdentity>,
     config: &super::Config,
@@ -221,6 +231,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn restore_requires_exact_installed_version() {
+        let versions = vec!["new".into(), "old".into()];
+        assert_eq!(select(&versions, Some("old")).unwrap(), "old");
+        for requested in [None, Some("unknown"), Some("/tmp/runsc")] {
+            assert!(matches!(
+                select(&versions, requested),
+                Err(Error::Unavailable(_))
+            ));
+        }
+    }
+
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -281,6 +303,7 @@ mod tests {
             config,
             rootfs_identity,
             recovery_profiles: published,
+            runsc_versions: Vec::new(),
             starts: Default::default(),
             backend_ids: Default::default(),
             overlaybd_connector: None,

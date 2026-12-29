@@ -1,0 +1,5 @@
+# Use with the Linux amd64 Node package that includes both legacy runtimes.
+node:
+  runsc_history:
+    "ea1b17130da880bf7e5c99876cbf3dd8de356cfd0e06102c7753b730c48588ac": /opt/adx/backend/history/akernel.3/runsc
+    "0378fdb7b0f51ce03ff86bb8e0269843b997a4a9ba777bc7b0cd5411c7a94840": /opt/adx/backend/history/akernel.4/runsc

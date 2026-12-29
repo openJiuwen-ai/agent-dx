@@ -6,7 +6,8 @@
     "revision": "60d51bea62e5072e68d76129423b22afe9eff51f",
     "source": "api/runtime/v1/sandbox-api.proto",
     "vendored": "sandbox-api.proto",
-    "sha256": "7edc2b114b1b65b51571c3ceefdf4431e0529f878e90795d925d2a0adb9fb3dc"
+    "upstream_sha256": "7edc2b114b1b65b51571c3ceefdf4431e0529f878e90795d925d2a0adb9fb3dc",
+    "sha256": "96a0d90f384c2156b32d13399fd7c685888216193795e281d82a388ece15e8e0"
   },
   "files": [
     {
