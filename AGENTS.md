@@ -38,6 +38,7 @@ Read the skill for the task at hand. Follow the applicable `AGENTS.md` and use t
   - Avoid aliases and migrations for unpublished prototypes.
 - Follow the [unknown field rules](docs/development/rust-coding-guidelines.md#unknown-field-handling) for configuration, public requests, internal protocols and stored records.
   - Accept ordinary additions by default. A typo, a retired key, a security-related type name or an old rejection test alone does not justify `deny_unknown_fields`. Document and test a concrete failure on valid extended input for any exception.
+  - Require explicit intent to clear or delete state. If ignoring extensions leaves no recognizable replacement, reject the update before mutation. Keep accepting extensions on valid replacements and test that rejection preserves both state and revision.
   - Keep known types, required fields, mutually exclusive inputs, identity, authorization, isolation and operation preconditions enforced. Check tagged and flattened readers, hand-written key checks and API schemas as well as derives.
   - Use bounded, sanitized field-path WARNs at configuration and public request boundaries. Never log values or dynamic identifiers. Use native Serde on internal messages, responses, Redis and other hot paths.
 - Keep locks local to the state they protect and release them before I/O or expensive work. Check retry and recovery behavior, authorization boundaries and sensitive data in diagnostics.

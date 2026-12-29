@@ -3,6 +3,8 @@ import importlib.util
 import unittest
 from pathlib import Path
 
+from jsonschema import Draft202012Validator
+
 spec = importlib.util.spec_from_file_location('openapi_check', Path(__file__).resolve().parents[1] / 'openapi_check.py')
 openapi_check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(openapi_check)
@@ -63,6 +65,23 @@ class OpenApiContractTests(unittest.TestCase):
                 self.assertEqual(openapi_check.payload_errors(doc, model, valid), [])
                 self.assertEqual(openapi_check.payload_errors(doc, model, extended), [])
                 self.assertTrue(openapi_check.payload_errors(doc, model, {**extended, **invalid}))
+
+    def test_network_put_requires_explicit_clear(self):
+        route = self.control['paths']['/api/environment/v1/environments/{environmentId}/network']['put']
+        schema = route['requestBody']['content']['application/json']['schema']
+        validator = Draft202012Validator({**schema, 'components': self.control['components']})
+        for body, valid in (
+            ({}, True),
+            ({'blockNetwork': True, 'futureHint': 1}, True),
+            ({'dnsBlacklist': ['example.org']}, True),
+            ({'schemaVersion': 2, 'futureHint': 1}, True),
+            ({'network': {'blockNetwork': True}}, False),
+            ({'futureHint': 1}, False),
+            ({'blockNetwork': 'true'}, False),
+            (None, False),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(validator.is_valid(body), valid)
 
     def test_probe_and_retention_options_are_specific_to_the_selected_mode(self):
         probe = {'tcpSocket': {'port': 80}, 'futureHint': True}

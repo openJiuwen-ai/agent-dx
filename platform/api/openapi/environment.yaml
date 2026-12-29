@@ -674,7 +674,11 @@ paths:
       tags: [Environments]
       operationId: updateEnvironmentNetworkPolicy
       summary: Atomically replace the complete runtime network policy
-      description: An empty object clears the policy. The committed Environment specification changes only after sandboxd accepts the replacement Runtime.
+      description: |
+        Send the policy directly. Only an explicit {} clears it. An absent body, null,
+        or an object containing only unrecognized fields returns HTTP 400 without a
+        node update. Valid policies may include optional extensions.
+        The Environment specification changes only after sandboxd accepts the replacement.
       parameters:
         - $ref: "#/components/parameters/EnvironmentId"
         - $ref: "#/components/parameters/NetworkOperationId"
@@ -683,10 +687,16 @@ paths:
         content:
           application/json:
             schema:
-              oneOf:
-                - $ref: "#/components/schemas/NetworkPolicy"
-                - type: object
-                  maxProperties: 0
+              $ref: "#/components/schemas/NetworkPolicy"
+              anyOf:
+                - maxProperties: 0
+                - required: [blockNetwork]
+                  properties:
+                    blockNetwork: {const: true}
+                - required: [dnsBlacklist]
+                  properties:
+                    dnsBlacklist: {minItems: 1}
+                - required: [schemaVersion]
       responses:
         "200":
           description: Policy replacement is applied and committed.
@@ -808,7 +818,9 @@ paths:
         Only registration_deadline_unix_ms and environment.access are excluded.
         A different valid input under the same UUID returns HTTP 409.
         A rootfs object and a string encoding the same JSON object are equivalent for retries.
-        Both forms reject duplicate keys.
+        Both forms reject duplicate keys. Replicas that hash the original string use a
+        different registration name. Replaying a string across that boundary can return
+        HTTP 409 during upgrade or rollback. Use object form for new requests during a rollout.
       parameters:
         - name: preparationId
           in: path

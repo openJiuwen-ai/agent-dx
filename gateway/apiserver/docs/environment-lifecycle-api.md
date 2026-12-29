@@ -113,6 +113,13 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 | Replace network policy | `PUT /api/environment/v1/environments/{environmentID}/network` | complete network policy, or `{}` to clear it | `{"success":true}` after sandboxd accepts the replacement and the operation is published |
 | Instance details | `GET /api/instances?instance_id=<environmentID>` | none | one-element array of the caller-visible instance view |
 
+For network replacement, send the policy directly, for example
+`{"blockNetwork":true}`. Only an explicit `{}` clears the policy. An empty
+body, `null`, or an object with no recognized policy fields (including
+the Create wrapper `{"network":{"blockNetwork":true}}`) returns HTTP 400
+without changing the policy or revision. A valid policy can include optional
+extensions.
+
 Instance queries by ID read published metadata. A missing or unsynchronized API
 directory triggers a read-only Coordinator lookup; both paths enforce tenant
 ownership, while administrator keys can read all tenants. The query does not

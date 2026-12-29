@@ -683,7 +683,9 @@ impl Api {
                 Err(error) => error_response(error, &request_id, None, None, false),
             };
         }
-        let mut input = match body(request.into_body(), 1048576).await {
+        // Network PUT uses an explicit {} to clear the policy. Do not synthesize it.
+        let allow_empty = method != "PUT" || !path.ends_with("/network");
+        let mut input = match json_body(request.into_body(), 1_048_576, allow_empty).await {
             Ok(v) => v,
             Err(error) => return error_response(error, &request_id, None, None, false),
         };
@@ -1508,6 +1510,10 @@ pub(crate) fn parse_json_body(bytes: &[u8]) -> Result<Value, serde_json::Error> 
 }
 
 pub(crate) async fn body(body: Incoming, limit: usize) -> Result<Value, Status> {
+    json_body(body, limit, true).await
+}
+
+async fn json_body(body: Incoming, limit: usize, allow_empty: bool) -> Result<Value, Status> {
     let bytes = tokio::time::timeout(
         Duration::from_secs(10),
         http_body_util::Limited::new(body, limit).collect(),
@@ -1516,7 +1522,7 @@ pub(crate) async fn body(body: Incoming, limit: usize) -> Result<Value, Status> 
     .map_err(|_| Status::deadline_exceeded("request body timeout"))?
     .map_err(|_| Status::out_of_range("request body too large"))?
     .to_bytes();
-    if bytes.is_empty() {
+    if allow_empty && bytes.is_empty() {
         return Ok(json!({}));
     }
     parse_json_body(&bytes).map_err(|_| Status::invalid_argument("invalid JSON request"))

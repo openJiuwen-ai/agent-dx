@@ -181,9 +181,13 @@ registration. Whitespace, member order and equivalent escapes do not
 affect retries. Both forms reject duplicate keys with HTTP 400. Plain
 image names remain strings.
 
-Servers that hashed the original JSON string can disagree with this digest.
-Finish retries for those string-based registrations before switching digest
-formats in either direction.
+An older API Server that hashes the original embedded JSON string assigns a
+different registration name to the same request. A retry across that boundary
+can return HTTP 409 in either direction. Before upgrading or rolling back,
+stop submitting new preparations with embedded JSON strings and finish
+outstanding retries on replicas using the original registration rule.
+Use a JSON object or the top-level `image` for new preparations throughout
+the mixed-version and rollback window. Keep the original body on retries.
 
 A queued or Pending create with the same tenant, Environment ID and nonempty request ID
 keeps its first admitted requests and limits, including after a ratio change.

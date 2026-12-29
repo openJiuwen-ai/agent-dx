@@ -152,7 +152,15 @@ impl Operations {
             return self.resume(id, caller, None).await;
         }
         let network = if kind == Kind::Network {
-            crate::contract::network_policy(body.clone())?.map(Into::into)
+            let Some(fields) = body.as_object() else {
+                return Err(Status::invalid_argument("network policy must be an object"));
+            };
+            let policy = crate::contract::network_policy(body.clone())?;
+            // None clears the policy on the node. Ignored fields cannot request a clear.
+            if policy.is_none() && !fields.is_empty() {
+                return Err(Status::invalid_argument("expected a network policy or {}"));
+            }
+            policy.map(Into::into)
         } else {
             None
         };

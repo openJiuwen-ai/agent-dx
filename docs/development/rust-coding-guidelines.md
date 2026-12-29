@@ -120,6 +120,13 @@ operation. A quota termination cannot set a stop timeout. E2B cannot execute `pr
 optional fields on these same objects are allowed. Execd uses only
 `timeoutSeconds` for a local checkpoint, even when a similar key is present.
 
+A replacement must express a recognized operation before changing state.
+For example, only an explicit `{}` clears an Environment network policy.
+Reject a missing body, `null` or an object with only unknown fields before
+sending a node RPC. Check that the policy and revision stay unchanged.
+Accept ordinary extensions alongside a valid policy. Keep this check at the
+replacement boundary so Create can still use its default policy.
+
 Inspect all conversions, including tagged variants, flattened fields, raw maps,
 retry comparisons and digests. Unknown options must not require environment
 variables. Check partial profile overrides against the merged configuration.
