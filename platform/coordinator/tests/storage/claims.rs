@@ -475,3 +475,116 @@ async fn batch_claim_isolates_corrupt_persisted_node_despite_live_heartbeat() {
     assert_eq!(s.get("corrupt-node").await, Err(Error::NotFound));
     assert_eq!(s.get("healthy").await.unwrap().assignment.node_id, "good");
 }
+
+fn managed_spec(id: &str) -> EnvironmentSpec {
+    let mut managed = spec(id);
+    managed.policy_access = Some(adx_core::access_control::EnvironmentAccessRequest::default());
+    managed
+}
+
+async fn header_schema(rig: &common::Redis) -> u64 {
+    let client = redis::Client::open(rig.url.as_str()).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let raw: String = redis::cmd("HGET")
+        .arg("adx:{test}:control:v1")
+        .arg("header")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    let header: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    header["schema"].as_u64().unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn first_managed_batch_claim_upgrades_schema_and_is_readable() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    let candidate = claimant(&session, "a").await;
+    assert_eq!(header_schema(&rig).await, 1);
+
+    let outcomes = session
+        .claim_batch(vec![(managed_spec("first-managed"), candidate)])
+        .await
+        .unwrap();
+    assert!(matches!(outcomes.as_slice(), [Ok(ClaimOutcome::Owned(_))]));
+    assert_eq!(header_schema(&rig).await, 2);
+    let stored = session.get("first-managed").await.unwrap();
+    assert!(stored.access.is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn mixed_batch_claim_upgrades_schema_for_successful_managed_writes() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    let candidate = claimant(&session, "a").await;
+    let missing = LocalClaim {
+        request_id: String::new(),
+        node_id: "missing".into(),
+        node_session_id: "boot".into(),
+        devices: vec![],
+    };
+    let outcomes = session
+        .claim_batch(vec![
+            (managed_spec("mix-managed"), candidate.clone()),
+            (spec("mix-plain"), candidate),
+            (spec("mix-bad"), missing),
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(outcomes[0], Ok(ClaimOutcome::Owned(_))));
+    assert!(matches!(outcomes[1], Ok(ClaimOutcome::Owned(_))));
+    assert!(outcomes[2].is_err());
+    assert_eq!(header_schema(&rig).await, 2);
+    assert!(session.get("mix-managed").await.unwrap().access.is_some());
+    assert!(session.get("mix-plain").await.unwrap().access.is_none());
+    assert_eq!(session.get("mix-bad").await, Err(Error::NotFound));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn ordinary_existing_and_failed_batches_keep_schema_one() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    let candidate = claimant(&session, "a").await;
+
+    let outcomes = session
+        .claim_batch(vec![
+            (spec("ordinary-1"), candidate.clone()),
+            (spec("ordinary-2"), candidate.clone()),
+        ])
+        .await
+        .unwrap();
+    assert!(outcomes
+        .iter()
+        .all(|outcome| matches!(outcome, Ok(ClaimOutcome::Owned(_)))));
+    assert_eq!(header_schema(&rig).await, 1);
+    assert!(session.get("ordinary-1").await.unwrap().access.is_none());
+
+    // Replaying an existing ordinary claim writes nothing and keeps schema 1.
+    let replay = session
+        .claim_batch(vec![(spec("ordinary-1"), candidate.clone())])
+        .await
+        .unwrap();
+    assert!(matches!(replay.as_slice(), [Ok(ClaimOutcome::Owned(_))]));
+    assert_eq!(header_schema(&rig).await, 1);
+
+    // A batch whose entries all fail writes nothing and keeps schema 1.
+    let missing = LocalClaim {
+        request_id: String::new(),
+        node_id: "missing".into(),
+        node_session_id: "boot".into(),
+        devices: vec![],
+    };
+    let failed = session
+        .claim_batch(vec![
+            (managed_spec("failed-managed"), missing.clone()),
+            (spec("failed-plain"), missing),
+        ])
+        .await
+        .unwrap();
+    assert!(failed.iter().all(Result::is_err));
+    assert_eq!(header_schema(&rig).await, 1);
+    assert_eq!(session.get("failed-managed").await, Err(Error::NotFound));
+}

@@ -29,7 +29,7 @@ pub(crate) use artifacts::artifact_key;
 pub use artifacts::{ArtifactDeletionGuard, ArtifactReferenceStatus};
 mod access_control;
 pub(crate) use access_control::{initial_access, now_unix_ms};
-pub use access_control::{ArtifactVersion, PolicyRecord, PublishOutcome};
+pub use access_control::{ArtifactVersion, PolicyRecord, PolicyVersionLookup, PublishOutcome};
 mod business_summary;
 mod collection;
 mod create_receipts;
@@ -1486,6 +1486,7 @@ impl RedisStore {
                         h.epoch.checked_mul(1_u64 << 32).ok_or(Error::Conflict)?,
                     )),
                     legacy_checkpoint_proofs: Default::default(),
+                    policy_definitions: Arc::new(access_control::PolicyDefinitions::default()),
                 };
                 // Object CAS does not advance the shared header. An old writer
                 // can therefore commit after the pre-fence scan but before the
@@ -1685,6 +1686,7 @@ pub struct Session {
     upgrade_index: Arc<Mutex<Option<Arc<upgrade::UpgradeCache>>>>,
     generations: Arc<AtomicU64>,
     legacy_checkpoint_proofs: LegacyCheckpointProofs,
+    policy_definitions: Arc<access_control::PolicyDefinitions>,
 }
 impl Session {
     fn lease_args(&self) -> (&str, &str) {

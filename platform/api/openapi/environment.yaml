@@ -723,7 +723,13 @@ paths:
         delivery fails or its response is lost, the accepted change remains
         persisted and `GET .../access` reports the pending applied revision.
         When an error reports outcome `unknown`, read `GET .../access` and
-        retry the same requestId; identical retries are idempotent.
+        retry the same requestId; identical retries are idempotent. A replay
+        answers the original operationId and desiredRevision; state and
+        appliedRevision describe the environment's current expected and
+        effectively applied revisions. If a later change superseded the
+        replayed request, appliedRevision may exceed desiredRevision, and
+        state=applied means the environment's current expected revision is
+        effectively applied, not that the replayed request's revision was.
       parameters:
         - $ref: "#/components/parameters/EnvironmentId"
       requestBody:
@@ -2209,19 +2215,29 @@ components:
           type: integer
           format: int64
           minimum: 1
-          description: Revision the change produced; pass it as expectedRevision for the next change.
+          description: >-
+            Revision the change produced; pass it as expectedRevision for the
+            next change. On an idempotent replay this is the original request's
+            produced revision, which may trail the environment's current
+            revision when a later change superseded it; read the access view
+            for the current revision.
         state:
           type: string
           enum: [persisted, applying, applied]
           description: >-
-            Expected-to-observed state derived from the environment access
-            node: persisted before any effective confirmation, applying while
-            the observation trails desiredRevision, applied once they match.
+            Current expected-to-observed state of the environment at response
+            time: persisted before any effective confirmation, applying while
+            the current expected revision's observation trails, applied once
+            they match. On a replay superseded by a later change this still
+            describes the environment, not a per-request receipt.
         appliedRevision:
           type: integer
           format: int64
           minimum: 0
-          description: Last effective applied revision of the environment; 0 before any confirmation.
+          description: >-
+            Last effective applied revision of the environment at response
+            time; 0 before any confirmation. On replay of a request superseded
+            by a later revision this may exceed desiredRevision.
       examples:
         - operationId: access-grant-01
           desiredRevision: 2

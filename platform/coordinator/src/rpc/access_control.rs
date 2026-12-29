@@ -6,7 +6,9 @@
 //! immutable policy version, persists a grant/revoke change and delivers the
 //! resolved configuration to the assigned node with a directed RPC.
 use crate::auth::require_tenant;
-use crate::storage::{now_unix_ms, PublishOutcome, Session, StoredEnvironment};
+use crate::storage::{
+    now_unix_ms, PolicyVersionLookup, PublishOutcome, Session, StoredEnvironment,
+};
 use adx_core::access_control::{
     validate_access_request_id, validate_artifact_id, validate_ttl, AccessAppliedObservation,
     AccessPolicyRef, AccessRequestIndex, AccessUpdateState, EnvironmentAccess,
@@ -189,27 +191,127 @@ fn access_digest(
     Ok(format!("{:x}", Sha256::digest(encoded.as_bytes())))
 }
 
-/// Create-time admission check: every requested policy version must exist in
-/// the environment tenant's own published artifacts.
-pub(super) async fn validate_create_access(
+/// Immutable policy definitions resolved once for one tenant's references.
+#[derive(Clone, Default)]
+pub(super) struct ResolvedPolicies {
+    definitions: std::collections::BTreeMap<(String, u64), Arc<PolicyDefinition>>,
+}
+
+impl ResolvedPolicies {
+    fn get(&self, id: &str, version: u64) -> Option<&Arc<PolicyDefinition>> {
+        self.definitions.get(&(id.to_owned(), version))
+    }
+
+    fn insert(&mut self, id: String, version: u64, definition: Arc<PolicyDefinition>) {
+        self.definitions.insert((id, version), definition);
+    }
+
+    pub(super) fn extend(&mut self, other: Self) {
+        self.definitions.extend(other.definitions);
+    }
+}
+
+async fn resolve_policy_version(
+    session: &Session,
+    tenant_id: &str,
+    id: &str,
+    version: u64,
+) -> Result<Arc<PolicyDefinition>, Status> {
+    match session
+        .policy_version(tenant_id, id, version)
+        .await
+        .map_err(status)?
+    {
+        PolicyVersionLookup::Defined(definition) => Ok(definition),
+        PolicyVersionLookup::PolicyMissing => {
+            Err(Status::not_found(format!("policy not found: {id}")))
+        }
+        PolicyVersionLookup::VersionMissing => Err(Status::not_found(format!(
+            "policy version not found: {id} v{version}"
+        ))),
+    }
+}
+
+/// Resolve the exact policy versions referenced by one requester. Missing
+/// policies or versions keep the shared NotFound error text.
+pub(super) async fn resolve_policy_versions(
+    session: &Session,
+    tenant_id: &str,
+    references: &[(String, u64)],
+) -> Result<ResolvedPolicies, Status> {
+    let mut resolved = ResolvedPolicies::default();
+    for (id, version) in references {
+        let definition = resolve_policy_version(session, tenant_id, id, *version).await?;
+        resolved.insert(id.clone(), *version, definition);
+    }
+    Ok(resolved)
+}
+
+/// Create-time admission: every requested policy version must exist in the
+/// environment tenant's own published artifacts. The immutable definitions
+/// are returned so start-time assembly can reuse them without reading Redis
+/// again.
+pub(super) async fn resolve_create_access(
     session: &Session,
     tenant_id: &str,
     request: &EnvironmentAccessRequest,
-) -> Result<(), Status> {
-    for reference in &request.policy_refs {
-        let record = session
-            .policy_record(tenant_id, &reference.id)
-            .await
-            .map_err(status)?
-            .ok_or_else(|| Status::not_found(format!("policy not found: {}", reference.id)))?;
-        if !record.versions.contains_key(&reference.version) {
-            return Err(Status::not_found(format!(
-                "policy version not found: {} v{}",
-                reference.id, reference.version
-            )));
-        }
+) -> Result<ResolvedPolicies, Status> {
+    let references: Vec<(String, u64)> = request
+        .policy_refs
+        .iter()
+        .map(|reference| (reference.id.clone(), reference.version))
+        .collect();
+    resolve_policy_versions(session, tenant_id, &references).await
+}
+
+/// References of one access node not covered by already resolved definitions.
+pub(super) fn missing_policy_refs(
+    access: &EnvironmentAccess,
+    resolved: &ResolvedPolicies,
+) -> Vec<(String, u64)> {
+    access
+        .policy_refs
+        .iter()
+        .filter(|reference| resolved.get(&reference.id, reference.version).is_none())
+        .map(|reference| (reference.id.clone(), reference.version))
+        .collect()
+}
+
+/// Assemble one access node from already resolved immutable definitions; this
+/// performs no Redis I/O and is safe while a caller holds the state lock.
+#[allow(clippy::result_large_err)] // Tonic Status is the shared RPC error type.
+pub(super) fn assemble_resolved_access_config(
+    environment_id: &str,
+    creation_generation: u64,
+    creation_request_id: &str,
+    access: &EnvironmentAccess,
+    resolved: &ResolvedPolicies,
+) -> Result<pb::AccessConfigEnvironment, Status> {
+    let mut policies = Vec::with_capacity(access.policy_refs.len());
+    for reference in &access.policy_refs {
+        let definition = resolved
+            .get(&reference.id, reference.version)
+            .ok_or_else(|| {
+                Status::not_found(format!(
+                    "policy version not found: {} v{}",
+                    reference.id, reference.version
+                ))
+            })?;
+        policies.push(pb::ResolvedAccessPolicy {
+            id: reference.id.clone(),
+            version: reference.version,
+            expires_at_unix_ms: reference.expires_at_unix_ms,
+            definition: Some(pb::PolicyDefinition::from(definition.as_ref().clone())),
+        });
     }
-    Ok(())
+    Ok(pb::AccessConfigEnvironment {
+        environment_id: environment_id.to_string(),
+        access_revision: access.revision,
+        policies,
+        bindings: Vec::new(),
+        creation_generation,
+        creation_request_id: creation_request_id.to_string(),
+    })
 }
 
 /// Resolve one access node into the node-facing configuration: policy
@@ -223,34 +325,19 @@ pub(super) async fn assemble_access_config(
     creation_request_id: &str,
     access: &EnvironmentAccess,
 ) -> Result<pb::AccessConfigEnvironment, Status> {
-    let mut policies = Vec::with_capacity(access.policy_refs.len());
-    for reference in &access.policy_refs {
-        let record = session
-            .policy_record(tenant_id, &reference.id)
-            .await
-            .map_err(status)?
-            .ok_or_else(|| Status::not_found(format!("policy not found: {}", reference.id)))?;
-        let version = record.versions.get(&reference.version).ok_or_else(|| {
-            Status::not_found(format!(
-                "policy version not found: {} v{}",
-                reference.id, reference.version
-            ))
-        })?;
-        policies.push(pb::ResolvedAccessPolicy {
-            id: reference.id.clone(),
-            version: reference.version,
-            expires_at_unix_ms: reference.expires_at_unix_ms,
-            definition: Some(pb::PolicyDefinition::from(version.definition.clone())),
-        });
-    }
-    Ok(pb::AccessConfigEnvironment {
-        environment_id: environment_id.to_string(),
-        access_revision: access.revision,
-        policies,
-        bindings: Vec::new(),
+    let references: Vec<(String, u64)> = access
+        .policy_refs
+        .iter()
+        .map(|reference| (reference.id.clone(), reference.version))
+        .collect();
+    let resolved = resolve_policy_versions(session, tenant_id, &references).await?;
+    assemble_resolved_access_config(
+        environment_id,
         creation_generation,
-        creation_request_id: creation_request_id.to_string(),
-    })
+        creation_request_id,
+        access,
+        &resolved,
+    )
 }
 
 /// Resolve the start-time access attachment; `None` passes through for
@@ -275,6 +362,110 @@ pub(super) async fn assemble_start_access(
         .await
         .map(Some),
         None => Ok(None),
+    }
+}
+
+fn creation_request_id(record: &StoredEnvironment) -> Option<&str> {
+    record
+        .creation
+        .as_ref()
+        .map(|creation| creation.request_id.as_str())
+}
+
+fn same_access_lifetime(local: &StoredEnvironment, stored: &StoredEnvironment) -> bool {
+    local.spec.tenant_id == stored.spec.tenant_id
+        && local.creation_generation == stored.creation_generation
+        && creation_request_id(local) == creation_request_id(stored)
+}
+
+/// Whether the stored record carries a strictly newer access state than the
+/// in-memory record (higher expected revision, or same revision with a newer
+/// or different effective observation). Older or equal state never overwrites.
+fn access_is_newer(stored: &StoredEnvironment, local: &StoredEnvironment) -> bool {
+    let Some(stored_access) = stored.access.as_ref() else {
+        return false;
+    };
+    let Some(local_access) = local.access.as_ref() else {
+        return true;
+    };
+    if stored_access.revision != local_access.revision {
+        return stored_access.revision > local_access.revision;
+    }
+    match (
+        local.effective_access_applied(),
+        stored.effective_access_applied(),
+    ) {
+        (None, Some(_)) => true,
+        (Some(local_applied), Some(stored_applied)) => {
+            stored_applied.revision > local_applied.revision
+                || (stored_applied.revision == local_applied.revision
+                    && stored_applied != local_applied)
+        }
+        _ => false,
+    }
+}
+
+/// Correct in-memory access state that trails committed storage after a
+/// post-commit interruption or readback failure. Candidate records come from
+/// the storage publication view; each is verified per node outside the state
+/// lock against authoritative storage and by creation-generation / creation
+/// request anchors before the directory is updated.
+pub(super) async fn reconcile_node_access_directory(
+    session: &Session,
+    lifecycle: &super::lifecycle::Lifecycle,
+    node_id: &str,
+) {
+    let local = lifecycle.environments.node_records(node_id).records;
+    let Ok(publication) = session.node_publication(node_id, &local) else {
+        return;
+    };
+    for (id, published) in &publication.environments {
+        if published.assignment.node_id != node_id {
+            continue;
+        }
+        let Some(current) = local.iter().find(|record| record.spec.id == *id) else {
+            continue;
+        };
+        if !same_access_lifetime(current, published) || !access_is_newer(published, current) {
+            continue;
+        }
+        let Ok(stored) = session.get(id).await else {
+            continue;
+        };
+        if stored.assignment.node_id != node_id
+            || !same_access_lifetime(current, &stored)
+            || !access_is_newer(&stored, current)
+        {
+            continue;
+        }
+        let Some(stored_access) = stored.access.clone() else {
+            continue;
+        };
+        let applied = stored.effective_access_applied().cloned();
+        let tenant_id = stored.spec.tenant_id.clone();
+        let creation_generation = stored.creation_generation;
+        let anchor = creation_request_id(&stored).map(str::to_owned);
+        lifecycle.environments.update(id, |slot| {
+            let Some(slot) = slot else {
+                return;
+            };
+            let existing = slot.as_ref();
+            if existing.assignment.node_id != node_id
+                || existing.spec.tenant_id != tenant_id
+                || existing.creation_generation != creation_generation
+                || creation_request_id(existing).map(str::to_owned) != anchor
+            {
+                return;
+            }
+            let mut next = existing.clone();
+            let mut access = stored_access.clone();
+            access.applied = applied.clone();
+            next.access = Some(access);
+            if !access_is_newer(&next, existing) {
+                return;
+            }
+            *slot = Arc::new(next);
+        });
     }
 }
 
@@ -309,7 +500,7 @@ fn observed_revision(access: &EnvironmentAccess) -> u64 {
 fn response_state(desired: u64, applied: u64) -> pb::AccessUpdateState {
     if applied == 0 {
         pb::AccessUpdateState::Persisted
-    } else if applied >= desired {
+    } else if applied == desired {
         pb::AccessUpdateState::Applied
     } else {
         pb::AccessUpdateState::Applying
@@ -333,6 +524,36 @@ impl AccessControlRpc {
                 }
             }
             Err(error) => Err(status(error)),
+        }
+    }
+
+    /// Current environment access status for receipts: the latest effective
+    /// applied revision and the state derived from the environment's current
+    /// expected revision (not the replayed request's produced revision).
+    /// Missing or replaced lifetimes answer conservatively.
+    async fn current_access_status(
+        &self,
+        environment_id: &str,
+        tenant_id: &str,
+        creation_generation: u64,
+        creation_request_id: &str,
+    ) -> (u64, pb::AccessUpdateState) {
+        match self.load_access_environment(environment_id).await {
+            Ok(stored)
+                if stored.spec.tenant_id == tenant_id
+                    && stored.creation_generation == creation_generation
+                    && stored
+                        .creation
+                        .as_ref()
+                        .is_some_and(|creation| creation.request_id == creation_request_id) =>
+            {
+                let desired = stored.access.as_ref().map_or(0, |access| access.revision);
+                let applied = stored
+                    .effective_access_applied()
+                    .map_or(0, |observation| observation.revision);
+                (applied, response_state(desired, applied))
+            }
+            _ => (0, pb::AccessUpdateState::Persisted),
         }
     }
 
@@ -622,20 +843,18 @@ impl AccessControlRpc {
                 &creation_request_id,
             )
             .await;
-            let applied = self
-                .load_access_environment(&input.environment_id)
-                .await
-                .ok()
-                .and_then(|stored| {
-                    stored
-                        .effective_access_applied()
-                        .map(|observation| observation.revision)
-                })
-                .unwrap_or(0);
+            let (applied, state) = self
+                .current_access_status(
+                    &input.environment_id,
+                    &tenant_id,
+                    creation_generation,
+                    &creation_request_id,
+                )
+                .await;
             return Ok(Response::new(pb::AccessUpdateResponse {
                 operation_id: index.operation_id,
                 desired_revision: index.desired_revision,
-                state: response_state(index.desired_revision, applied) as i32,
+                state: state as i32,
                 idempotent: true,
                 applied_revision: applied,
             }));
@@ -649,20 +868,13 @@ impl AccessControlRpc {
             if validate_artifact_id(&input.policy_id).is_err() {
                 return Err(Status::invalid_argument("invalid policy reference"));
             }
-            let record = self
-                .session
-                .policy_record(&tenant_id, &input.policy_id)
-                .await
-                .map_err(status)?
-                .ok_or_else(|| {
-                    Status::not_found(format!("policy not found: {}", input.policy_id))
-                })?;
-            if !record.versions.contains_key(&input.policy_version) {
-                return Err(Status::not_found(format!(
-                    "policy version not found: {} v{}",
-                    input.policy_id, input.policy_version
-                )));
-            }
+            resolve_policy_version(
+                &self.session,
+                &tenant_id,
+                &input.policy_id,
+                input.policy_version,
+            )
+            .await?;
             if !access
                 .policy_refs
                 .iter()
@@ -765,22 +977,20 @@ impl AccessControlRpc {
                         &creation_request_id,
                     )
                     .await;
-                    let current = self
-                        .load_access_environment(&input.environment_id)
-                        .await
-                        .ok()
-                        .and_then(|stored| {
-                            stored
-                                .effective_access_applied()
-                                .map(|observation| observation.revision)
-                        })
-                        .unwrap_or(0);
+                    let (applied, state) = self
+                        .current_access_status(
+                            &input.environment_id,
+                            &tenant_id,
+                            creation_generation,
+                            &creation_request_id,
+                        )
+                        .await;
                     return Ok(Response::new(pb::AccessUpdateResponse {
                         operation_id: existing.operation_id,
                         desired_revision: existing.desired_revision,
-                        state: response_state(existing.desired_revision, current) as i32,
+                        state: state as i32,
                         idempotent: true,
-                        applied_revision: current,
+                        applied_revision: applied,
                     }));
                 }
                 return Err(Status::failed_precondition("stale access revision"));
@@ -1246,5 +1456,102 @@ mod tests {
         assert!(error
             .message()
             .contains("https is not supported on this deployment"));
+    }
+
+    fn stored_for_directory(
+        tenant: &str,
+        generation: u64,
+        request: &str,
+        revision: u64,
+        observation: Option<u64>,
+    ) -> StoredEnvironment {
+        let spec: adx_core::EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id": "env",
+            "tenant_id": tenant,
+            "runtime_class": "runc",
+            "image": "",
+            "priority": 0,
+            "resources": {"cpu_millis": 1, "memory_bytes": 1, "disk_bytes": 0}
+        }))
+        .unwrap();
+        let assignment = adx_core::Assignment {
+            environment_id: "env".into(),
+            node_id: "node".into(),
+            shard_id: 0,
+            generation: 1,
+            devices: vec![],
+        };
+        let result = adx_core::EnvironmentRecord {
+            observation: None,
+            execution_artifacts: vec![],
+            snapshot_source: None,
+            failure: None,
+            restart_attempts: 0,
+            restart_pending: false,
+            runtime: adx_core::Runtime {
+                id: "env-1".into(),
+                ip: Some("10.0.0.2".parse().unwrap()),
+                control_token_hash: Some([1; 32]),
+            },
+            spec: spec.clone(),
+            assignment: assignment.clone(),
+            state: adx_core::EnvironmentState::Running,
+            revision: 2,
+            resources_held: true,
+            checkpoint: None,
+            last_operation: None,
+        };
+        StoredEnvironment {
+            creation_generation: generation,
+            creation: Some(crate::storage::CreationSummary::new(request).unwrap()),
+            last_interruption: None,
+            volume_execution: None,
+            resume: None,
+            recovery: None,
+            invalidated: false,
+            failed_since_unix_seconds: None,
+            access: Some(EnvironmentAccess {
+                revision,
+                policy_refs: vec![],
+                applied: observation.map(|revision| AccessAppliedObservation {
+                    revision,
+                    runtime_id: "env-1".into(),
+                    ownership_generation: 1,
+                    applied_at_unix_ms: 1,
+                }),
+            }),
+            spec,
+            assignment,
+            result: Some(result),
+        }
+    }
+
+    #[test]
+    fn directory_correction_requires_matching_creation_anchors_and_newer_access() {
+        let current = stored_for_directory("tenant", 1, "create-a", 1, None);
+        assert!(same_access_lifetime(
+            &current,
+            &stored_for_directory("tenant", 1, "create-a", 2, None)
+        ));
+        assert!(!same_access_lifetime(
+            &current,
+            &stored_for_directory("tenant", 2, "create-a", 2, None)
+        ));
+        assert!(!same_access_lifetime(
+            &current,
+            &stored_for_directory("tenant", 1, "create-b", 2, None)
+        ));
+        assert!(!same_access_lifetime(
+            &current,
+            &stored_for_directory("other", 1, "create-a", 2, None)
+        ));
+
+        let newer = stored_for_directory("tenant", 1, "create-a", 2, None);
+        assert!(access_is_newer(&newer, &current));
+        assert!(!access_is_newer(&current, &newer));
+        assert!(!access_is_newer(&current, &current));
+        let observed = stored_for_directory("tenant", 1, "create-a", 2, Some(2));
+        assert!(access_is_newer(&observed, &newer));
+        assert!(!access_is_newer(&newer, &observed));
     }
 }

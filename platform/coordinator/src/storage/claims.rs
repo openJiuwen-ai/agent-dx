@@ -377,6 +377,7 @@ impl Session {
             let mut results = Vec::with_capacity(claims.len());
             let mut writes = Vec::new();
             let mut writing_nodes = BTreeMap::new();
+            let mut managed_writes = false;
             for ((spec, candidate), pinned) in claims.iter().zip(&pinned) {
                 let result = (|| {
                     let node = nodes
@@ -445,6 +446,7 @@ impl Session {
                         },
                     };
                     record.validate()?;
+                    managed_writes |= record.has_managed_access();
                     if volumes::has_volumes(spec) {
                         catalog
                             .as_mut()
@@ -489,10 +491,19 @@ impl Session {
                 command.arg(format!("node-session:{node}")).arg(session);
             }
             if let Some(catalog) = &catalog {
-                command
-                    .arg(&catalog.header_value)
-                    .arg(encode(&catalog.advanced_header()?)?);
+                let mut advanced = catalog.advanced_header()?;
+                if managed_writes && advanced.schema == 1 {
+                    advanced.schema = 2;
+                }
+                command.arg(&catalog.header_value).arg(encode(&advanced)?);
                 catalog.append_writes(&mut command)?;
+            } else if managed_writes && header.schema == 1 {
+                // Mirror the single-claim schema upgrade: the first managed
+                // record commits schema 2 in the same CAS as the records.
+                let mut advanced = header.clone();
+                advanced.schema = 2;
+                advanced.advance()?;
+                command.arg(&header_value).arg(encode(&advanced)?).arg(0);
             } else {
                 command.arg("").arg("").arg(0);
             }

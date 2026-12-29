@@ -2054,7 +2054,7 @@ impl CoordinatorRpc {
         // exist among the tenant's own published artifacts before the request
         // can occupy the scheduling queue.
         if let Some(access) = &spec.policy_access {
-            access_control::validate_create_access(&session, &spec.tenant_id, access).await?;
+            access_control::resolve_create_access(&session, &spec.tenant_id, access).await?;
         }
         if missing && spec.access_managed() {
             let state = self.0.state.lock().await;
@@ -3014,6 +3014,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 .node_snapshot_view(&r.node_id)
                 .await
                 .map_err(status)?;
+            access_control::reconcile_node_access_directory(
+                &session,
+                lifecycle.as_ref(),
+                &r.node_id,
+            )
+            .await;
             let node = lifecycle.environments.node_records(&r.node_id);
             let shared = session
                 .inspection_reference_views(inspection_sync::parse_version(

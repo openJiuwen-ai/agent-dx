@@ -1668,6 +1668,7 @@ mod tests {
             upgrade_index: Default::default(),
             releases: Default::default(),
             legacy_checkpoint_proofs: Default::default(),
+            policy_definitions: Default::default(),
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

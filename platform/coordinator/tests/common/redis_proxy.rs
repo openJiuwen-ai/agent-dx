@@ -1,6 +1,6 @@
 //! Real Redis fault fixture; gates only the first connection unless opted in.
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -20,6 +20,8 @@ pub struct Gate {
     mode: AtomicU8,
     pub mutation_seen: AtomicBool,
     mutation_filter: Mutex<Option<&'static [u8]>>,
+    // Matching outgoing EVALs allowed through before the gate stalls.
+    stall_skip: AtomicUsize,
     // Hide an upstream close until the next command reaches the old socket.
     pub hold_disconnect: AtomicBool,
     pub commands: Mutex<Vec<Vec<u8>>>,
@@ -131,11 +133,16 @@ async fn forward_commands<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 .unwrap()
                 .is_none_or(|needle| frame.windows(needle.len()).any(|part| part == needle))
         {
-            gate.mutation_seen.store(true, Ordering::Release);
-            if gate.mode.load(Ordering::Acquire) == 2 {
-                gate.reached.notify_one();
-                while gate.mode.load(Ordering::Acquire) == 2 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+            let skip = gate.stall_skip.load(Ordering::Acquire);
+            if skip > 0 {
+                gate.stall_skip.store(skip - 1, Ordering::Release);
+            } else {
+                gate.mutation_seen.store(true, Ordering::Release);
+                if gate.mode.load(Ordering::Acquire) == 2 {
+                    gate.reached.notify_one();
+                    while gate.mode.load(Ordering::Acquire) == 2 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                 }
             }
         }
@@ -211,6 +218,15 @@ impl Proxy {
     #[allow(dead_code)] // Only process takeover tests gate a specific outgoing EVAL.
     pub fn hold_matching_command(&self, fragment: &'static [u8]) {
         *self.gate.mutation_filter.lock().unwrap() = Some(fragment);
+        self.gate.stall_skip.store(0, Ordering::Release);
+        self.stall_mutation(2);
+    }
+    /// Hold the first matching outgoing EVAL after allowing `skip` matches to
+    /// pass through.
+    #[allow(dead_code)]
+    pub fn hold_matching_command_after(&self, fragment: &'static [u8], skip: usize) {
+        *self.gate.mutation_filter.lock().unwrap() = Some(fragment);
+        self.gate.stall_skip.store(skip, Ordering::Release);
         self.stall_mutation(2);
     }
     /// Only for small, sequential EVALs on an established connection.
@@ -222,6 +238,7 @@ impl Proxy {
     pub fn hold_matching_response(&self, fragment: &'static [u8]) {
         assert!(!fragment.is_empty());
         *self.gate.mutation_filter.lock().unwrap() = Some(fragment);
+        self.gate.stall_skip.store(0, Ordering::Release);
         self.stall_mutation(1);
     }
     pub fn release(&self) {

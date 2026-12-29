@@ -5,7 +5,8 @@
 use super::*;
 use adx_coordinator::rpc::AccessControlRpc;
 use adx_core::access_control::{
-    AccessPolicyRequest, EnvironmentAccessRequest, HttpMatch, PolicyDefinition, PolicyRule,
+    AccessPolicyRequest, AccessRequestIndex, EnvironmentAccess, EnvironmentAccessRequest,
+    HttpMatch, PolicyDefinition, PolicyRule,
 };
 use adx_core::{Assignment, EnvironmentRecord, EnvironmentState, Runtime};
 use adx_protocol::control::access_control_service_server::AccessControlService;
@@ -150,6 +151,47 @@ async fn seed_managed(session: &Session, id: &str, policies: &[(&str, u64)]) {
         .unwrap();
 }
 
+async fn seed_node(session: &Session) {
+    session
+        .register_session(
+            adx_coordinator::Node {
+                id: "node".into(),
+                capacity: node_capacity(),
+                available: true,
+                runtime_classes: vec!["runc".into()],
+                labels: capability_labels(),
+                devices: vec![],
+            },
+            "127.0.0.1:9000".into(),
+            "127.0.0.1:9001".into(),
+            Some(adx_coordinator::storage::NodeSession {
+                id: "seed-session".into(),
+                sequence: 1,
+                routable: true,
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+fn capability_labels() -> std::collections::BTreeMap<String, String> {
+    [
+        ("ADX_EGRESS_ACCESS", "v1:runc"),
+        ("ADX_INLINE_ACCESS", "v1:runc"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect()
+}
+
+fn node_capacity() -> Resources {
+    Resources {
+        cpu_millis: 10_000,
+        memory_bytes: 10_000_000,
+        disk_bytes: 0,
+    }
+}
+
 async fn access_control(session: Session) -> (CoordinatorRpc, AccessControlRpc) {
     let coordinator = CoordinatorRpc::with_heartbeat_timeout(
         session.clone(),
@@ -177,8 +219,9 @@ async fn live_node_at(rpc: &CoordinatorRpc, node_id: &str, session_id: &str, add
         heartbeat_sequence: sequence,
         reconciling,
         accepting_allocations: !reconciling,
-        capacity: Some(spec("x").resources.into()),
+        capacity: Some(node_capacity().into()),
         runtime_classes: vec!["runc".into()],
+        labels: capability_labels().into_iter().collect(),
         ..Default::default()
     };
     rpc.register_node(node_request(report(1, true), node_id))
@@ -1062,6 +1105,445 @@ async fn grant_applies_resolved_config_with_directed_node_rpc() {
     assert_eq!(view.revision, 3);
     assert_eq!(view.applied_revision, 2);
     assert_eq!(view.state, pb::AccessUpdateState::Applying as i32);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn replayed_change_reports_its_own_revision_and_current_environment_state() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    session
+        .append_policy_version("tenant", &policy("code-pr"), "administrator")
+        .await
+        .unwrap();
+    seed_managed(&session, "t-skip", &[]).await;
+    let (coordinator, service) = access_control(session.clone()).await;
+    live_node(&coordinator, "node", "boot").await;
+
+    // Grant produces revision 2 without confirmation, then revoke produces
+    // revision 3 and only revision 3 is confirmed by the node.
+    let granted = service
+        .grant_access(api_request(grant("t-skip", "g-skip", 1, "code-pr", 1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(granted.desired_revision, 2);
+    let revoked = service
+        .revoke_access(api_request(revoke(
+            "t-skip", "r-skip", 2, "code-pr", 0, None,
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(revoked.desired_revision, 3);
+    service
+        .report_access_applied(node_request(
+            pb::ReportAccessAppliedRequest {
+                node_session_id: "boot".into(),
+                reports: vec![pb::AccessAppliedReport {
+                    environment_id: "t-skip".into(),
+                    creation_generation: 1,
+                    creation_request_id: "create-1".into(),
+                    runtime_id: "t-skip-1".into(),
+                    ownership_generation: 1,
+                    access_revision: 3,
+                }],
+            },
+            "node",
+        ))
+        .await
+        .unwrap();
+
+    // Replaying the superseded grant answers its own produced revision 2 and
+    // applied revision 3, while state describes the current environment (its
+    // expected revision 3 matches the effective observation 3).
+    let replay = service
+        .grant_access(api_request(grant("t-skip", "g-skip", 1, "code-pr", 1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(replay.idempotent);
+    assert_eq!(replay.operation_id, "g-skip");
+    assert_eq!(replay.desired_revision, 2);
+    assert_eq!(replay.applied_revision, 3);
+    assert_eq!(replay.state, pb::AccessUpdateState::Applied as i32);
+
+    // A newer change to revision 4 keeps observation 3, so replaying the
+    // revision-3 revoke reports applying against the current expectation.
+    service
+        .grant_access(api_request(grant("t-skip", "g-next", 3, "code-pr", 1)))
+        .await
+        .unwrap();
+    let replay = service
+        .revoke_access(api_request(revoke(
+            "t-skip", "r-skip", 2, "code-pr", 0, None,
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(replay.idempotent);
+    assert_eq!(replay.operation_id, "r-skip");
+    assert_eq!(replay.desired_revision, 3);
+    assert_eq!(replay.applied_revision, 3);
+    assert_eq!(replay.state, pb::AccessUpdateState::Applying as i32);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn inspect_node_recovers_directory_after_committed_access_change() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    session
+        .append_policy_version("tenant", &policy("code-pr"), "administrator")
+        .await
+        .unwrap();
+    seed_managed(&session, "t-recover", &[("code-pr", 1)]).await;
+    let (coordinator, service) = access_control(session.clone()).await;
+    live_node(&coordinator, "node", "boot").await;
+
+    let before = inspect_access(&coordinator, "node", "boot").await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].desired_revision, 1);
+
+    // Commit a revoke straight through storage, simulating a committed change
+    // whose coordinator memory mirror never refreshed (interrupted or a failed
+    // readback). No client retries the revoke request.
+    session
+        .apply_access_change(
+            "tenant",
+            1,
+            "create-1",
+            "t-recover",
+            1,
+            EnvironmentAccess {
+                revision: 2,
+                policy_refs: vec![],
+                applied: None,
+            },
+            &AccessRequestIndex {
+                operation_id: "direct-revoke".into(),
+                digest: "direct-revoke-digest".into(),
+                desired_revision: 2,
+            },
+        )
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        let catalog = inspect_access(&coordinator, "node", "boot").await;
+        let entry = catalog
+            .iter()
+            .find(|entry| entry.environment_id == "t-recover")
+            .expect("inspection access entry");
+        assert_eq!(entry.desired_revision, 2);
+        assert_eq!(entry.applied_revision, 0);
+        assert_eq!(entry.creation_generation, 1);
+        assert_eq!(entry.creation_request_id, "create-1");
+    }
+
+    let configs = service
+        .batch_get_access_config(node_request(
+            pb::BatchGetAccessConfigRequest {
+                node_session_id: "boot".into(),
+                requests: vec![pb::AccessConfigRequest {
+                    environment_id: "t-recover".into(),
+                    creation_generation: 1,
+                    creation_request_id: "create-1".into(),
+                    access_revision: 2,
+                }],
+            },
+            "node",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(configs.environments.len(), 1);
+    assert_eq!(configs.environments[0].access_revision, 2);
+    assert!(configs.environments[0].policies.is_empty());
+}
+
+fn policy_evals(proxy: &crate::node_failure_process::redis_proxy::Proxy) -> usize {
+    let needle = b"access:policies";
+    proxy
+        .gate
+        .mutations
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|arguments| {
+            arguments.iter().any(|argument| {
+                argument
+                    .windows(needle.len())
+                    .any(|window| window == needle)
+            })
+        })
+        .count()
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn local_first_policy_resolution_is_cached_cold_then_hot() {
+    let rig = common::Redis::new().await;
+    let proxy = crate::node_failure_process::redis_proxy::Proxy::all_connections(&rig.url).await;
+    let store =
+        adx_coordinator::storage::RedisStore::connect(&proxy.url, "test", Duration::from_secs(5))
+            .await
+            .unwrap();
+    let session = store.begin(1).await.unwrap();
+    let policies: Vec<String> = (0..5).map(|index| format!("p-{index}")).collect();
+    for id in &policies {
+        session
+            .append_policy_version("tenant", &policy(id), "administrator")
+            .await
+            .unwrap();
+    }
+    seed_node(&session).await;
+    let (coordinator, _) = access_control(session.clone()).await;
+    live_node(&coordinator, "node", "boot").await;
+    let refs: Vec<(&str, u64)> = policies.iter().map(|id| (id.as_str(), 1)).collect();
+    let deadline = adx_transport::deadline::Deadline::after(Duration::from_secs(30)).unwrap();
+    let request = |environment: &str, request_id: &str| {
+        node_request(
+            pb::ClaimEnvironmentRequest {
+                create_deadline_unix_millis: deadline.unix_millis(),
+                request_id: request_id.into(),
+                spec: Some(managed_spec(environment, &refs).into()),
+                caller: caller(),
+                node_session_id: "boot".into(),
+                devices: vec![],
+            },
+            "node",
+        )
+    };
+
+    proxy.gate.mutations.lock().unwrap().clear();
+    proxy.gate.commands.lock().unwrap().clear();
+    let cold = coordinator
+        .reserve_local_environment(request("lf-cold", "cold-local"))
+        .await
+        .unwrap()
+        .into_inner();
+    let pb::claim_environment_response::Outcome::Owned(owned) = cold.outcome.unwrap() else {
+        panic!("cold local reservation required")
+    };
+    assert_eq!(
+        owned.access_config.as_ref().unwrap().policies.len(),
+        refs.len()
+    );
+    let cold_commands = proxy.gate.commands.lock().unwrap().len();
+    assert_eq!(policy_evals(&proxy), refs.len());
+
+    proxy.gate.mutations.lock().unwrap().clear();
+    proxy.gate.commands.lock().unwrap().clear();
+    let hot = coordinator
+        .reserve_local_environment(request("lf-hot", "hot-local"))
+        .await
+        .unwrap()
+        .into_inner();
+    let pb::claim_environment_response::Outcome::Owned(owned) = hot.outcome.unwrap() else {
+        panic!("hot local reservation required")
+    };
+    assert_eq!(
+        owned.access_config.as_ref().unwrap().policies.len(),
+        refs.len()
+    );
+    let hot_commands = proxy.gate.commands.lock().unwrap().len();
+    assert_eq!(policy_evals(&proxy), 0);
+    assert_eq!(
+        cold_commands,
+        hot_commands + 2 * refs.len(),
+        "cold={cold_commands} hot={hot_commands}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn slow_policy_resolution_does_not_block_unrelated_local_create() {
+    let rig = common::Redis::new().await;
+    let proxy = crate::node_failure_process::redis_proxy::Proxy::all_connections(&rig.url).await;
+    let store =
+        adx_coordinator::storage::RedisStore::connect(&proxy.url, "test", Duration::from_secs(5))
+            .await
+            .unwrap();
+    let session = store.begin(1).await.unwrap();
+    let policies: Vec<String> = (0..3).map(|index| format!("slow-p-{index}")).collect();
+    for id in &policies {
+        session
+            .append_policy_version("tenant", &policy(id), "administrator")
+            .await
+            .unwrap();
+    }
+    seed_node(&session).await;
+    let (coordinator, _) = access_control(session.clone()).await;
+    live_node(&coordinator, "node", "boot").await;
+    let refs: Vec<(&str, u64)> = policies.iter().map(|id| (id.as_str(), 1)).collect();
+    let deadline_ms = adx_transport::deadline::Deadline::after(Duration::from_secs(30))
+        .unwrap()
+        .unix_millis();
+    let slow_spec = managed_spec("lf-slow", &refs);
+    let plain_spec = spec("lf-plain");
+
+    proxy.gate.mutations.lock().unwrap().clear();
+    // A redundant second policy read (the pre-merge validation + assembly
+    // pair) would be the 2N-th policy EVAL and stall while holding the state
+    // lock. The merged resolution performs only N EVALs before taking it.
+    proxy.hold_matching_command_after(b"access:policies", 2 * refs.len() - 1);
+    let policy_coordinator = coordinator.clone();
+    let policy_task = tokio::spawn(async move {
+        policy_coordinator
+            .reserve_local_environment(node_request(
+                pb::ClaimEnvironmentRequest {
+                    create_deadline_unix_millis: deadline_ms,
+                    request_id: "slow-local".into(),
+                    spec: Some(slow_spec.into()),
+                    caller: caller(),
+                    node_session_id: "boot".into(),
+                    devices: vec![],
+                },
+                "node",
+            ))
+            .await
+    });
+
+    let plain = tokio::time::timeout(
+        Duration::from_secs(2),
+        coordinator.reserve_local_environment(node_request(
+            pb::ClaimEnvironmentRequest {
+                create_deadline_unix_millis: deadline_ms,
+                request_id: "plain-local".into(),
+                spec: Some(plain_spec.into()),
+                caller: caller(),
+                node_session_id: "boot".into(),
+                devices: vec![],
+            },
+            "node",
+        )),
+    )
+    .await
+    .expect("unrelated local create must not block on a slow policy read")
+    .unwrap()
+    .into_inner();
+    assert!(matches!(
+        plain.outcome,
+        Some(pb::claim_environment_response::Outcome::Owned(_))
+    ));
+
+    let policy = tokio::time::timeout(Duration::from_secs(2), policy_task)
+        .await
+        .expect("policy local create must complete")
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        policy.outcome,
+        Some(pb::claim_environment_response::Outcome::Owned(_))
+    ));
+    assert_eq!(policy_evals(&proxy), refs.len());
+    proxy.release();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn local_first_default_managed_falls_back_for_reserve_and_claim() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    session
+        .append_policy_version("tenant", &policy("code-pr"), "administrator")
+        .await
+        .unwrap();
+    seed_node(&session).await;
+    let (coordinator, _) = access_control(session.clone()).await;
+    live_node(&coordinator, "node", "boot").await;
+    let deadline = adx_transport::deadline::Deadline::after(Duration::from_secs(30)).unwrap();
+    let reserve = |spec: EnvironmentSpec, request_id: &str| {
+        node_request(
+            pb::ClaimEnvironmentRequest {
+                create_deadline_unix_millis: deadline.unix_millis(),
+                request_id: request_id.into(),
+                spec: Some(spec.into()),
+                caller: caller(),
+                node_session_id: "boot".into(),
+                devices: vec![],
+            },
+            "node",
+        )
+    };
+    let claim = |spec: EnvironmentSpec, request_id: &str| {
+        node_request(
+            pb::ClaimEnvironmentRequest {
+                create_deadline_unix_millis: 0,
+                request_id: request_id.into(),
+                spec: Some(spec.into()),
+                caller: caller(),
+                node_session_id: "boot".into(),
+                devices: vec![],
+            },
+            "node",
+        )
+    };
+
+    coordinator.set_egress_default_managed(true);
+    let reserved = coordinator
+        .reserve_local_environment(reserve(spec("default-reserve"), "default-reserve-id"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        reserved.outcome,
+        Some(pb::claim_environment_response::Outcome::Fallback(true))
+    ));
+    let claimed = coordinator
+        .claim_environment(claim(spec("default-claim"), "default-claim-id"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        claimed.outcome,
+        Some(pb::claim_environment_response::Outcome::Fallback(true))
+    ));
+
+    coordinator.set_egress_default_managed(false);
+    let reserved = coordinator
+        .reserve_local_environment(reserve(spec("plain-reserve"), "plain-reserve-id"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        reserved.outcome,
+        Some(pb::claim_environment_response::Outcome::Owned(_))
+    ));
+    let claimed = coordinator
+        .claim_environment(claim(spec("plain-claim"), "plain-claim-id"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        claimed.outcome,
+        Some(pb::claim_environment_response::Outcome::Owned(_))
+    ));
+
+    coordinator.set_egress_default_managed(true);
+    let mut inline = spec("inline-reserve");
+    inline.access = Some(Default::default());
+    let reserved = coordinator
+        .reserve_local_environment(reserve(inline, "inline-reserve-id"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        reserved.outcome,
+        Some(pb::claim_environment_response::Outcome::Owned(_))
+    ));
+    let explicit = managed_spec("explicit-policy", &[("code-pr", 1)]);
+    let reserved = coordinator
+        .reserve_local_environment(reserve(explicit, "explicit-policy-id"))
+        .await
+        .unwrap()
+        .into_inner();
+    let pb::claim_environment_response::Outcome::Owned(owned) = reserved.outcome.unwrap() else {
+        panic!("explicit policy access must stay local")
+    };
+    assert_eq!(owned.access_config.as_ref().unwrap().policies.len(), 1);
 }
 
 fn policy(id: &str) -> PolicyDefinition {

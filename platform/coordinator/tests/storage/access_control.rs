@@ -828,3 +828,114 @@ async fn schema_two_managed_fields_survive_lifecycle_change_and_observation() {
         3
     );
 }
+
+async fn redis_command_calls(url: &str, command: &str) -> u64 {
+    let client = redis::Client::open(url).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let info: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    let prefix = format!("cmdstat_{command}:calls=");
+    info.lines()
+        .find_map(|line| {
+            line.strip_prefix(&prefix)
+                .and_then(|value| value.split(',').next())
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn policy_version_cache_hits_cold_and_hot_reads_tenant_and_authority() {
+    use adx_coordinator::storage::PolicyVersionLookup;
+
+    let rig = common::Redis::new().await;
+    let db = rig.store().await;
+    let session = db.begin(1).await.unwrap();
+    session
+        .append_policy_version(
+            "demo",
+            &policy("code-pr", "base.example.com"),
+            "administrator",
+        )
+        .await
+        .unwrap();
+
+    let eval_before = redis_command_calls(&rig.url, "eval").await;
+    let hmget_before = redis_command_calls(&rig.url, "hmget").await;
+    let cold = session.policy_version("demo", "code-pr", 1).await.unwrap();
+    let PolicyVersionLookup::Defined(cold) = cold else {
+        panic!("published policy version must resolve")
+    };
+    assert_eq!(redis_command_calls(&rig.url, "eval").await - eval_before, 1);
+    assert_eq!(
+        redis_command_calls(&rig.url, "hmget").await - hmget_before,
+        1
+    );
+
+    // A hot lookup serves the same immutable definition with zero Redis calls.
+    let eval_before = redis_command_calls(&rig.url, "eval").await;
+    let hmget_before = redis_command_calls(&rig.url, "hmget").await;
+    let hot = session.policy_version("demo", "code-pr", 1).await.unwrap();
+    let PolicyVersionLookup::Defined(hot) = hot else {
+        panic!("published policy version must resolve")
+    };
+    assert!(std::sync::Arc::ptr_eq(&cold, &hot));
+    assert_eq!(redis_command_calls(&rig.url, "eval").await, eval_before);
+    assert_eq!(redis_command_calls(&rig.url, "hmget").await, hmget_before);
+
+    // Missing policies and versions are never cached.
+    for _ in 0..2 {
+        let eval_before = redis_command_calls(&rig.url, "eval").await;
+        let missing = session.policy_version("demo", "missing", 1).await.unwrap();
+        assert!(matches!(missing, PolicyVersionLookup::PolicyMissing));
+        assert_eq!(redis_command_calls(&rig.url, "eval").await - eval_before, 1);
+        let eval_before = redis_command_calls(&rig.url, "eval").await;
+        let missing = session.policy_version("demo", "code-pr", 99).await.unwrap();
+        assert!(matches!(missing, PolicyVersionLookup::VersionMissing));
+        assert_eq!(redis_command_calls(&rig.url, "eval").await - eval_before, 1);
+    }
+
+    // Cache keys are tenant scoped even for the same policy id and version.
+    session
+        .append_policy_version(
+            "other",
+            &policy("code-pr", "other.example.com"),
+            "administrator",
+        )
+        .await
+        .unwrap();
+    let PolicyVersionLookup::Defined(other) =
+        session.policy_version("other", "code-pr", 1).await.unwrap()
+    else {
+        panic!("published policy version must resolve")
+    };
+    assert_eq!(other.rules[0].match_.host, "other.example.com");
+    let PolicyVersionLookup::Defined(demo) =
+        session.policy_version("demo", "code-pr", 1).await.unwrap()
+    else {
+        panic!("published policy version must resolve")
+    };
+    assert_eq!(demo.rules[0].match_.host, "base.example.com");
+
+    // Switching the authoritative session isolates the old cache: the old
+    // session neither serves cached definitions nor reads successfully, while
+    // the new session starts with its own empty cache and reads Redis.
+    let next = db.begin(1).await.unwrap();
+    assert_eq!(
+        session
+            .policy_version("demo", "code-pr", 1)
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    let eval_before = redis_command_calls(&rig.url, "eval").await;
+    assert!(matches!(
+        next.policy_version("demo", "code-pr", 1).await.unwrap(),
+        PolicyVersionLookup::Defined(_)
+    ));
+    assert_eq!(redis_command_calls(&rig.url, "eval").await - eval_before, 1);
+}

@@ -166,8 +166,9 @@ message RevokeAccessRequest {
   optional string reason = 7;
 }
 
-// Environment access state derived from the expected revision and the last
-// effective applied result. Receipt-only states are not persisted.
+// Environment access state derived from the environment's current expected
+// revision and its latest effective applied result. Receipt-only states are
+// not persisted.
 enum AccessUpdateState {
   ACCESS_UPDATE_STATE_UNSPECIFIED = 0;
   ACCESS_UPDATE_STATE_PERSISTED = 1;
@@ -177,12 +178,22 @@ enum AccessUpdateState {
 
 message AccessUpdateResponse {
   string operation_id = 1;
+  // Revision this request produced. On an idempotent replay this is the
+  // original request's produced revision, which may trail the environment's
+  // current expected revision when a later change superseded it.
   uint64 desired_revision = 2;
+  // Current expected-to-observed state of the environment at response time:
+  // persisted before any effective confirmation, applying while the current
+  // expected revision's observation trails, applied once they match. On a
+  // replay superseded by a later change this still describes the current
+  // environment, not a per-request receipt.
   AccessUpdateState state = 3;
   // True when the request replayed an already-accepted identical change.
   bool idempotent = 4;
-  // Last effective applied revision of the environment; 0 before any
-  // confirmed application. A direct node application confirms desired_revision.
+  // Last effective applied revision of the environment at response time; 0
+  // before any confirmed application. A direct node application confirms the
+  // revision it received. On replay of a request superseded by a later
+  // revision this may exceed desired_revision.
   uint64 applied_revision = 5;
 }
 

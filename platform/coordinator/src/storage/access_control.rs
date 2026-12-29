@@ -18,6 +18,81 @@ const APPEND_ATTEMPTS: usize = 8;
 /// Request indexes outlive only retries and late confirmations, not audit
 /// history (decision 2-A).
 const ACCESS_REQUEST_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Bounded Session-local cache of published immutable policy definitions.
+const POLICY_CACHE_CAPACITY: usize = 1_024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PolicyCacheKey {
+    tenant: String,
+    id: String,
+    version: u64,
+}
+
+#[derive(Default)]
+struct PolicyCacheState {
+    entries: std::collections::HashMap<PolicyCacheKey, Arc<PolicyDefinition>>,
+    order: std::collections::VecDeque<PolicyCacheKey>,
+}
+
+pub(super) struct PolicyDefinitions {
+    capacity: usize,
+    state: std::sync::Mutex<PolicyCacheState>,
+}
+
+impl Default for PolicyDefinitions {
+    fn default() -> Self {
+        Self::with_capacity(POLICY_CACHE_CAPACITY)
+    }
+}
+
+impl PolicyDefinitions {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            state: std::sync::Mutex::new(PolicyCacheState::default()),
+        }
+    }
+
+    fn get(&self, key: &PolicyCacheKey) -> Option<Arc<PolicyDefinition>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(key)
+            .cloned()
+    }
+
+    fn insert(&self, key: PolicyCacheKey, definition: Arc<PolicyDefinition>) {
+        if self.capacity == 0 {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.entries.contains_key(&key) {
+            return;
+        }
+        while state.entries.len() >= self.capacity {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            state.entries.remove(&oldest);
+        }
+        state.order.push_back(key.clone());
+        state.entries.insert(key, definition);
+    }
+}
+
+/// Result of resolving one exact published policy version. Only published
+/// immutable definitions are cached; missing policies and versions always
+/// reach Redis so they never become negative cache entries.
+#[derive(Clone, Debug)]
+pub enum PolicyVersionLookup {
+    Defined(Arc<PolicyDefinition>),
+    PolicyMissing,
+    VersionMissing,
+}
 
 /// One published artifact version.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,6 +127,44 @@ impl Session {
     /// way in.
     pub async fn policy_record(&self, tenant: &str, id: &str) -> Result<Option<PolicyRecord>> {
         self.artifact_record(POLICIES, tenant, id).await
+    }
+
+    fn policy_cache_authority(&self) -> bool {
+        self.store.connection.active_epoch.load(Ordering::Acquire) == self.epoch
+    }
+
+    /// Resolve one exact published policy version through the bounded
+    /// Session-local definition cache. A cache hit issues no Redis command;
+    /// a miss reads the immutable artifact record under the Session's
+    /// authority check and caches only a defined published version.
+    pub async fn policy_version(
+        &self,
+        tenant: &str,
+        id: &str,
+        version: u64,
+    ) -> Result<PolicyVersionLookup> {
+        artifact_field(tenant, id)?;
+        let key = PolicyCacheKey {
+            tenant: tenant.to_owned(),
+            id: id.to_owned(),
+            version,
+        };
+        if self.policy_cache_authority() {
+            if let Some(definition) = self.policy_definitions.get(&key) {
+                return Ok(PolicyVersionLookup::Defined(definition));
+            }
+        }
+        let Some(record) = self.policy_record(tenant, id).await? else {
+            return Ok(PolicyVersionLookup::PolicyMissing);
+        };
+        let Some(entry) = record.versions.get(&version) else {
+            return Ok(PolicyVersionLookup::VersionMissing);
+        };
+        let definition = Arc::new(entry.definition.clone());
+        if self.policy_cache_authority() {
+            self.policy_definitions.insert(key, Arc::clone(&definition));
+        }
+        Ok(PolicyVersionLookup::Defined(definition))
     }
 
     /// Append one policy version under compare-and-set semantics: the write
@@ -586,5 +699,37 @@ mod tests {
         assert_eq!(decoded.versions[&2].definition.rules.len(), 1);
         // The persisted shape uses the wire field name `match`.
         assert!(raw.contains("\"match\""));
+    }
+
+    #[test]
+    fn policy_definition_cache_is_bounded_and_evicts_oldest_insertions() {
+        let cache = PolicyDefinitions::with_capacity(2);
+        let key = |id: &str, version: u64| PolicyCacheKey {
+            tenant: "demo".into(),
+            id: id.into(),
+            version,
+        };
+        let definition = Arc::new(PolicyDefinition {
+            id: "code-pr".into(),
+            rules: vec![],
+        });
+        cache.insert(key("code-pr", 1), Arc::clone(&definition));
+        cache.insert(key("code-pr", 2), Arc::clone(&definition));
+        cache.insert(key("code-pr", 3), Arc::clone(&definition));
+        assert!(cache.get(&key("code-pr", 1)).is_none());
+        assert!(cache.get(&key("code-pr", 2)).is_some());
+        assert!(cache.get(&key("code-pr", 3)).is_some());
+
+        // Duplicate inserts never grow the order queue or evict entries.
+        cache.insert(key("code-pr", 2), Arc::clone(&definition));
+        cache.insert(key("code-pr", 4), Arc::clone(&definition));
+        assert!(cache.get(&key("code-pr", 2)).is_none());
+        assert!(cache.get(&key("code-pr", 3)).is_some());
+        assert!(cache.get(&key("code-pr", 4)).is_some());
+
+        // Capacity zero disables caching rather than growing unbounded.
+        let disabled = PolicyDefinitions::with_capacity(0);
+        disabled.insert(key("code-pr", 1), definition);
+        assert!(disabled.get(&key("code-pr", 1)).is_none());
     }
 }
