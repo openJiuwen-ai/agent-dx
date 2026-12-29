@@ -1,0 +1,349 @@
+openapi: "3.1.0"
+info:
+  title: ADX Access Control API
+  version: "1.0.0"
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  description: |
+    Tenant-scoped publication of egress access policies. Access policies are
+    immutable, version-appended artifacts: publishing changed content appends
+    the next version, and replaying the identical latest definition is an
+    idempotent 200. Publication is not idempotent by request ID: only the
+    latest version's content participates in deduplication, so publishing
+    definitions A, B, A yields versions 1, 2, 3. Shape and reference checks
+    reject requests before any version is written and leave no partial
+    artifact. Once a publication is submitted to the Coordinator, a lost
+    response or ambiguous transport failure answers with outcome `unknown`:
+    a new version may already have been appended, and retrying may append
+    another version.
+
+    This deployment supports HTTP policy rules without credential bindings or
+    monitors. Rules using HTTPS, credential binding references or monitors are
+    rejected explicitly with HTTP 501.
+
+    Publication uses the authenticated caller's tenant identity: artifacts
+    are stored in that tenant's namespace and are visible only to that
+    tenant. Tenant API Keys and administrator API Keys both act within their
+    own tenant namespace.
+
+    The API Server is a thin boundary: it shape-checks the payload, then the
+    Coordinator repeats every validation before adjudication. Its request body
+    budget is derived from the core policy validation limits (100 rules and the
+    per-rule monitor, path and host bounds), so every shape-valid policy reaches
+    validation and feature checks instead of being cut off as 413. Artifacts
+    never touch an Environment; runtime enforcement is a separate read path.
+servers:
+  - url: https://{address}
+    variables:
+      address:
+        default: adx.example.com
+security:
+  - bearerAuth: []
+  - xAuth: []
+tags:
+  - name: Policies
+    description: Tenant-scoped publication of HTTP access policies.
+paths:
+  /api/access/v1/policies:
+    post:
+      tags:
+      - Policies
+      operationId: publishPolicy
+      summary: Publish one access policy version (tenant-scoped)
+      description: |
+        Publishes into the authenticated caller's tenant namespace. Appends the
+        next immutable version and answers 201 with its id and version. A
+        replay of content identical to the current latest version answers 200
+        with that version. Publication runs in-store checks after the
+        idempotent replay short-circuit. Only HTTP rules without credential
+        binding references or monitors are accepted on this deployment; rules
+        using HTTPS, a credential binding reference or monitors are rejected
+        with HTTP 501. Errors before submission report `not_started`; after
+        submission an ambiguous transport failure reports `unknown`, and
+        retrying may append another version because only latest-content
+        equality is idempotent. There is no publication query endpoint.
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyDefinition'
+            examples:
+              HttpPolicyExample:
+                summary: Plain HTTP rule policy
+                value:
+                  id: code-pr
+                  rules:
+                    - id: create-pr
+                      match:
+                        scheme: http
+                        host: code.example.com
+                        port: 80
+                        method: POST
+                        pathExact: /repos/demo/app/pulls
+      responses:
+        '201':
+          description: A new immutable policy version was appended.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublishPolicyResponse'
+              examples:
+                Created:
+                  value:
+                    id: code-pr
+                    version: 1
+        '200':
+          description: The identical latest version already existed; no version was appended.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublishPolicyResponse'
+              examples:
+                Replayed:
+                  value:
+                    id: code-pr
+                    version: 1
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '501':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Tenant or administrator API Key.
+    xAuth:
+      type: apiKey
+      in: header
+      name: X-Auth
+      description: Compatibility API Key header.
+  headers:
+    RequestId:
+      description: Logical request identity echoed by API Server.
+      schema:
+        type: string
+  parameters:
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: API Server generates and echoes an ID when this header is omitted.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  responses:
+    Error:
+      description: Stable ADX error envelope; retry behavior comes from `error.retry` and `error.outcome`.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+  schemas:
+    PublishPolicyResponse:
+      type: object
+      additionalProperties: false
+      required: [id, version]
+      properties:
+        id:
+          type: string
+          pattern: '^[a-z0-9-]{1,64}$'
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+      examples:
+        - id: code-pr
+          version: 1
+    PolicyDefinition:
+      type: object
+      additionalProperties: false
+      required: [id, rules]
+      description: >-
+        One immutable policy artifact version. Rule IDs must be unique within
+        the policy. Rule matches use exact host, port and optional HTTP method
+        and path constraints.
+      properties:
+        id:
+          type: string
+          pattern: '^[a-z0-9-]{1,64}$'
+          description: Artifact ID shared across the policy's immutable versions.
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/PolicyRule'
+      examples:
+        - id: code-pr
+          rules:
+            - id: create-pr
+              match:
+                scheme: http
+                host: code.example.com
+                port: 80
+                method: POST
+                pathExact: /repos/demo/app/pulls
+    PolicyRule:
+      type: object
+      additionalProperties: false
+      required: [id, match]
+      properties:
+        id:
+          type: string
+          pattern: '^[a-z0-9-]{1,64}$'
+          description: Rule identity unique within one policy definition.
+        match:
+          $ref: '#/components/schemas/HttpMatch'
+        credentialBindingRef:
+          $ref: '#/components/schemas/CredentialBindingRef'
+          description: >-
+            Credential binding reference for the rule. Shape-valid but rejected
+            with HTTP 501 on this deployment because credential bindings are not
+            enabled.
+        monitors:
+          type: array
+          maxItems: 8
+          items:
+            $ref: '#/components/schemas/MonitorBinding'
+          description: >-
+            Runtime traffic monitors bound to the rule. Shape-valid but rejected
+            with HTTP 501 on this deployment because monitoring is not enabled.
+      examples:
+        - id: create-pr
+          match:
+            scheme: http
+            host: code.example.com
+            port: 80
+            method: POST
+            pathExact: /repos/demo/app/pulls
+    HttpMatch:
+      type: object
+      additionalProperties: false
+      required: [scheme, host, port]
+      properties:
+        scheme:
+          type: string
+          enum: [http, https]
+          description: >-
+            Target scheme. HTTPS rules are shape-valid here but rejected with
+            HTTP 501 on this deployment because TLS termination is not enabled.
+        host:
+          type: string
+          minLength: 1
+          maxLength: 253
+          pattern: '^[^:\x00-\x20]+$'
+          description: >-
+            Exact host name or wildcard domain without a port. IPv6 literals
+            containing ':' are rejected with HTTP 501 on this deployment.
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: Exact destination port; required.
+        method:
+          type: string
+          enum: [GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS]
+          description: Optional uppercase HTTP method restriction; omitted means unrestricted.
+        pathExact:
+          type: string
+          pattern: '^/'
+          maxLength: 1024
+          description: Optional exact request path without query string; omitted means unrestricted.
+      examples:
+        - scheme: http
+          host: code.example.com
+          port: 80
+          method: POST
+          pathExact: /repos/demo/app/pulls
+    CredentialBindingRef:
+      type: object
+      additionalProperties: false
+      required: [id, version]
+      description: >-
+        Versioned reference to a same-tenant credential binding. Shape-valid but
+        rejected with HTTP 501 on this deployment because credential bindings
+        are not enabled.
+      properties:
+        id:
+          type: string
+          pattern: '^[a-z0-9-]{1,64}$'
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+      examples:
+        - id: cb-code-pr
+          version: 1
+    MonitorBinding:
+      type: object
+      additionalProperties: false
+      required: [name]
+      description: >-
+        Built-in or registered monitor binding with an opaque JSON
+        configuration object. Shape-valid but rejected with HTTP 501 on this
+        deployment because monitoring is not enabled.
+      properties:
+        name:
+          type: string
+          pattern: '^[a-z0-9_-]{1,64}$'
+        config:
+          type: object
+          additionalProperties: true
+          default: {}
+      examples:
+        - name: duration
+          config: {}
+    ErrorEnvelope:
+      type: object
+      required: [code, message, error]
+      properties:
+        code: {type: integer, format: int32}
+        message: {type: string}
+        data:
+          oneOf:
+            - type: string
+              contentEncoding: base64
+            - type: "null"
+        error: {$ref: '#/components/schemas/ErrorDetail'}
+    ErrorDetail:
+      type: object
+      required: [code, retry, outcome, requestId]
+      properties:
+        stage:
+          type: string
+          enum: [scheduling, runtime_prepare, runtime_start, readiness, route_activation, state_publish, unknown]
+        code: {type: string, description: Stable symbolic ADX error code}
+        retry: {type: string, enum: [never, same_operation, after_backoff]}
+        outcome: {type: string, enum: [not_started, terminal, unknown]}
+        requestId: {type: string}
+        operationId: {type: string}
+        environmentId: {type: string}
+        denial:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              minLength: 1
+              maxLength: 256
+              pattern: '^[^\u0000-\u001F\u007F-\u009F]+$'
+            message:
+              type: string
+              minLength: 1
+              maxLength: 1024
+              pattern: '^[^\u0000-\u001F\u007F-\u009F]+$'

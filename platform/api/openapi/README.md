@@ -7,12 +7,20 @@ same change.
 
 - [`environment.yaml`](environment.yaml) describes the public Environment management API,
   schedulable node resources, scheduler compatibility operations and
-  administrator-only tenant API Key management. Egress access configuration is
-  inline on the Environment create request (`access`) and follows the
-  Environment lifetime; there are no policy, credential, grant or revoke
-  management routes. API Server serves these routes
-  through Ingress. Agent components use the same Environment capability; Agent
-  business routes are documented separately under `recipes/adx-run/`.
+  administrator-only tenant API Key management. Egress access configuration
+  has two create-time forms: inline selective HTTP rules (`access`) and
+  policy-based access (`policyAccess`) backed by tenant-published access
+  policies. Policy-managed Environments use the grant, revoke and access-view
+  routes plus the policy publication route under `/api/access/v1/`. API Server
+  serves these routes through Ingress. Agent
+  components use the same Environment capability; Agent business routes are
+  documented separately under `recipes/adx-run/`.
+- [`access.yaml`](access.yaml) describes the tenant-scoped egress
+  access-policy publication API: immutable policy artifacts under
+  `/api/access/v1/`, stored in the caller's tenant namespace. Unsupported
+  policy features (HTTPS, credential bindings, monitors) are rejected
+  explicitly with HTTP 501. Publication errors distinguish pre-submission
+  `not_started` rejections from post-submission `unknown` outcomes.
 - [`data-plane.yaml`](data-plane.yaml) describes the typed runtime data API
   forwarded by Ingress and Relay to EXECD: health, invocation, resumable upload,
   download, PTY and command-watch WebSocket setup.
@@ -69,7 +77,8 @@ make docs-check PYTHON=out/docs-venv/bin/python
 `make test` includes this documentation gate. The basic CI source gate runs the
 same OpenAPI checks, including strict YAML parsing that rejects duplicate keys.
 They compare the implemented
-Environment/scheduler/admin routes, create JSON fields and all public
+Environment/scheduler/admin routes, access-policy publication operations,
+create JSON fields and all public
 `process.*`/`file.*`/`shell.*`/`entrypoint.*` dispatch aliases with the contracts;
 validate schema syntax, local references, operation IDs and schema examples;
 and test missing-route/field/action detection and invalid payloads.

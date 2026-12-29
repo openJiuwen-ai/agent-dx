@@ -663,6 +663,21 @@ class CoreHelmChartTests(unittest.TestCase):
                                 self.assertIn(item["key"], runtime)
                         self.assertNotIn(volume["name"], ("node-identity", "node-peers"))
 
+    def test_ingress_control_plane_routes_include_policy_publication(self):
+        for mode in ("standalone", "embedded"):
+            docs = _render_core(mode)
+            routes = []
+            for doc in docs:
+                if doc["kind"] != "ConfigMap" or "deployment.yaml" not in doc.get("data", {}):
+                    continue
+                deployment = json.loads(doc["data"]["deployment.yaml"])
+                for service in deployment["services"]:
+                    if service["role"] == "ingress":
+                        routes.append(service["env"]["ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ROUTES"])
+            self.assertTrue(routes, f"missing ingress routes for {mode}")
+            for route in routes:
+                self.assertIn("prefix:/api/access", route.split(","))
+
     def test_single_tenant_unauthenticated_mode_standalone_and_embedded(self):
         standalone = _render_core("standalone", extra=["auth.unauthenticated_tenant=default"])
         coord_cm = next(

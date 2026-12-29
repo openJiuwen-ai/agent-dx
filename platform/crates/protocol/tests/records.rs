@@ -22,6 +22,36 @@ fn snapshot_resource_policy_survives_wire_but_requires_normalization() {
 }
 
 #[test]
+fn policy_access_uses_field_twenty_and_tolerates_reserved_nineteen() {
+    use prost::Message;
+    let request = control::EnvironmentSpec {
+        id: "env".into(),
+        policy_access: Some(control::EnvironmentAccessRequest {
+            policy_refs: vec![control::AccessPolicyRequest {
+                id: "code-pr".into(),
+                version: 1,
+                ttl_seconds: Some(60),
+            }],
+        }),
+        ..Default::default()
+    };
+    let encoded = request.encode_to_vec();
+    // Field 1 (`id`) is three bytes plus tag/length; field 20 wire type 2 has
+    // tag varint 0xA2 0x01. Field 19 stays reserved on master.
+    assert_eq!(&encoded[..5], b"\x0a\x03env");
+    assert_eq!(&encoded[5..7], &[0xa2, 0x01]);
+    let decoded = control::EnvironmentSpec::decode(encoded.as_slice()).unwrap();
+    assert_eq!(decoded, request);
+
+    // A newer message carrying a reserved field 19 payload still decodes with
+    // the policy access attachment at field 20 intact.
+    let mut with_reserved = encoded.clone();
+    with_reserved.splice(0..0, [0x9a, 0x01, 0x01, 0x01]);
+    let decoded = control::EnvironmentSpec::decode(with_reserved.as_slice()).unwrap();
+    assert_eq!(decoded, request);
+}
+
+#[test]
 fn start_options_preserve_presence_through_storage_and_wire() {
     use adx_core::execution::{ExecutionOptions, ProcessUser};
     use prost::Message;
@@ -182,6 +212,7 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
             "env": {"PATH": "/bin:/usr/bin"}
         })).unwrap()),
         access: None,
+        policy_access: None,
         snapshot_id: None,
         lifecycle: Default::default(),
         env: Default::default(),
@@ -350,6 +381,7 @@ fn workspace_quota_failure_roundtrips_with_its_evidence() {
         scheduling: Default::default(),
         execution: Default::default(),
         access: None,
+        policy_access: None,
     };
     let record = EnvironmentRecord {
         observation: None,

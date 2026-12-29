@@ -27,6 +27,9 @@ pub(crate) async fn pause_snapshot_read() {
 
 pub(crate) use artifacts::artifact_key;
 pub use artifacts::{ArtifactDeletionGuard, ArtifactReferenceStatus};
+mod access_control;
+pub(crate) use access_control::{initial_access, now_unix_ms};
+pub use access_control::{ArtifactVersion, PolicyRecord, PolicyVersionLookup, PublishOutcome};
 mod business_summary;
 mod collection;
 mod create_receipts;
@@ -179,7 +182,7 @@ impl Header {
         Ok(())
     }
     fn validate(&self) -> Result<()> {
-        if self.schema != 1
+        if !matches!(self.schema, 1 | 2)
             || self.shards == 0
             || self.next_node_shard >= self.shards
             || self.epoch == 0
@@ -360,6 +363,11 @@ pub struct StoredEnvironment {
     pub recovery: Option<Recovery>,
     #[serde(default)]
     pub invalidated: bool,
+    /// Coordinator-owned egress access node. Materialized from the create-time
+    /// spec request; every accepted change appends a receipt and advances the
+    /// revision under compare-and-set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<adx_core::access_control::EnvironmentAccess>,
     pub spec: EnvironmentSpec,
     pub assignment: Assignment,
     pub result: Option<EnvironmentRecord>,
@@ -536,6 +544,9 @@ impl StoredEnvironment {
         }
         record
     }
+    fn has_managed_access(&self) -> bool {
+        self.access.is_some() || self.spec.policy_access.is_some()
+    }
     fn validate(&self) -> Result<()> {
         self.spec.validate()?;
         if let Some(seconds) = self
@@ -570,6 +581,9 @@ impl StoredEnvironment {
                 )
         }) {
             return Err(Error::Conflict);
+        }
+        if let Some(access) = &self.access {
+            access.validate()?;
         }
         Ok(())
     }
@@ -1133,6 +1147,24 @@ impl RedisStore {
     ) -> Result<bool> {
         let (name, old, next) = field.ok_or(Error::Conflict)?;
         let values = Self::publication_values([(name, Some(next.as_str()))])?;
+        let managed = matches!(values.as_slice(), [PublicationValue::Environment(_, Some(env))]
+            if env.has_managed_access());
+        let checks_header = checks.iter().any(|(key, _)| key == HEADER);
+        let upgrade_schema = managed && header.schema == 1;
+        // Upgrade barriers and node control still share the header CAS. The
+        // first managed write upgrades the shared schema in the same CAS, so a
+        // schema 1 record never carries managed fields and a failed write
+        // leaves no schema upgrade behind.
+        let guarded_header = if checks_header || upgrade_schema {
+            let mut next_header = header.clone();
+            if upgrade_schema {
+                next_header.schema = 2;
+            }
+            next_header.advance()?;
+            Some((encode(header)?, encode(&next_header)?, next_header))
+        } else {
+            None
+        };
         let facts = if checks.is_empty()
             && matches!(values.as_slice(), [PublicationValue::Environment(_, Some(env))]
                 if env.result.as_ref().is_some_and(ordinary_lifecycle_record))
@@ -1140,7 +1172,9 @@ impl RedisStore {
             counters
                 .map(|counters| -> Result<_> {
                     Ok(catalog::LifecycleFacts {
-                        header: encode(header)?,
+                        header: encode(
+                            guarded_header.as_ref().map_or(header, |(_, _, next)| next),
+                        )?,
                         environment: Some(next.clone()),
                         counter: Some(encode(&counters.value)?),
                         transport: self.connection.transport_generation.load(Ordering::Acquire),
@@ -1159,16 +1193,8 @@ impl RedisStore {
         } else {
             vec![]
         };
-        // Upgrade barriers and node control still share the header CAS. Artifact
-        // references use scoped exclusion so unrelated attachments can publish
-        // independently under the same Coordinator epoch.
-        let guarded_header = if checks.iter().any(|(key, _)| key == HEADER) {
-            let mut next = header.clone();
-            next.advance()?;
-            Some((encode(header)?, encode(&next)?))
-        } else {
-            None
-        };
+        // Artifact references use scoped exclusion so unrelated attachments
+        // can publish independently under the same Coordinator epoch.
         let _access = self.lock_artifacts(&references)?;
         let mut counter_to_advance = if name.starts_with("environment:") {
             let environment: StoredEnvironment = decode(&next)?;
@@ -1460,6 +1486,7 @@ impl RedisStore {
                         h.epoch.checked_mul(1_u64 << 32).ok_or(Error::Conflict)?,
                     )),
                     legacy_checkpoint_proofs: Default::default(),
+                    policy_definitions: Arc::new(access_control::PolicyDefinitions::default()),
                 };
                 // Object CAS does not advance the shared header. An old writer
                 // can therefore commit after the pre-fence scan but before the
@@ -1659,6 +1686,7 @@ pub struct Session {
     upgrade_index: Arc<Mutex<Option<Arc<upgrade::UpgradeCache>>>>,
     generations: Arc<AtomicU64>,
     legacy_checkpoint_proofs: LegacyCheckpointProofs,
+    policy_definitions: Arc<access_control::PolicyDefinitions>,
 }
 impl Session {
     fn lease_args(&self) -> (&str, &str) {
@@ -1777,9 +1805,14 @@ impl Session {
             .store
             .fields([HEADER.into(), format!("environment:{id}")])
             .await?;
-        self.header(&header_value)?;
+        let header = self.header(&header_value)?;
         let record: StoredEnvironment =
             decode(environment_value.as_deref().ok_or(Error::NotFound)?)?;
+        if header.schema == 1 && record.has_managed_access() {
+            return Err(Error::Unavailable(
+                "managed access record predates schema 2".into(),
+            ));
+        }
         record.validate()?;
         Ok(record)
     }
@@ -2560,6 +2593,7 @@ impl Session {
             failed_since_unix_seconds: None,
             recovery: None,
             invalidated: false,
+            access: access_control::initial_access(spec.policy_access.as_ref())?,
             spec,
             assignment,
             result: None,
@@ -2688,6 +2722,7 @@ impl Session {
             stored_environment.assignment = replacement.clone();
             stored_environment.volume_execution = None;
             stored_environment.result = None;
+            stored_environment.clear_stale_access_observation();
             stored_environment.validate()?;
             if let Some(catalog) = &mut catalog {
                 catalog.reserve(&stored_environment, &node)?;
@@ -2987,6 +3022,7 @@ impl Session {
             stored_environment.spec = result.spec.clone();
             stored_environment.result = Some(result.clone());
             stored_environment.track_failure(collection::now()?);
+            stored_environment.clear_stale_access_observation();
             stored_environment.validate()?;
             let applied = if result.state == EnvironmentState::Deleted {
                 // A node-reported ordinary deletion can publish its receipt

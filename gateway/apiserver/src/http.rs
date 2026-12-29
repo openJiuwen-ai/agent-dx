@@ -1,4 +1,5 @@
 use crate::{
+    access_service::AccessService,
     clients::Clients,
     contract,
     environment_service::EnvironmentService,
@@ -43,6 +44,7 @@ pub type Body = UnsyncBoxBody<Bytes, Error>;
 pub struct Api {
     pub clients: Arc<Clients>,
     pub environment_service: Arc<EnvironmentService>,
+    access_service: Arc<AccessService>,
     proxy: reqwest::Client,
     /// Background tasks for SSE create streams (and other detached work) so
     /// shutdown can drain them within the shutdown budget instead of leaving
@@ -63,8 +65,10 @@ pub struct Api {
 impl Api {
     pub fn new(clients: Arc<Clients>) -> Result<Arc<Self>, Error> {
         let environment_service = EnvironmentService::new(clients.clone());
+        let access_service = Arc::new(AccessService::new(clients.clone()));
         Ok(Arc::new(Self {
             environment_service,
+            access_service,
             clients,
             proxy: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -407,6 +411,41 @@ impl Api {
                 Err(error) => error_response(error, &request_id, None, None, method != "GET"),
             };
         }
+        if path == "/api/access/v1/credential-bindings" {
+            return error_response(
+                Status::unimplemented("credential bindings are not supported on this deployment"),
+                &request_id,
+                None,
+                None,
+                false,
+            );
+        }
+        if path == "/api/access/v1/policies" {
+            if method != "POST" {
+                return error_response(
+                    Status::unimplemented("unsupported access-control method"),
+                    &request_id,
+                    None,
+                    None,
+                    false,
+                );
+            }
+            let value = match body(
+                request.into_body(),
+                adx_core::access_control::MAX_POLICY_BODY_BYTES,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(error) => return error_response(error, &request_id, None, None, false),
+            };
+            return match Box::pin(self.access_service.publish_policy(value, &caller)).await {
+                Ok((status, data)) => no_store(status, data),
+                // Publication may have appended before a transport failure;
+                // ambiguous outcomes are reported as unknown, not not_started.
+                Err(error) => error_response(error, &request_id, None, None, true),
+            };
+        }
         if path == "/api/environment/v1/volumes" || path.starts_with("/api/environment/v1/volumes/")
         {
             let id = path.strip_prefix("/api/environment/v1/volumes/");
@@ -514,6 +553,7 @@ impl Api {
                 "host-path-lookup-v1",
                 "workspace-quota-termination-v1",
                 "inline-access-v1",
+                "egress-policy-access-v1",
             ];
             return plain(200, json!({"capabilities": capabilities}));
         }
@@ -766,6 +806,44 @@ impl Api {
             .or_else(|| path.strip_prefix("/api/environment/"));
         if let Some(rest) = rest {
             let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+            if matches!(
+                (method.as_str(), action),
+                ("POST", "access:grant") | ("POST", "access:revoke")
+            ) {
+                let grant = action == "access:grant";
+                let operation_id = input
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                return match if grant {
+                    self.access_service.grant_access(id, input, &caller).await
+                } else {
+                    self.access_service.revoke_access(id, input, &caller).await
+                } {
+                    Ok((status, data)) => no_store(status, data),
+                    // The durable CAS may have committed before a transport
+                    // failure; preserve the unknown outcome and expose the
+                    // caller's operation id for querying the access view.
+                    Err(error) => {
+                        error_response(error, &request_id, operation_id.as_deref(), Some(id), true)
+                    }
+                };
+            }
+            if action == "access" {
+                if method != "GET" {
+                    return error_response(
+                        Status::unimplemented("unsupported access-control method"),
+                        &request_id,
+                        None,
+                        Some(id),
+                        false,
+                    );
+                }
+                return match self.access_service.environment_access(id, &caller).await {
+                    Ok((status, data)) => no_store(status, data),
+                    Err(error) => error_response(error, &request_id, None, Some(id), false),
+                };
+            }
             let kind = match (method.as_str(), action) {
                 ("DELETE", "") => Some(Kind::Delete),
                 ("POST", "stop") => Some(Kind::Stop),
@@ -1331,6 +1409,11 @@ fn snapshot_kind(query: &HashMap<String, String>) -> Result<Option<pb::SnapshotK
     }
 }
 
+/// Operation id of one access update read: one path segment of printable
+/// ASCII, mirroring the change calls' request-id charset.
+/// Bounded wait of one access update read in seconds: an absent parameter
+/// means the 30-second default; values outside 0..=120 are rejected at the
+/// trust boundary before any RPC.
 fn page_size(query: &HashMap<String, String>) -> Result<u32, Status> {
     query
         .get("pageSize")
@@ -1627,6 +1710,15 @@ pub async fn serve_readiness(
     }
 }
 
+/// Receipts, views and observations advance with the change: never cached.
+fn no_store(status: u16, value: Value) -> Response<Body> {
+    let mut response = plain(status, value);
+    response.headers_mut().insert(
+        "cache-control",
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
 fn plain(status: u16, value: Value) -> Response<Body> {
     let data = if status == 204 {
         vec![]
@@ -1798,6 +1890,8 @@ fn route_name(path: &str) -> &'static str {
         "/global-scheduler/*"
     } else if path.starts_with("/api/admin/") {
         "/api/admin/*"
+    } else if path.starts_with("/api/access/") {
+        "/api/access/*"
     } else if path.starts_with("/api/agent") {
         "/api/agent/*"
     } else if path.contains("/snapshots") {

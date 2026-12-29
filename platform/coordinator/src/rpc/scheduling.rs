@@ -154,6 +154,7 @@ impl Reservation {
                 failed_since_unix_seconds: None,
                 recovery: None,
                 invalidated: false,
+                access: crate::storage::initial_access(self.spec.policy_access.as_ref())?,
                 spec: self.spec.clone(),
                 assignment: self.assignment.clone(),
                 result: None,

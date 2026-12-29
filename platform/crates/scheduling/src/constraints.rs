@@ -37,10 +37,13 @@ impl Filter for InlineAccessFit {
         "inline-access-fit"
     }
     fn filter(&self, r: &EnvironmentSpec, c: &Candidate<'_>) -> Result<bool> {
-        if r.access.is_none() {
-            return Ok(true);
+        if r.access.is_some() && !supports_inline_access(&c.node.labels, &r.runtime_class) {
+            return Ok(false);
         }
-        Ok(supports_inline_access(&c.node.labels, &r.runtime_class))
+        if r.policy_access.is_some() && !supports_egress_access(&c.node.labels, &r.runtime_class) {
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 pub struct RuntimeFit;

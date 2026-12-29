@@ -71,6 +71,15 @@ impl SourceNode {
 }
 #[tonic::async_trait]
 impl pb::node_service_server::NodeService for SourceNode {
+    async fn apply_access_config(
+        &self,
+        _request: tonic::Request<pb::ApplyAccessConfigRequest>,
+    ) -> std::result::Result<tonic::Response<pb::ApplyAccessConfigResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "access configuration application is not available on this node build",
+        ))
+    }
+
     async fn inspect_node_upgrade(
         &self,
         request: Request<pb::NodeUpgradeInspectRequest>,
@@ -561,6 +570,7 @@ async fn migrate_forwards_persisted_disconnect_policy_to_source_pause_rpc() {
 fn running_record() -> EnvironmentRecord {
     let spec = EnvironmentSpec {
         access: None,
+        policy_access: None,
         id: "environment".into(),
         tenant_id: "tenant".into(),
         image: String::new(),

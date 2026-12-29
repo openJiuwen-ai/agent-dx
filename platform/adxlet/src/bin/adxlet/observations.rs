@@ -27,7 +27,14 @@ impl Snapshot {
         }
     }
     pub fn apply(&self, report: &mut pb::RegisterNodeRequest) {
-        use adx_core::scheduling::{NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1};
+        use adx_core::scheduling::{
+            NODE_EGRESS_ACCESS_LABEL, NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1,
+        };
+        // This node build does not implement policy configuration application,
+        // so it must never forward a node-supplied policy capability label.
+        for label in [NODE_INLINE_ACCESS_LABEL, NODE_EGRESS_ACCESS_LABEL] {
+            report.labels.remove(label);
+        }
         let classes: Vec<_> = self
             .runtime_classes
             .iter()
@@ -41,8 +48,6 @@ impl Snapshot {
                 NODE_INLINE_ACCESS_LABEL.into(),
                 format!("{NODE_INLINE_ACCESS_V1}:{}", classes.join(",")),
             );
-        } else {
-            report.labels.remove(NODE_INLINE_ACCESS_LABEL);
         }
         report.capacity = Some(self.capacity.capacity.into());
         report.devices = self
@@ -198,5 +203,52 @@ pub async fn serve<E>(
     tokio::select! {
         result = services => result,
         result = observations => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adx_core::scheduling::{NODE_EGRESS_ACCESS_LABEL, NODE_INLINE_ACCESS_LABEL};
+
+    #[test]
+    fn this_node_clears_reserved_access_labels_and_reports_only_inline_capability() {
+        let mut snapshot = Snapshot::new(Observation {
+            capacity: Default::default(),
+            devices: vec![],
+        });
+        snapshot.runtime_classes = vec!["runc".into()];
+        snapshot.selective_egress = vec!["runc".into()];
+        let mut report = pb::RegisterNodeRequest::default();
+        report
+            .labels
+            .insert(NODE_INLINE_ACCESS_LABEL.into(), "v0".into());
+        report
+            .labels
+            .insert(NODE_EGRESS_ACCESS_LABEL.into(), "v1:runc".into());
+        snapshot.apply(&mut report);
+        assert_eq!(
+            report
+                .labels
+                .get(NODE_INLINE_ACCESS_LABEL)
+                .map(String::as_str),
+            Some("v1:runc")
+        );
+        assert!(
+            !report.labels.contains_key(NODE_EGRESS_ACCESS_LABEL),
+            "this node build must not advertise policy access execution"
+        );
+
+        snapshot.selective_egress.clear();
+        let mut report = pb::RegisterNodeRequest::default();
+        report
+            .labels
+            .insert(NODE_INLINE_ACCESS_LABEL.into(), "spoof".into());
+        report
+            .labels
+            .insert(NODE_EGRESS_ACCESS_LABEL.into(), "spoof".into());
+        snapshot.apply(&mut report);
+        assert!(!report.labels.contains_key(NODE_INLINE_ACCESS_LABEL));
+        assert!(!report.labels.contains_key(NODE_EGRESS_ACCESS_LABEL));
     }
 }

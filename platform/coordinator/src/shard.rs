@@ -4,8 +4,8 @@ use crate::{
     SchedulerConfig, VolumePlacement,
 };
 use adx_core::scheduling::{
-    select_devices, supports_inline_access, Device, DeviceLedger, DeviceRequest, LabelSelector,
-    PlacementGroup, WeightedSelector,
+    select_devices, supports_egress_access, supports_inline_access, Device, DeviceLedger,
+    DeviceRequest, LabelSelector, PlacementGroup, WeightedSelector,
 };
 use adx_core::{Assignment, EnvironmentSpec, Error, ResourceLedger, Resources, Result};
 use adx_scheduling::{query::Prepared, snapshot::LabelPeers, Candidate, Framework, Node, Snapshot};
@@ -771,7 +771,7 @@ impl ShardScheduler {
         } else {
             let full = self.cache.len() >= config.candidate_cache_entries;
             let policy_miss = full
-                && (request.access.is_some()
+                && (request.access_managed()
                     || key.disk != 0
                     || request.scheduling != Default::default());
             if full {
@@ -804,8 +804,10 @@ impl ShardScheduler {
         };
         // Access is checked at selection time, not while scoring a shared ranking.
         let mut base = std::borrow::Cow::Borrowed(request);
-        if request.access.is_some() && updates.as_ref().is_none_or(|ids| !ids.is_empty()) {
-            base.to_mut().access = None;
+        if request.access_managed() && updates.as_ref().is_none_or(|ids| !ids.is_empty()) {
+            let base = base.to_mut();
+            base.access = None;
+            base.policy_access = None;
         }
         let mut refresh = |state: &NodeState, cached: &mut Candidates| -> Result<()> {
             self.stats.candidate_evaluations += 1;
@@ -845,10 +847,13 @@ impl ShardScheduler {
         let allowed = |id: &String| {
             placement.is_none_or(|placement| placement.allows(id))
                 && !excluded.is_some_and(|ids| ids.contains(id))
-                && (request.access.is_none()
-                    || self.nodes.get(id).is_some_and(|state| {
-                        supports_inline_access(&state.node.labels, &request.runtime_class)
-                    }))
+                && self.nodes.get(id).is_some_and(|state| {
+                    let labels = &state.node.labels;
+                    (request.access.is_none()
+                        || supports_inline_access(labels, &request.runtime_class))
+                        && (request.policy_access.is_none()
+                            || supports_egress_access(labels, &request.runtime_class))
+                })
         };
         let mut ranked = cached.ranked.iter();
         let Some((base, winner)) = ranked.find(|(_, id)| allowed(id)) else {

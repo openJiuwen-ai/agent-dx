@@ -362,10 +362,18 @@ async fn capability_failure_preserves_runtime_admission_and_withdraws_storage() 
         .send_modify(|snapshot| snapshot.selective_egress = vec!["runc".into(), "absent".into()]);
     samples.borrow().apply(&mut fixture.registration);
     let label = adx_core::scheduling::NODE_INLINE_ACCESS_LABEL;
+    let policy_label = adx_core::scheduling::NODE_EGRESS_ACCESS_LABEL;
+    fixture
+        .registration
+        .labels
+        .insert(policy_label.into(), "spoofed".into());
+    samples.borrow().apply(&mut fixture.registration);
     assert_eq!(fixture.registration.labels[label], "v1:runc");
+    assert!(!fixture.registration.labels.contains_key(policy_label));
     updates.send_modify(|snapshot| snapshot.selective_egress.clear());
     samples.borrow().apply(&mut fixture.registration);
     assert!(!fixture.registration.labels.contains_key(label));
+    assert!(!fixture.registration.labels.contains_key(policy_label));
     fixture.cycle(&node).await.unwrap();
     assert!(node.accepting_allocations());
     assert!(fixture.registration.storage_mounts.contains_key("shared"));

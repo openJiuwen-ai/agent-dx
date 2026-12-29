@@ -635,6 +635,7 @@ mod tests {
                 compatibility: None,
                 runtime_profile: None,
                 access: None,
+                policy_access: None,
                 snapshot_id: None,
                 lifecycle: LifecyclePolicy::default(),
                 env: BTreeMap::new(),

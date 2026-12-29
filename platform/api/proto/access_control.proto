@@ -8,8 +8,8 @@ import "environment_types.proto";
 // management (Egress requirement, calls 0/1/2, control-plane module M7).
 // The API Server authenticates callers and shape-validates inputs; the
 // Coordinator is the only authority for artifact storage, adjudication and
-// publish prechecks. Node-facing distribution (watch, confirmation) is
-// served here too and owned by module M8.
+// publish prechecks. Node-facing reconciliation reads and execution-result
+// reports are served here too and owned by module M8.
 service AccessControlService {
   // Publish one immutable version of a credential binding. Metadata only:
   // secret values never cross this RPC. Same-id same-content replays return
@@ -26,22 +26,18 @@ service AccessControlService {
   // Remove one attached policy version. Same adjudication, anchoring,
   // idempotency and revision contract as GrantAccess.
   rpc RevokeAccess(RevokeAccessRequest) returns (AccessUpdateResponse);
-  // Stream this node's resolved access configuration. The node session
-  // leases the stream; frames carry the session lease deadline and one
-  // entry per environment assigned to the node. A revision leaving the
-  // stream counts as applying: server-streaming RPCs carry no node
-  // acknowledgement, so RecordAccessApplied is the only confirmation.
-  rpc WatchAccessConfig(WatchAccessConfigRequest) returns (stream AccessConfigFrame);
-  // Execution-side confirmation of one access revision. Stale or foreign
-  // reports are ignored silently; only the current revision's runtime
-  // identity may advance a receipt to applied or failed.
-  rpc RecordAccessApplied(RecordAccessAppliedRequest) returns (RecordAccessAppliedResponse);
+  // Read the resolved configurations a node needs to reconcile access
+  // revisions advertised by InspectNode. Only environments currently assigned
+  // to the authenticated live node session and matching the requested
+  // creation lifetime and revision are returned.
+  rpc BatchGetAccessConfig(BatchGetAccessConfigRequest) returns (BatchGetAccessConfigResponse);
+  // Report the results of configurations a node applied during reconciliation
+  // or recovered after a lost direct reply. Updates only the environment's
+  // last effective applied result; there is no per-operation receipt.
+  rpc ReportAccessApplied(ReportAccessAppliedRequest) returns (ReportAccessAppliedResponse);
   // Read one managed environment's access view: the expected configuration
-  // (revision, policy references) and the last applied observation.
+  // (revision, policy references) and the last applied result.
   rpc GetEnvironmentAccess(GetEnvironmentAccessRequest) returns (EnvironmentAccessView);
-  // Read one change receipt, optionally waiting up to `wait_seconds` for a
-  // terminal state. Non-terminal receipts answer with `timed_out` set.
-  rpc GetAccessUpdate(GetAccessUpdateRequest) returns (AccessUpdateObservation);
 }
 
 // Reference to a secret stored by an external credential service.
@@ -150,7 +146,7 @@ message GrantAccessRequest {
   CallerContext caller = 2;
   // Anchors the call to the environment lifetime the caller had in mind.
   string creation_request_id = 3;
-  // Caller-chosen idempotency key; doubles as the operation id.
+  // Caller-chosen idempotency key.
   string request_id = 4;
   // Current access revision the change is based on.
   uint64 expected_revision = 5;
@@ -166,26 +162,39 @@ message RevokeAccessRequest {
   string request_id = 4;
   uint64 expected_revision = 5;
   PolicyVersionRef policy_ref = 6;
-  // Human-readable context for the receipt; never a secret.
+  // Human-readable context kept for diagnostics; never a secret.
   optional string reason = 7;
 }
 
-// Receipt lifecycle of one access change.
+// Environment access state derived from the environment's current expected
+// revision and its latest effective applied result. Receipt-only states are
+// not persisted.
 enum AccessUpdateState {
   ACCESS_UPDATE_STATE_UNSPECIFIED = 0;
   ACCESS_UPDATE_STATE_PERSISTED = 1;
   ACCESS_UPDATE_STATE_APPLYING = 2;
   ACCESS_UPDATE_STATE_APPLIED = 3;
-  ACCESS_UPDATE_STATE_FAILED = 4;
-  ACCESS_UPDATE_STATE_SUPERSEDED = 5;
 }
 
 message AccessUpdateResponse {
   string operation_id = 1;
+  // Revision this request produced. On an idempotent replay this is the
+  // original request's produced revision, which may trail the environment's
+  // current expected revision when a later change superseded it.
   uint64 desired_revision = 2;
+  // Current expected-to-observed state of the environment at response time:
+  // persisted before any effective confirmation, applying while the current
+  // expected revision's observation trails, applied once they match. On a
+  // replay superseded by a later change this still describes the current
+  // environment, not a per-request receipt.
   AccessUpdateState state = 3;
   // True when the request replayed an already-accepted identical change.
   bool idempotent = 4;
+  // Last effective applied revision of the environment at response time; 0
+  // before any confirmed application. A direct node application confirms the
+  // revision it received. On replay of a request superseded by a later
+  // revision this may exceed desired_revision.
+  uint64 applied_revision = 5;
 }
 
 // ===== Access read model (call 3) =====
@@ -203,8 +212,8 @@ message AccessPolicyRef {
 }
 
 // Read model of one environment's access state. The expected configuration
-// is what grant/revoke wrote; the observation is what the runtime reports
-// back through the node-facing confirmation face (watch module). Unmanaged
+// is what grant/revoke wrote; the observation is the last effective result
+// reported by the node or recorded from a directed application. Unmanaged
 // environments never answer.
 message EnvironmentAccessView {
   string environment_id = 1;
@@ -213,49 +222,17 @@ message EnvironmentAccessView {
   // Expected configuration.
   uint64 revision = 3;
   repeated AccessPolicyRef policy_refs = 4;
-  // Observation; 0 before the first runtime report.
+  // Last effective applied revision; 0 before the first confirmation.
   uint64 applied_revision = 5;
-  // Persisted before any report, applying while the observation trails the
-  // expected revision, applied once they match.
+  // Persisted before any confirmation, applying while the observation trails
+  // the expected revision, applied once they match.
   AccessUpdateState state = 6;
   // Identity of the runtime that produced the observation; absent before
-  // the first report.
+  // the first confirmation.
   optional RuntimeIdentity runtime_identity = 7;
 }
 
-message GetAccessUpdateRequest {
-  string environment_id = 1;
-  CallerContext caller = 2;
-  // Receipt to read; equals the caller's original request id.
-  string operation_id = 3;
-  // Bounded server-side wait in seconds: 0 reads once, values above 120
-  // are rejected at the trust boundary.
-  uint32 wait_seconds = 4;
-}
-
-// Receipt status at answer time. Terminal states answer immediately;
-// `timed_out` marks a bounded wait that expired without one.
-message AccessUpdateObservation {
-  string operation_id = 1;
-  uint64 desired_revision = 2;
-  AccessUpdateState state = 3;
-  // Sanitized failure reason; only set in the failed state.
-  optional string reason = 4;
-  // Environment-level observation at answer time; 0 before any report.
-  uint64 applied_revision = 5;
-  optional RuntimeIdentity runtime_identity = 6;
-  bool timed_out = 7;
-}
-
-// ===== Node distribution and confirmation (call 2, module M8) =====
-
-message WatchAccessConfigRequest {
-  // Node session the stream leases; the node identity itself comes from the
-  // authenticated principal.
-  string node_session_id = 1;
-  // Unused in call 2; reserved for future resume semantics.
-  uint64 cursor = 2;
-}
+// ===== Node distribution and reconciliation =====
 
 // One attached policy resolved to its published definition.
 message ResolvedAccessPolicy {
@@ -277,34 +254,45 @@ message ResolvedCredentialBinding {
 
 // Full resolved access configuration for one environment on one node. The
 // control plane materializes it from stored records; the node installs it
-// as one unit. `removed` is the tombstone marking an environment no longer
-// access-managed on that node.
+// as one unit. The creation anchor binds the configuration to one environment
+// lifetime so a same-name rebuild cannot accept a stale update.
 message AccessConfigEnvironment {
   string environment_id = 1;
   uint64 access_revision = 2;
-  bool removed = 3;
-  repeated ResolvedAccessPolicy policies = 4;
-  repeated ResolvedCredentialBinding bindings = 5;
+  repeated ResolvedAccessPolicy policies = 3;
+  repeated ResolvedCredentialBinding bindings = 4;
+  uint64 creation_generation = 5;
+  string creation_request_id = 6;
 }
 
-message AccessConfigFrame {
-  // Monotonic per-stream frame sequence.
-  uint64 cursor = 1;
-  // The stream lease: frames stay valid until this deadline.
-  uint64 session_valid_until_unix_ms = 2;
-  repeated AccessConfigEnvironment environments = 3;
-}
-
-message RecordAccessAppliedRequest {
+message AccessConfigRequest {
   string environment_id = 1;
-  string node_session_id = 2;
-  // Identity of the runtime that confirmed the revision.
-  string runtime_id = 3;
-  uint64 ownership_generation = 4;
-  // The revision the runtime has installed.
-  uint64 desired_revision = 5;
-  bool applied = 6;
-  optional string reason = 7;
+  uint64 creation_generation = 2;
+  string creation_request_id = 3;
+  uint64 access_revision = 4;
 }
 
-message RecordAccessAppliedResponse {}
+message BatchGetAccessConfigRequest {
+  string node_session_id = 1;
+  repeated AccessConfigRequest requests = 2;
+}
+
+message BatchGetAccessConfigResponse {
+  repeated AccessConfigEnvironment environments = 1;
+}
+
+message AccessAppliedReport {
+  string environment_id = 1;
+  uint64 creation_generation = 2;
+  string creation_request_id = 3;
+  string runtime_id = 4;
+  uint64 ownership_generation = 5;
+  uint64 access_revision = 6;
+}
+
+message ReportAccessAppliedRequest {
+  string node_session_id = 1;
+  repeated AccessAppliedReport reports = 2;
+}
+
+message ReportAccessAppliedResponse {}

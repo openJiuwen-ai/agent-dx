@@ -14,6 +14,11 @@ use serde::{Deserialize, Serialize};
 
 /// Artifact naming rule shared by every access-control artifact family:
 /// lowercase letters, digits and hyphens, 1..64 characters.
+/// Capability advertised by a Coordinator that understands the policy-based
+/// access control stack (`policy_access` create field, directed node
+/// application, batch configuration reads and applied reports). Older
+/// Coordinators ignore the field and must be refused.
+pub const EGRESS_POLICY_ACCESS_CAPABILITY_V1: &str = "egress-policy-access-v1";
 pub const MAX_RULES: usize = 100;
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_HOST_BYTES: usize = 253;
@@ -66,6 +71,19 @@ pub fn validate_monitor_name(name: &str) -> Result<()> {
 pub const MAX_MONITORS_PER_RULE: usize = 8;
 /// Upper bound on one monitor binding's serialized configuration (module M13).
 pub const MAX_MONITOR_CONFIG_BYTES: usize = 64 * 1024;
+const MAX_POLICY_MONITOR_ENVELOPE_BYTES: usize = 128;
+const MAX_POLICY_RULE_ENVELOPE_BYTES: usize = 4 * 1024;
+const MAX_POLICY_DEFINITION_ENVELOPE_BYTES: usize = 4 * 1024;
+/// Upper bound on one JSON policy-definition body, derived from the policy
+/// validation limits above. The public HTTP boundary and the internal publish
+/// RPC share this budget so every shape-valid policy reaches validation and
+/// feature checks instead of being cut off by a smaller transport limit.
+pub const MAX_POLICY_BODY_BYTES: usize = MAX_RULES
+    * (MAX_MONITORS_PER_RULE * (MAX_MONITOR_CONFIG_BYTES + MAX_POLICY_MONITOR_ENVELOPE_BYTES)
+        + MAX_PATH_BYTES
+        + MAX_HOST_BYTES
+        + MAX_POLICY_RULE_ENVELOPE_BYTES)
+    + MAX_POLICY_DEFINITION_ENVELOPE_BYTES;
 
 /// One runtime traffic monitor bound to a rule (module M13): the monitor
 /// name — a compile-time built-in or a cluster-registered remote monitor —
@@ -473,14 +491,6 @@ pub struct AccessPolicyRef {
     pub expires_at_unix_ms: Option<u64>,
 }
 
-impl AccessPolicyRef {
-    /// Whether the reference has expired at `now_unix_ms`.
-    pub fn expired(&self, now_unix_ms: u64) -> bool {
-        self.expires_at_unix_ms
-            .is_some_and(|expires| expires <= now_unix_ms)
-    }
-}
-
 /// Last execution-side confirmation observed by the Coordinator. Serves the
 /// read model; the runtime remains the authority on its own state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,34 +503,24 @@ pub struct AccessAppliedObservation {
 }
 
 /// Coordinator-owned access node embedded in the stored environment record.
-/// `revision` advances on every accepted change; `operation_id` names the
-/// change whose receipt is currently outstanding.
+/// `revision` advances on every accepted change; `applied` is the last
+/// effective execution-side result and never stores per-operation receipts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EnvironmentAccess {
-    pub managed: bool,
     pub revision: u64,
     #[serde(default)]
     pub policy_refs: Vec<AccessPolicyRef>,
-    pub operation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<AccessAppliedObservation>,
 }
 
 impl EnvironmentAccess {
     /// Materialize the durable node from create-time input. Revision 1 is the
-    /// first managed state; the create request id is the first operation id.
-    /// The record write itself provides atomicity, so this conversion stays
-    /// pure. A requeued create may have lost its request id to a Coordinator
-    /// restart; only the bounded length is enforced here. Grant and revoke
-    /// receipts carry the full request-id contract.
-    pub fn initial(
-        request: &EnvironmentAccessRequest,
-        operation_id: &str,
-        now_unix_ms: u64,
-    ) -> Result<Self> {
+    /// first managed state. The record write itself provides atomicity, so
+    /// this conversion stays pure.
+    pub fn initial(request: &EnvironmentAccessRequest, now_unix_ms: u64) -> Result<Self> {
         request.validate()?;
-        validate_operation_id(operation_id)?;
         let mut policy_refs = Vec::with_capacity(request.policy_refs.len());
         for reference in &request.policy_refs {
             policy_refs.push(AccessPolicyRef {
@@ -530,17 +530,14 @@ impl EnvironmentAccess {
             });
         }
         Ok(Self {
-            managed: true,
             revision: 1,
             policy_refs,
-            operation_id: operation_id.to_string(),
             applied: None,
         })
     }
 
     /// Stored-shape validation, applied on every durable read.
     pub fn validate(&self) -> Result<()> {
-        validate_operation_id(&self.operation_id)?;
         if self.revision == 0 {
             return Err(Error::Invalid(
                 "access revision must be 1 or greater".into(),
@@ -609,88 +606,54 @@ fn expiry(ttl_seconds: Option<u64>, now_unix_ms: u64) -> Result<Option<u64>> {
     Ok(ttl_seconds.and_then(|ttl| now_unix_ms.checked_add(ttl.saturating_mul(1_000))))
 }
 
-/// Operation/request identifiers cross into storage keys, so they stay short
-/// printable tokens (the create request-id contract).
+/// Operation/request identifiers cross into storage keys, so they stay a
+/// single printable path segment (the create request-id contract).
 pub fn validate_access_request_id(id: &str) -> Result<()> {
-    if id.is_empty() || id.len() > 256 || !id.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+    if id.is_empty()
+        || id.len() > 256
+        || !id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        || id.contains('/')
+        || id.contains('\\')
+        || id == "."
+        || id == ".."
+    {
         return Err(Error::Invalid(
-            "request ID must be 1..256 printable characters".into(),
+            "request ID must be 1..256 printable path-segment characters".into(),
         ));
     }
     Ok(())
 }
 
-/// Access-node operation ids only reference receipts; an empty id matches a
-/// create whose request id was lost to a Coordinator restart.
-fn validate_operation_id(id: &str) -> Result<()> {
-    if id.len() > 256 {
-        return Err(Error::Invalid("operation ID too long".into()));
-    }
-    Ok(())
-}
-
-/// Receipt lifecycle of one access change.
+/// Access state derived from the expected revision and the last effective
+/// applied result. These values are not stored as per-operation receipts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AccessUpdateState {
     Persisted,
     Applying,
     Applied,
-    Failed,
-    Superseded,
 }
 
 impl AccessUpdateState {
-    /// Terminal receipts never advance again; late reports are ignored.
-    pub fn terminal(self) -> bool {
-        matches!(self, Self::Applied | Self::Failed | Self::Superseded)
-    }
-
-    /// Which live states may advance into `self`.
-    pub fn accepts_from(self, from: AccessUpdateState) -> bool {
-        match self {
-            Self::Applying => from == Self::Persisted,
-            Self::Applied | Self::Failed | Self::Superseded => {
-                matches!(from, Self::Persisted | Self::Applying)
-            }
-            Self::Persisted => false,
-        }
-    }
-
     /// Wire name matching the requirement contract.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Persisted => "persisted",
             Self::Applying => "applying",
             Self::Applied => "applied",
-            Self::Failed => "failed",
-            Self::Superseded => "superseded",
         }
     }
 }
 
-/// One change receipt. `operation_id` equals the caller's request id, so an
-/// idempotent retry returns the identical handle.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct AccessUpdateReceipt {
-    pub operation_id: String,
-    pub request_id: String,
-    pub environment_id: String,
-    pub desired_revision: u64,
-    pub state: AccessUpdateState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    pub updated_at_unix_ms: u64,
-}
-
 /// Idempotency index entry: the request digest proving that a replayed
-/// request id carries the same content as the accepted change.
+/// request id carries the same content as the accepted change, plus the
+/// target revision so replay does not depend on a separate receipt record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AccessRequestIndex {
     pub operation_id: String,
     pub digest: String,
+    pub desired_revision: u64,
 }
 
 // ===== Resolved frame payload carried to nodes =====
@@ -709,12 +672,6 @@ pub struct ResolvedAccessPolicy {
 }
 
 impl ResolvedAccessPolicy {
-    /// Whether the policy has expired at `now_unix_ms`.
-    pub fn expired(&self, now_unix_ms: u64) -> bool {
-        self.expires_at_unix_ms
-            .is_some_and(|expires| expires <= now_unix_ms)
-    }
-
     /// Shape validation for frame consumers.
     pub fn validate(&self) -> Result<()> {
         validate_artifact_id(&self.id)?;
@@ -769,37 +726,46 @@ impl ResolvedCredentialBinding {
 }
 
 /// Full resolved access configuration for one environment on one node. The
-/// control plane materializes it from stored records; the node installs it as
-/// one unit. `removed` is the tombstone marking an environment no longer
-/// access-managed on that node.
+/// control plane materializes it from stored records; the node installs it
+/// as one unit. The creation anchor binds the configuration to one
+/// environment lifetime so a same-name rebuild cannot accept a stale update.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AccessConfigEnvironment {
     pub environment_id: String,
     pub access_revision: u64,
     #[serde(default)]
-    pub removed: bool,
-    #[serde(default)]
     pub policies: Vec<ResolvedAccessPolicy>,
     #[serde(default)]
     pub bindings: Vec<ResolvedCredentialBinding>,
+    #[serde(default)]
+    pub creation_generation: u64,
+    #[serde(default)]
+    pub creation_request_id: String,
 }
 
 impl AccessConfigEnvironment {
-    /// Shape validation a frame consumer applies before installing: bound
-    /// size, unique artifact ids, valid definitions, and referential
-    /// self-consistency — every rule's credential-binding reference must
-    /// resolve to a binding carried by the same frame, so a half-built frame
-    /// fails closed at install instead of at dispatch.
+    /// Shape validation a node applies before installing: bound size,
+    /// lifecycle anchor, unique artifact ids, valid definitions, and
+    /// referential self-consistency — every rule's credential-binding
+    /// reference must resolve to a binding carried by the same configuration.
     pub fn validate(&self) -> Result<()> {
         if !bounded_token(&self.environment_id, MAX_ENVIRONMENT_ID_BYTES) {
             return Err(Error::Invalid(
-                "frame environment id must be 1..240 printable characters".into(),
+                "access configuration environment id is invalid".into(),
             ));
         }
         if self.access_revision == 0 {
             return Err(Error::Invalid(
-                "frame access revision must be 1 or greater".into(),
+                "access configuration revision must be 1 or greater".into(),
+            ));
+        }
+        if self.creation_generation == 0
+            || self.creation_request_id.is_empty()
+            || self.creation_request_id.len() > 256
+        {
+            return Err(Error::Invalid(
+                "access configuration creation anchor is invalid".into(),
             ));
         }
         if self.policies.len() > MAX_POLICY_REFS {
@@ -920,9 +886,10 @@ mod tests {
         AccessConfigEnvironment {
             environment_id: "env-1".into(),
             access_revision: revision,
-            removed: false,
             policies,
             bindings,
+            creation_generation: 1,
+            creation_request_id: "create-1".into(),
         }
     }
 
@@ -1295,20 +1262,23 @@ mod tests {
     }
 
     #[test]
-    fn access_request_ids_must_be_printable_tokens() {
+    fn access_request_ids_must_be_single_printable_path_segments() {
         assert!(validate_access_request_id("req-1").is_ok());
+        assert!(validate_access_request_id("op?x=1&y=2%3D").is_ok());
         assert!(validate_access_request_id("").is_err());
+        assert!(validate_access_request_id(&"x".repeat(256)).is_ok());
         assert!(validate_access_request_id(&"x".repeat(257)).is_err());
         assert!(validate_access_request_id("with space").is_err());
         assert!(validate_access_request_id("tab\there").is_err());
+        for invalid in ["/", "a/b", r"\", r"a\b", ".", ".."] {
+            assert!(validate_access_request_id(invalid).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]
     fn initial_access_materializes_revision_one() {
-        let access = EnvironmentAccess::initial(&access_request(), "create-req-1", 1_000).unwrap();
-        assert!(access.managed);
+        let access = EnvironmentAccess::initial(&access_request(), 1_000).unwrap();
         assert_eq!(access.revision, 1);
-        assert_eq!(access.operation_id, "create-req-1");
         assert_eq!(access.policy_refs.len(), 2);
         // ttl converts to a millisecond expiry; absent stays permanent.
         assert_eq!(
@@ -1317,22 +1287,16 @@ mod tests {
         );
         assert_eq!(access.policy_refs[1].expires_at_unix_ms, None);
         assert!(access.validate().is_ok());
-        assert!(access.policy_refs[0].expired(1_000 + 3_600_000));
-        assert!(!access.policy_refs[1].expired(u64::MAX));
-
-        // Operation ids tolerate restart-lost create ids; only length is bounded.
-        assert!(EnvironmentAccess::initial(&access_request(), "", 1).is_ok());
-        assert!(EnvironmentAccess::initial(&access_request(), &"x".repeat(257), 1).is_err());
     }
 
     #[test]
     fn stored_access_shapes_reject_duplicates_and_stale_observations() {
-        let mut access = EnvironmentAccess::initial(&access_request(), "create-req-1", 1).unwrap();
+        let mut access = EnvironmentAccess::initial(&access_request(), 1).unwrap();
         // One version per policy id per environment.
         access.policy_refs[1].id = access.policy_refs[0].id.clone();
         assert!(access.validate().is_err());
 
-        let mut access = EnvironmentAccess::initial(&access_request(), "create-req-1", 1).unwrap();
+        let mut access = EnvironmentAccess::initial(&access_request(), 1).unwrap();
         // Observations may lag but never outrun the desired revision.
         access.applied = Some(AccessAppliedObservation {
             revision: access.revision + 1,
@@ -1346,8 +1310,7 @@ mod tests {
 
         // The same invariant holds for an empty policy set.
         let mut access =
-            EnvironmentAccess::initial(&EnvironmentAccessRequest::default(), "create-req-1", 1)
-                .unwrap();
+            EnvironmentAccess::initial(&EnvironmentAccessRequest::default(), 1).unwrap();
         access.applied = Some(AccessAppliedObservation {
             revision: access.revision + 1,
             runtime_id: "rt".into(),
@@ -1362,11 +1325,11 @@ mod tests {
     #[test]
     fn observed_summary_derives_the_read_model_state() {
         // No report yet: the floor observation of a persisted change.
-        let access = EnvironmentAccess::initial(&access_request(), "create-req-1", 1).unwrap();
+        let access = EnvironmentAccess::initial(&access_request(), 1).unwrap();
         assert_eq!(access.observed_summary(), (0, AccessUpdateState::Persisted));
 
         // A report for the current revision is applied.
-        let mut access = EnvironmentAccess::initial(&access_request(), "create-req-1", 1).unwrap();
+        let mut access = EnvironmentAccess::initial(&access_request(), 1).unwrap();
         access.applied = Some(AccessAppliedObservation {
             revision: access.revision,
             runtime_id: "rt".into(),
@@ -1379,7 +1342,7 @@ mod tests {
         );
 
         // A report trailing a newer change is applying, never ahead.
-        let mut access = EnvironmentAccess::initial(&access_request(), "create-req-1", 1).unwrap();
+        let mut access = EnvironmentAccess::initial(&access_request(), 1).unwrap();
         let observed = access.revision;
         access.revision += 1;
         access.applied = Some(AccessAppliedObservation {
@@ -1397,59 +1360,12 @@ mod tests {
     #[test]
     fn access_json_uses_the_requirement_contract_names() {
         let raw = r#"{
-            "managed": true, "revision": 1, "operationId": "create-req-1",
+            "revision": 1,
             "policyRefs": [{"id": "code-pr", "version": 2, "expiresAtUnixMs": 3601000}]
         }"#;
         let access: EnvironmentAccess = serde_json::from_str(raw).unwrap();
         assert_eq!(access.policy_refs[0].id, "code-pr");
         assert!(access.validate().is_ok());
-
-        let raw = r#"{
-            "operationId": "req-9", "requestId": "req-9", "environmentId": "demo",
-            "desiredRevision": 3, "state": "persisted", "updatedAtUnixMs": 10
-        }"#;
-        let receipt: AccessUpdateReceipt = serde_json::from_str(raw).unwrap();
-        assert_eq!(receipt.state, AccessUpdateState::Persisted);
-        assert!(
-            serde_json::from_str::<AccessUpdateReceipt>(&raw.replace("persisted", "nonsense"))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn receipt_states_form_a_one_way_lifecycle() {
-        use AccessUpdateState::*;
-        assert!(!Persisted.terminal());
-        assert!(!Applying.terminal());
-        for state in [Applied, Failed, Superseded] {
-            assert!(state.terminal());
-            assert!(state.accepts_from(Persisted));
-            assert!(state.accepts_from(Applying));
-            assert!(!state.accepts_from(state));
-        }
-        assert!(Applying.accepts_from(Persisted));
-        assert!(!Applying.accepts_from(Applying));
-        assert!(!Persisted.accepts_from(Applying));
-
-        assert_eq!(Persisted.as_str(), "persisted");
-        assert_eq!(Applying.as_str(), "applying");
-        assert_eq!(Applied.as_str(), "applied");
-        assert_eq!(Failed.as_str(), "failed");
-        assert_eq!(Superseded.as_str(), "superseded");
-    }
-
-    #[test]
-    fn resolved_policies_report_expiry_at_the_boundary() {
-        let policy = resolved_policy(
-            "code-pr",
-            1,
-            vec![http_rule("r", "a.example.com")],
-            Some(2_000),
-        );
-        assert!(!policy.expired(1_999));
-        assert!(policy.expired(2_000));
-        let permanent = resolved_policy("code-pr", 1, vec![http_rule("r", "a.example.com")], None);
-        assert!(!permanent.expired(u64::MAX));
     }
 
     #[test]
@@ -1523,16 +1439,6 @@ mod tests {
             vec![],
         );
         assert!(over_cap.validate().is_err());
-
-        // A tombstone frame validates trivially.
-        let tombstone = AccessConfigEnvironment {
-            environment_id: "env-1".into(),
-            access_revision: 5,
-            removed: true,
-            policies: vec![],
-            bindings: vec![],
-        };
-        assert!(tombstone.validate().is_ok());
     }
 
     #[test]
@@ -1567,7 +1473,8 @@ mod tests {
     #[test]
     fn frame_json_uses_camel_case_contract_names() {
         let raw = r#"{
-            "environmentId": "env-1", "accessRevision": 2, "removed": false,
+            "environmentId": "env-1", "accessRevision": 2,
+            "creationGeneration": 1, "creationRequestId": "create-1",
             "policies": [{
                 "id": "code-pr", "version": 1,
                 "definition": {
@@ -1598,5 +1505,40 @@ mod tests {
         assert_eq!(frame.policies.len(), 1);
         assert_eq!(frame.bindings.len(), 1);
         assert!(frame.validate().is_ok());
+    }
+    #[test]
+    fn policy_body_budget_covers_the_maximum_valid_rule() {
+        let padding = MAX_MONITOR_CONFIG_BYTES - r#"{"x":""}"#.len();
+        let config = serde_json::json!({"x": "a".repeat(padding)});
+        assert_eq!(
+            serde_json::to_vec(&config).unwrap().len(),
+            MAX_MONITOR_CONFIG_BYTES
+        );
+        let rule = PolicyRule {
+            id: "r".repeat(64),
+            match_: HttpMatch {
+                scheme: "https".into(),
+                host: "h".repeat(MAX_HOST_BYTES),
+                port: 65_535,
+                method: Some("OPTIONS".into()),
+                path_exact: Some(format!("/{}", "p".repeat(MAX_PATH_BYTES - 1))),
+            },
+            credential_binding_ref: Some(CredentialBindingRef {
+                id: "c".repeat(64),
+                version: u64::MAX,
+            }),
+            monitors: vec![monitor_binding(&"m".repeat(64), config); MAX_MONITORS_PER_RULE],
+        };
+        assert!(definition("policy", vec![rule.clone()]).validate().is_ok());
+        let rule_bytes = serde_json::to_vec(&rule).unwrap().len();
+        let per_rule = MAX_MONITORS_PER_RULE
+            * (MAX_MONITOR_CONFIG_BYTES + MAX_POLICY_MONITOR_ENVELOPE_BYTES)
+            + MAX_PATH_BYTES
+            + MAX_HOST_BYTES
+            + MAX_POLICY_RULE_ENVELOPE_BYTES;
+        assert!(rule_bytes <= per_rule, "{rule_bytes} > {per_rule}");
+        assert!(
+            MAX_POLICY_BODY_BYTES >= MAX_RULES * rule_bytes + MAX_POLICY_DEFINITION_ENVELOPE_BYTES
+        );
     }
 }

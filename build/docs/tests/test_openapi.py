@@ -13,9 +13,53 @@ class OpenApiContractTests(unittest.TestCase):
     def setUpClass(cls):
         cls.control = openapi_check.load('environment.yaml')
         cls.data = openapi_check.load('data-plane.yaml')
+        cls.access = openapi_check.load('access.yaml')
 
     def test_current_contracts_cover_implemented_routes_and_actions(self):
-        self.assertEqual(openapi_check.audit(self.control, self.data), [])
+        self.assertEqual(openapi_check.audit(self.control, self.data, self.access), [])
+        self.assertIn(('POST', '/api/access/v1/policies'), openapi_check.implemented_access_routes())
+
+    def test_missing_access_route_is_detected(self):
+        doc = copy.deepcopy(self.access)
+        del doc['paths']['/api/access/v1/policies']['post']
+        errors = openapi_check.audit(self.control, self.data, doc)
+        self.assertIn('POST /api/access/v1/policies', '\n'.join(errors))
+        errors = openapi_check.audit(
+            self.control,
+            self.data,
+            self.access,
+            access_routes={('POST', '/api/access/v1/policies'), ('GET', '/api/access/v1/policies/missing')},
+        )
+        self.assertIn('GET /api/access/v1/policies/missing', '\n'.join(errors))
+
+    def test_operation_structure_is_checked_for_all_contracts(self):
+        doc = copy.deepcopy(self.control)
+        doc['paths']['/api/admin/v1/keys']['x-not-a-path-field'] = {}
+        errors = openapi_check.audit(doc, self.data)
+        self.assertIn('unsupported path item field x-not-a-path-field', '\n'.join(errors))
+        doc = copy.deepcopy(self.access)
+        del doc['paths']['/api/access/v1/policies']['post']['responses']
+        errors = openapi_check.audit(self.control, self.data, doc)
+        self.assertIn('operation declares no responses: POST /api/access/v1/policies', '\n'.join(errors))
+
+    def test_access_policy_payloads_match_the_published_wire_shape(self):
+        good = {
+            'id': 'code-pr',
+            'rules': [{
+                'id': 'create-pr',
+                'match': {'scheme': 'http', 'host': 'code.example.com', 'port': 80, 'method': 'POST', 'pathExact': '/repos/demo/app/pulls'},
+            }],
+        }
+        self.assertEqual(openapi_check.payload_errors(self.access, 'PolicyDefinition', good), [])
+        for bad in (
+            {'id': 'CODE-PR', 'rules': good['rules']},
+            {'id': 'code-pr', 'rules': []},
+            {'id': 'code-pr', 'rules': [{'id': 'r', 'match': {}}]},
+            {'id': 'code-pr', 'rules': good['rules'], 'extra': True},
+        ):
+            with self.subTest(bad=bad):
+                self.assertTrue(openapi_check.payload_errors(self.access, 'PolicyDefinition', bad))
+        self.assertEqual(openapi_check.example_errors(self.access), [])
 
     def test_missing_admin_route_is_detected(self):
         doc = copy.deepcopy(self.control)

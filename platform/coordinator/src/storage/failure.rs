@@ -408,6 +408,7 @@ impl Session {
                 environment.observe_result(&result, &mut counters.value)?;
                 environment.result = Some(result);
                 environment.track_failure(super::collection::now()?);
+                environment.clear_stale_access_observation();
                 environment.validate()?;
                 writes.push((
                     format!("environment:{environment_id}"),

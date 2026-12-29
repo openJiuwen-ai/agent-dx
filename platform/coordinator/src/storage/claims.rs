@@ -211,6 +211,7 @@ impl Session {
                 failed_since_unix_seconds: None,
                 recovery: None,
                 invalidated: false,
+                access: initial_access(spec.policy_access.as_ref())?,
                 spec: spec.clone(),
                 result: None,
                 assignment: Assignment {
@@ -222,16 +223,26 @@ impl Session {
                 },
             };
             record.validate()?;
+            let (guarded_old, guarded_new) = if record.has_managed_access() && header.schema == 1 {
+                let mut upgraded = header.clone();
+                upgraded.schema = 2;
+                upgraded.advance()?;
+                (header_value.clone().unwrap_or_default(), encode(&upgraded)?)
+            } else {
+                (String::new(), String::new())
+            };
 
             let mut command = redis::cmd("EVAL");
             command.arg(membership::script(r#"
                 if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
+                if ARGV[11] ~= '' and redis.call('HGET', KEYS[1], 'header') ~= ARGV[11] then return 0 end
                 if ARGV[5] ~= '' and redis.call('HGET', KEYS[2], ARGV[5]) ~= ARGV[6] then return 0 end
                 if (redis.call('HGET',KEYS[1],'claim-fence') or '0') ~= ARGV[7] then return 0 end
                 if redis.call('HGET',KEYS[1],ARGV[8]) ~= ARGV[9] then return 0 end
                 if (redis.call('HGET',KEYS[1],'node-upgrade') or '') ~= ARGV[10] then return 0 end
                 if redis.call('HEXISTS',KEYS[1],ARGV[3]) == 1 then return 0 end
                 environment_put(ARGV[3],ARGV[4])
+                if ARGV[12] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[12]) end
                 redis.call('HINCRBY',KEYS[1],'node-ownership:' .. string.sub(ARGV[8],14),1); return 1
             "#))
                 .arg(2).arg(&self.store.key).arg(self.snapshots_key())
@@ -241,7 +252,8 @@ impl Session {
                 .arg(snapshot.as_deref().unwrap_or(""))
                 .arg(claim_fence.as_deref().unwrap_or("0"))
                 .arg(format!("node-session:{}", candidate.node_id))
-                .arg(&candidate.node_session_id).arg(upgrade_value.as_deref().unwrap_or(""));
+                .arg(&candidate.node_session_id).arg(upgrade_value.as_deref().unwrap_or(""))
+                .arg(guarded_old).arg(guarded_new);
             let values = vec![PublicationValue::Environment(
                 record.spec.id.clone(),
                 Some(Arc::new(record.clone())),
@@ -365,6 +377,7 @@ impl Session {
             let mut results = Vec::with_capacity(claims.len());
             let mut writes = Vec::new();
             let mut writing_nodes = BTreeMap::new();
+            let mut managed_writes = false;
             for ((spec, candidate), pinned) in claims.iter().zip(&pinned) {
                 let result = (|| {
                     let node = nodes
@@ -421,6 +434,7 @@ impl Session {
                         failed_since_unix_seconds: None,
                         recovery: None,
                         invalidated: false,
+                        access: initial_access(spec.policy_access.as_ref())?,
                         spec: spec.clone(),
                         result: None,
                         assignment: Assignment {
@@ -432,6 +446,7 @@ impl Session {
                         },
                     };
                     record.validate()?;
+                    managed_writes |= record.has_managed_access();
                     if volumes::has_volumes(spec) {
                         catalog
                             .as_mut()
@@ -476,10 +491,19 @@ impl Session {
                 command.arg(format!("node-session:{node}")).arg(session);
             }
             if let Some(catalog) = &catalog {
-                command
-                    .arg(&catalog.header_value)
-                    .arg(encode(&catalog.advanced_header()?)?);
+                let mut advanced = catalog.advanced_header()?;
+                if managed_writes && advanced.schema == 1 {
+                    advanced.schema = 2;
+                }
+                command.arg(&catalog.header_value).arg(encode(&advanced)?);
                 catalog.append_writes(&mut command)?;
+            } else if managed_writes && header.schema == 1 {
+                // Mirror the single-claim schema upgrade: the first managed
+                // record commits schema 2 in the same CAS as the records.
+                let mut advanced = header.clone();
+                advanced.schema = 2;
+                advanced.advance()?;
+                command.arg(&header_value).arg(encode(&advanced)?).arg(0);
             } else {
                 command.arg("").arg("").arg(0);
             }

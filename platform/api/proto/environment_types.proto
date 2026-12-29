@@ -34,6 +34,22 @@ message EnvironmentSpec {
   optional EnvironmentAccessConfig access = 18;
   reserved 19;
   reserved "creation_resource_policy";
+  // Policy-based access attachment. Present only for policy-managed
+  // environments and mutually exclusive with `access`.
+  optional EnvironmentAccessRequest policy_access = 20;
+}
+
+// Reference to a policy artifact attached at environment creation.
+message AccessPolicyRequest {
+  string id = 1;
+  uint64 version = 2;
+  // Attachment lifetime in seconds; absent means permanent until revoked.
+  optional uint64 ttl_seconds = 3;
+}
+
+// Policy-based access configuration requested with an environment create.
+message EnvironmentAccessRequest {
+  repeated AccessPolicyRequest policy_refs = 1;
 }
 
 message ResourceOversubscription {

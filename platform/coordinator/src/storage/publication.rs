@@ -251,7 +251,7 @@ impl Session {
         requests: &[String],
         node_session: &str,
     ) -> Result<EnvironmentRecord> {
-        self.publish_initial_observed(record, requests, node_session, None)
+        self.publish_initial_observed(record, requests, node_session, None, None)
             .await
             .map(|stored| stored.effective_record())
     }
@@ -262,9 +262,17 @@ impl Session {
         requests: &[String],
         node_session: &str,
         creation: Option<CreationSummary>,
+        reserved_access: Option<adx_core::access_control::EnvironmentAccess>,
     ) -> Result<StoredEnvironment> {
-        self.publish_success(record, requests, node_session, false, creation)
-            .await
+        self.publish_success(
+            record,
+            requests,
+            node_session,
+            false,
+            creation,
+            reserved_access,
+        )
+        .await
     }
 
     pub(crate) async fn publish_existing(
@@ -272,7 +280,7 @@ impl Session {
         record: EnvironmentRecord,
         request: &str,
     ) -> Result<StoredEnvironment> {
-        self.publish_success(record, &[request.to_owned()], "", true, None)
+        self.publish_success(record, &[request.to_owned()], "", true, None, None)
             .await
     }
 
@@ -283,6 +291,7 @@ impl Session {
         node_session: &str,
         require_existing: bool,
         creation: Option<CreationSummary>,
+        reserved_access: Option<adx_core::access_control::EnvironmentAccess>,
     ) -> Result<StoredEnvironment> {
         let keys = requests
             .iter()
@@ -291,7 +300,14 @@ impl Session {
             .collect::<Result<Vec<_>>>()?;
         let receipt_write = self.create_receipts.begin_write(keys);
         let result = self
-            .publish_success_inner(record, requests, node_session, require_existing, creation)
+            .publish_success_inner(
+                record,
+                requests,
+                node_session,
+                require_existing,
+                creation,
+                reserved_access,
+            )
             .await;
         receipt_write.finish(result.is_ok());
         result
@@ -304,6 +320,7 @@ impl Session {
         node_session: &str,
         require_existing: bool,
         creation: Option<CreationSummary>,
+        reserved_access: Option<adx_core::access_control::EnvironmentAccess>,
     ) -> Result<StoredEnvironment> {
         validate_result(&record)?;
         if record.state != EnvironmentState::Running {
@@ -327,6 +344,10 @@ impl Session {
             failed_since_unix_seconds: None,
             recovery: None,
             invalidated: false,
+            // The node's authoritative access state merges from `previous`
+            // below, or from the caller's memory-only reservation when no
+            // durable previous exists.
+            access: None,
             spec: record.spec.clone(),
             assignment: record.assignment.clone(),
             result: None,
@@ -391,7 +412,7 @@ impl Session {
                 continue;
             }
             let mut counters = CounterUpdate::new(field.clone(), counter)?;
-            self.header(&header)?;
+            let parsed_header = self.header(&header)?;
             let previous = old
                 .as_deref()
                 .map(decode::<StoredEnvironment>)
@@ -415,6 +436,15 @@ impl Session {
             if let Some(previous) = &previous {
                 next.creation = previous.creation.clone();
                 next.volume_execution = previous.volume_execution.clone();
+                // The access node is Coordinator-owned create/lifecycle state:
+                // publication replaces the record, never the access authority.
+                next.access = previous.access.clone();
+            }
+            // A volume-less central create holds its reservation in memory only;
+            // there is no durable previous, so the reservation itself is the
+            // authority the first publication must install.
+            if next.access.is_none() {
+                next.access = reserved_access.clone();
             }
             let mut catalog = catalog;
             if !published && !pending_conflict {
@@ -442,14 +472,25 @@ impl Session {
                 _ => Vec::new(),
             };
             next.result = Some(record.clone());
+            next.clear_stale_access_observation();
             let next_value = encode(&next)?;
+            let upgrade_schema =
+                next.has_managed_access() && parsed_header.schema == 1 && catalog.is_none();
+            let upgraded_header = if upgrade_schema {
+                let mut upgraded = parsed_header.clone();
+                upgraded.schema = 2;
+                upgraded.advance()?;
+                Some(encode(&upgraded)?)
+            } else {
+                None
+            };
             let facts =
                 if !attaches_artifacts && catalog.is_none() && record.spec.snapshot_id.is_none() {
                     header
                         .as_ref()
                         .map(|header| -> Result<_> {
                             Ok(catalog::LifecycleFacts {
-                                header: header.clone(),
+                                header: upgraded_header.clone().unwrap_or_else(|| header.clone()),
                                 environment: None,
                                 counter: Some(encode(&counters.value)?),
                                 transport: self.transport_generation(),
@@ -512,10 +553,17 @@ impl Session {
                 .arg(counters.argument()?)
                 .arg(encode(&family_write)?);
             if let Some(catalog) = &catalog {
-                command
-                    .arg(&catalog.header_value)
-                    .arg(encode(&catalog.advanced_header()?)?);
+                let mut advanced = catalog.advanced_header()?;
+                if next.has_managed_access() && advanced.schema == 1 {
+                    advanced.schema = 2;
+                }
+                command.arg(&catalog.header_value).arg(encode(&advanced)?);
                 catalog.append_writes(&mut command)?;
+            } else if let Some(upgraded) = &upgraded_header {
+                command
+                    .arg(header.as_deref().unwrap_or(""))
+                    .arg(upgraded)
+                    .arg(0);
             } else {
                 command.arg("").arg("").arg(0);
             }

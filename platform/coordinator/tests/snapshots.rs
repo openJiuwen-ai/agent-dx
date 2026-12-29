@@ -10,6 +10,7 @@ fn snapshot() -> Snapshot {
         vec!["base".into()],
         EnvironmentSpec {
             access: None,
+            policy_access: None,
             envd: None,
             run_policy: None,
             compatibility: None,

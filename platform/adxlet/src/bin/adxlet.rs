@@ -1,4 +1,6 @@
-use adx_core::scheduling::{NODE_HOST_UUID_LABEL, NODE_INLINE_ACCESS_LABEL};
+use adx_core::scheduling::{
+    NODE_EGRESS_ACCESS_LABEL, NODE_HOST_UUID_LABEL, NODE_INLINE_ACCESS_LABEL,
+};
 use adx_process::{read_config, shutdown};
 use adx_protocol::control as pb;
 use adx_transport::rpc::{RpcChannel, RpcClient};
@@ -651,6 +653,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     labels.remove(NODE_HOST_UUID_LABEL);
     labels.remove(NODE_INLINE_ACCESS_LABEL);
+    labels.remove(NODE_EGRESS_ACCESS_LABEL);
     match read_host_uuid(Path::new(DMI_HOST_UUID_PATH)) {
         Ok(host_uuid) => {
             labels.insert(NODE_HOST_UUID_LABEL.into(), host_uuid.to_string());

@@ -140,6 +140,7 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
             let bytes = pb::NodeInspectionRecords {
                 records: self.records.lock().unwrap().clone(),
                 snapshots: vec![],
+                access: vec![],
             }
             .encode_to_vec();
             let mut hash = std::collections::hash_map::DefaultHasher::new();

@@ -533,6 +533,10 @@ impl EnvironmentService {
                 "request ID must contain 1 to 256 bytes",
             ));
         }
+        if spec.policy_access.is_some() {
+            adx_core::access_control::validate_access_request_id(request_id)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        }
         let create_key = (caller.tenant_id.clone(), request_id.to_string());
         let (operation, retry_pending) = {
             let mut creates = self.creates.lock().await;
@@ -837,6 +841,14 @@ fn existing_running_response(
             "environment runtime does not support inline access configuration",
         ));
     }
+    let requested_policy_access = input
+        .get("policyAccess")
+        .is_some_and(|value| !value.is_null());
+    if requested_policy_access && confirmed_spec.policy_access.is_none() {
+        return Err(Status::failed_precondition(
+            "environment runtime does not support policy access configuration",
+        ));
+    }
     if record.state == pb::EnvironmentState::Failed as i32 {
         if let Some(failure) = &record.failure {
             let failure: adx_core::RuntimeFailure =
@@ -896,6 +908,14 @@ fn existing_running_response(
             "revision": 1,
             "appliedRevision": 1,
             "state": "applied",
+        });
+    }
+    if confirmed_spec.policy_access.is_some() {
+        response["accessUpdate"] = json!({
+            "operationId": record.creation_request_id,
+            "desiredRevision": 1,
+            "state": "persisted",
+            "appliedRevision": 0,
         });
     }
     if input.pointer("/tunnel/enabled").and_then(Value::as_bool) == Some(true) {
@@ -1319,6 +1339,52 @@ mod tests {
         let error =
             existing_running_response(&json!({"access": {}}), &unmanaged_record).unwrap_err();
         assert_eq!(error.code(), Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn existing_running_rejects_requested_policy_access_on_unmanaged_record() {
+        let record = pb::EnvironmentRecord {
+            spec: Some(pb::EnvironmentSpec {
+                id: "tenant-worker".into(),
+                tenant_id: "tenant".into(),
+                ..Default::default()
+            }),
+            creation_request_id: "create-plain".into(),
+            state: pb::EnvironmentState::Running as i32,
+            ..Default::default()
+        };
+        let error =
+            existing_running_response(&json!({"policyAccess": {"policyRefs": []}}), &record)
+                .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn managed_policy_create_reports_the_persisted_access_update() {
+        let record = pb::EnvironmentRecord {
+            spec: Some(pb::EnvironmentSpec {
+                id: "tenant-worker".into(),
+                tenant_id: "tenant".into(),
+                policy_access: Some(pb::EnvironmentAccessRequest {
+                    policy_refs: vec![],
+                }),
+                ..Default::default()
+            }),
+            creation_request_id: "create-policy".into(),
+            state: pb::EnvironmentState::Running as i32,
+            ..Default::default()
+        };
+        let response = existing_running_response(&json!({}), &record).unwrap();
+        assert_eq!(
+            response["accessUpdate"],
+            json!({
+                "operationId": "create-policy",
+                "desiredRevision": 1,
+                "state": "persisted",
+                "appliedRevision": 0,
+            })
+        );
+        assert!(response.get("access").is_none());
     }
 
     #[test]

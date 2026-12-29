@@ -59,6 +59,7 @@ async fn seed(redis: &common::Redis, count: usize) -> RedisStore {
             .unwrap();
     }
     let template = StoredEnvironment {
+        access: None,
         spec,
         assignment: Assignment {
             environment_id: "scale-000000".into(),

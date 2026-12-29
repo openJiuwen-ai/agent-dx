@@ -64,6 +64,7 @@ async fn delayed_retry_and_discard_leave_state_available_and_reject_replacement(
             failed_since_unix_seconds: None,
             recovery: None,
             invalidated: false,
+            access: None,
             spec: spec.clone(),
             assignment: assignment.clone(),
             result: None,

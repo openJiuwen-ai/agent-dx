@@ -152,6 +152,7 @@ impl CoordinatorRpc {
         let create = request
             .create
             .ok_or_else(|| Status::invalid_argument("create required"))?;
+        let request_id = create.request_id.clone();
         let raw = create
             .spec
             .ok_or_else(|| Status::invalid_argument("spec required"))?;
@@ -161,9 +162,19 @@ impl CoordinatorRpc {
         state
             .live_claimant(node, &request.node_session_id, self.0.heartbeat_timeout)
             .map_err(status)?;
-        let spec = cloning::normalize(&state.session, raw)
+        let mut spec = cloning::normalize(&state.session, raw)
             .await
             .map_err(status)?;
+        super::apply_egress_default(
+            &mut spec,
+            self.0
+                .egress_default_managed
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        spec.validate().map_err(status)?;
+        if spec.policy_access.is_some() && !request_id.is_empty() {
+            adx_core::access_control::validate_access_request_id(&request_id).map_err(status)?;
+        }
         let snapshot = match &spec.snapshot_id {
             Some(id) => Some(
                 state
@@ -200,7 +211,22 @@ impl CoordinatorRpc {
             .ok_or_else(|| Status::invalid_argument("spec required"))?
             .try_into()
             .map_err(status)?;
+        spec.validate().map_err(status)?;
         tenant(request.caller.as_ref(), &spec.tenant_id)?;
+        // The cluster-level egress switch cannot be applied locally by
+        // rewriting the spec: the node checks the returned identity against
+        // the spec it asked for. Route unmanaged creates through the central
+        // path so the switch's default policy access is materialized there.
+        if self
+            .0
+            .egress_default_managed
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !spec.access_managed()
+        {
+            return Ok(pb::ClaimEnvironmentResponse {
+                outcome: Some(Outcome::Fallback(true)),
+            });
+        }
         let _publication = self.create_guard(format!("publication:{}", spec.id)).await;
         let fresh_transport = if !persistent
             && spec.snapshot_id.is_none()
@@ -220,6 +246,19 @@ impl CoordinatorRpc {
                 state.session.clone(),
                 state.lifecycle.environments.get(&spec.id),
             )
+        };
+        // Local-first admission runs the same create-time access check as the
+        // central path: referenced policy versions must be published in the
+        // tenant's own artifacts. The resolved immutable definitions are kept
+        // here so start-time assembly does not read Redis again under the
+        // Coordinator state lock. Versions are permanent, so replays of an
+        // already-admitted spec reuse the same definitions.
+        let admitted = match spec.policy_access.as_ref() {
+            Some(access) => {
+                super::access_control::resolve_create_access(&session, &spec.tenant_id, access)
+                    .await?
+            }
+            None => super::access_control::ResolvedPolicies::default(),
         };
         let cached =
             if let Some(expected) = cached.as_ref().filter(|stored| stored.result.is_some()) {
@@ -463,6 +502,26 @@ impl CoordinatorRpc {
                 recovery: None,
                 invalidated: false,
                 failed_since_unix_seconds: None,
+                access: crate::storage::initial_access(spec.policy_access.as_ref())
+                    .map_err(status)?,
+            };
+            // The in-memory reservation carries the same resolved access
+            // attachment as the durable claim path, assembled purely from the
+            // admission-time immutable definitions without Redis I/O.
+            let creation_request_id = record
+                .creation
+                .as_ref()
+                .map(|creation| creation.request_id.clone())
+                .unwrap_or_default();
+            let start_access = match record.access.as_ref() {
+                Some(access) => Some(super::access_control::assemble_resolved_access_config(
+                    &spec.id,
+                    record.creation_generation,
+                    &creation_request_id,
+                    access,
+                    &admitted,
+                )?),
+                None => None,
             };
             state.accept_stored_claim(record).map_err(status)?;
             state
@@ -487,6 +546,7 @@ impl CoordinatorRpc {
                             .map(TryInto::try_into)
                             .transpose()
                             .map_err(status)?,
+                        access_config: start_access,
                     },
                 ))),
             });
@@ -613,6 +673,77 @@ impl CoordinatorRpc {
                 node_id=%record.assignment.node_id, generation=record.assignment.generation,
                 "local ownership persisted and scheduler ledger synchronized");
         }
+        // The durable claim's start request carries the same resolved access
+        // attachment as the in-memory reservation path. Admission-time
+        // definitions cover the normal create; a replay whose references grew
+        // since admission resolves the missing ones outside the state lock and
+        // re-verifies the claimed lifetime and revision before assembling.
+        let mut resolved = admitted.clone();
+        let start_access = if owned {
+            let missing = record
+                .access
+                .as_ref()
+                .map(|access| super::access_control::missing_policy_refs(access, &resolved))
+                .unwrap_or_default();
+            if !missing.is_empty() {
+                let session_store = state.session.clone();
+                let tenant_id = record.spec.tenant_id.clone();
+                drop(state);
+                let extra = Box::pin(super::access_control::resolve_policy_versions(
+                    &session_store,
+                    &tenant_id,
+                    &missing,
+                ))
+                .await?;
+                resolved.extend(extra);
+                state = self.0.state.lock().await;
+                state.healthy().map_err(status)?;
+                let record_creation = record
+                    .creation
+                    .as_ref()
+                    .map(|creation| creation.request_id.as_str())
+                    .unwrap_or("");
+                let same = state
+                    .lifecycle
+                    .environments
+                    .get(&record.spec.id)
+                    .is_some_and(|current| {
+                        current.assignment == record.assignment
+                            && current.spec.tenant_id == record.spec.tenant_id
+                            && current.creation_generation == record.creation_generation
+                            && current
+                                .creation
+                                .as_ref()
+                                .map(|creation| creation.request_id.as_str())
+                                .unwrap_or("")
+                                == record_creation
+                            && current.access.as_ref().map(|access| access.revision)
+                                == record.access.as_ref().map(|access| access.revision)
+                    });
+                if !same {
+                    return Ok(pb::ClaimEnvironmentResponse {
+                        outcome: Some(Outcome::Fallback(true)),
+                    });
+                }
+            }
+            let creation_request_id = record
+                .creation
+                .as_ref()
+                .map(|creation| creation.request_id.as_str())
+                .unwrap_or("");
+            match record.access.as_ref() {
+                Some(access) => Some(super::access_control::assemble_resolved_access_config(
+                    &record.spec.id,
+                    record.creation_generation,
+                    creation_request_id,
+                    access,
+                    &resolved,
+                )?),
+                None => None,
+            }
+        } else {
+            None
+        };
         let outcome = if owned {
             Outcome::Owned(Box::new(pb::StartAssignedEnvironmentRequest {
                 creation_request_id: record
@@ -629,6 +760,7 @@ impl CoordinatorRpc {
                     .map(TryInto::try_into)
                     .transpose()
                     .map_err(status)?,
+                access_config: start_access,
             }))
         } else {
             Outcome::Existing(Box::new(

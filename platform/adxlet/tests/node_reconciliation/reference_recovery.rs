@@ -158,6 +158,7 @@ fn pages(
     let catalog = pb::NodeInspectionRecords {
         records: vec![],
         snapshots: vec![snapshot.clone().try_into().unwrap()],
+        access: vec![],
     }
     .encode_to_vec();
     let count = references
