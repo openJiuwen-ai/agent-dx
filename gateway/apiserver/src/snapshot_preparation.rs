@@ -82,6 +82,24 @@ struct Input {
     volume: Value,
 }
 
+impl Input {
+    fn parse(input: Value) -> Result<Self, Status> {
+        let invalid = || Status::invalid_argument("invalid snapshot preparation input");
+        let Value::Object(mut fields) = input else {
+            // Preserve Serde's positional decoding for non-object inputs.
+            return adx_core::compat::from_value(input).map_err(|_| invalid());
+        };
+        // Move the parsed subtrees instead of deserializing them back into Values.
+        let environment = fields.remove("environment");
+        let volume = fields.remove("volume");
+        adx_core::compat::warn_unknown(std::any::type_name::<Self>(), fields.keys(), &[]);
+        Ok(Self {
+            environment: environment.ok_or_else(invalid)?,
+            volume: volume.ok_or_else(invalid)?,
+        })
+    }
+}
+
 pub(crate) fn snapshot_admission_stale(status: &Status) -> bool {
     status.code() == Code::Unavailable
         && status
@@ -214,8 +232,7 @@ impl EnvironmentService {
         let bytes = serde_json::to_vec(&input)
             .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
         let registration = format!("adx-agent-{id}-{:x}", Sha256::digest(bytes));
-        let mut input: Input = adx_core::compat::from_value(input)
-            .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
+        let mut input = Input::parse(input)?;
         let volume_id = format!("adx-agent-seed-{id}");
         let volume_obj = input
             .volume

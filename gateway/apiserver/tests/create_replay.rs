@@ -586,6 +586,22 @@ async fn check_seed_replay(rootfs: Option<&str>, string_first: Option<bool>) {
             json!({"status":"ready","snapshot_id":"snapshot-ready"})
         );
     }
+    if rootfs.is_none() {
+        // A ready registration must not bypass envelope or ownership checks.
+        let mut claimed = input.clone();
+        claimed["volume"]["tenant_id"] = Value::Null;
+        for invalid in [
+            json!({"environment": input["environment"]}),
+            json!({"volume": input["volume"]}),
+            json!({"environment": null, "volume": input["volume"]}),
+            json!({"environment": input["environment"], "volume": []}),
+            json!([input["environment"]]),
+            claimed,
+        ] {
+            let response = send(fixture.api.clone(), "seed-test", invalid.to_string()).await;
+            assert_eq!(response.status(), 400);
+        }
+    }
     if input["environment"]["rootfs"]["readonly"] == true {
         // A client may also switch from a formatted string to compact JSON.
         let mut compact = input.clone();
