@@ -11,6 +11,7 @@ description = "Shared ADX process configuration, shutdown, and resource setup"
 workspace = true
 
 [dependencies]
+adx-compat = { path = "../compat" }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 serde = "1"

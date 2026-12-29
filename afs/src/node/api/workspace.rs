@@ -1536,12 +1536,12 @@ struct WorkspaceQuery {
     epoch: Option<u64>,
 }
 
-/// 7.4 调额请求体：仅 `limit_bytes`（epoch CAS 评审未定，默认不启用）。
-/// 拒绝未知字段（M8）：`epoch` 等未实现字段被静默丢弃会让调用方误以为
-/// CAS 语义已生效，必须 400 显式报错。
+/// Quota writes are unconditional. The delete API's epoch precondition
+/// cannot be honored here.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct UpdateWorkspaceQuota {
+    #[serde(default, rename = "epoch")]
+    _epoch: adx_compat::Unsupported,
     /// 新的硬配额上限（字节）；0 非法，上限校验在 Home（含 statvfs 推导）。
     limit_bytes: u64,
 }
@@ -1663,16 +1663,13 @@ async fn update_quota(
     State(api): State<Arc<WorkspaceApi>>,
     headers: HeaderMap,
     owner: Result<Path<String>, PathRejection>,
-    body: Result<Json<UpdateWorkspaceQuota>, JsonRejection>,
+    body: Result<Json<adx_compat::Input<UpdateWorkspaceQuota>>, JsonRejection>,
 ) -> Response {
     let deadline = Instant::now() + api.timeout();
     let target = owner.as_ref().ok().and_then(|path| log_owner(path));
     api.execute("update_quota", target, &headers, move |api, _| {
-        api.update_quota(
-            owner.map_err(ApiError::invalid_path)?.0,
-            body.map_err(ApiError::invalid_body)?.0,
-            deadline,
-        )
+        let Json(adx_compat::Input(request)) = body.map_err(ApiError::invalid_body)?;
+        api.update_quota(owner.map_err(ApiError::invalid_path)?.0, request, deadline)
     })
     .await
 }

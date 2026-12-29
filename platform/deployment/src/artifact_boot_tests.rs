@@ -17,10 +17,15 @@ fn manifest_selects_configured_component_binaries() {
         servers.push(job);
         components.insert(
             role.name().into(),
-            json!({"url":url,"sha256":sha.to_uppercase()}),
+            json!({"url":url,"sha256":sha.to_uppercase(),"hint":1}),
         );
     }
-    fs::write(&path, json!({"components":components}).to_string()).unwrap();
+    components.insert("future_component".into(), json!({"hint":true}));
+    fs::write(
+        &path,
+        json!({"components":components, "hint":true}).to_string(),
+    )
+    .unwrap();
     let processes: Vec<_> = [Role::Adxlet, Role::Relay, Role::Coordinator]
         .into_iter()
         .map(|role| Process {

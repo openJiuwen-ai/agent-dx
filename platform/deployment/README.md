@@ -1,5 +1,13 @@
 # Deployment upgrades
 
+Ordinary deployment settings and generated service configuration accept optional extensions. Typed readers ignore unknown keys and rate-limit warnings by safe field path. Known invalid values, mixed profile and service modes, authorization constraints and artifact manifests remain subject to validation. The top-level keys `service_overrides`, `internal_security`, `ingress_http_listen` and `unauthenticated_tenant` require a `profile`. Already shipped binaries can still require their matching configuration on rollback.
+
+When a profile sets `logging` or `tracing` to null, it inherits the profile
+default. Missing environment variables in ignored settings do not prevent
+startup. This includes the Redis and AFS service settings that `adxctl`
+parses itself. Variables in settings passed through to other binaries still
+need to resolve. Use `adxctl config dump` to inspect the effective configuration.
+
 `adxctl run` renders and supervises the services in the resolved Deployment
 using its configured executables and ordinary restart policy. An optional
 `artifacts_file: /etc/adx-iac/artifacts.yaml` selects downloaded executables for

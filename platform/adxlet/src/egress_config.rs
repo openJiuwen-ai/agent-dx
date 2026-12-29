@@ -70,13 +70,18 @@ impl EgressSection {
     /// control socket of the contract; `route_socket` places the default
     /// control socket.
     pub fn standalone(&self, route_socket: &Path) -> Result<NodeEgress, String> {
-        if !self.data_plane.is_empty() {
-            let keys: Vec<&str> = self.data_plane.keys().map(String::as_str).collect();
-            return Err(format!(
-                "egress: the standalone Relay reads the data-plane configuration from its environment; remove {} from the node configuration",
-                keys.join(", ")
-            ));
+        for key in [
+            "endpoint",
+            "head_read_timeout_seconds",
+            "internal_endpoints",
+        ] {
+            if self.data_plane.contains_key(key) {
+                return Err(format!(
+                    "egress: standalone Relay reads {key} from its environment"
+                ));
+            }
         }
+        adx_core::compat::warn_unknown("StandaloneEgress", self.data_plane.keys(), &[]);
         Ok(NodeEgress {
             control_socket: self.control_socket(route_socket),
             data_plane: None,
@@ -163,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_data_plane_key_fails_the_node() {
+    fn embedded_requires_endpoint_and_ignores_extensions() {
         let mut json = embedded_section();
         json["endpointt"] = serde_json::json!("0.0.0.0:19004");
         json.as_object_mut().unwrap().remove("endpoint");
@@ -174,11 +179,10 @@ mod tests {
         assert!(error.contains("endpoint"), "{error}");
         let mut json = embedded_section();
         json["tls"] = serde_json::json!({"ca_distribution_dir": "/work/egress-ca"});
-        let error = section(json)
+        let node = section(json)
             .embedded(Path::new(ROUTE), Vec::new())
-            .err()
             .unwrap();
-        assert!(error.contains("tls"), "{error}");
+        assert_eq!(node.data_plane().unwrap().endpoint, "0.0.0.0:19004");
     }
 
     #[test]
@@ -209,16 +213,20 @@ mod tests {
 
     #[test]
     fn the_standalone_form_refuses_the_keys_the_relay_reads_from_its_environment() {
-        let mut json = serde_json::json!({});
-        json["endpoint"] = serde_json::json!("0.0.0.0:19004");
-        json["maintenance_interval_seconds"] = serde_json::json!(5);
-        let error = section(json).standalone(Path::new(ROUTE)).err().unwrap();
-        assert!(
-            error.contains("endpoint, maintenance_interval_seconds"),
-            "{error}"
-        );
-        let json = serde_json::json!({"tls": {"ca_distribution_dir": "/work/egress-ca"}});
-        let error = section(json).standalone(Path::new(ROUTE)).err().unwrap();
-        assert!(error.contains("tls"), "{error}");
+        for key in [
+            "endpoint",
+            "head_read_timeout_seconds",
+            "internal_endpoints",
+        ] {
+            let json = serde_json::json!({(key):1, "maintenance_interval_seconds":5});
+            let error = section(json).standalone(Path::new(ROUTE)).err().unwrap();
+            assert!(error.contains(key), "{error}");
+        }
+        let json = serde_json::json!({"tls":{"ca_distribution_dir":"/work/egress-ca"}});
+        assert!(section(json)
+            .standalone(Path::new(ROUTE))
+            .unwrap()
+            .data_plane()
+            .is_none());
     }
 }

@@ -151,13 +151,11 @@ impl From<DfsReplicaFailurePolicy> for crate::dfs::ReplicaFailurePolicy {
 /// Administrator-enabled OwnerFs workspace bind mount entry.
 /// The name is a single first-level OwnerFs workspace under the mount root.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkspaceBindConfig {
     pub workspace: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkspaceApiConfig {
     pub listen: SocketAddr,
 }
@@ -174,7 +172,6 @@ pub struct WorkspaceInitConfig {
 /// External object storage durability. Deployment of the S3 service is external
 /// to AFS. Credentials remain in the process environment or an administrator file.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct DfsExternalBackendConfig {
     pub store_id: String,
     pub generation: String,
@@ -215,7 +212,6 @@ pub(crate) const MAX_DFS_EXTERNAL_CACHE_CAPACITY_BYTES: u64 = 1 << 40;
 
 /// Bounded asynchronous cache. Neither pending nor disk data is a durable replica.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct DfsExternalCacheConfig {
     pub directory: PathBuf,
     pub capacity_bytes: u64,
@@ -228,7 +224,6 @@ pub struct DfsExternalCacheConfig {
 /// Optional native Peer read disk cache. It carries no durability or authority.
 /// Payload memory is temporary; there is no resident RAM cache configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct DfsPeerCacheConfig {
     pub directory: PathBuf,
     pub capacity_bytes: u64,
@@ -690,8 +685,7 @@ impl Cli {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-/// TOML 输入层。拒绝未知字段，让拼错开关在启动时失败，而不是静默使用默认行为。
+/// TOML inputs accept optional extensions. Known values and explicit plugin selections are validated.
 struct FileConfig {
     #[serde(default)]
     management: crate::management::ManagementConfig,

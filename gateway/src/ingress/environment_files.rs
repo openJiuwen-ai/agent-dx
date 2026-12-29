@@ -43,7 +43,6 @@ impl ExecdAccess {
 
 /// Configuration contains the token environment variable name, never inline secrets.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FileAccessConfig {
     pub port: u16,
     pub token_env: String,

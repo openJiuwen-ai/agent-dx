@@ -60,6 +60,8 @@ async fn the_relay_hosts_the_data_plane_of_the_node_egress_section() {
     // section and what only it knows.
     let section = serde_json::json!({
         "endpoint": "0.0.0.0:0",
+        "sandbox_cidr": "obsolete",
+        "futureHint": {"enabled": true},
     });
     let config = EgressHost::embedded(
         &section,
@@ -70,6 +72,8 @@ async fn the_relay_hosts_the_data_plane_of_the_node_egress_section() {
         },
     )
     .unwrap();
+    assert_eq!(config.endpoint, "0.0.0.0:0");
+    assert_eq!(config.internal_endpoints, ["127.0.0.1:9000"]);
     assert_eq!(
         config.control_socket,
         directory
@@ -130,7 +134,11 @@ async fn an_unusable_egress_section_fails_the_hosting_process_at_startup() {
     let relay = RelayService::bind(relay_config(directory.path()))
         .await
         .unwrap();
-    let section = serde_json::json!({"endpoint": "0.0.0.0:0", "sandbox_cidr": "obsolete"});
+    let section = serde_json::json!({
+        "endpoint": "0.0.0.0:0",
+        "head_read_timeout_seconds": "invalid",
+        "futureHint": 1,
+    });
     let config = EgressHost::embedded(
         &section,
         EmbeddedNode {

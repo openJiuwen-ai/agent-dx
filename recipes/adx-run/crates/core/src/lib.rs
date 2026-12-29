@@ -16,7 +16,7 @@ pub mod parameters;
 pub mod prewarm;
 pub mod probes;
 pub mod service_pool;
-pub use adx_core::{redis_url, reject_ignored_fields};
+pub use adx_core::{compat, redis_url, reject_ignored_fields};
 pub mod target;
 pub mod transport;
 pub mod volumes;
@@ -208,8 +208,27 @@ const fn is_true(value: &bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TemplateDraft {
+    // Only the platform can attach a prewarm recipe or override these fields.
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "prewarm_recipe",
+        deserialize_with = "reject_prewarm"
+    )]
+    prewarm: (),
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "version",
+        alias = "golden_seed_profile",
+        alias = "execution_image",
+        alias = "entrypoint",
+        alias = "working_dir",
+        alias = "user",
+        alias = "affinity_idle_timeout_seconds"
+    )]
+    reserved: compat::Unsupported,
     pub name: String,
     pub image: String,
     pub isolation_runtime: String,
@@ -226,11 +245,9 @@ pub struct TemplateDraft {
     pub prefer_golden_snapshot_source: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    #[serde(deserialize_with = "reject_ignored_fields")]
     pub resources: Resources,
     #[serde(
         default,
-        deserialize_with = "reject_ignored_fields",
         skip_serializing_if = "lifecycle::LifecyclePolicy::is_default"
     )]
     pub lifecycle: lifecycle::LifecyclePolicy,
@@ -238,23 +255,15 @@ pub struct TemplateDraft {
     pub mounts: Vec<mounts::Mount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<volumes::VolumeSpec>,
-    #[serde(default, deserialize_with = "reject_ignored_fields")]
+    #[serde(default)]
     pub service: Vec<Service>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<network::TemplateNetwork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_timeout_seconds: Option<u64>,
-    #[serde(
-        default,
-        deserialize_with = "crate::reject_ignored_fields",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness_probe: Option<probes::ReadinessProbe>,
-    #[serde(
-        default,
-        deserialize_with = "crate::reject_ignored_fields",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healthcheck: Option<probes::Healthcheck>,
 }
 
@@ -303,6 +312,12 @@ pub struct TemplateVersion {
     pub healthcheck: Option<probes::Healthcheck>,
 }
 
+fn reject_prewarm<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "reserved template field `prewarm_recipe`",
+    ))
+}
+
 impl TemplateDraft {
     pub fn validate(&self) -> ValidationResult {
         if self.env.contains_key(prewarm::GOLDEN_PHASE) {
@@ -349,6 +364,8 @@ impl TemplateDraft {
 impl From<&TemplateVersion> for TemplateDraft {
     fn from(template: &TemplateVersion) -> Self {
         Self {
+            prewarm: (),
+            reserved: compat::Unsupported,
             name: template.name.clone(),
             image: template.image.clone(),
             isolation_runtime: template.isolation_runtime.clone(),

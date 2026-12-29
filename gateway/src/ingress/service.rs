@@ -83,7 +83,7 @@ impl IngressService {
         };
         let file_access = if let Ok(path) = std::env::var("ADX_ENVIRONMENT_FILES_CONFIG") {
             let settings: super::environment_files::FileAccessConfig =
-                serde_json::from_slice(&std::fs::read(path)?)
+                adx_core::compat::from_slice(&std::fs::read(path)?)
                     .map_err(|_| "invalid Environment file configuration")?;
             if settings.port != config.default_direct_port {
                 return Err("Environment file port must match Ingress direct port".into());

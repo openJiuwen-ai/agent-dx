@@ -13,7 +13,7 @@ Coordinator 在 Redis 中保存密钥 SHA256 摘要、租户及可选到期时�
 | `GET /api/admin/v1/keys` | 返回 `items` 和 `nextPageToken`；可按 `tenantId` 筛选，`pageSize` 默认100、最大1000，后续传入 `pageToken`。不返回密钥明文。 |
 | `DELETE /api/admin/v1/keys/{id}` | 吊销指定租户密钥，重复调用返回204。`id` 为创建或列表返回的摘要标识。 |
 
-所有管理接口要求管理员身份，且响应设为 `Cache-Control: no-store`。租户不能创建、查询或吊销密钥；请求中的 `administrator` 等未知字段被拒绝。内部 `CredentialService` 仅接受 mTLS 验证的 API Server，并再次检查管理员上下文。Ingress 只能调用密钥验证服务。
+所有管理接口要求管理员身份，且响应设为 `Cache-Control: no-store`。租户不能创建、查询或吊销密钥；创建租户密钥时不得指定 `administrator`，其他普通扩展不会改变密钥所属租户和有效期。内部 `CredentialService` 仅接受 mTLS 验证的 API Server，并再次检查管理员上下文。Ingress 只能调用密钥验证服务。
 
 面向管理员的 [`adxadmin`](../deployment/adxadmin.md) 已封装上述三个 HTTP 接口。它从
 `0600` Key 文件读取管理员凭证，只连接公开 HTTPS 入口，创建密钥时默认写入新的

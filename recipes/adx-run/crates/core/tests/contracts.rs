@@ -38,7 +38,14 @@ fn legacy_receipt_without_retry_fields_deserializes_safely() {
         "lease_until_unix_ms": 2000,
         "forwarding_unix_ms": null
     });
+    let mut extended = legacy.clone();
+    extended["request"]["scope"]["futureHint"] = true.into();
     let receipt: adx_agent_core::affinity::Receipt = serde_json::from_value(legacy).unwrap();
+    let parsed: adx_agent_core::affinity::Receipt = serde_json::from_value(extended).unwrap();
+    assert_eq!(parsed.request.scope, receipt.request.scope);
+    let clean = serde_json::to_value(&parsed.request.scope).unwrap();
+    assert!(clean.get("futureHint").is_none());
+    assert_eq!(clean["affinity"], "S1");
     assert_eq!(receipt.attempt, 0);
     assert!(!receipt.unsent);
 }
@@ -51,7 +58,7 @@ fn template_preserves_shared_http_ws_port() {
 }
 
 #[test]
-fn template_extensions_are_ignored_only_on_read() {
+fn template_extensions_are_ignored_on_publication_and_read() {
     let mut wire = template();
     wire["lifecycle"] = json!({"pause":{"retention":{"kind":"ttl","ttl_seconds":90}}});
     wire["readiness_probe"] = json!({"tcp_socket":{"port":8080}});
@@ -96,14 +103,17 @@ fn template_extensions_are_ignored_only_on_read() {
             version
         );
         let publish = extend(publish.clone());
-        assert!(
-            serde_json::from_value::<TemplateDraft>(publish).is_err(),
+        assert_eq!(
+            compat::from_value::<TemplateDraft>(publish).unwrap(),
+            draft,
             "{pointer}"
         );
         let extended = extend(input.clone());
-        assert!(
+        assert_eq!(
             serde_json::from_value::<environment::CreateEnvironment>(create(extended.clone()))
-                .is_err(),
+                .unwrap()
+                .execution,
+            execution,
             "{pointer}"
         );
         let seed = json!({"execution":extended,"volume":{"id":"v","source":{
@@ -181,7 +191,7 @@ fn isolation_and_reserved_environment_are_not_silently_changed() {
 }
 
 #[test]
-fn internal_response_additions_are_allowed_but_write_specs_remain_strict() {
+fn internal_requests_and_responses_accept_additions() {
     let observation = serde_json::json!({"id":"i", "tenant":"t", "phase":"running", "ready":true, "runtime_id":null, "message":null, "future_field":42});
     assert!(
         serde_json::from_value::<adx_agent_core::environment::EnvironmentObservation>(observation)
@@ -194,7 +204,7 @@ fn internal_response_additions_are_allowed_but_write_specs_remain_strict() {
         serde_json::from_value::<environment::CreateEnvironment>(json!({
             "tenant": "t", "id": "e", "execution": execution
         }))
-        .is_err()
+        .is_ok()
     );
 }
 
@@ -222,6 +232,7 @@ fn managed_template_inherits_image_process_without_overrides() {
     for (field, value) in [
         ("entrypoint", json!(["/override"])),
         ("working_dir", json!("/override")),
+        ("execution_image", json!("alternate:1")),
     ] {
         let mut changed = wire.clone();
         changed[field] = value;

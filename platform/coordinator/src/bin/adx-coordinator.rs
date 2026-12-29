@@ -24,14 +24,12 @@ use std::future::Future;
 use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf, time::Duration};
 use tokio::sync::{oneshot, watch};
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Bootstrap {
     key_file: PathBuf,
     #[serde(flatten)]
     credential: Credential,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default)]
     memory: memory_service::MemorySettings,
@@ -1090,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_inventory_settings_are_optional_and_strict() {
+    fn coordinator_inventory_settings_accept_extensions_but_check_types() {
         let mut example: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../build/config/examples/coordinator.json"
         ))
@@ -1105,7 +1103,10 @@ mod tests {
         }
         assert!(!config.metrics.export_environment_labels);
         assert_eq!(config.metrics.environment_labels_max_bytes, 512);
-        example["metrics"] = serde_json::json!({"typo": true});
+        example["metrics"] = serde_json::json!({"future": true});
+        let extended: super::Config = adx_core::compat::from_value(example.clone()).unwrap();
+        assert!(!extended.metrics.export_environment_labels);
+        example["metrics"]["export_environment_labels"] = "true".into();
         assert!(serde_json::from_value::<super::Config>(example).is_err());
     }
 

@@ -13,7 +13,7 @@ use std::{
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct RuntimeLogPolicy {
     pub directory: PathBuf,
     /// Count is per runtime; its stdout and stderr files form one retained pair.

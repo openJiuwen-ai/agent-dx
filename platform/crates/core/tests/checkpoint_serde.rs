@@ -26,6 +26,8 @@ fn rolling_upgrade_checkpoint_operations_keep_identity_and_revision() {
         "identity":{"environment_id":"env","runtime_id":"env-1","ownership_generation":1},
         "operation_id":"op","expected_revision":7,"future":true
     });
+    // Earlier adx-run callers opt into the original strict helper.
+    assert!(adx_core::reject_ignored_fields::<_, PrepareCheckpoint>(wire.clone()).is_err());
     assert_eq!(
         serde_json::from_value::<PrepareCheckpoint>(wire.clone())
             .unwrap()

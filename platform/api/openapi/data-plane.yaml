@@ -63,6 +63,9 @@ paths:
       description: |
         `action` selects an EXECD operation. Mutating calls should carry one
         `X-ADX-Request-ID`; retry an unknown result with the same ID.
+        Existing actions accept optional extensions alongside `action` and
+        `args` and inside the argument object. Known fields retain their
+        validation rules. Unknown actions are rejected.
         `process.wait` returns HTTP 200 with `status: running`,
         `error_code: WAIT_TIMEOUT` and no `exit_code` when only its wait deadline
         expires; the command keeps running. `process.kill` returns HTTP 200 with
@@ -461,9 +464,11 @@ components:
             environmentId: {type: string}
     ExecArgs:
       type: object
+      not: {anyOf: [{required: [user]}, {required: [uid]}]}
       description: >-
-        Synchronous process arguments are validated before execution. Unknown fields,
-        invalid types (including a non-object args value) and unsupported timeout values
+        Synchronous process arguments are validated before execution. Ordinary
+        extensions are ignored. Identity overrides (user or uid), invalid types
+        (including a non-object args value) and unsupported timeout values
         return HTTP 400 with error_code=INVALID_ARGUMENT without starting the command.
         All supplied aliases are validated; selection keeps cmd before
         command, cwd before working_dir, and envs before env. Omitted or empty commands
@@ -501,7 +506,6 @@ components:
           description: Execution timeout in seconds; omitted waits without a command deadline. Zero is an immediate
             deadline. Must be finite, nonnegative and representable as an execution deadline; null, booleans and strings are rejected.
       required: []
-      additionalProperties: false
     StartArgs:
       type: object
       properties:
@@ -538,7 +542,6 @@ components:
             launch. Omitted or zero disables the execution deadline; output capture
             then lasts up to 600 seconds after process exit, completing early at EOF.
       required: []
-      additionalProperties: false
     CommandIdentity:
       type: object
       properties:
@@ -549,7 +552,6 @@ components:
           type: integer
           format: int64
       required: []
-      additionalProperties: false
       anyOf:
       - required:
         - command_id
@@ -571,7 +573,6 @@ components:
           minimum: 0
           default: 0
       required: []
-      additionalProperties: false
       anyOf:
       - required:
         - command_id
@@ -593,7 +594,6 @@ components:
             Wait budget for process exit and output capture. Expiry does not cancel
             the command or capture; omission waits for the result without a wait deadline.
       required: []
-      additionalProperties: false
       anyOf:
       - required:
         - command_id
@@ -615,7 +615,6 @@ components:
           type: boolean
           default: false
       required: []
-      additionalProperties: false
       anyOf:
       - required:
         - command_id
@@ -625,7 +624,6 @@ components:
       type: object
       properties: {}
       required: []
-      additionalProperties: false
     EntrypointArgs:
       type: object
       properties:
@@ -635,7 +633,6 @@ components:
           default: 10
           description: Wait up to this many seconds, clamped to 30; does not kill the entrypoint.
       required: []
-      additionalProperties: false
     FilePathArgs:
       type: object
       properties:
@@ -645,7 +642,6 @@ components:
           description: Path inside the runtime filesystem.
       required:
       - path
-      additionalProperties: false
     FileMkdirArgs:
       type: object
       description: >-
@@ -665,7 +661,6 @@ components:
           description: Create missing parents. False requires the parent to exist; strings and null are rejected.
       required:
       - path
-      additionalProperties: false
     FileReadArgs:
       type: object
       properties:
@@ -678,7 +673,6 @@ components:
           default: false
       required:
       - path
-      additionalProperties: false
     FileWriteArgs:
       type: object
       description: Writes file contents with filesystem-default creation permissions subject to the runtime umask; existing file permissions are preserved. Use process.exec with chmod to set permissions.
@@ -704,7 +698,6 @@ components:
       required:
       - path
       - data
-      additionalProperties: false
     FileWriteChunkArgs:
       type: object
       properties:
@@ -725,7 +718,6 @@ components:
       required:
       - path
       - data
-      additionalProperties: false
     FileReadChunkArgs:
       type: object
       properties:
@@ -747,7 +739,6 @@ components:
           description: Read chunk bytes; the backend clamps to this interval.
       required:
       - path
-      additionalProperties: false
     FileListArgs:
       type: object
       properties:
@@ -763,7 +754,6 @@ components:
           description: Listing levels including the root listing. Depth 1 lists only direct children; larger values descend into subdirectories up to that many levels. Explicit invalid values are rejected, not clamped.
       required:
       - path
-      additionalProperties: false
     FileSearchArgs:
       type: object
       properties:
@@ -808,7 +798,6 @@ components:
           default: 10000
       required:
       - path
-      additionalProperties: false
       description: Missing roots and non-directory roots return no matches. Nested symlink directories are not followed.
     FileRenameArgs:
       type: object
@@ -824,7 +813,6 @@ components:
       required:
       - old_path
       - new_path
-      additionalProperties: false
     ShellCreateArgs:
       type: object
       properties:
@@ -836,7 +824,6 @@ components:
           default: /bin/bash
       required:
       - session_id
-      additionalProperties: false
       description: Creates a persistent PTY shell. Apply cwd/env through shell.run commands; these are not shell.create
         parameters.
     ShellIdentityArgs:
@@ -847,7 +834,6 @@ components:
           minLength: 1
       required:
       - session_id
-      additionalProperties: false
     ShellRunArgs:
       type: object
       properties:
@@ -864,7 +850,6 @@ components:
       required:
       - session_id
       - command
-      additionalProperties: false
       description: Submits asynchronously. Poll for completion; cwd/env are applied in the command string. The backend
         ignores timeout.
     ShellPollArgs:
@@ -880,7 +865,6 @@ components:
             does not wait.
       required:
       - session_id
-      additionalProperties: false
     ExecResult:
       type: object
       properties:
@@ -1529,7 +1513,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/ExecResult'
     ProcessStartRequest:
       type: object
@@ -1546,7 +1529,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/StartResult'
       examples:
       - action: process.start
@@ -1570,7 +1552,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandRecord'
     ProcessPollRequest:
       type: object
@@ -1587,7 +1568,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandRecord'
     ProcessWaitRequest:
       type: object
@@ -1604,7 +1584,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandResult'
     ProcessKillRequest:
       type: object
@@ -1621,7 +1600,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandKillResult'
     ProcessListRequest:
       type: object
@@ -1638,7 +1616,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandListResult'
     ProcessCapabilitiesRequest:
       type: object
@@ -1655,7 +1632,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/CommandCapabilities'
     ProcessStdinRequest:
       type: object
@@ -1673,7 +1649,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/OperationResult'
     EntrypointPollRequest:
       type: object
@@ -1690,7 +1665,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/EntrypointResult'
     FileReadRequest:
       type: object
@@ -1707,7 +1681,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileReadResult'
       examples:
       - action: file.read
@@ -1729,7 +1702,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileWriteResult'
     FileWriteChunkRequest:
       type: object
@@ -1747,7 +1719,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileWriteChunkResult'
       examples:
       - action: file.write_chunk
@@ -1771,7 +1742,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileReadChunkResult'
     FileListRequest:
       type: object
@@ -1788,7 +1758,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileListResult'
     FileSearchRequest:
       type: object
@@ -1805,7 +1774,6 @@ components:
       required:
       - action
       - args
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileSearchResult'
       examples:
       - action: file.search
@@ -1828,7 +1796,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileExistsResult'
     FileRemoveRequest:
       type: object
@@ -1845,7 +1812,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/OperationResult'
     FileRenameRequest:
       type: object
@@ -1862,7 +1828,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileStatResult'
     FileMkdirRequest:
       type: object
@@ -1880,7 +1845,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileMkdirResult'
     FileStatRequest:
       type: object
@@ -1898,7 +1862,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/FileStatResult'
     ShellCreateRequest:
       type: object
@@ -1916,7 +1879,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/OperationResult'
     ShellRunRequest:
       type: object
@@ -1934,7 +1896,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/OperationResult'
       examples:
       - action: shell.run
@@ -1956,7 +1917,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/ShellPollResult'
     ShellCloseRequest:
       type: object
@@ -1975,7 +1935,6 @@ components:
           description: Compatibility request identity; the X-ADX-Request-ID header takes precedence.
       required:
       - action
-      additionalProperties: false
       x-adx-result-schema: '#/components/schemas/OperationResult'
     InvokeRequest:
       oneOf:

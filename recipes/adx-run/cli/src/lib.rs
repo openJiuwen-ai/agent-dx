@@ -123,7 +123,6 @@ fn parse_page_size(value: &str) -> std::result::Result<usize, String> {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ConfigFile {
     ssh_address: Option<String>,
     ssh_identity: Option<PathBuf>,
@@ -198,7 +197,7 @@ impl Configuration {
             .clone()
             .or_else(|| env("ADX_CONFIG").map(PathBuf::from));
         let file: ConfigFile = match path {
-            Some(path) => serde_json::from_slice(&std::fs::read(path)?)
+            Some(path) => adx_agent_core::compat::from_slice(&std::fs::read(path)?)
                 .map_err(|_| Error::Invalid("无效的 CLI JSON 配置".into()))?,
             None => ConfigFile::default(),
         };
@@ -311,7 +310,7 @@ pub async fn execute(command: &Command, config: &Configuration) -> Result<Comman
             if std::fs::metadata(file)?.len() > limits::HTTP_JSON_BYTES as u64 {
                 return Err(Error::Invalid("模板文件超过请求大小限制".into()));
             }
-            let template: TemplateDraft = serde_json::from_slice(&std::fs::read(file)?)
+            let template: TemplateDraft = adx_agent_core::compat::from_slice(&std::fs::read(file)?)
                 .map_err(|_| Error::Invalid("无效的模板 JSON".into()))?;
             template.validate().map_err(Error::Invalid)?;
             body = Some(serde_json::to_value(template).map_err(|_| Error::Unavailable)?);

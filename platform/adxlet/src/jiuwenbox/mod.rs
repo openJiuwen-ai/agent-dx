@@ -36,7 +36,6 @@ use std::{
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Process {
     pub args: Vec<String>,
     #[serde(default)]
@@ -48,7 +47,6 @@ pub struct Process {
 /// An explicit deployment binding; an OCI name is never silently treated as a
 /// host root or a Conch template. Versioned template names must be immutable.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Image {
     #[serde(default)]
     pub template_name: Option<String>,
@@ -59,7 +57,6 @@ pub struct Image {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Class {
     pub images: BTreeMap<String, Image>,
     /// Trusted operator policy; ADX replaces execution-owned fields below.
@@ -71,7 +68,6 @@ fn empty_object() -> Value {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Config {
     pub socket: PathBuf,
     pub state_dir: PathBuf,

@@ -1741,7 +1741,7 @@ impl Session {
             if redis.call('HGET', KEYS[1], 'header') ~= ARGV[1] then return 0 end
             if redis.call('HEXISTS', KEYS[3], ARGV[2]) == 1 then return 1 end
             local old=redis.call('HGET', KEYS[2], ARGV[2])
-            if old and old ~= ARGV[3] then return 0 end
+            if old and old ~= ARGV[3] then return 2 end
             redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
             return 1
         "#,
@@ -1751,15 +1751,23 @@ impl Session {
             .arg(format!("{}:credentials", self.store.key))
             .arg(format!("{}:revoked-credentials", self.store.key))
             .arg(expected_header)
-            .arg(digest)
+            .arg(&digest)
             .arg(encoded);
-        let accepted: u64 = self.store.query(command).await?;
-        if accepted != 1 {
-            return Err(Error::Conflict);
+        match self.store.query::<u64>(command).await? {
+            1 => Ok(()),
+            // Read-only replay. A different encoding may describe the same
+            // credential. Never overwrite a concurrent update or tombstone.
+            2 if self.credential(&digest).await? == *credential => Ok(()),
+            _ => Err(Error::Conflict),
         }
-        Ok(())
     }
     pub async fn credential(&self, digest: &str) -> Result<crate::auth::Credential> {
+        self.credential_record(digest)
+            .await
+            .map(|(credential, _)| credential)
+    }
+
+    async fn credential_record(&self, digest: &str) -> Result<(crate::auth::Credential, String)> {
         let [header_value] = self.store.fields([HEADER.into()]).await?;
         self.header(&header_value)?;
         let mut command = redis::cmd("HGET");
@@ -1767,9 +1775,10 @@ impl Session {
             .arg(format!("{}:credentials", self.store.key))
             .arg(digest);
         let value: Option<String> = self.store.query(command).await?;
-        let value: crate::auth::Credential = decode(value.as_deref().ok_or(Error::NotFound)?)?;
-        value.validate()?;
-        Ok(value)
+        let raw = value.ok_or(Error::NotFound)?;
+        let credential: crate::auth::Credential = decode(&raw)?;
+        credential.validate()?;
+        Ok((credential, raw))
     }
 
     pub async fn get(&self, id: &str) -> Result<StoredEnvironment> {

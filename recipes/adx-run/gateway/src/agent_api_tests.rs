@@ -310,10 +310,12 @@ async fn agent_configuration_builds_client_and_validates_deadline() {
             Some(adx_agent_api::Error::Invalid(_))
         ));
     }
-    assert!(serde_json::from_value::<AgentConfig>(serde_json::json!({
+    let legacy: AgentConfig = adx_agent_core::compat::from_value(serde_json::json!({
         "embedded": {"redis_url": "redis://127.0.0.1:6379", "namespace": "agent"}
     }))
-    .is_err());
+    .unwrap();
+    assert!(legacy.activator.is_none());
+    assert!(AgentApi::new(legacy).await.is_err());
 }
 
 #[tokio::test]

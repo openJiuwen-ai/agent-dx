@@ -376,14 +376,77 @@ async fn http_create_returns_the_persisted_tunnel_concurrency_on_reuse() {
 }
 
 #[tokio::test]
+async fn pending_pause_replays_only_equivalent_parameters_after_lost_replies() {
+    let fixture = Fixture::new().await;
+    let id = "pause-replay";
+    fixture.create(id, "create-pause").await.unwrap();
+    let owner = {
+        let mut owners = fixture.state.owners.lock().unwrap();
+        let owner = owners.get_mut(id).unwrap();
+        owner.node_address = fixture.clients.config.coordinator_address.clone();
+        owner.clone()
+    };
+    fixture.clients.put_owner(owner).await.unwrap();
+    let path = format!("/api/environment/v1/environments/{id}/pause");
+    let headers = [
+        ("authorization", format!("Bearer {}", "seed-test".repeat(4))),
+        ("content-type", "application/json".into()),
+        ("x-adx-request-id", "pause-retry".into()),
+    ];
+    for (body, status) in [
+        (json!({"timeoutSeconds":10}), 503),
+        (json!({"timeoutSeconds":11}), 409),
+        (json!({"timeoutSeconds":10,"futureHint":true}), 200),
+    ] {
+        let response = http::request(
+            fixture.api.clone(),
+            "POST",
+            &path,
+            &headers,
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            status,
+            "{}",
+            String::from_utf8_lossy(response.body())
+        );
+    }
+    let requests = fixture.state.pauses.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request == &requests[0]));
+}
+
+#[tokio::test]
 async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_ready() {
+    // Concurrent registrations with and without an embedded rootfs.
+    check_seed_replay(None, None).await;
+    check_seed_replay(Some(r#"{ "readonly": true }"#), None).await;
+
+    // Both representations carry the same fields, including any extensions.
+    for raw in [
+        r#"{"readonly":true}"#,
+        r#"{"readonly": true , "zHint": 1}"#,
+        r#"{"displayHint": 1, "readonly": true}"#,
+        r#"{"displayHint": null, "readonly": true}"#,
+        "{\n  \"futureHint\": 1\n}",
+        "{\n\t\"runtime\": \"runsc\",\n\t\"futureHint\": 1,\n\t\"readonly\": true\n}",
+    ] {
+        for string_first in [false, true] {
+            check_seed_replay(Some(raw), Some(string_first)).await;
+        }
+    }
+}
+
+async fn check_seed_replay(rootfs: Option<&str>, string_first: Option<bool>) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let fixture =
         Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;
     let id = "8ae5d16d-545e-4a25-9773-2f51464003b5";
     let path = format!("/api/environment/v1/snapshot-preparations/{id}");
     let volume_id = format!("adx-agent-seed-{id}");
-    let input = json!({
+    let mut input = json!({
         "environment": {"namespace":"adx", "name":id, "image":"repo/dm:1", "runtime":"runsc",
             "cpu":2000,"memory":4096,"inheritEntrypoint":true,"ports":["18092"],
             "env":{"DIGITALMATE_GOLDEN_PHASE":"seed"},
@@ -395,8 +458,9 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
     let mut config = fixture.clients.config.clone();
     config.oversubscription.as_mut().unwrap().cpu = 2.0;
     let replica = Api::new(Clients::new(config).unwrap()).unwrap();
-    *fixture.state.native_initial_lookups.lock().unwrap() =
-        Some(Arc::new(tokio::sync::Barrier::new(2)));
+    *fixture.state.native_initial_lookups.lock().unwrap() = string_first
+        .is_none()
+        .then(|| Arc::new(tokio::sync::Barrier::new(2)));
     let send = |api, key: &str, body: String| {
         let path = path.clone();
         let authorization = format!("Bearer {}", key.repeat(4));
@@ -418,11 +482,37 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         let value: Value = serde_json::from_slice(response.body()).unwrap();
         serde_json::from_slice(&STANDARD.decode(value["data"].as_str().unwrap()).unwrap()).unwrap()
     };
+    if string_first.is_some() {
+        input["futureHint"] = true.into();
+        input["environment"]["readinessProbe"]["httpGet"]["futureHint"] = 1.into();
+        input["environment"]["mounts"][0]["futureHint"] = 2.into();
+        input["volume"]["source"]["futureHint"] = 3.into();
+        input["volume"]["create_options"]["futureHint"] = 4.into();
+    }
+    let mut replay = input.clone();
+    if let Some(raw) = rootfs {
+        input["environment"]["rootfs"] = serde_json::from_str(raw).unwrap();
+        replay["environment"]["rootfs"] = json!(raw);
+    }
+    // Only the deadline and inline access are outside the registration digest.
+    replay["registration_deadline_unix_ms"] = json!(4_102_444_800_000_u64);
+    replay["environment"]["access"] =
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]}});
+    let object = input.to_string();
+    let string = replay.to_string();
+    let (first, second, request, equivalent) = if string_first == Some(false) {
+        (replica, fixture.api.clone(), object, string)
+    } else {
+        (fixture.api.clone(), replica, string, object)
+    };
     let responses = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            send(fixture.api.clone(), "seed-test", input.to_string()),
-            send(replica, "seed-test", input.to_string()),
-        )
+        let original = send(first.clone(), "seed-test", request.clone());
+        let retry = send(second.clone(), "seed-test", request.clone());
+        if string_first.is_none() {
+            tokio::join!(original, retry)
+        } else {
+            (original.await, retry.await)
+        }
     })
     .await
     .unwrap();
@@ -442,11 +532,19 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         let request = &requests[0];
         assert_eq!(request.preparation_id, id);
         let spec: adx_core::EnvironmentSpec = request.spec.clone().unwrap().try_into().unwrap();
+        assert!(spec.access.is_none());
         assert!([500, 1000].contains(&spec.resources.cpu_millis));
         assert_eq!(spec.resources.memory_bytes, 2048 << 20);
         assert_eq!(spec.execution.limits.cpu_millis, 2000);
         assert_eq!(spec.execution.limits.memory_bytes, 4096 << 20);
         let registered = fixture.state.native_preparation.lock().unwrap();
+        use sha2::{Digest, Sha256};
+        // A reader that recognizes different fields must compute this same registration.
+        let digest = Sha256::digest(serde_json::to_vec(&input).unwrap());
+        assert_eq!(
+            registered.as_ref().unwrap().name,
+            format!("adx-agent-{id}-{digest:x}")
+        );
         assert_eq!(
             registered
                 .as_ref()
@@ -475,20 +573,81 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         view.snapshot_available = true;
         view.snapshot_id = "snapshot-ready".into();
     }
-    let response = send(fixture.api.clone(), "seed-test", input.to_string()).await;
-    assert_eq!(response.status(), 200);
-    assert_eq!(
-        decode(response),
-        json!({"status":"ready","snapshot_id":"snapshot-ready"})
-    );
-    let mut changed = input.clone();
-    changed["environment"]["cpu"] = json!(4000);
-    assert_eq!(
-        send(fixture.api.clone(), "seed-test", changed.to_string())
-            .await
-            .status(),
-        409
-    );
+    // Retry on the other replica and roll back to the first without changing the body.
+    for (api, body) in [
+        (second, request.clone()),
+        (first, request),
+        (fixture.api.clone(), equivalent),
+    ] {
+        let response = send(api, "seed-test", body).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            decode(response),
+            json!({"status":"ready","snapshot_id":"snapshot-ready"})
+        );
+    }
+    if rootfs.is_none() {
+        // A ready registration must not bypass envelope or ownership checks.
+        let mut claimed = input.clone();
+        claimed["volume"]["tenant_id"] = Value::Null;
+        for invalid in [
+            json!({"environment": input["environment"]}),
+            json!({"volume": input["volume"]}),
+            json!({"environment": null, "volume": input["volume"]}),
+            json!({"environment": input["environment"], "volume": []}),
+            json!([input["environment"]]),
+            claimed,
+        ] {
+            let response = send(fixture.api.clone(), "seed-test", invalid.to_string()).await;
+            assert_eq!(response.status(), 400);
+        }
+    }
+    if input["environment"]["rootfs"]["readonly"] == true {
+        // A client may also switch from a formatted string to compact JSON.
+        let mut compact = input.clone();
+        compact["environment"]["rootfs"] = json!(input["environment"]["rootfs"].to_string());
+        let retry = send(fixture.api.clone(), "seed-test", compact.to_string()).await;
+        assert_eq!(retry.status(), 200);
+        assert_eq!(decode(retry)["snapshot_id"], "snapshot-ready");
+        if string_first.is_none() {
+            // Invalid types and duplicate keys must fail before replay.
+            for raw in [
+                r#"{"readonly":"true"}"#,
+                r#"{"readonly":false,"readonly":true}"#,
+                r#"{"readonly":"bad","readonly":true}"#,
+            ] {
+                compact["environment"]["rootfs"] = json!(raw);
+                let embedded = compact.to_string();
+                let direct = embedded.replace(&json!(raw).to_string(), raw);
+                for body in [direct, embedded] {
+                    let response = send(fixture.api.clone(), "seed-test", body).await;
+                    assert_eq!(response.status(), 400);
+                }
+            }
+        }
+        let mut changed = input.clone();
+        changed["environment"]["rootfs"]["readonly"] = false.into();
+        assert_eq!(
+            send(fixture.api.clone(), "seed-test", changed.to_string())
+                .await
+                .status(),
+            409
+        );
+    }
+    let mut hint = input.clone();
+    if hint.as_object_mut().unwrap().remove("futureHint").is_none() {
+        hint["futureHint"] = true.into();
+    }
+    let mut volume = input.clone();
+    volume["volume"]["source"]["path"] = json!("test/workspaces/golden-seeds/b");
+    let mut cpu = input.clone();
+    cpu["environment"]["cpu"] = json!(4000);
+    let mut image = input.clone();
+    image["environment"]["image"] = json!("repo/dm:2");
+    for changed in [hint, volume, cpu, image] {
+        let response = send(fixture.api.clone(), "seed-test", changed.to_string()).await;
+        assert_eq!(response.status(), 409);
+    }
     assert_eq!(
         send(fixture.api.clone(), "other-seed", input.to_string())
             .await
@@ -2167,7 +2326,7 @@ async fn legacy_e2b_resume_rejects_unsupported_options_before_recovery() {
         r#"{"memory":false}"#,
         r#"{"autoPause":true}"#,
         r#"{"timeout":86401}"#,
-        r#"{"unknown":true}"#,
+        r#"{"timeout":"slow"}"#,
     ] {
         let response = http::request(
             fixture.api.clone(),
@@ -2186,6 +2345,16 @@ async fn legacy_e2b_resume_rejects_unsupported_options_before_recovery() {
     }
     assert!(fixture.state.resume_requests.lock().unwrap().is_empty());
     assert!(fixture.state.control_updates.lock().unwrap().is_empty());
+    let response = http::request(
+        fixture.api.clone(),
+        "POST",
+        &format!("/sandboxes/{id}/resume"),
+        &headers,
+        r#"{"unknown":true}"#,
+    )
+    .await;
+    assert_eq!(response.status(), 201);
+    assert_eq!(fixture.state.resume_requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

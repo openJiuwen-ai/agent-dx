@@ -14,7 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(nofile_soft_limit, "Ingress FD limit configured");
     let path = std::env::var("ADX_INGRESS_CONTROL_CONFIG")
         .map_err(|_| "ADX_INGRESS_CONTROL_CONFIG is required")?;
-    let control: ControlConfig = serde_json::from_slice(&std::fs::read(path)?)?;
+    let control: ControlConfig = adx_core::compat::from_slice(&std::fs::read(path)?)?;
     IngressService::bind(IngressConfig::from_env()?, control)
         .await
         .map_err(local_error)?

@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::time::Duration;
 
 #[derive(Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(crate) struct MemorySettings {
     pub(crate) reclaim_interval_seconds: u64,
 }
@@ -55,7 +55,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn configuration_accepts_only_reclamation_policy() {
+    fn removed_settings_do_not_enable_reclamation() {
         let settings: MemorySettings = serde_json::from_value(serde_json::json!({
             "reclaim_interval_seconds": 60
         }))
@@ -67,7 +67,12 @@ mod tests {
             serde_json::json!({"profile_directory": "/private/heap"}),
             serde_json::json!({"jemalloc_background_thread": true}),
         ] {
-            assert!(serde_json::from_value::<MemorySettings>(removed).is_err());
+            assert_eq!(
+                adx_core::compat::from_value::<MemorySettings>(removed)
+                    .unwrap()
+                    .reclaim_interval_seconds,
+                0
+            );
         }
     }
 
