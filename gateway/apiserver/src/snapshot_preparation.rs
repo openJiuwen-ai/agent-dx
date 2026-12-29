@@ -444,6 +444,14 @@ mod tests {
         for (original, extended) in [
             ("{}", "{\n  \"futureHint\": 1\n}"),
             ("{ }", "{ }"),
+            (
+                r#"{"readonly": true}"#,
+                r#"{"a": 1, "b": 2, "readonly": true}"#,
+            ),
+            (
+                r#"{"storageInfo": {"bucket": "b"}}"#,
+                r#"{"storageInfo": {"a": 1, "bucket": "b"}}"#,
+            ),
             (r#"{"storageInfo":{}}"#, r#"{"storageInfo":{ "hint":1 }}"#),
             (
                 r#"{ "readonly": true }"#,

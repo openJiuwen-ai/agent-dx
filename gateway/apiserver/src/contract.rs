@@ -885,16 +885,14 @@ fn seed_rootfs(raw: &str, known: &Value) -> serde_json::Result<String> {
         return Ok(raw.to_owned());
     }
     let mut out = format!("{prefix}{{");
-    // Keep the whitespace on each side of a retained member. Across skipped
-    // keys, the first nonempty indentation belongs to the next retained key.
-    let mut indent = "";
+    // Keep the first indentation across skipped members. It can be empty
+    // after '{' even when the serializer adds a space after each comma.
+    let mut indent = None;
     let mut trailing = None;
     while !rest.trim_start().starts_with('}') {
         rest = rest.trim_start().strip_prefix(',').unwrap_or(rest);
         let start = rest.trim_start();
-        if indent.is_empty() {
-            indent = &rest[..rest.len() - start.len()];
-        }
+        let leading = indent.get_or_insert(&rest[..rest.len() - start.len()]);
         let key: String = take(&mut rest)?;
         rest = rest
             .trim_start()
@@ -908,8 +906,8 @@ fn seed_rootfs(raw: &str, known: &Value) -> serde_json::Result<String> {
                 out.push_str(space);
                 out.push(',');
             }
-            out.push_str(indent);
-            indent = "";
+            out.push_str(leading);
+            indent = None;
             out.push_str(header);
             if field.is_object() {
                 out.push_str(&seed_rootfs(value.get(), field)?);

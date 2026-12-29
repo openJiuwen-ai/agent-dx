@@ -433,10 +433,40 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
     ] {
         check_seed_replay(rootfs, None).await;
     }
-    // A pretty serializer emits {} until it has a member to indent. Exercise
-    // both registration orders explicitly, without racing the first write.
-    for extra_first in [false, true] {
-        check_seed_replay(Some(("{}", "{\n  \"futureHint\": 1\n}")), Some(extra_first)).await;
+    // Both registration orders must produce the legacy digest checked below.
+    // Python's default separators put a space after commas but none after '{'.
+    for pair in [
+        (
+            r#"{"readonly": true}"#,
+            r#"{"futureHint": 1, "readonly": true}"#,
+        ),
+        ("{}", "{\n  \"futureHint\": 1\n}"),
+    ] {
+        for extra_first in [false, true] {
+            check_seed_replay(Some(pair), Some(extra_first)).await;
+        }
+    }
+    // Vary the member position independently of the serializer's whitespace.
+    for (first, next, colon, end) in [
+        ("", ",", ":", ""),
+        ("", ", ", ": ", ""),
+        ("\n  ", ",\n  ", ": ", "\n"),
+        ("\n\t", ",\n\t", ": ", "\n"),
+    ] {
+        let fields = [
+            format!(r#""readonly"{colon}true"#),
+            format!(r#""runtime"{colon}"runsc""#),
+        ];
+        let object = |items: &[String]| format!("{{{first}{}{end}}}", items.join(next));
+        let original = object(&fields);
+        for index in 0..=fields.len() {
+            let mut extended = fields.to_vec();
+            extended.insert(index, format!(r#""futureHint"{colon}1"#));
+            let extended = object(&extended);
+            for extra_first in [false, true] {
+                check_seed_replay(Some((&original, &extended)), Some(extra_first)).await;
+            }
+        }
     }
 }
 
