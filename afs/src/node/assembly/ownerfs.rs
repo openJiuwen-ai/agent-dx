@@ -227,6 +227,7 @@ pub(super) async fn assemble(
         } else {
             None
         };
+        let workspace_init_enabled = cfg.ownerfs_workspace_init.enabled;
         let roots = Arc::new(
             crate::node::bridge::spawn_blocking(move || {
                 vfs::ownerfs::root::RootManager::open(
@@ -235,6 +236,7 @@ pub(super) async fn assemble(
                     recovery_root_meta,
                     recovery_disk,
                 )
+                .map(|roots| roots.with_workspace_init(workspace_init_enabled))
             })
             .await??,
         );

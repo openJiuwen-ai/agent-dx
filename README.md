@@ -224,6 +224,8 @@ python3 build/ci/run.py afs
 
 `afs-check` uses default OwnerFs and DFS features. The optional all-features/RDMA lint is explicit (`ADX_AFS_ALL_FEATURES=1 make afs-lint`) and first checks for `libibverbs` development files.
 
+OwnerFs can initialize JiuwenSwarm user settings and workspace resources locally on the Home node when creating a workspace. The `[ownerfs_workspace_init]` section is disabled by default. See the [AFS deployment guide](docs/deployment/afs.md).
+
 The subsystem responsibilities and current limits are in [architecture](docs/architecture/afs.md),
 [deployment](docs/deployment/afs.md), [testing](docs/testing/afs.md), and the
 [support boundary and known limitations](docs/architecture/afs-support-boundary.md). Provenance and dated historical
