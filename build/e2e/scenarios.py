@@ -84,7 +84,14 @@ elif sys.argv[1] == 'sdk':
 elif sys.argv[1] == 'data-plane':
     from functional_data_plane import run
 
-    run(connection, image, E / 'data-plane-result.json', S / 'tls/ca.pem')
+    import cli_acceptance
+
+    result = E / 'data-plane-result.json'
+    run(connection, image, result, S / 'tls/ca.pem')
+    report = json.loads(result.read_text())
+    report['cases'].extend(cli_acceptance.run(connection, S / 'tls/ca.pem', S / 'other-key'))
+    result.write_text(json.dumps(report, indent=2) + '\n')
+    print(json.dumps(report), flush=True)
 elif sys.argv[1] == 'lifecycle':
     from functional_lifecycle import run
 
@@ -103,7 +110,10 @@ elif sys.argv[1] == 'execd-bind':
     from runtime_profile import run_bind
 
     result = E / 'execd-bind-result.json'
+    import cli_acceptance
+
     run_bind(connection, image, result)
+    cli_acceptance.image_case(connection, S / 'tls/ca.pem', image)
     print(json.dumps(json.loads(result.read_text())), flush=True)
 elif sys.argv[1] == 'runtime-affinity':
     from runtime_affinity import run

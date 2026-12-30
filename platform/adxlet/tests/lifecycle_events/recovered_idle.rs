@@ -18,17 +18,32 @@ impl Readiness for RecoveredReadiness {
     }
 }
 
-#[tokio::test]
-async fn recovered_running_execution_pauses_after_600_idle_seconds_without_a_tick() {
-    recovered_pause(false).await;
+#[test]
+fn recovered_running_execution_pauses_after_600_idle_seconds_without_a_tick() {
+    recovered_pause(false);
 }
 
-#[tokio::test]
-async fn same_execution_takeover_preserves_the_original_idle_deadline() {
-    recovered_pause(true).await;
+#[test]
+fn same_execution_takeover_preserves_the_original_idle_deadline() {
+    recovered_pause(true);
 }
 
-async fn recovered_pause(takeover: bool) {
+fn recovered_pause(takeover: bool) {
+    // Advancing the idle deadline must not also expire HTTP/2 keepalive
+    // while a ping is still in flight on the real loopback connection.
+    let transport = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(check_recovered_pause(takeover, &transport));
+}
+
+async fn check_recovered_pause(takeover: bool, transport: &tokio::runtime::Runtime) {
     let previous = Fixture::new().await;
     let backend = previous.backend.clone();
     let encoded = serde_json::to_string(backend.records.borrow().as_ref().unwrap()).unwrap();
@@ -80,10 +95,14 @@ async fn recovered_pause(takeover: bool) {
         hub.subscribe(&identity).is_err(),
         "new process must start without a pre-registered runtime"
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = transport
+        .spawn(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .await
+        .unwrap()
+        .unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let server_hub = hub.clone();
-    let server = tokio::spawn(async move {
+    let server = transport.spawn(async move {
         server_hub.serve(listener).await.unwrap();
     });
     let fixture = Fixture {
@@ -95,6 +114,7 @@ async fn recovered_pause(takeover: bool) {
         server,
     };
     let resources = record.spec.resources;
+    let mut applied = fixture.backend.applied_proxy_revision.subscribe();
     let recovery_node = fixture.node.clone();
     let recovering = tokio::spawn(async move { recovery_node.reconcile(vec![record]).await });
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -144,18 +164,10 @@ async fn recovered_pause(takeover: bool) {
         }
     }
     recovering.await.unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while fixture
-            .backend
-            .reported_proxy_revision
-            .load(Ordering::SeqCst)
-            != 1
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), applied.wait_for(|rev| *rev == 1))
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(600)).await;
     assert_eq!(
@@ -168,6 +180,7 @@ async fn recovered_pause(takeover: bool) {
     // A user disconnects on both sides; the Execd control stream remains connected.
     status.revision += 1;
     let idle_revision = status.revision;
+    let mut observed = fixture.hub.subscribe(&fixture.identity).unwrap();
     status.activity_revision = 2;
     status.active_requests = 0;
     send.send(pb::RuntimeEvent {
@@ -177,25 +190,17 @@ async fn recovered_pause(takeover: bool) {
     })
     .await
     .unwrap();
-    fixture.backend.proxy_streams.store(0, Ordering::SeqCst);
-    fixture.backend.proxy.send_replace(2);
+    // Control updates take priority over proxy events. Publish the last
+    // disconnect only once the idle status is visible, then wait for the
+    // controller to apply it before advancing the lifecycle clock.
     tokio::time::timeout(Duration::from_secs(2), async {
-        while fixture
-            .hub
-            .observed(&fixture.identity)
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .revision
-            != idle_revision
-            || fixture
-                .backend
-                .reported_proxy_revision
-                .load(Ordering::SeqCst)
-                != 2
-        {
-            tokio::task::yield_now().await;
-        }
+        observed
+            .wait_for(|value| value.as_ref().is_some_and(|s| s.revision == idle_revision))
+            .await
+            .unwrap();
+        fixture.backend.proxy_streams.store(0, Ordering::SeqCst);
+        fixture.backend.proxy.send_replace(2);
+        applied.wait_for(|rev| *rev == 2).await.unwrap();
     })
     .await
     .unwrap();

@@ -168,6 +168,15 @@ def finish_report(error, cleanup_errors, checks, required=None):
     }
 
 
+CLI_CASES = ('cli.entry', 'cli.resources', 'cli.list', 'cli.exec', 'cli.terminal', 'cli.delete')
+
+
+def check_cli_cases(cases):
+    completed = [case['id'] for case in cases if case['id'].startswith('cli.') and case['status'] == 'passed']
+    if sorted(completed) != sorted(CLI_CASES) or any(case['status'] != 'passed' for case in cases):
+        raise ValueError('incomplete or failed data-plane checks: ' + str(completed))
+
+
 def sdk_subcases_from_output(output):
     """Return the last structured SDK case list printed by a scenario."""
     if not isinstance(output, str):
@@ -518,6 +527,8 @@ class Run:
                         'node1', '/opt/adx/client/bin/python', '-u', '/opt/adx/e2e/scenarios.py', scenario, timeout=600
                     )
                     record['subcases'] = sdk_subcases_from_output(output)
+                    if scenario == 'data-plane':
+                        check_cli_cases(record['subcases'])
                     for node in self.nodes:
                         self.helper(node, 'empty', node)
         for scenario in ('auth', 'capacity', 'placement'):

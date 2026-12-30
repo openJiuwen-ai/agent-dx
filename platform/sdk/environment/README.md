@@ -18,7 +18,8 @@ release process, examples policy, and protocol vocabulary.
 ## Implemented SDK
 
 See [`python/README.md`](python/README.md) for install/configuration details and
-runnable examples.
+runnable examples. The [Environment CLI](python/README.md#environment-cli)
+covers resources, list, create, exec (including `-it`), ls and batch delete.
 
 Quick build from the monorepo root:
 
