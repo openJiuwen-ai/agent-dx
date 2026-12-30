@@ -70,6 +70,7 @@ async fn live_catalog_keeps_a_durable_claim_pending_until_the_create_rpc() {
     let snapshot = rig.session.snapshot().await.unwrap();
     let node = &snapshot.nodes["a"];
     let mut registration = pb::RegisterNodeRequest {
+        capabilities: vec![],
         pressure: None,
         pressure_disposition: Default::default(),
         admission_blockers: vec![],
@@ -403,6 +404,7 @@ impl Rig {
         }));
         let mut coordinator = pb::coordinator_service_client::CoordinatorServiceClient::new(client);
         let mut register = pb::RegisterNodeRequest {
+            capabilities: vec![],
             pressure: None,
             pressure_disposition: Default::default(),
             admission_blockers: vec![],
@@ -707,6 +709,7 @@ async fn heartbeat_expiry_wakes_only_the_volume_wait_and_allows_takeover_before_
     let b = &snapshot.nodes["b"];
     rig.claimants[1]
         .register_node(pb::RegisterNodeRequest {
+            capabilities: vec![],
             pressure: None,
             pressure_disposition: Default::default(),
             admission_blockers: vec![],
@@ -1061,6 +1064,7 @@ async fn redis_restart_recovers_scheduler_after_failed_node_heartbeat() {
     let stored = rig.session.snapshot().await.unwrap();
     let node = &stored.nodes["a"];
     let heartbeat = pb::RegisterNodeRequest {
+        capabilities: vec![],
         pressure: None,
         pressure_disposition: Default::default(),
         admission_blockers: vec![],
@@ -1461,6 +1465,7 @@ async fn environment_directory_increment_does_not_rescan_control_history() {
     let heartbeat_before = redis_command_calls(&rig._redis, "hgetall").await;
     rig.claimants[0]
         .register_node(pb::RegisterNodeRequest {
+            capabilities: vec![],
             pressure: None,
             pressure_disposition: Default::default(),
             admission_blockers: vec![],
@@ -1999,6 +2004,7 @@ async fn prepare_http(rig: &mut Rig) {
         let node = &rig.session.snapshot().await.unwrap().nodes[if i == 0 { "a" } else { "b" }];
         rig.claimants[i]
             .register_node(pb::RegisterNodeRequest {
+                capabilities: vec![],
                 pressure: None,
                 pressure_disposition: Default::default(),
                 admission_blockers: vec![],
@@ -2392,6 +2398,7 @@ async fn ordinary_heartbeats_do_not_write_redis() {
     for sequence in 3..23 {
         rig.claimants[0]
             .register_node(pb::RegisterNodeRequest {
+                capabilities: vec![],
                 pressure: None,
                 pressure_disposition: Default::default(),
                 admission_blockers: vec![],
@@ -2668,6 +2675,7 @@ async fn coordinator_restart_reclaims_unconfirmed_runtime_before_reassignment() 
         );
         let node = &saved.nodes[id];
         let mut report = pb::RegisterNodeRequest {
+            capabilities: vec![],
             pressure: None,
             pressure_disposition: Default::default(),
             admission_blockers: vec![],

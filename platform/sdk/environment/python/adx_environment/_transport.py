@@ -251,6 +251,28 @@ _CONTROL_READ_STATUS_CODES = frozenset((429, 502, 503, 504))
 _CONTROL_READ_ERRORS = _DIRECT_SAFE_FALLBACK_ERRORS + _DIRECT_UNKNOWN_OUTCOME_ERRORS
 
 
+def _create_headers(body: Dict[str, Any], request_id: str) -> Dict[str, str]:
+    """Derive this hop's requirements from the logical request on each attempt."""
+    headers = {"Accept": "text/event-stream", "X-Request-Id": request_id}
+    tunnel = body.get("tunnel")
+    probes = "readinessProbe" in body or "healthcheckProbe" in body
+    if "access" not in body and not probes and not tunnel:
+        return headers
+    required = []
+    if "access" in body:
+        required.append("inline-access-v1")
+    if probes:
+        required.append("workload-probes-v1")
+    if isinstance(tunnel, dict):
+        if "httpTimeoutSeconds" in tunnel:
+            required.append("tunnel-http-timeout-v1")
+        if "maxInflight" in tunnel:
+            required.append("tunnel-concurrency-v1")
+    if required:
+        headers["x-adx-required-capabilities"] = ",".join(required)
+    return headers
+
+
 class EnvironmentClient:
     """Thin HTTP client over the frontend environment v1 control plane.
 
@@ -534,10 +556,7 @@ class EnvironmentClient:
             "POST",
             f"{self._base}/environments",
             json=body,
-            headers={
-                "Accept": "text/event-stream",
-                "X-Request-Id": request_id,
-            },
+            headers=_create_headers(body, request_id),
             timeout=request_timeout,
         ) as resp:
             if resp.status_code in _RETRYABLE_GATEWAY_STATUS_CODES:

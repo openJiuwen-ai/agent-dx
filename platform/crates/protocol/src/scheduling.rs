@@ -282,6 +282,14 @@ impl TryFrom<wire::RegisterNodeRequest> for model::Node {
                 "NODE_ID label must match the authenticated node identity".into(),
             ));
         }
+        // Runtime scope alone cannot assert that this session checks requirements.
+        if !v
+            .capabilities
+            .iter()
+            .any(|cap| cap == adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1)
+        {
+            v.labels.remove(model::NODE_INLINE_ACCESS_LABEL);
+        }
         v.labels.insert("NODE_ID".into(), v.node_id.clone());
         let cap = required(v.capacity)?;
         let node = Self {

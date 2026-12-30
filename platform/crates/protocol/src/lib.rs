@@ -3,6 +3,7 @@
 /// [`control`] and the core schema, and the node-side frame conversion.
 pub mod access_control;
 mod admission;
+pub mod capabilities;
 mod checkpoint_cleanup;
 pub mod directory;
 mod envd;

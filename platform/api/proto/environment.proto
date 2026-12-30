@@ -158,6 +158,8 @@ message RegisterNodeRequest {
   // Active node-local gates for this heartbeat's accepting_allocations decision.
   // An empty list on a rejecting report means the reason was not reported.
   repeated NodeAdmissionBlocker admission_blockers = 16;
+  // Complete control-plane capability set for this heartbeat and process session.
+  repeated string capabilities = 17;
 }
 
 enum NodeAdmissionBlocker {
@@ -409,6 +411,8 @@ message NodeEndpoint {
   // Data-plane address paired with this node process. API Server uses it to
   // seed ownership after a successful node-local create without a Coordinator readback.
   string relay_address = 10;
+  // From the live report for session_id, never inherited from a previous process.
+  repeated string capabilities = 11;
 }
 message NodeDirectory { uint64 epoch = 1; repeated NodeEndpoint nodes = 2; uint64 valid_for_millis = 3; }
 

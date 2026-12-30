@@ -1,6 +1,15 @@
 //! Dispatch an already validated central reservation without reacquiring scheduler state.
 use super::*;
 
+/// Recovery and resume also launch a runtime. Use the stored spec for every attempt.
+pub(super) fn restore_request<T>(message: T, inline_access: bool) -> Result<Request<T>> {
+    adx_protocol::capabilities::require(
+        Request::new(message),
+        adx_protocol::capabilities::execution_requirements(inline_access),
+    )
+    .map_err(adx_protocol::dependency_status)
+}
+
 pub(super) struct Plan {
     pub(super) stored: Arc<StoredEnvironment>,
     pub(super) node: StoredNode,
@@ -109,7 +118,10 @@ impl CoordinatorRpc {
             assignment: Some(stored.assignment.clone().try_into().map_err(status)?),
             coordinator_epoch,
         };
-        let mut request = adx_observability::trace::inject(request);
+        let mut request = adx_protocol::capabilities::require(
+            adx_observability::trace::inject(request),
+            adx_protocol::capabilities::execution_requirements(spec.access.is_some()),
+        )?;
         let response_timeout =
             adx_transport::deadline::create_response_timeout(create_deadline.remaining()?);
         request.set_timeout(response_timeout);
@@ -211,6 +223,21 @@ impl CoordinatorRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_rebuilds_the_requirement_from_the_saved_execution() {
+        for inline in [false, true, true] {
+            let request =
+                restore_request(pb::RecoverEnvironmentRequest::default(), inline).unwrap();
+            assert_eq!(
+                request
+                    .metadata()
+                    .get(adx_protocol::capabilities::REQUIRED)
+                    .map(|value| value.to_str().unwrap()),
+                inline.then_some("inline-access-v1"),
+            );
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated Redis; run control-rpc suite"]

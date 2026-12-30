@@ -564,6 +564,7 @@ async fn lifecycle_rpc_scenario() {
     let mut node_coordinator =
         pb::coordinator_service_client::CoordinatorServiceClient::new(channel(ma, "node").await);
     let mut register = pb::RegisterNodeRequest {
+        capabilities: vec![],
         pressure: None,
         pressure_disposition: Default::default(),
         admission_blockers: vec![],
@@ -2576,6 +2577,7 @@ async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion(
         channel(address, "node").await,
     );
     let mut register = pb::RegisterNodeRequest {
+        capabilities: vec![],
         pressure: None,
         pressure_disposition: Default::default(),
         admission_blockers: vec![],
@@ -3334,6 +3336,7 @@ async fn snapshot_gc_and_publication_replay() {
     let mut client =
         pb::coordinator_service_client::CoordinatorServiceClient::new(channel(ma, "node").await);
     let mut report = pb::RegisterNodeRequest {
+        capabilities: vec![],
         pressure: None,
         pressure_disposition: Default::default(),
         admission_blockers: vec![],

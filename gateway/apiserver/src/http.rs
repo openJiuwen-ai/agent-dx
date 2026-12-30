@@ -7,7 +7,7 @@ use crate::{
     operations::{snapshot_value, Kind},
 };
 use adx_observability::trace;
-use adx_protocol::control as pb;
+use adx_protocol::{capabilities, control as pb};
 use adx_transport::{deadline::Deadline, request::RequestContext};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -37,6 +37,15 @@ use tokio::{sync::Mutex, task::JoinSet};
 use tonic::{Code, Status};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+const CAPABILITIES: &[&str] = &[
+    "workload-probes-v1",
+    "tunnel-http-timeout-v1",
+    "tunnel-concurrency-v1",
+    "host-path-denylist-v1",
+    "host-path-lookup-v1",
+    "workspace-quota-termination-v1",
+    adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1,
+];
 const DEFAULT_INSTANCE_PAGE_SIZE: usize = 100;
 const MAX_INSTANCE_PAGE_SIZE: usize = 1000;
 pub type Body = UnsyncBoxBody<Bytes, Error>;
@@ -343,6 +352,15 @@ impl Api {
         if agent_route(&method, &path) {
             return Box::pin(self.agent(request, &caller)).await;
         }
+        if path.starts_with("/api/environment/v1/") {
+            let values = request.headers().get_all(capabilities::REQUIRED);
+            if let Err(error) =
+                capabilities::check(values.iter().map(|v| v.as_bytes()), CAPABILITIES)
+            {
+                rejection.status(&error);
+                return error_response(error, &request_id, None, None, false);
+            }
+        }
         let query: HashMap<String, String> =
             url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
                 .into_owned()
@@ -507,16 +525,7 @@ impl Api {
             }
         }
         if method == "GET" && path == "/api/environment/v1/capabilities" {
-            let capabilities = vec![
-                "workload-probes-v1",
-                "tunnel-http-timeout-v1",
-                "tunnel-concurrency-v1",
-                "host-path-denylist-v1",
-                "host-path-lookup-v1",
-                "workspace-quota-termination-v1",
-                "inline-access-v1",
-            ];
-            return plain(200, json!({"capabilities": capabilities}));
+            return plain(200, json!({"capabilities": CAPABILITIES}));
         }
         if method == "GET" && path == "/api/environment/v1/resources" {
             return match self.clients.nodes().await {
@@ -2291,6 +2300,7 @@ mod error_contract_tests {
     #[test]
     fn resource_view_uses_public_units_and_plain_labels() {
         let value = resource_view(vec![pb::NodeEndpoint {
+            capabilities: vec![],
             node_id: "node-a".into(),
             address: "node-a:17001".into(),
             relay_address: "node-a:17002".into(),

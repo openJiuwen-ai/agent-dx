@@ -198,6 +198,7 @@ fn unknown_enums_missing_selectors_and_duplicate_cards_are_rejected() {
 #[test]
 fn registration_preserves_inventory_and_labels() {
     let node = Node::try_from(wire::RegisterNodeRequest {
+        capabilities: vec![],
         checkpoint_scopes: vec![],
         pressure: None,
         admission_blockers: vec![],
@@ -234,4 +235,25 @@ fn registration_preserves_inventory_and_labels() {
     assert_eq!(node.labels["zone"], "z");
     assert!(node.runtime_classes.contains(&"runsc".to_string()));
     assert_eq!(node.devices[0].kind, DeviceKind::Npu);
+}
+
+#[test]
+fn inline_scheduling_needs_both_session_support_and_runtime_scope() {
+    use adx_core::scheduling::{supports_inline_access, NODE_INLINE_ACCESS_LABEL};
+    for (capabilities, eligible) in [
+        (vec![], false),
+        (vec!["unrelated-v1".into()], false),
+        (vec!["inline-access-v1".into()], true),
+    ] {
+        let node = Node::try_from(wire::RegisterNodeRequest {
+            node_id: "n".into(),
+            capacity: Some(Default::default()),
+            labels: [(NODE_INLINE_ACCESS_LABEL.into(), "v1:runsc".into())].into(),
+            capabilities,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(supports_inline_access(&node.labels, "runsc"), eligible);
+        assert!(!supports_inline_access(&node.labels, "runc"));
+    }
 }

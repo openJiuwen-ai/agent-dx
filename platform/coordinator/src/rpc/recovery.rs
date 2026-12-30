@@ -370,6 +370,7 @@ impl CoordinatorRpc {
         coordinator_epoch: u64,
     ) -> RpcFuture<'_, EnvironmentRecord> {
         Box::pin(async move {
+            let inline_access = record.spec.access.is_some();
             let assignment = record.assignment.clone();
             let channel = self
                 .0
@@ -384,12 +385,15 @@ impl CoordinatorRpc {
             let session = node.session.ok_or(Error::Conflict)?.id;
             let result =
                 pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel))
-                    .recover_environment(pb::RecoverEnvironmentRequest {
-                        run_timeout_seconds,
-                        record: Some(record.try_into()?),
-                        node_session_id: session.clone(),
-                        coordinator_epoch,
-                    })
+                    .recover_environment(create_dispatch::restore_request(
+                        pb::RecoverEnvironmentRequest {
+                            run_timeout_seconds,
+                            record: Some(record.try_into()?),
+                            node_session_id: session.clone(),
+                            coordinator_epoch,
+                        },
+                        inline_access,
+                    )?)
                     .await
                     .map_err(adx_protocol::dependency_status)?
                     .into_inner();

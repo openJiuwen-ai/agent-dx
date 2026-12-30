@@ -664,6 +664,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         labels.insert("ADX_CHECKPOINT_STORAGE".into(), alias.into());
     }
     let registration = pb::RegisterNodeRequest {
+        capabilities: vec![],
         storage_mounts: Default::default(),
         node_id: config.node_id.clone(),
         node_address: config.advertised_address,
@@ -696,10 +697,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(tls) = server_tls {
         builder = builder.tls_config(tls)?;
     }
+    let (observed, latest) = tokio::sync::watch::channel(observations::Snapshot::new(o));
     let server = builder
-        .add_service(pb::node_service_server::NodeServiceServer::new(
-            node_rpc.clone(),
-        ))
+        .add_service(
+            pb::node_service_server::NodeServiceServer::with_interceptor(
+                node_rpc.clone(),
+                observations::capability_guard(latest.clone()),
+            ),
+        )
         .serve_with_incoming(adx_transport::rpc::server_tcp_incoming(listener)?);
     tokio::pin!(server);
     let admin = async {
@@ -712,7 +717,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Seed registration with measured capabilities. The durable session identity
     // must contain the first inventory before periodic, memory-only reports begin.
-    let (observed, latest) = tokio::sync::watch::channel(observations::Snapshot::new(o));
     manager.update_runtime_classes(vec![])?;
     let (mounts, classes) =
         sample_capabilities(&runtime, config.storage_mounts.clone(), report_timeout).await;

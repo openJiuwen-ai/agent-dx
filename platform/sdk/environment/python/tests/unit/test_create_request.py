@@ -21,6 +21,33 @@ from adx_environment._transport import EnvironmentError as SDKEnvironmentError
 
 
 class CreateRequestTests(unittest.TestCase):
+    def test_create_rebuilds_required_capabilities_on_retry(self):
+        from adx_environment._transport import EnvironmentClient
+
+        attempts = []
+
+        def answer(request):
+            attempts.append(request)
+            if len(attempts) == 1:
+                raise httpx.ConnectError("reconnect", request=request)
+            return httpx.Response(200, json=self.create_response)
+
+        http = httpx.Client(transport=httpx.MockTransport(answer))
+        self.addCleanup(http.close)
+        self.pool_factory.side_effect = None
+        self.pool_factory.return_value = http
+        client = EnvironmentClient(connection=self.connection)
+        self.addCleanup(client.close)
+        with patch("adx_environment._transport.time.sleep"):
+            client.create_info({"access": {"inlinePolicy": {}}, "readinessProbe": {"port": 80}})
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0].headers["x-request-id"], attempts[1].headers["x-request-id"])
+        for attempt in attempts:
+            self.assertEqual(set(attempt.headers["x-adx-required-capabilities"].split(",")),
+                             {"inline-access-v1", "workload-probes-v1"})
+        client.create_info({"image": "image"})
+        self.assertNotIn("x-adx-required-capabilities", attempts[-1].headers)
+
     def test_sandboxd_start_options_reach_http_without_changing_defaults(self):
         import adx_environment as sdk
         default_body = self.capture_create()

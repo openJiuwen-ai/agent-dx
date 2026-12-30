@@ -86,6 +86,13 @@ impl Operations {
         run_timeout_seconds: Option<u64>,
     ) -> Result<Value, Status> {
         let observed = self.clients.owner(id, caller, false).await?;
+        let required = adx_protocol::capabilities::execution_requirements(
+            observed
+                .record
+                .as_ref()
+                .and_then(|r| r.spec.as_ref())
+                .is_some_and(|s| s.access.is_some()),
+        );
         let expected_runtime_id = observed
             .record
             .as_ref()
@@ -99,13 +106,16 @@ impl Operations {
             .rpc_with_timeout(
                 "apiserver.ensure_running",
                 Duration::from_secs(300),
-                coordinator.ensure_running(trace::inject(pb::EnsureRunningRequest {
-                    run_timeout_seconds,
-                    expected_runtime_id,
-                    environment_id: id.into(),
-                    caller: Some(caller.clone()),
-                    timeout_seconds: 300,
-                })),
+                coordinator.ensure_running(adx_protocol::capabilities::require(
+                    trace::inject(pb::EnsureRunningRequest {
+                        run_timeout_seconds,
+                        expected_runtime_id,
+                        environment_id: id.into(),
+                        caller: Some(caller.clone()),
+                        timeout_seconds: 300,
+                    }),
+                    required,
+                )?),
             )
             .await?;
         authorize(caller, owner.record.as_ref())?;

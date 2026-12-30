@@ -390,6 +390,7 @@ fn v1_heartbeat_bytes_never_carry_the_disposition_field() {
     // not contain that tag byte. Constructed values below avoid the byte so
     // the scan stays unambiguous.
     let request = adx_protocol::control::RegisterNodeRequest {
+        capabilities: vec![],
         pressure: Some(
             adxlet::resources::report_from(&NodePressureState {
                 memory: ResourcePressure {

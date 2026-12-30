@@ -1520,14 +1520,17 @@ impl CoordinatorRpc {
             }
             if restore_source {
                 let result = client
-                    .ensure_environment_running(pb::EnsureEnvironmentRunningRequest {
-                        assignment: Some(stored.assignment.clone().try_into()?),
-                        operation_id: restore_id.clone(),
-                        node_session_id: op.source_session_id.clone(),
-                        run_timeout_seconds: None,
-                        expected_revision: None,
-                        coordinator_epoch: session.epoch(),
-                    })
+                    .ensure_environment_running(create_dispatch::restore_request(
+                        pb::EnsureEnvironmentRunningRequest {
+                            assignment: Some(stored.assignment.clone().try_into()?),
+                            operation_id: restore_id.clone(),
+                            node_session_id: op.source_session_id.clone(),
+                            run_timeout_seconds: None,
+                            expected_revision: None,
+                            coordinator_epoch: session.epoch(),
+                        },
+                        stored.spec.access.is_some(),
+                    )?)
                     .await
                     .map_err(adx_protocol::dependency_status)?
                     .into_inner();
@@ -2769,14 +2772,17 @@ impl CoordinatorRpc {
                 local.revision
             };
             let result = client
-                .ensure_environment_running(pb::EnsureEnvironmentRunningRequest {
-                    assignment: Some(stored.assignment.clone().try_into()?),
-                    operation_id: operation_id.clone(),
-                    node_session_id: source.id.clone(),
-                    run_timeout_seconds: None,
-                    expected_revision: Some(expected_revision),
-                    coordinator_epoch: session.epoch(),
-                })
+                .ensure_environment_running(create_dispatch::restore_request(
+                    pb::EnsureEnvironmentRunningRequest {
+                        assignment: Some(stored.assignment.clone().try_into()?),
+                        operation_id: operation_id.clone(),
+                        node_session_id: source.id.clone(),
+                        run_timeout_seconds: None,
+                        expected_revision: Some(expected_revision),
+                        coordinator_epoch: session.epoch(),
+                    },
+                    stored.spec.access.is_some(),
+                )?)
                 .await
                 .map_err(adx_protocol::dependency_status)?
                 .into_inner();
