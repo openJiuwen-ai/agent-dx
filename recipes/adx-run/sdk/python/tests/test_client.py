@@ -26,6 +26,7 @@ from adx_run.errors import (  # noqa: E402
 )
 from adx_run.models import (  # noqa: E402
     AliasRule,
+    AliasSnapshot,
     LifecycleHook,
     LifecycleHooks,
     LifecyclePolicy,
@@ -33,6 +34,7 @@ from adx_run.models import (  # noqa: E402
     Service,
     TemplateDraft,
     TemplateRef,
+    VersionWeight,
 )
 
 TOKEN = "tenant-token-abcdef0123456789"
@@ -232,6 +234,47 @@ class AliasTests(unittest.IsolatedAsyncioTestCase):
         await client.close()
         self.assertEqual(snapshot.rules, (AliasRule(pattern="^vip-.*$", version="1"),))
         self.assertEqual(snapshot.to_json()["config"]["rules"], [{"pattern": "^vip-.*$", "version": "1"}])
+
+    async def test_alias_read_modify_write_across_gateway_versions(self):
+        version = {"version": "1", "weight": 1}
+        rule = {"pattern": "^vip-.*$", "version": "1"}
+        for get_extra, put_extra in [({"futureHint": 1}, {}), ({}, {"futureHint": 1})]:
+            with self.subTest(get_extra=get_extra):
+                gateway = MockGateway()
+                for revision, extra in [("5", get_extra), ("6", put_extra)]:
+                    config = {"seed": "s", "versions": [{**version, **extra}], "rules": [{**rule, **extra}], **extra}
+                    gateway.queue(httpx.Response(200, json={"alias": {"config": config, "revision": revision}}))
+                client = make_client(gateway)
+                try:
+                    current = await client.get_alias("assistant", "production")
+                    updated = await client.put_alias(
+                        "assistant", "production", seed=current.seed, versions=current.versions,
+                        rules=current.rules, expected_revision=current.revision,
+                    )
+                finally:
+                    await client.close()
+                self.assertEqual([r.method for r in gateway.requests], ["GET", "PUT"])
+                self.assertEqual(json.loads(gateway.requests[1].content), {
+                    "seed": "s", "versions": [version], "rules": [rule], "expected_revision": "5",
+                })
+                self.assertEqual(updated.revision, "6")
+                self.assertEqual(updated.to_json()["config"], current.to_json()["config"])
+                self.assertNotIn("futureHint", json.dumps(updated.to_json()))
+
+    def test_alias_snapshot_extensions_do_not_relax_known_fields_or_local_input(self):
+        for entry, key, valid, invalid in [
+            (VersionWeight, "versions", {"version": "1", "weight": 2}, {"weight": True}),
+            (AliasRule, "rules", {"pattern": "^vip-.*$", "version": "1"}, {"pattern": 2}),
+        ]:
+            extended = {**valid, "futureHint": 1}
+            with self.subTest(key=key):
+                with self.assertRaises(PlanValidationError):
+                    entry.from_json(extended)
+                for item in [None, {"futureHint": 1}, {**extended, **invalid}]:
+                    with self.assertRaises(PlanValidationError):
+                        AliasSnapshot.from_json({"revision": "5", "config": {key: [item]}})
+                with self.assertRaises(PlanValidationError):
+                    AliasSnapshot.from_json({"config": {key: [extended]}})
 
     async def test_put_alias_rules_are_omitted_cleared_or_replaced(self):
         gateway = MockGateway()
