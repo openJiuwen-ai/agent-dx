@@ -289,13 +289,26 @@ impl CheckpointAccess for FilesystemCheckpointStore {
         .await
     }
     async fn begin_capture(&self) -> Result<PathBuf> {
-        // A checkpoint deadline may expire while mkdir is blocked. Only
-        // an empty directory not yet handed to the caller is ours to undo.
+        // Only remove an empty directory that was never handed to a writer.
+        // Keeping the cleanup in Drop also covers a queued task discarded
+        // during runtime shutdown.
+        struct RemoveEmpty(PathBuf);
+        impl Drop for RemoveEmpty {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
         struct Unclaimed(PathBuf);
         impl Drop for Unclaimed {
             fn drop(&mut self) {
-                if !self.0.as_os_str().is_empty() {
-                    let _ = std::fs::remove_dir(&self.0);
+                if self.0.as_os_str().is_empty() {
+                    return;
+                }
+                // Cancelling after mkdir completes can drop the join handle's
+                // result on the reporting executor. Queue rmdir off-thread.
+                let cleanup = RemoveEmpty(std::mem::take(&mut self.0));
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn_blocking(move || drop(cleanup));
                 }
             }
         }
@@ -459,6 +472,55 @@ impl CheckpointAccess for FilesystemCheckpointStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_a_completed_allocation_keeps_cleanup_off_the_executor() {
+        async fn occupy_worker() -> std::sync::mpsc::Sender<()> {
+            let (entered, running) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), running)
+                .await
+                .unwrap()
+                .unwrap();
+            release
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FilesystemCheckpointStore::open(
+            "shared".into(),
+            tmp.path().into(),
+            "snapshots".into(),
+            false,
+        )
+        .unwrap();
+        let directories = || store.root.join("artifacts").read_dir().unwrap().count();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let start = occupy_worker().await;
+            let mut allocation = store.begin_capture();
+            assert!(futures_util::poll!(&mut allocation).is_pending());
+            start.send(()).unwrap();
+            // The sole worker has returned the directory to the join handle,
+            // but the caller has not polled the allocation a second time.
+            let release = occupy_worker().await;
+            assert_eq!(directories(), 1);
+            drop(allocation);
+            let pending = directories();
+            release.send(()).unwrap();
+            assert_eq!(pending, 1, "cancellation ran rmdir on the executor");
+        });
+        drop(runtime);
+        assert_eq!(directories(), 0);
+    }
 
     #[test]
     fn cancelled_allocation_leaves_no_unclaimed_directory() {
