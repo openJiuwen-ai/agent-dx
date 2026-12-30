@@ -321,6 +321,18 @@ pub enum MetaEntity {
     DfsReplicaFailureConfig(crate::dfs::ReplicaFailureConfig),
     /// Appended last: earlier variant indexes are on disk.
     RootTombstone(RootTombstoneRecord),
+    /// Appended: earlier variant indices are on disk.
+    CheckpointStore(CheckpointStoreRecord),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CheckpointStoreRecord {
+    pub store_id: String,
+    pub incarnation: String,
+    pub home_node_id: String,
+    pub home_session_id: String,
+    pub export_host: String,
+    pub export_path: String,
 }
 
 impl MetaEntity {
@@ -348,6 +360,7 @@ impl MetaEntity {
             Self::DfsGc(_) => "dfs_gc",
             Self::DfsReplicaFailureConfig(_) => "dfs_replica_failure_config",
             Self::RootTombstone(_) => "root_tombstone",
+            Self::CheckpointStore(_) => "checkpoint_store",
         }
     }
 }
@@ -451,6 +464,10 @@ pub enum MetaRead {
     DfsWriteLease(InodeId),
     DfsGc,
     DfsReplicaFailureConfig,
+    CheckpointStore {
+        store_id: String,
+        incarnation: String,
+    },
 }
 
 /// A linearizable read response. Empty results are represented explicitly so
@@ -519,6 +536,10 @@ pub enum MetaKey {
         home_node_id: String,
         root_id: String,
         root_epoch: u64,
+    },
+    CheckpointStore {
+        store_id: String,
+        incarnation: String,
     },
 }
 

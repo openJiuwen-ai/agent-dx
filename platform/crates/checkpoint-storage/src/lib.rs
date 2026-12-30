@@ -1,4 +1,5 @@
 //! Checkpoint data access and authoritative reclamation for node-local, S3, and shared filesystems.
+mod afs_ownerfs;
 pub mod cache;
 pub mod execd;
 mod filesystem;
@@ -6,6 +7,7 @@ mod object;
 mod orphans;
 pub mod reclaim;
 use adx_core::{CheckpointArtifact, Error, Result};
+pub use afs_ownerfs::{afs_ownerfs_capability, parse_afs_scope, AfsStoreIdentity};
 use async_trait::async_trait;
 pub use filesystem::FilesystemCheckpointStore;
 pub use object::ObjectCheckpointStore;
@@ -29,6 +31,32 @@ pub fn now() -> Result<u64> {
         .map(|t| t.as_secs())
         .map_err(|_| Error::Unavailable("system clock before epoch".into()))
 }
+/// What failed while preparing a checkpoint for restore, before runtime admission.
+#[derive(Debug)]
+pub enum RestoreFailure {
+    /// A backend that permits retry on missing restore input.
+    Missing,
+    /// A validated remote OwnerFS reference whose import is currently unusable.
+    TemporaryOwnerfsImport(Error),
+    /// All other preparation failures, even if reported as `Error::Unavailable`.
+    Other(Error),
+}
+
+impl From<Error> for RestoreFailure {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl RestoreFailure {
+    pub fn into_error(self) -> Error {
+        match self {
+            RestoreFailure::Missing => Error::NotFound,
+            RestoreFailure::TemporaryOwnerfsImport(error) | RestoreFailure::Other(error) => error,
+        }
+    }
+}
+
 #[async_trait]
 pub trait CheckpointAccess: Send + Sync {
     /// Separate namespace and retention from checkpoint UUIDs.
@@ -43,6 +71,24 @@ pub trait CheckpointAccess: Send + Sync {
     /// unpinned remote configurations must not participate in delegation.
     fn shared_scope(&self) -> Option<&str> {
         None
+    }
+    /// AFS target capability, distinct from an artifact scope.
+    fn afs_ownerfs_capability(&self) -> Option<&str> {
+        None
+    }
+    /// Register the local OwnerFS store before advertising this backend.
+    async fn register_afs_ownerfs(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Locally owned namespace identity (alias, scope); never an imported store.
+    fn ownerfs_checkpoint_identity(&self) -> Option<(&str, &str)> {
+        None
+    }
+    /// Reclaim an instance-local checkpoint after Coordinator authorization.
+    async fn reclaim_owner_checkpoint(&self, _artifact: &CheckpointArtifact) -> Result<()> {
+        Err(Error::Invalid(
+            "checkpoint backend has no OwnerFS reclaim authority".into(),
+        ))
     }
     fn validate_policy(&self, policy: adx_core::lifecycle::CheckpointStorage) -> Result<()> {
         if policy == adx_core::lifecycle::CheckpointStorage::Shared
@@ -88,6 +134,19 @@ pub trait CheckpointAccess: Send + Sync {
     /// The caller must still commit authoritative metadata before acknowledging.
     async fn seal(&self, staged: &Path) -> Result<CheckpointArtifact>;
     async fn prepare_restore(&self, artifact: &CheckpointArtifact) -> Result<RestoreAccess>;
+    /// Prepare a restore while preserving the backend's automatic recovery retry policy.
+    async fn prepare_restore_classified(
+        &self,
+        artifact: &CheckpointArtifact,
+    ) -> std::result::Result<RestoreAccess, RestoreFailure> {
+        self.prepare_restore(artifact).await.map_err(|error| {
+            if error == Error::NotFound {
+                RestoreFailure::Missing
+            } else {
+                RestoreFailure::Other(error)
+            }
+        })
+    }
     /// Protect an execution's reference without reading or materializing its files.
     /// Backends without a reusable cache rely on the authoritative retention catalog.
     async fn protect_execution(
@@ -174,6 +233,34 @@ impl LocalCheckpointStore {
 fn io_error(e: impl std::fmt::Display) -> Error {
     Error::Unavailable(format!("checkpoint storage: {e}"))
 }
+// Keep errno through filesystem validation so only remote OwnerFS reads can
+// distinguish network loss from missing or structurally invalid inputs.
+pub(crate) enum CheckpointReadFailure {
+    Io(std::io::Error),
+    Invalid(Error),
+}
+
+impl From<std::io::Error> for CheckpointReadFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<Error> for CheckpointReadFailure {
+    fn from(error: Error) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl CheckpointReadFailure {
+    fn into_error(self) -> Error {
+        match self {
+            CheckpointReadFailure::Io(error) => io_error(error),
+            CheckpointReadFailure::Invalid(error) => error,
+        }
+    }
+}
+
 fn scan(path: &Path) -> Result<u64> {
     let meta = std::fs::symlink_metadata(path).map_err(io_error)?;
     if meta.is_symlink() {
@@ -302,6 +389,11 @@ impl CheckpointAccess for LocalCheckpointStore {
 #[derive(serde::Deserialize)]
 #[serde(remote = "Self", tag = "kind", rename_all = "snake_case")]
 pub enum StorageConfig {
+    AfsOwnerfs {
+        alias: String,
+        root: PathBuf,
+        socket: PathBuf,
+    },
     DistributedFs {
         alias: String,
         mount_root: PathBuf,
@@ -421,6 +513,13 @@ impl StorageConfig {
     fn build_owned(self, owner: Option<(String, String)>) -> Result<Arc<dyn CheckpointAccess>> {
         let scope = self.shared_scope().unwrap_or_default();
         match self {
+            Self::AfsOwnerfs {
+                alias,
+                root,
+                socket,
+            } => Ok(Arc::new(afs_ownerfs::AfsOwnerfsStore::new(
+                alias, root, socket,
+            )?)),
             Self::DistributedFs {
                 alias,
                 mount_root,

@@ -444,10 +444,9 @@ impl Session {
                 let Ok(key) = String::from_utf8(raw) else {
                     continue;
                 };
-                let Some((storage, location)) = key.split_once(':') else {
+                let Some(identity) = artifacts::Identity::from_redis_key(&key) else {
                     continue;
                 };
-                let identity = (storage.to_owned(), location.to_owned());
                 if !views.environments.artifacts.contains_key(&identity)
                     && !views.inventory.artifacts.contains_key(&identity)
                 {
@@ -888,6 +887,85 @@ mod tests {
 #[cfg(test)]
 mod release_tests {
     use super::*;
+    use adx_core::snapshots::Snapshot;
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis"]
+    async fn ownerfs_priority_release_and_restart_use_physical_registry_keys() {
+        let redis = crate::rpc::cancellation_test_redis::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        let scope = "afs-ownerfs:v1:aaaaaaaa-2222-4222-8222-aaaaaaaaaaaa:aaaaaaaa-3333-4333-8333-aaaaaaaaaaaa";
+        let released = adx_core::CheckpointArtifact {
+            storage: "old-alias".into(),
+            scope: scope.into(),
+            location: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa".into(),
+            size_bytes: 1,
+        };
+        let mut live = released.clone();
+        live.scope = "afs-ownerfs:v1:aaaaaaaa-2222-4222-8222-aaaaaaaaaaaa:aaaaaaaa-4444-4444-8444-aaaaaaaaaaaa".into();
+        for a in [&released, &live] {
+            session
+                .seed_maintenance_record_for_test(
+                    Work::Artifacts,
+                    &artifact_key(a),
+                    &encode(a).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut references = inspection::references::References::tracking(session.releases.clone());
+        let mut renamed_release = released.clone();
+        renamed_release.storage = "new-alias".into();
+        references.replace([], [renamed_release.clone()]);
+        references.replace([renamed_release], []);
+        let mut batch = session.take_releases(ReleaseMode::Notified);
+        assert!(!batch.scan);
+        let rows = session
+            .maintenance_rows(Work::Artifacts, &mut None, Some(&batch))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, artifact_key(&released).as_bytes());
+        assert_eq!(
+            rows[0].1.as_deref(),
+            Some(encode(&released).unwrap().as_bytes())
+        );
+        batch.keys.clear();
+
+        // A new process has only the registry and durable snapshot. The live
+        // artifact matches by scope even though its snapshot uses a new alias.
+        let mut renamed_live = live.clone();
+        renamed_live.storage = "new-alias".into();
+        let spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id":"source", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc",
+            "priority":0, "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
+        }))
+        .unwrap();
+        session
+            .publish_snapshot(
+                Snapshot::new(
+                    "live".into(),
+                    vec![],
+                    spec,
+                    "node".into(),
+                    "source-1".into(),
+                    renamed_live,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let next = redis.store().await.begin(1).await.unwrap();
+        next.refresh_inspection_inventory().await.unwrap();
+        next.recover_artifact_releases().await.unwrap();
+        let batch = next.take_releases(ReleaseMode::Notified);
+        assert!(!batch.scan);
+        assert_eq!(
+            batch.keys.as_slice(),
+            &[Arc::<str>::from(artifact_key(&released))]
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated Redis"]

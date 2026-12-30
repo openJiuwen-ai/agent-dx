@@ -92,6 +92,43 @@ fn reference_metadata_does_not_keep_a_retired_scope_at_the_same_size() {
 }
 
 #[test]
+fn ownerfs_references_keep_real_aliases_and_distinguish_store_incarnations() {
+    let mut index = References::default();
+    let mut first = artifact(1);
+    first.storage = "checkpoints".into();
+    first.scope =
+        "afs-ownerfs:v1:aaaaaaaa-2222-4222-8222-aaaaaaaaaaaa:aaaaaaaa-3333-4333-8333-aaaaaaaaaaaa"
+            .into();
+    let mut renamed = first.clone();
+    renamed.storage = "renamed-checkpoints".into();
+    let mut other_store = first.clone();
+    other_store.scope =
+        "afs-ownerfs:v1:aaaaaaaa-2222-4222-8222-aaaaaaaaaaaa:aaaaaaaa-4444-4444-8444-aaaaaaaaaaaa"
+            .into();
+
+    index.replace([], [first.clone(), other_store.clone()]);
+    let initial = index.view();
+    assert_eq!(initial.artifacts[&identity(&first)].as_ref(), &first);
+    assert_eq!(
+        initial.artifacts[&identity(&other_store)].as_ref(),
+        &other_store
+    );
+    index.replace([], [renamed.clone()]);
+    assert_eq!(index.count(&first), 2);
+    assert_eq!(index.count(&other_store), 1);
+    assert!(std::sync::Arc::ptr_eq(&initial, &index.view()));
+    index.replace([first], []);
+    assert_eq!(
+        index.view().artifacts[&identity(&renamed)].as_ref(),
+        &renamed
+    );
+    assert_eq!(
+        index.changes_since(initial.version).unwrap(),
+        vec![identity(&renamed)]
+    );
+}
+
+#[test]
 fn local_references_protect_deletion_without_entering_the_global_wire_view() {
     let mut index = References::default();
     let mut local = artifact(1);
@@ -244,10 +281,11 @@ fn hundred_thousand_snapshots_and_holds_read_only_the_source_node() {
     let index_payload_bytes: usize = before
         .artifacts
         .iter()
-        .map(|((storage, location), a)| {
+        .map(|(key, a)| {
+            let (namespace, location) = key.text();
             std::mem::size_of_val(a.as_ref())
                 + std::mem::size_of::<Identity>()
-                + storage.capacity()
+                + namespace.capacity()
                 + location.capacity()
                 + a.storage.capacity()
                 + a.scope.capacity()

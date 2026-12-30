@@ -4,6 +4,8 @@
 //! 显式发布/快照属于业务操作，不能从 close/fsync 推断。两个入口调用同一份
 //! 对应业务，不复制发布状态机；Meta 的管理面 API 不放到这里。
 
+#[cfg(feature = "ownerfs")]
+pub(crate) mod checkpoint;
 pub mod local;
 pub mod rest;
 pub mod usrbio;

@@ -12,6 +12,8 @@ const META_RPCS: &[&str] = &[
     "afs.meta.v1.Meta/Ping",
     "afs.meta.v1.Meta/RegisterNode",
     "afs.meta.v1.Meta/LookupNode",
+    "afs.meta.v1.CheckpointStores/Register",
+    "afs.meta.v1.CheckpointStores/Lookup",
     "afs.meta.v1.OwnerRoots/ReserveRoot",
     "afs.meta.v1.OwnerRoots/ActivateRoot",
     "afs.meta.v1.OwnerRoots/AbortRoot",

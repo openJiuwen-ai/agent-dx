@@ -103,6 +103,13 @@ impl State {
         let state = self;
         match read {
             MetaRead::RootEpochWatermark => None,
+            MetaRead::CheckpointStore {
+                store_id,
+                incarnation,
+            } => state.entities.get(&MetaKey::CheckpointStore {
+                store_id: store_id.clone(),
+                incarnation: incarnation.clone(),
+            }),
             MetaRead::DfsDirectoryParent {
                 namespace_id,
                 child_inode_id,

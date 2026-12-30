@@ -136,7 +136,11 @@ fn checkpoint_placement(
     let mut required =
         crate::storage::checkpoint_requirements(&stored.spec, profile, checkpoint.is_none())?;
     required.insert("ADX_CHECKPOINT_STORAGE".into(), alias.clone());
-    required.insert("ADX_CHECKPOINT_SCOPE".into(), scope.clone());
+    if let Some(capability) = crate::storage::ownerfs_capability(alias, scope)? {
+        required.insert(crate::storage::OWNERFS_LABEL.into(), capability);
+    } else {
+        required.insert("ADX_CHECKPOINT_SCOPE".into(), scope.clone());
+    }
     let mut spec = stored.spec.clone();
     // A migration can restore a VM without a snapshot_id. Pin its drive
     // during placement even when there is no runsc Execd archive.
@@ -486,6 +490,25 @@ mod tests {
     }
 
     #[test]
+    fn ownerfs_recovery_requires_backend_capability_not_source_instance_scope() {
+        let (stored, mut point, mut target) = fixture();
+        point.artifact.scope = "afs-ownerfs:v1:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into();
+        target
+            .labels
+            .insert("ADX_CHECKPOINT_SCOPE".into(), point.artifact.scope.clone());
+        let spec = checkpoint_resume_spec(&stored, &point, &BTreeSet::new(), false).unwrap();
+        assert!(!spec.scheduling.matches_node(&target.labels));
+        target.labels.remove("ADX_CHECKPOINT_SCOPE");
+        target.labels.insert(
+            "ADX_CHECKPOINT_AFS_OWNERFS".into(),
+            "afs-ownerfs:cap:v1:shared".into(),
+        );
+        assert!(spec.scheduling.matches_node(&target.labels));
+        point.artifact.scope = "afs-ownerfs:v1:invalid".into();
+        assert!(checkpoint_resume_spec(&stored, &point, &BTreeSet::new(), false).is_err());
+    }
+
+    #[test]
     fn quota_failed_checkpoint_is_not_a_recovery_candidate() {
         let (mut stored, point, _) = fixture();
         stored.invalidated = true;
@@ -717,8 +740,8 @@ mod tests {
         assert!(request.scheduling.matches_node(&target.labels));
     }
 
-    async fn report_recovery_target(state: &mut State) {
-        let mut target = state.nodes["target"].clone();
+    async fn report_recovery_node(state: &mut State, id: &str) {
+        let mut target = state.nodes[id].clone();
         target.node.available = true;
         let session = target.session.as_mut().unwrap();
         session.sequence += 1;
@@ -736,7 +759,7 @@ mod tests {
             .unwrap();
         state.scheduler.register(target.node.clone()).unwrap();
         state.nodes.insert(target.node.id.clone(), target);
-        state.recovering.remove("target");
+        state.recovering.remove(id);
     }
 
     #[tokio::test]
@@ -857,7 +880,7 @@ mod tests {
                     .unwrap();
             }
             let mut state = rpc.0.state.lock().await;
-            report_recovery_target(&mut state).await;
+            report_recovery_node(&mut state, "target").await;
             let stored = session.get("move").await.unwrap();
             let point = stored.result.as_ref().unwrap().checkpoint.as_ref().unwrap();
             let request =
@@ -950,6 +973,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn ordinary_ownerfs_recovery_admits_distinct_instance_and_preserves_artifact() {
+        const SOURCE_SCOPE: &str =
+            "afs-ownerfs:v1:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        const TARGET_SCOPE: &str =
+            "afs-ownerfs:v1:cccccccc-cccc-4ccc-8ccc-cccccccccccc:dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        const CAPABILITY: &str = "afs-ownerfs:cap:v1:shared";
+
+        let rig = crate::rpc::cancellation_test_redis::Redis::new().await;
+        let session = rig.store().await.begin(2).await.unwrap();
+        let (stored, mut point, target) = fixture();
+        point.artifact.scope = SOURCE_SCOPE.into();
+        for (id, scope) in [
+            ("source", Some(SOURCE_SCOPE)),
+            ("target", Some(TARGET_SCOPE)),
+            ("alias-only", None),
+        ] {
+            let mut node = target.clone();
+            node.id = id.into();
+            node.labels.insert("NODE_ID".into(), id.into());
+            node.labels.remove("ADX_CHECKPOINT_SCOPE");
+            let scopes = if let Some(scope) = scope {
+                node.labels
+                    .insert("ADX_CHECKPOINT_SCOPE".into(), scope.into());
+                node.labels
+                    .insert(crate::storage::OWNERFS_LABEL.into(), CAPABILITY.into());
+                [scope.into(), CAPABILITY.into()].into()
+            } else {
+                BTreeSet::new()
+            };
+            session
+                .register_session_with_scopes(
+                    node,
+                    "127.0.0.1:1".into(),
+                    "127.0.0.1:2".into(),
+                    Some(crate::storage::NodeSession {
+                        id: format!("{id}-session"),
+                        sequence: 1,
+                        routable: true,
+                    }),
+                    scopes,
+                )
+                .await
+                .unwrap();
+        }
+        session
+            .reserve(stored.spec.clone(), stored.assignment.clone())
+            .await
+            .unwrap();
+        let mut record = stored.effective_record();
+        record.state = EnvironmentState::Failed;
+        record.revision = 1;
+        record.resources_held = false;
+        record.checkpoint = Some(point.clone());
+        session.commit(record).await.unwrap();
+
+        let rpc = CoordinatorRpc::new(
+            session.clone(),
+            Placement::Pack,
+            Peers::network(),
+            RpcClient::network(Principal::Coordinator),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        {
+            let mut state = rpc.0.state.lock().await;
+            state.invalidate_node("source").await.unwrap();
+            report_recovery_node(&mut state, "alias-only").await;
+        }
+        // A schedulable node with the same alias but no OwnerFS capability must not claim it.
+        assert_eq!(rpc.recover_environments().await.unwrap(), 0);
+        let unassigned = session.get("move").await.unwrap();
+        assert_eq!(unassigned.assignment, stored.assignment);
+        assert!(unassigned.invalidated);
+
+        // Exercise durable placement without dispatching a restore RPC to an inspected node.
+        {
+            let mut state = rpc.0.state.lock().await;
+            report_recovery_node(&mut state, "target").await;
+        }
+        assert_eq!(rpc.recover_environments().await.unwrap(), 0);
+        let recovered = session.get("move").await.unwrap();
+        assert_eq!(recovered.assignment.node_id, "target");
+        assert!(recovered.assignment.generation > stored.assignment.generation);
+        assert!(!recovered.invalidated);
+        assert!(recovered.recovery.unwrap().pending);
+        let paused = recovered.result.unwrap();
+        assert_eq!(paused.state, EnvironmentState::Paused);
+        assert_eq!(paused.checkpoint.unwrap().artifact, point.artifact);
     }
 
     #[tokio::test]
@@ -1070,7 +1186,7 @@ mod tests {
         .unwrap();
         {
             let mut state = rpc.0.state.lock().await;
-            report_recovery_target(&mut state).await;
+            report_recovery_node(&mut state, "target").await;
             // The old source disappears before it can register in the new epoch.
             state.invalidate_node("source").await.unwrap();
             // Exercise durable placement without dispatching a runtime RPC.

@@ -8,6 +8,10 @@ pub(super) fn invalid_contract(message: impl Into<String>) -> Error {
 
 pub(in crate::meta) fn entity_key(entity: &MetaEntity) -> MetaKey {
     match entity {
+        MetaEntity::CheckpointStore(store) => MetaKey::CheckpointStore {
+            store_id: store.store_id.clone(),
+            incarnation: store.incarnation.clone(),
+        },
         MetaEntity::RootEpochWatermark(_) => MetaKey::RootEpochWatermark,
         MetaEntity::DfsReference(reference) => MetaKey::DfsReference {
             node_id: reference.node_id.clone(),

@@ -5,6 +5,34 @@ use afs_error::Result;
 use std::path::Component;
 
 pub(super) fn validate(role: Role, cfg: &Config) -> Result<()> {
+    if let Some(checkpoint) = &cfg.checkpoint_store {
+        let paths = [
+            &checkpoint.socket_path,
+            &checkpoint.data_root,
+            &checkpoint.import_root,
+        ];
+        let overlaps =
+            |a: &std::path::Path, b: &std::path::Path| a.starts_with(b) || b.starts_with(a);
+        // export_path is relative to the remote NFSv4 pseudoroot (despite its
+        // leading slash); it is not a member of the Node's local namespace.
+        if role != Role::Node
+            || !cfg.ownerfs
+            || cfg.auth_mode != super::AuthMode::Mtls
+            || paths
+                .iter()
+                .any(|path| !crate::checkpoint::valid_export_path(path))
+            || !crate::checkpoint::valid_export_path(&checkpoint.export_path)
+            || !cfg.tls_encryption_enabled
+            || !crate::checkpoint::export_owned_by(checkpoint.export_host, &cfg.id)
+            || overlaps(paths[0], paths[1])
+            || overlaps(paths[0], paths[2])
+            || overlaps(paths[1], paths[2])
+        {
+            return Err(invalid(
+                "checkpoint_store requires an mTLS OwnerFs Node, an IP export, and separate absolute local paths",
+            ));
+        }
+    }
     if cfg.ownerfs_workspace_init.enabled {
         if role != Role::Node || !cfg.ownerfs {
             return Err(invalid("ownerfs_workspace_init requires Node OwnerFs"));
@@ -208,6 +236,53 @@ impl WorkspaceDefaults {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn checkpoint_local_paths_must_be_pairwise_disjoint() {
+        let mut cfg =
+            Config::resolve(Role::Node, super::super::Cli::parse_from(["afs-node"])).unwrap();
+        let host = "192.0.2.10".parse().unwrap();
+        cfg.id = super::super::node_id_for_ipv4(host);
+        cfg.ownerfs = true;
+        cfg.auth_mode = super::super::AuthMode::Mtls;
+        cfg.tls_encryption_enabled = true;
+        for (data, imports, socket) in [
+            ("/local/a", "/local/a", "/socket/api.sock"),
+            ("/local/a", "/local/a/b", "/socket/api.sock"),
+            ("/local/a/b", "/local/a", "/socket/api.sock"),
+            ("/local/a", "/imports", "/local/a"),
+            ("/local/a", "/imports", "/local/a/api.sock"),
+            ("/local/a/api.sock/data", "/imports", "/local/a/api.sock"),
+            ("/data", "/local/a", "/local/a"),
+            ("/data", "/local/a", "/local/a/api.sock"),
+            ("/data", "/local/a/api.sock/imports", "/local/a/api.sock"),
+        ] {
+            cfg.checkpoint_store = Some(super::super::CheckpointStoreConfig {
+                socket_path: socket.into(),
+                data_root: data.into(),
+                export_path: "/remote".into(),
+                import_root: imports.into(),
+                export_host: host,
+            });
+            let error = validate(Role::Node, &cfg).unwrap_err();
+            assert!(error.message().contains("separate absolute local paths"));
+        }
+        for export in [
+            "/local/data",
+            "/local/data/snapshot",
+            "/local/imports",
+            "/local",
+        ] {
+            cfg.checkpoint_store = Some(super::super::CheckpointStoreConfig {
+                socket_path: "/local/data-api.sock".into(),
+                data_root: "/local/data".into(),
+                export_path: export.into(),
+                import_root: "/local/imports".into(),
+                export_host: host,
+            });
+            validate(Role::Node, &cfg).unwrap();
+        }
+    }
 
     #[test]
     fn workspace_defaults_resolve_home_account_and_explicit_overrides() {
