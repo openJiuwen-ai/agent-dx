@@ -17,6 +17,7 @@ use tokio::time::Instant;
 #[derive(Clone)]
 enum PublicationStage {
     AwaitingReply(crate::CapturePolicy, Error),
+    RejectionRecorded(Error),
     AwaitingResume(crate::CapturePolicy),
     Captured(crate::CapturePolicy),
     CaptureRecorded(CaptureInputs),
@@ -335,13 +336,24 @@ impl Controller {
                             pending.stage = PublicationStage::AwaitingResume(policy)
                         }
                         Ok(Some(Err(CaptureFailure::NotStarted(error)))) => {
-                            self.abort_rejected_capture(&services, &operation_id, &pending.staged)
-                                .await?;
-                            self.snapshot_publication = None;
-                            return Err(error);
+                            self.release_rejected_capture(
+                                &services,
+                                &operation_id,
+                                &pending.staged,
+                            )
+                            .await?;
+                            // The directory is gone. Retry only the release commit.
+                            pending.stage = PublicationStage::RejectionRecorded(error);
                         }
                         _ => return Err(original),
                     }
+                }
+                PublicationStage::RejectionRecorded(error) => {
+                    if self.durability != Some(Durability::Published) {
+                        self.publish_snapshot_state(deadline).await?;
+                    }
+                    self.snapshot_publication = None;
+                    return Err(error);
                 }
                 PublicationStage::AwaitingResume(policy) => {
                     tokio::time::timeout_at(

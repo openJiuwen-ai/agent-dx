@@ -154,6 +154,17 @@ impl Controller {
         id: &str,
         staged: &Path,
     ) -> Result<()> {
+        self.release_rejected_capture(services, id, staged).await?;
+        self.sync().await?;
+        Ok(())
+    }
+
+    pub(super) async fn release_rejected_capture(
+        &mut self,
+        services: &crate::checkpoint::CheckpointServices,
+        id: &str,
+        staged: &Path,
+    ) -> Result<()> {
         // A lost abort acknowledgement must leave both the directory and
         // its reservation intact. A different operation cannot claim them.
         services
@@ -164,7 +175,6 @@ impl Controller {
             .await?;
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
         self.durability = None;
-        self.sync().await?;
         Ok(())
     }
 

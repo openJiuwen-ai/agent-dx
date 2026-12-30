@@ -934,7 +934,7 @@ async fn shared_snapshot_retries_the_missing_handoff_without_recapturing() {
 
 #[tokio::test]
 async fn a_late_reply_must_match_the_original_reservation() {
-    for rejected in [true, false] {
+    for (rejected, fail_commit) in [(true, false), (true, true), (false, false)] {
         let (temp, backend, _, spec, assignment) = fixture();
         let node = shared_node(&temp, &backend, &spec, false);
         let h = node.environment(spec, assignment).unwrap();
@@ -965,8 +965,9 @@ async fn a_late_reply_must_match_the_original_reservation() {
         let staged = temp.path().join(&slot.location);
         let reply = |result| Some((reserved.runtime.id.clone(), staged.clone(), result));
         if rejected {
+            let rejection = Error::Invalid("capture rejected".into());
             *backend.late_reply.lock().unwrap() =
-                reply(Err(adxlet::CaptureFailure::NotStarted(Error::Conflict)));
+                reply(Err(adxlet::CaptureFailure::NotStarted(rejection.clone())));
             *backend.fail_abort.lock().unwrap() = true;
             assert!(matches!(
                 h.snapshot(request.clone()).await,
@@ -976,16 +977,37 @@ async fn a_late_reply_must_match_the_original_reservation() {
                 h.sync().await.unwrap().record.execution_artifacts,
                 reserved.execution_artifacts
             );
+            assert!(staged.is_dir());
             *backend.fail_abort.lock().unwrap() = false;
-            assert_eq!(h.snapshot(request).await.unwrap_err(), Error::Conflict);
+            if fail_commit {
+                *backend.unavailable_commit.lock().unwrap() = true;
+                assert_eq!(
+                    h.snapshot(request.clone()).await.unwrap_err(),
+                    Error::Unavailable("Coordinator unavailable".into())
+                );
+                assert!(!staged.exists());
+                // The local release is final even if the backend reply expires.
+                *backend.late_reply.lock().unwrap() = None;
+                *backend.unavailable_commit.lock().unwrap() = false;
+            }
+            assert_eq!(h.snapshot(request.clone()).await.unwrap_err(), rejection);
             assert!(!staged.exists());
-            assert!(h
-                .sync()
-                .await
-                .unwrap()
-                .record
-                .execution_artifacts
-                .is_empty());
+            let released = backend.committed_records.lock().unwrap()["environment"].clone();
+            assert!(released.execution_artifacts.is_empty());
+            assert_eq!(released.revision, reserved.revision + 1);
+            assert_eq!(h.snapshot(request).await.unwrap_err(), Error::Conflict);
+            assert_eq!(h.sync().await.unwrap().record, released);
+            // One unconfirmed abort, then one confirmed abort.
+            assert_eq!(
+                backend
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| *e == "abort")
+                    .count(),
+                2
+            );
             assert!(backend.snapshots.lock().unwrap().is_empty());
         } else {
             std::fs::write(staged.join("memory"), b"actual saved memory").unwrap();
