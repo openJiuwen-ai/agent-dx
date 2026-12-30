@@ -269,6 +269,7 @@ pub(crate) enum Attempt {
     Assigned(Assignment, EnvironmentSpec),
     Deferred(Entry),
     WaitForCapacity(Entry, tokio::time::Instant),
+    Reconsider(Entry, String),
     Empty,
 }
 pub(crate) struct SelectionScope<'a> {
@@ -682,6 +683,7 @@ impl ShardScheduler {
         excluded: &BTreeSet<String>,
         placement: Option<&VolumePlacement>,
         image_peers: Option<&LabelPeers>,
+        balance: Option<&crate::scaling::Balance>,
     ) -> Result<Option<(crate::scaling::CandidateRank, String)>> {
         if placement.is_some_and(|placement| placement.waiting_for.is_some()) {
             return Ok(None);
@@ -706,6 +708,11 @@ impl ShardScheduler {
             }
             self.stats.candidate_evaluations += 1;
             let (available, devices) = state.available_resources();
+            if balance
+                .is_some_and(|b| !b.preferred(gate, state.node.capacity.saturating_sub(available)))
+            {
+                continue;
+            }
             let candidate = Candidate {
                 node: &state.node,
                 available,
@@ -748,6 +755,7 @@ impl ShardScheduler {
                 &shard.exclusions(&request.id),
                 placement,
                 image_peers,
+                None,
             )?;
             Ok(best.map(|(_, id)| id))
         };
@@ -960,8 +968,26 @@ impl ShardScheduler {
                 if let Some(at) = gate.defer_until(&entry.spec, entry.recovery, ticket) {
                     return Ok(Attempt::WaitForCapacity(entry, at));
                 }
+                if ticket
+                    .balance
+                    .as_ref()
+                    .is_some_and(|b| b.reconsider(gate, self.held_resources(&node_id)))
+                {
+                    return Ok(Attempt::Reconsider(entry, node_id));
+                }
             }
         }
+        self.reserve(shard_id, generation, entry, node_id)
+            .map(|(assignment, spec)| Attempt::Assigned(assignment, spec))
+    }
+
+    pub(crate) fn reserve(
+        &mut self,
+        shard_id: usize,
+        generation: u64,
+        entry: Entry,
+        node_id: String,
+    ) -> Result<(Assignment, EnvironmentSpec)> {
         let state = self.nodes.get_mut(&node_id).expect("selected node exists");
         let r = &entry.spec;
         let reserved = (|| {
@@ -1005,7 +1031,7 @@ impl ShardScheduler {
         }
         self.published.queued.remove(&r.id);
         self.assigned.insert(r.id.clone(), assignment.clone());
-        Ok(Attempt::Assigned(assignment, entry.spec))
+        Ok((assignment, entry.spec))
     }
     pub fn retry(
         &mut self,

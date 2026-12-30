@@ -43,8 +43,8 @@ impl QueueBudget {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct QueueDeadline {
+    pub(crate) balance: Option<Arc<Balance>>,
     original: Instant,
     pub at: Instant,
     limit: Option<Instant>,
@@ -55,6 +55,7 @@ impl QueueDeadline {
         Self {
             at,
             original: at,
+            balance: None,
             limit: limit.filter(|end| *end > at),
         }
     }

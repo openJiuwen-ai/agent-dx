@@ -10,6 +10,7 @@ fn now() -> u64 {
 }
 
 struct Leader {
+    capacity: Resources,
     address: String,
     task: tokio::task::JoinHandle<()>,
 }
@@ -41,10 +42,30 @@ impl Leader {
         Self::configured(redis, min, shards, "coordinator").await
     }
     async fn configured(redis: &common::Redis, min: u32, shards: usize, mode: &str) -> Self {
+        Self::pool(
+            redis,
+            min,
+            shards,
+            mode,
+            Placement::Pack,
+            spec().resources,
+            0,
+        )
+        .await
+    }
+    async fn pool(
+        redis: &common::Redis,
+        min: u32,
+        shards: usize,
+        mode: &str,
+        placement: Placement,
+        capacity: Resources,
+        balance_wait_ms: u64,
+    ) -> Self {
         let session = redis.store().await.begin(shards).await.unwrap();
         let rpc = CoordinatorRpc::new(
             session,
-            Placement::Pack,
+            placement,
             Peers::network(),
             RpcClient::network(Principal::Coordinator),
             Duration::from_secs(3),
@@ -59,8 +80,8 @@ impl Leader {
         let config = serde_json::json!({
             "mode":mode,"cluster_id":"cluster","controller_id":"sc","pool_id":"pool",
             "runtime_class":"runsc","policy_version":1,"template_revision":1,"labels":labels,
-            "template":s.resources,"scale_down":true,"parent_memory":true,
-            "limits":{"min_nodes":min,"pending_grace_seconds":0}
+            "template":capacity,"scale_down":true,"parent_memory":true,
+            "limits":{"min_nodes":min,"pending_grace_seconds":0,"balance_wait_ms":balance_wait_ms}
         });
         let pools = if mode == "legacy" {
             vec![]
@@ -80,7 +101,11 @@ impl Leader {
                 .await
                 .unwrap();
         });
-        Self { address, task }
+        Self {
+            address,
+            task,
+            capacity,
+        }
     }
 
     async fn join(&self, name: &str) -> (Worker, pb::CloudMember) {
@@ -91,6 +116,12 @@ impl Leader {
             None,
         )
         .await;
+        if self.capacity != spec().resources {
+            w.manager
+                .update_capacity(self.capacity, Duration::from_secs(60))
+                .unwrap();
+            w.report.capacity = Some(self.capacity.into());
+        }
         let id = pb::NodeIdentity {
             node_id: name.into(),
             session_id: w.report.session_id.clone(),
@@ -477,8 +508,11 @@ async fn wall_clock_scale_down() {
 
 impl MockSc {
     async fn buy(&mut self, store: &mut MockCloud, plan: &pb::ScalingPlan) {
-        assert_eq!(plan.action(), PlanAction::Expand, "{plan:?}");
         assert_eq!(plan.delta, 1);
+        self.order(store, plan).await;
+    }
+    async fn order(&mut self, store: &mut MockCloud, plan: &pb::ScalingPlan) {
+        assert_eq!(plan.action(), PlanAction::Expand, "{plan:?}");
         let id = "order-1";
         let mut forged = plan.clone();
         forged.delta += 1;
@@ -519,12 +553,20 @@ impl MockSc {
         .await;
     }
     async fn wait_for_pending(&mut self) -> pb::ScalingPlan {
+        self.pending_plan(1).await
+    }
+    async fn pending_plan(&mut self, count: u32) -> pb::ScalingPlan {
         timeout(Duration::from_secs(5), async {
             let mut tick = tokio::time::interval(Duration::from_millis(50));
             loop {
                 tick.tick().await;
                 match self.rpc.watch_plans(self.scope.clone()).await {
-                    Ok(p) if p.get_ref().reason.as_ref().unwrap().pending_nodes > 0 => {
+                    Ok(p)
+                        if p.get_ref()
+                            .reason
+                            .as_ref()
+                            .is_some_and(|r| r.pending_nodes > 0 && r.eligible >= count) =>
+                    {
                         return p.into_inner()
                     }
                     Ok(_) => (),
@@ -931,4 +973,162 @@ async fn scale_up_restart_keeps_submitted_node_fenced_across_healthy_heartbeat()
         .into_inner();
     assert_eq!(assigned.record.unwrap().assignment.unwrap().node_id, "b");
     assert!(store.orders.is_empty());
+}
+
+// Time the create RPCs, controlling delivery only after the entire batch is queued.
+async fn delivery(
+    count: u32,
+    shards: usize,
+    placement: Placement,
+    wait_ms: u64,
+    gap_ms: u64,
+    eta_ms: u64,
+) -> [usize; 3] {
+    let redis = common::Redis::new().await;
+    let capacity = Resources {
+        cpu_millis: 8000,
+        memory_bytes: 8 << 30,
+        disk_bytes: 0,
+    };
+    let l = Leader::pool(
+        &redis,
+        1,
+        shards,
+        "coordinator",
+        placement,
+        capacity,
+        wait_ms,
+    )
+    .await;
+    let mut sc = MockSc::connect(&l, 1).await;
+    let mut store = sc.bootstrap(vec![]).await;
+    let mut jobs = tokio::task::JoinSet::new();
+    let client = l.api().await;
+    for i in 0..count {
+        let mut client = client.clone();
+        let mut req = request(&format!("job-{i}"));
+        let r = req.spec.as_mut().unwrap().resources.as_mut().unwrap();
+        r.cpu_millis = 2000;
+        r.memory_bytes = 1 << 30;
+        jobs.spawn(async move {
+            let start = tokio::time::Instant::now();
+            let reply = client.create_environment(req).await.unwrap();
+            (
+                reply
+                    .into_inner()
+                    .record
+                    .unwrap()
+                    .assignment
+                    .unwrap()
+                    .node_id,
+                start.elapsed().as_millis(),
+            )
+        });
+    }
+    let plan = sc.pending_plan(count).await;
+    assert_eq!(plan.delta, 3);
+    sc.order(&mut store, &plan).await;
+    // Simultaneous delivery also covers registration racing ahead of confirmation.
+    let join = async || {
+        let mut workers = vec![];
+        let mut members = vec![];
+        for name in ["a", "b", "c"] {
+            let (worker, member) = l.join(name).await;
+            workers.push(worker);
+            members.push(member);
+        }
+        (workers, members)
+    };
+    let early = if gap_ms == 0 {
+        Some(join().await)
+    } else {
+        None
+    };
+    let epoch = now();
+    sc.update(&mut store, |f| {
+        let u = &mut f.operations.as_mut().unwrap().up[0];
+        u.operation_revision += 1;
+        u.cloud_confirmed = true;
+        f.desired = 3;
+        u.slots = (0..3)
+            .map(|slot_index| pb::DeliverySlot {
+                slot_index,
+                state: pb::DeliveryState::ConfirmedFuture as i32,
+                template_revision: 1,
+                eta_ms: epoch + eta_ms,
+                ..Default::default()
+            })
+            .collect();
+    })
+    .await;
+    let (_workers, members) = match early {
+        Some(ready) => ready,
+        None => join().await,
+    };
+    let start = tokio::time::Instant::now();
+    let epoch = now();
+    for n in if gap_ms == 0 { vec![3] } else { vec![1, 2, 3] } {
+        tokio::time::sleep_until(start + Duration::from_millis(gap_ms * (n - 1))).await;
+        let ack = sc
+            .update(&mut store, |f| {
+                let u = &mut f.operations.as_mut().unwrap().up[0];
+                u.operation_revision += 1;
+                for slot in &mut u.slots {
+                    // B arrives before its own ETA. A must then use C's ETA.
+                    slot.eta_ms = epoch
+                        + if slot.slot_index == 1 {
+                            eta_ms / 2
+                        } else {
+                            eta_ms
+                        };
+                }
+                f.members = members[..n as usize].to_vec();
+                f.member_count = n as u32;
+                for (slot, m) in u.slots.iter_mut().zip(&f.members) {
+                    slot.state = pb::DeliveryState::Bound as i32;
+                    slot.instance_id = m.identity.as_ref().unwrap().instance_id.clone();
+                }
+            })
+            .await;
+        assert_eq!(ack.accepting.len(), n as usize);
+    }
+    let mut counts = [0; 3];
+    let mut times = vec![];
+    while let Some(result) = jobs.join_next().await {
+        let (node, ms) = result.unwrap();
+        counts[["a", "b", "c"].iter().position(|&id| id == node).unwrap()] += 1;
+        times.push(ms);
+    }
+    times.sort_unstable();
+    eprintln!("delivery shards={shards} {placement:?} wait={wait_ms} gap={gap_ms} eta={eta_ms} counts={counts:?} create_ms={times:?}");
+    assert_eq!(store.orders.len(), 1);
+    assert_eq!(times.len(), count as usize);
+    counts
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "dedicated real Redis"]
+async fn balance_deliveries() {
+    for shards in [2, 4, 1] {
+        for placement in [Placement::Pack, Placement::Spread] {
+            for gap in [0, 300] {
+                let original = delivery(9, shards, placement, 0, gap, 850).await;
+                assert!(original.iter().all(|count| *count <= 4));
+                assert_eq!(
+                    delivery(9, shards, placement, 1000, gap, 850).await,
+                    [3, 3, 3]
+                );
+            }
+        }
+    }
+    for (wait, eta) in [(0, 850), (1000, 30000), (1000, 100)] {
+        assert_eq!(
+            delivery(9, 2, Placement::Pack, wait, 300, eta).await,
+            [4, 4, 1]
+        );
+    }
+    assert_eq!(
+        delivery(10, 2, Placement::Pack, 1000, 300, 850).await,
+        [4, 3, 3]
+    );
 }

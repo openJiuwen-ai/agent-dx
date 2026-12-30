@@ -71,7 +71,7 @@ impl crate::Coordinator {
         // by the receiving shard and transfer preserves the original ticket.
         if at > tokio::time::Instant::now() {
             let excluded = self.shards[shard].exclusions(&entry.spec.id);
-            match self.best_candidate(&entry.spec, &excluded, Some(shard)) {
+            match self.best_candidate(&entry.spec, &excluded, Some(shard), None) {
                 Ok(Some((node, target)))
                     if self
                         .scale_gate(&node)
@@ -85,10 +85,21 @@ impl crate::Coordinator {
                 }
                 _ => (),
             }
-            self.scaling.retry_at = Some(self.scaling.retry_at.map_or(at, |prior| prior.min(at)));
+            self.defer_until(shard, entry, at);
+        } else {
+            self.shards[shard].defer(entry);
         }
-        self.shards[shard].defer(entry);
         Ok(())
+    }
+
+    pub(super) fn defer_until(
+        &mut self,
+        shard: usize,
+        entry: crate::queue::Entry,
+        at: tokio::time::Instant,
+    ) {
+        self.scaling.retry_at = Some(self.scaling.retry_at.map_or(at, |prior| prior.min(at)));
+        self.shards[shard].defer(entry);
     }
 
     pub(crate) fn scale_gate(&self, id: &str) -> Option<&Gate> {
@@ -103,6 +114,9 @@ impl crate::Coordinator {
         };
         let prior = self.scale_gate(id);
         let was_open = prior.is_some_and(Gate::open);
+        let delivery_changed = self.scaling.retry_at.is_some()
+            && prior.and_then(|g| g.delivery.as_ref())
+                != gate.as_ref().and_then(|g| g.delivery.as_ref());
         let cooled =
             prior.is_some_and(|g| g.hot(false)) && gate.as_ref().is_some_and(|g| !g.hot(false));
         match gate {
@@ -115,6 +129,9 @@ impl crate::Coordinator {
         }
         if (!was_open || cooled) && self.scale_gate(id).is_some_and(Gate::open) {
             self.reconsider_node(id);
+        } else if delivery_changed {
+            // Recheck waiting tickets even when a slot fails without a new worker.
+            self.wake_pending(None);
         }
     }
 }

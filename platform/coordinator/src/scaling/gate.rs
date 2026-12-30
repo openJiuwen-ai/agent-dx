@@ -51,8 +51,9 @@ pub(crate) struct Gate {
     until: u64,
     heartbeat_until: Option<tokio::time::Instant>,
     room: Option<Room>,
-    config: Arc<PoolConfig>,
+    pub(super) config: Arc<PoolConfig>,
     eta: u64,
+    pub(super) delivery: Option<balance::Delivery>,
 }
 
 impl Gate {
@@ -279,6 +280,7 @@ impl Pool {
             room,
             config: self.config.clone(),
             eta: self.eta(now),
+            delivery: id.and_then(|id| self.delivery(id, now)),
         }
     }
 }

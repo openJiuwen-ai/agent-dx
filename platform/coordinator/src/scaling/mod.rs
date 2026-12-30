@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+mod balance;
+pub(crate) use balance::Balance;
 mod cloud;
 mod config;
 mod gate;

@@ -56,6 +56,7 @@ pub(crate) struct Worker {
 }
 
 pub(crate) struct Decision {
+    pub(super) batch: Option<balance::Batch>,
     pub matched: BTreeMap<String, u64>,
     pub plan: ScalingPlan,
     pub observations: Vec<ScalingTarget>,
@@ -92,6 +93,7 @@ impl Input {
         water: &history::Water,
         reason: &mut PlanReason,
         matched: &mut BTreeMap<String, u64>,
+        batch: &mut Option<balance::Batch>,
     ) -> Result<(PlanAction, u32, Vec<ScalingTarget>, &'static str)> {
         use PlanAction::*;
         let hold = |code| (Hold, 0, Vec::new(), code);
@@ -207,6 +209,9 @@ impl Input {
             return Ok(if add == 0 {
                 hold("CooldownOrLimit")
             } else {
+                if add >= 2 && add == p.added {
+                    *batch = balance::Batch::new(&self.config, add, &p.new_requests);
+                }
                 (Expand, add, vec![], "Capacity")
             });
         }
@@ -227,8 +232,9 @@ impl Input {
         );
         let mut reason = PlanReason::default();
         let mut matched = BTreeMap::new();
+        let mut batch = None;
         let (action, delta, targets, code) =
-            self.decide(&ops, &inv, &water, &mut reason, &mut matched)?;
+            self.decide(&ops, &inv, &water, &mut reason, &mut matched, &mut batch)?;
         reason.code = code.into();
         let observations = self
             .workers
@@ -264,6 +270,7 @@ impl Input {
             ..Default::default()
         };
         Ok(Decision {
+            batch,
             matched,
             plan,
             observations,

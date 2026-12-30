@@ -54,6 +54,7 @@ pub struct Limits {
     pub max_concurrent_operations: usize,
     pub top_n_candidates: usize,
     pub max_wait_seconds: u64,
+    pub balance_wait_ms: u64,
     pub allocation_cpu_percent: u64,
     pub allocation_memory_percent: u64,
 }
@@ -69,6 +70,7 @@ impl Default for Limits {
             max_concurrent_operations: 1,
             top_n_candidates: 10,
             max_wait_seconds: 120,
+            balance_wait_ms: 0,
             allocation_cpu_percent: 80,
             allocation_memory_percent: 80,
         }
@@ -90,6 +92,7 @@ impl PoolConfig {
             || l.max_concurrent_operations == 0
             || l.top_n_candidates == 0
             || l.max_wait_seconds > 86400
+            || l.balance_wait_ms > l.max_wait_seconds * 1000
             || !(1..=100).contains(&l.allocation_cpu_percent)
             || !(1..=100).contains(&l.allocation_memory_percent)
             || [

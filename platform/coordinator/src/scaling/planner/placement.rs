@@ -137,7 +137,8 @@ impl Bin {
 }
 
 #[derive(Default)]
-pub(super) struct Trial {
+pub(super) struct Trial<'a> {
+    pub(super) new_requests: Vec<&'a Demand>,
     pub(super) matched: BTreeMap<String, u64>,
     pub(super) existing: u32,
     pub(super) future: u32,
@@ -239,7 +240,7 @@ impl Input {
         inv
     }
 
-    pub(super) fn simulate(&self, bins: &[Bin], grace: u64) -> Result<Trial> {
+    pub(super) fn simulate(&self, bins: &[Bin], grace: u64) -> Result<Trial<'_>> {
         let framework = Framework::builtin(self.placement);
         let mut snapshot = (*self.snapshot).clone();
         // When coverage is partial, the optimistic hard-only trial is a
@@ -310,6 +311,7 @@ impl Input {
                         result.matched.insert(d.spec.id.clone(), bin.eta_ms);
                     }
                 }
+                Kind::New if self.config.limits.balance_wait_ms != 0 => result.new_requests.push(d),
                 Kind::New => (),
             }
             bin.place(d, &mut snapshot, peak)?;

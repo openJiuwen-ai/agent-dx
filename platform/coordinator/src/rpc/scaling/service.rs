@@ -180,7 +180,9 @@ impl CoordinatorRpc {
             pool.gauges(std::mem::take(&mut decision.metrics)),
         );
         let max_wait = Duration::from_secs(pool.config.limits.max_wait_seconds);
-        if check.is_none() && state.extend_matches(&decision.matched, max_wait) {
+        if let Some(check) = check {
+            decision.guide_delivery(check, &mut state.scheduling_deadlines);
+        } else if state.extend_matches(&decision.matched, max_wait) {
             self.0.changed.notify_waiters();
         }
         Ok(decision)

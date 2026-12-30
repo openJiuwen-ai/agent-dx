@@ -48,7 +48,7 @@ overhead, workload budget and phase peaks before enabling load prediction.
     "limits": {
       "min_nodes": 1, "max_nodes": 20, "max_step_size": 20,
       "pending_grace_seconds": 10, "cooldown_seconds": 180,
-      "sample_seconds": 15, "max_wait_seconds": 120,
+      "sample_seconds": 15, "max_wait_seconds": 120, "balance_wait_ms": 0,
       "allocation_cpu_percent": 80, "allocation_memory_percent": 80,
       "top_n_candidates": 10, "max_concurrent_operations": 1
     },
@@ -150,6 +150,37 @@ snapshot dependency, execution hold, occupied volume or unconfirmed owner
 can prevent a node from qualifying. The final proof rechecks membership,
 owner counts, reservations and the post-pause inventory.
 
+## Balancing a delivery
+
+In coordinator mode set `limits.balance_wait_ms` to a positive millisecond
+budget (for example `1000`) to opt in per pool. Zero or omission preserves
+normal placement. The budget must fit within `max_wait_seconds`. The SC
+continues to report delivery slots and ETAs through the existing protocol.
+
+At final validation the planner groups the requests it placed on **new**
+template nodes. It needs at least two nodes and the full pending deficit
+must fit the order. Requests must have equal resource and scheduling
+requirements. Recoveries, snapshot or volume placement and previous
+rejections disqualify the group. A hint lives only on those queue tickets.
+It takes effect on admitted nodes bound to that confirmed order.
+
+For nine requests of 2 CPUs each on three empty 8-CPU workers, the soft
+target is three requests (6 reserved CPUs) per worker. Lower slot indexes
+take one extra request when division leaves a remainder, so ten requests
+target 4/3/3 in slot order. The scheduler first
+checks its normal candidate. At the target it looks across shards for a
+worker in the delivery below target, preserving hard placement filters and
+rechecking reservations. If none fits, the request may stay queued until
+the next confirmed ETA. The batch shares one wait budget from the first
+deferral. An ETA outside that budget or within one second of queue expiry
+does not justify waiting. A failed delivery releases the preference.
+Balancing never extends the queue deadline or moves an assigned environment.
+
+This is a best-effort tradeoff. Early workers can have free capacity while
+some requests wait for later workers. Measure creation latency with the
+pool's actual delivery gaps. To roll back, omit the setting or set it to
+zero and restart the Coordinator. No persisted state or SC change is required.
+
 ## Controller sequence
 
 Use [ScalingService](../../platform/api/proto/scaling.proto) on the existing
@@ -213,5 +244,8 @@ cargo test --locked -p adx-coordinator --test on_demand scaling:: -- --ignored -
 The second command includes the real-time low-water and empty windows. Tests
 use loopback gRPC, a real Coordinator, Redis and adxlet services. Runtime
 execution, object storage, node cgroup fixtures, SC journal and cloud are local
-test doubles. They do not establish cloud API behavior, production resource
+test doubles. To isolate delivery balancing, replace the second filter
+with `scaling::balance_deliveries`. It prints per-request gRPC create times
+in milliseconds including queue time, in ascending order, for both settings.
+These tests do not establish cloud API behavior, production resource
 calibration or multi-host rollout readiness.

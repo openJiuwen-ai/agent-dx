@@ -470,7 +470,7 @@ impl Coordinator {
         skip: Option<usize>,
     ) -> Result<Option<usize>> {
         Ok(self
-            .best_candidate(spec, excluded, skip)?
+            .best_candidate(spec, excluded, skip, None)?
             .map(|(_, shard)| shard))
     }
 
@@ -479,7 +479,7 @@ impl Coordinator {
     pub(crate) fn recovery_candidate(&mut self, spec: &EnvironmentSpec) -> Result<Option<String>> {
         spec.validate()?;
         Ok(self
-            .best_candidate(spec, &BTreeSet::new(), None)?
+            .best_candidate(spec, &BTreeSet::new(), None, None)?
             .map(|(node, _)| node))
     }
 
@@ -488,6 +488,7 @@ impl Coordinator {
         spec: &EnvironmentSpec,
         excluded: &BTreeSet<String>,
         skip: Option<usize>,
+        balance: Option<&scaling::Balance>,
     ) -> Result<Option<(String, usize)>> {
         let mut best: Option<(scaling::CandidateRank, String, usize)> = None;
         for (id, shard) in self.shards.iter_mut().enumerate() {
@@ -500,6 +501,7 @@ impl Coordinator {
                 excluded,
                 self.volume_placement.get(&spec.id),
                 None, // No implicit image preference for global probes or recovery.
+                balance,
             )? {
                 if best.as_ref().is_none_or(|(old, old_node, _)| {
                     score > *old || (score == *old && node < *old_node)
@@ -834,7 +836,7 @@ impl Coordinator {
                     && !self.recovery_requests.contains(id)
                     && !self.volume_placement.contains_key(id)
             };
-            match self.shards[shard].attempt(
+            let attempt = self.shards[shard].attempt(
                 shard,
                 generation,
                 &self.snapshot,
@@ -845,8 +847,21 @@ impl Coordinator {
                     deadlines,
                     admissible: admissible.map(|_| &central_admissible as &dyn Fn(&str) -> bool),
                 },
-            ) {
-                Ok(Attempt::Assigned(assignment, spec)) => {
+            );
+            let reservation = match attempt {
+                Ok(Attempt::Assigned(assignment, spec)) => Ok(Some((assignment, spec))),
+                Ok(Attempt::Reconsider(entry, node)) => {
+                    self.balance_or_reserve(shard, generation, entry, node, deadlines)
+                }
+                Ok(Attempt::WaitForCapacity(entry, at)) => {
+                    self.wait_or_transfer(shard, entry, at).map(|()| None)
+                }
+                Ok(Attempt::Deferred(entry)) => self.defer_or_transfer(shard, entry).map(|()| None),
+                Ok(Attempt::Empty) => Ok(None),
+                Err(error) => Err(error),
+            };
+            match reservation {
+                Ok(Some((assignment, spec))) => {
                     self.generation = generation;
                     Arc::make_mut(&mut self.snapshot).place(PlacedEnvironment {
                         shard_id: assignment.shard_id,
@@ -857,19 +872,7 @@ impl Coordinator {
                     self.wake_pending(Some(shard));
                     outcome.assignments.push(assignment);
                 }
-                Ok(Attempt::WaitForCapacity(entry, at)) => {
-                    if let Err(error) = self.wait_or_transfer(shard, entry, at) {
-                        outcome.error = Some(error);
-                        break;
-                    }
-                }
-                Ok(Attempt::Deferred(entry)) => {
-                    if let Err(error) = self.defer_or_transfer(shard, entry) {
-                        outcome.error = Some(error);
-                        break;
-                    }
-                }
-                Ok(Attempt::Empty) => (),
+                Ok(None) => (),
                 Err(error) => {
                     outcome.error = Some(error);
                     break;

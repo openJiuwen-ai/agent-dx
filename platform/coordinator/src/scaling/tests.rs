@@ -709,3 +709,64 @@ fn queued_creates_and_recoveries_have_one_owner_per_mode() {
     assert!(view.requests.is_empty());
     assert!(view.pending);
 }
+
+#[test]
+fn balance_is_limited_to_the_planned_batch_and_a_single_wait_budget() {
+    use tokio::time::Instant;
+    let mut view = input(0, 9);
+    assert_eq!(view.config.limits.balance_wait_ms, 0);
+    Arc::make_mut(&mut view.config).limits.balance_wait_ms = 1000;
+    let mut decision = view.run().unwrap();
+    let check = pb::PlanCheck {
+        plan: Some(decision.plan.clone()),
+        operation_id: "first".into(),
+        final_check: true,
+        ..Default::default()
+    };
+    let t = Instant::now();
+    let deadline = t + Duration::from_secs(10);
+    let mut tickets: BTreeMap<_, _> = (0..10)
+        .map(|i| (format!("e{i}"), QueueDeadline::new(deadline, None)))
+        .collect();
+    decision.guide_delivery(&check, &mut tickets);
+    let hint = tickets["e0"].balance.as_ref().unwrap();
+    assert!(tickets["e9"].balance.is_none());
+    let ms = Duration::from_millis;
+    assert_eq!(hint.retry_at(t, t + ms(400), deadline), Some(t + ms(400)));
+    let last = tickets["e8"].balance.as_ref().unwrap();
+    assert_eq!(last.retry_at(t + ms(350), t + ms(1200), deadline), None);
+    assert_eq!(last.retry_at(t, t + ms(500), t + ms(1500)), None);
+    assert_eq!(last.retry_at(t + ms(400), t + ms(400), deadline), None);
+    assert_eq!(tickets["e8"].at, deadline);
+
+    let mut mixed = input(0, 9);
+    Arc::make_mut(&mut mixed.config).limits.balance_wait_ms = 1000;
+    mixed.requests[0].spec.resources.cpu_millis -= 1;
+    assert!(mixed.run().unwrap().batch.is_none());
+}
+
+#[test]
+fn failed_delivery_releases_balance_without_waiting_for_eta() {
+    let mut config = mock_pool();
+    config.limits.balance_wait_ms = 1000;
+    let mut scaling = Scaling::new(vec![config], Duration::from_secs(30)).unwrap();
+    let pool = scaling.pools.get_mut("p").unwrap();
+    let mut view = input(1, 0);
+    order(
+        &mut view,
+        &[
+            (DeliveryState::Bound, "i0"),
+            (DeliveryState::ConfirmedFuture, ""),
+        ],
+    );
+    let id = &view.workers[0].id;
+    pool.install(view.facts.clone(), NOW).unwrap();
+    assert!(pool.delivery(id, NOW).is_some());
+    let mut failed = view.facts;
+    failed.cloud_revision += 1;
+    let op = &mut failed.operations.as_mut().unwrap().up[0];
+    op.operation_revision += 1;
+    op.slots[1].state = DeliveryState::Failed as i32;
+    pool.install(failed, NOW).unwrap();
+    assert!(pool.delivery(id, NOW).is_none());
+}

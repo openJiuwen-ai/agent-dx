@@ -103,7 +103,9 @@ impl State {
         self.scheduler.set_scale_gate(id, Some(gate));
         if ready {
             if let Some((pool, identity)) = self.scaling.pools.get_mut(&pool_id).zip(binding) {
-                pool.ready.insert(identity.instance_id);
+                if pool.ready.insert(identity.instance_id) {
+                    self.scheduler.delivery_ready(id);
+                }
             }
         }
     }
