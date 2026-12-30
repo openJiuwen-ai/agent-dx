@@ -28,6 +28,8 @@ mod upgrade_idle;
 
 #[derive(Default)]
 struct Backend {
+    committed: tokio::sync::Notify,
+    commit_unavailable: tokio::sync::Notify,
     declared_capture: std::sync::atomic::AtomicBool,
     declare_running_inputs: std::sync::atomic::AtomicBool,
     journal_after_capture: Mutex<bool>,
@@ -77,6 +79,7 @@ struct Backend {
     readiness_entered: tokio::sync::Notify,
     unsupported_checkpoint: Mutex<bool>,
     fail_start: Mutex<bool>,
+    execd_readiness: Mutex<Option<Arc<adxlet::readiness::ExecdReadiness>>>,
     activity: Mutex<Option<(u64, u64)>>,
     proxy_activity: Mutex<(u64, u64, bool)>,
     proxy_activity_observed: tokio::sync::Notify,
@@ -516,7 +519,11 @@ impl Readiness for Backend {
     ) -> Result<Option<adx_core::probes::ProbeFailure>> {
         Ok(self.probe_failure.lock().unwrap().clone())
     }
-    async fn activity(&self, _: &EnvironmentRecord) -> Result<(u64, u64)> {
+    async fn activity(&self, record: &EnvironmentRecord) -> Result<(u64, u64)> {
+        let readiness = self.execd_readiness.lock().unwrap().clone();
+        if let Some(readiness) = readiness {
+            return readiness.activity(record).await;
+        }
         self.activity
             .lock()
             .unwrap()
@@ -680,12 +687,14 @@ impl StateSink for Backend {
                 .unwrap()
                 .is_none_or(|state| state == r.state)
         {
+            self.commit_unavailable.notify_one();
             Err(Error::Unavailable("Coordinator unavailable".into()))
         } else {
             self.committed_records
                 .lock()
                 .unwrap()
                 .insert(r.spec.id.clone(), r.clone());
+            self.committed.notify_one();
             Ok(Durability::Published)
         }
     }
