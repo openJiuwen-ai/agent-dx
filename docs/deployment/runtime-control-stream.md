@@ -25,12 +25,12 @@ Token 模式下，Coordinator 启动恢复时将缺少摘要的旧 Running 记�
 
 仅在平台确认每次执行独占一个可信 IPv4、其他沙箱无法使用该地址、执行停止前不会提前释放、控制连接直达本节点且源地址保持不变时，才可设置 `auth_mode: source_ip`。代理、SNAT、共享网络身份或需要进程级身份的部署应保持 Token。该模式信任整个沙箱，不能区分其中的进程，也不提供传输加密。Conch 使用宿主可见的 CNI 地址，Supervisor 使用隔离网络地址。
 
-新执行只注入控制地址，不注入控制 Token。节点等待后端返回地址，再验证已建立连接的对端。失败不会改用其他方式认证。接管沿用执行记录的模式，冷启动按节点配置选择。恢复和克隆重新分配身份、地址与凭证。仅在目标为 `source_ip` 且快照或恢复点记录了 Execd 的 `supports_source_ip_control` 能力时才使用来源 IP。旧快照或经旧写端重写而丢失能力的快照继续使用 Token。切换时更新 Execd 生效环境，历史快照内容不会被擦除。
+新执行只注入控制地址，不注入控制 Token。节点等待后端返回地址，再验证已建立连接的对端。失败不会改用其他方式认证。接管沿用执行记录的模式。冷重启通常按节点配置选择，若继续使用历史版本的 Execd，只有上一执行已用来源 IP 且节点仍启用该模式时才免 Token。恢复和克隆重新分配身份、地址与凭证。仅在目标为 `source_ip` 且快照或恢复点记录了 Execd 的 `supports_source_ip_control` 能力时才使用来源 IP。旧快照或经旧写端重写而丢失能力的快照继续使用 Token。切换时更新 Execd 生效环境，历史快照内容不会被擦除。
 
 1. 先升级全部 Coordinator 和可能接管的备机，再更新 adxlet 和运行时镜像中的 Execd。保留 Token 配置完成第一轮部署。旧 Coordinator 会把没有摘要的来源 IP 执行当作异常记录。
 2. 确认发布包的 `manifest.json` 中 `runtime_control_auth_modes` 包含 `source_ip`，并核对实际镜像。旧包、缺失声明和旧 Execd 不满足新建执行的启用条件。旧版配置读取端可能忽略新字段。
 3. 逐节点启用，检查启动日志和指标 `adxlet_runtime_control_auth_mode{mode="source_ip"} 1`。创建一个新环境，确认 Running 记录有合法 IP、`control_auth=source_ip` 且无 `control_token_hash`，检查 Execd 环境中没有控制 Token，并通过 SDK 执行命令和删除。该指标仅描述节点对新执行的配置。
-4. 回退时先改回 Token，核对指标，排空或重新创建仍用来源 IP 的执行，再降级节点和 Coordinator。切换配置不会改写已有执行。旧快照的兼容路径仍会注入 Token，严格禁用 Token 的部署须先清理此类快照。
+4. 回退时先改回 Token，核对指标，排空或重新创建仍用来源 IP 的执行，再降级节点和 Coordinator。切换配置不会改写已有执行。严格禁用 Token 的部署须先清理缺少能力位的旧快照和恢复点，并排空仍绑定历史 Execd 的 Token 执行。
 
 使用 Local rootfs 的旧 checkpoint 可能没有恢复校验信息。sandboxd 恢复时若 runsc 明确报告 EROFS superblock 不匹配，ADX 返回快照不兼容，保留原环境供调用方处理。普通超时和传输失败仍按原有错误语义处理。
 

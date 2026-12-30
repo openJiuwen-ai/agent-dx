@@ -69,6 +69,7 @@ fn status() -> RuntimeStatus {
         active_requests: 0,
         active_commands: 0,
         activity_revision: 1,
+        termination: None,
     }
 }
 

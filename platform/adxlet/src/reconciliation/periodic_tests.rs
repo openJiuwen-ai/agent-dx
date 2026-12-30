@@ -410,10 +410,19 @@ impl StateSink for Hooks {
 }
 #[async_trait]
 impl crate::checkpoint::CheckpointCooperation for Hooks {
-    async fn prepare(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
-        Ok(())
+    async fn prepare_plan(
+        &self,
+        _: &EnvironmentRecord,
+        _: crate::checkpoint::PreparePlan,
+    ) -> Result<crate::checkpoint::PreparedCheckpoint> {
+        Ok(Default::default())
     }
-    async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn abort_unstarted_until(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+        _: tokio::time::Instant,
+    ) -> Result<()> {
         Ok(())
     }
 }

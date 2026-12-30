@@ -50,6 +50,8 @@ axum = { version = "0.7", default-features = false, features = ["http1", "json",
 data-plane-gateway = { path = "../../../gateway", features = ["mock-e2e"] }
 futures-util = "0.3"
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "server-auto"] }
+opentelemetry = { version = "0.31", features = ["trace"] }
+opentelemetry_sdk = { version = "0.31", features = ["trace", "testing"] }
 rand = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"

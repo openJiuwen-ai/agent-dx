@@ -169,9 +169,11 @@ impl UdsRoutes {
         }
         let revision = {
             let mut local = self.local.lock().await;
-            if !state.ready || state.controller_session_id != self.owner || !local.in_epoch(&state)
-            {
+            if state.controller_session_id != self.owner {
                 return Err(Error::Conflict);
+            }
+            if !state.ready || !local.in_epoch(&state) {
+                return Err(unavailable("admission synchronization pending"));
             }
             if runtime_unavailable_generation != 0 {
                 let binding = local.active_binding(record)?;
@@ -190,7 +192,9 @@ impl UdsRoutes {
                 .ok_or(Error::Conflict)?;
             local.admission_revision
         };
-        let response = client
+        let graceful_close =
+            close && drain && idle.is_none() && runtime_unavailable_generation == 0;
+        let response = match client
             .set_environment_admission(self.request(pb::EnvironmentAdmissionRequest {
                 environment_id: record.spec.id.clone(),
                 runtime_id: record.runtime.id.clone(),
@@ -203,8 +207,29 @@ impl UdsRoutes {
                 runtime_unavailable_generation,
             }))
             .await
-            .map_err(rpc_error)?
-            .into_inner();
+        {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let error = rpc_error(status);
+                if graceful_close && error == Error::Conflict {
+                    let fresh = self.remote(&mut client).await?;
+                    if fresh.controller_session_id != self.owner {
+                        return Err(Error::Conflict);
+                    }
+                    let binding_matches = {
+                        let mut local = self.local.lock().await;
+                        local.active_binding(record).is_ok()
+                    };
+                    if !binding_matches {
+                        return Err(Error::Conflict);
+                    }
+                    if !same_epoch(&state, &fresh) || !fresh.ready {
+                        return Err(unavailable("admission epoch changed during close; retry"));
+                    }
+                }
+                return Err(error);
+            }
+        };
         Ok((state, response.closed))
     }
     async fn environment_activity(
@@ -524,6 +549,13 @@ fn rpc_error(s: tonic::Status) -> Error {
 }
 #[async_trait]
 impl Routes for UdsRoutes {
+    async fn close_admission(&self, record: &EnvironmentRecord) -> Result<()> {
+        let (_, closed) = self.set_admission(record, true, true, None, 0).await?;
+        if !closed {
+            return Err(unavailable("proxy did not close stream admission"));
+        }
+        Ok(())
+    }
     async fn set_runtime_unavailable(
         &self,
         record: &EnvironmentRecord,
@@ -567,7 +599,6 @@ impl Routes for UdsRoutes {
     async fn runtime_admission(&self, record: &EnvironmentRecord) -> Option<bool> {
         self.local.lock().await.runtime_admission(record)
     }
-
     async fn drain(&self, record: &EnvironmentRecord) -> Result<()> {
         let (state, closed) = self.set_admission(record, true, true, None, 0).await?;
         if !closed {
@@ -836,6 +867,33 @@ mod takeover_tests {
         let initial = response.into_inner().message().await.unwrap().unwrap();
         assert!(initial.reset);
         assert_eq!(initial.environments[0].runtime_id, record.runtime.id);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn admission_close_distinguishes_sync_window_and_lost_owner() {
+        let (_directory, old, server) = relay().await;
+        let record = crate::admin::tests::record();
+        {
+            let mut local = old.local.lock().await;
+            local.initialized = true;
+            local.buffering = true;
+        }
+        assert!(matches!(
+            old.close_admission(&record).await,
+            Err(Error::Unavailable(_))
+        ));
+        old.local.lock().await.buffering = false;
+        old.close_admission(&record).await.unwrap();
+        let next = UdsRoutes::new(old.path.clone(), old.timeout).unwrap();
+        next.begin_reconcile().await.unwrap();
+        next.seed_recovery(&record).await.unwrap();
+        next.finish_reconcile().await.unwrap();
+        next.complete_reconcile().await.unwrap();
+        assert_eq!(
+            old.close_admission(&record).await.unwrap_err(),
+            Error::Conflict
+        );
         server.abort();
     }
 

@@ -172,15 +172,31 @@ impl Controller {
         self.publish_snapshot_state(deadline).await?;
         let prepared = services
             .cooperation
-            .prepare(&self.record, &request.operation_id)
+            .prepare_plan(
+                &self.record,
+                crate::checkpoint::PreparePlan {
+                    operation_id: request.operation_id.clone(),
+                    idle_revision: None,
+                    hooks: None,
+                    preparation_deadline_unix_millis: None,
+                    deadline,
+                },
+            )
             .await
-            .and_then(|()| super::workload_checkpoint::remaining_backend_timeout(Some(deadline)));
+            .and_then(|prepared| {
+                snapshot.supports_source_ip_control = prepared.supports_source_ip_control;
+                super::workload_checkpoint::remaining_backend_timeout(Some(deadline))
+            });
         let timeout = match prepared {
             Ok(timeout) => timeout,
             Err(error) => {
                 let aborted = services
                     .cooperation
-                    .abort_unstarted(&self.record, &request.operation_id)
+                    .abort_unstarted_until(
+                        &self.record,
+                        &request.operation_id,
+                        crate::checkpoint::abort_deadline(self.services.operation_timeout),
+                    )
                     .await;
                 if aborted.is_err() {
                     self.cleanup(EgressTeardown::Terminal).await?;
@@ -203,7 +219,6 @@ impl Controller {
         // when the wire timeout rounds up, including while waiting for the
         // runtime to confirm it resumed. An exited runtime may never confirm.
         let mut phase = "runtime-capture";
-        snapshot.supports_source_ip_control = self.supports_source_ip_control();
         let captured = tokio::time::timeout_at(deadline, async {
             self.services
                 .runtime
