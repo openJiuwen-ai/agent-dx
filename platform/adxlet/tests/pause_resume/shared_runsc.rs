@@ -750,62 +750,6 @@ async fn reload_releases_the_old_online_reservation_only_after_stop() {
 }
 
 #[tokio::test]
-async fn withdrawn_publication_replay_finishes_without_republishing() {
-    let (temp, backend, _, spec, assignment) = fixture();
-    backend
-        .declare_running_inputs
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let node = shared_node(&temp, &backend, &spec, false);
-    let h = node.environment(spec, assignment).unwrap();
-    let running = h.create().await.unwrap().record;
-    let mut request = SnapshotRequest {
-        kind: adx_core::snapshots::SnapshotKind::Regular,
-        operation_id: "withdraw".into(),
-        expected_revision: running.revision,
-        names: vec![],
-        timeout_seconds: 60,
-    };
-    *backend.withdraw_before_reply.lock().unwrap() = true;
-    assert!(matches!(
-        h.snapshot(request.clone()).await,
-        Err(Error::Unavailable(_))
-    ));
-    assert!(matches!(
-        h.snapshot(request.clone()).await,
-        Err(Error::NotFound)
-    ));
-    let current = h.sync().await.unwrap().record;
-    let deleted = backend
-        .snapshots
-        .lock()
-        .unwrap()
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    assert_eq!(deleted.state, adx_core::snapshots::SnapshotState::Deleting);
-    assert!(current.execution_artifacts.contains(&deleted.artifact));
-    assert!(temp
-        .path()
-        .join(&deleted.artifact.location)
-        .join("memory")
-        .is_file());
-    assert_eq!(current.runtime, running.runtime);
-    request.expected_revision = current.revision;
-    request.operation_id = "next".into();
-    h.snapshot(request).await.unwrap();
-    assert_eq!(
-        backend
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|e| *e == "checkpoint-running")
-            .count(),
-        2
-    );
-}
-#[tokio::test]
 async fn lost_snapshot_reply_is_not_a_version_conflict_or_a_second_capture() {
     let (temp, backend, _, spec, assignment) = fixture();
     let node = shared_node(&temp, &backend, &spec, false);
@@ -1119,4 +1063,61 @@ async fn reload_after_unknown_snapshot_uses_the_previous_point() {
         .all(|a| a.size_bytes > 0));
     assert!(backend.snapshots.lock().unwrap().is_empty());
     h.delete().await.unwrap();
+}
+
+#[tokio::test]
+async fn withdrawn_publication_replay_finishes_without_republishing() {
+    let (temp, backend, _, spec, assignment) = fixture();
+    backend
+        .declare_running_inputs
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let node = shared_node(&temp, &backend, &spec, false);
+    let h = node.environment(spec, assignment).unwrap();
+    let running = h.create().await.unwrap().record;
+    let mut request = SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "withdraw".into(),
+        expected_revision: running.revision,
+        names: vec![],
+        timeout_seconds: 60,
+    };
+    *backend.withdraw_before_reply.lock().unwrap() = true;
+    assert!(matches!(
+        h.snapshot(request.clone()).await,
+        Err(Error::Unavailable(_))
+    ));
+    assert!(matches!(
+        h.snapshot(request.clone()).await,
+        Err(Error::NotFound)
+    ));
+    let current = h.sync().await.unwrap().record;
+    let deleted = backend
+        .snapshots
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(deleted.state, adx_core::snapshots::SnapshotState::Deleting);
+    assert!(current.execution_artifacts.contains(&deleted.artifact));
+    assert!(temp
+        .path()
+        .join(&deleted.artifact.location)
+        .join("memory")
+        .is_file());
+    assert_eq!(current.runtime, running.runtime);
+    request.expected_revision = current.revision;
+    request.operation_id = "next".into();
+    h.snapshot(request).await.unwrap();
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| *e == "checkpoint-running")
+            .count(),
+        2
+    );
 }
