@@ -8,7 +8,7 @@ use super::{
 use crate::config::IngressConfig;
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpSocket},
     sync::{broadcast, watch},
     task::{JoinError, JoinSet},
 };
@@ -59,7 +59,17 @@ impl IngressService {
         let mut public_listeners = Vec::with_capacity(options.len());
         for option in options {
             option.validate()?;
-            public_listeners.push((TcpListener::bind(option.listen).await?, option));
+            let socket = if option.listen.is_ipv4() {
+                TcpSocket::new_v4()?
+            } else {
+                TcpSocket::new_v6()?
+            };
+            #[cfg(not(windows))]
+            socket.set_reuseaddr(true)?;
+            socket.bind(option.listen)?;
+            // Allow a burst of SDK connections while the accept loop is busy.
+            // The kernel caps this at somaxconn. Admission limits still apply.
+            public_listeners.push((socket.listen(4096)?, option));
         }
         let health_listener = TcpListener::bind(config.health_bind).await?;
         let tls_acceptor = if public_listeners.iter().any(|(_, option)| option.tls) {
@@ -403,6 +413,28 @@ mod tests {
         };
 
         (config, control)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn public_listener_buffers_bursts_while_accept_is_busy() {
+        const BURST: usize = 160;
+        let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+        if limit.trim().parse::<usize>().unwrap() < BURST {
+            return;
+        }
+        let (config, control) = settings();
+        let service = IngressService::bind(config, control).await.unwrap();
+        let addr = service.public_listeners[0].0.local_addr().unwrap();
+        // Hold connections open without scheduling the accept loop.
+        let mut clients = Vec::with_capacity(BURST);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            for _ in 0..BURST {
+                clients.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+            }
+        })
+        .await
+        .expect("public listener exhausted its pending connection queue");
     }
 
     #[tokio::test]
