@@ -44,7 +44,7 @@ Agent DX (**Agent Distributed eXecutor**) is a distributed execution substrate f
 | Step | What happens | Where it lives |
 |---|---|---|
 | 1 · Access | A caller authenticates and creates or operates an Environment through one public contract. | `gateway/apiserver/`, `platform/sdk/environment/python/` |
-| 2 · Place | API Server uses local-first admission or sends the request to Coordinator. Each Shard queues, filters, scores, and reserves a node. Optional [central scaling](docs/deployment/scaling-coordinator.md) adds worker observations and per-pool recommendations. | `platform/coordinator/`, `platform/crates/scheduling/` |
+| 2 · Place | API Server uses local-first admission or sends the request to Coordinator. Each Shard queues, filters, scores, and reserves a node. Optional [central scaling](docs/deployment/scaling-coordinator.md) adds worker observations and per-pool recommendations via subscription or unary query. | `platform/coordinator/`, `platform/crates/scheduling/` |
 | 3 · Run | adxlet performs final local admission, serializes the Environment lifecycle, and dispatches to sandboxd or the configured Jiuwenbox driver to create a Runtime with Execd. | `platform/adxlet/`, `third_party/sandboxd/`, `platform/runtime/execd/` |
 | 4 · Operate and recover | Ingress routes data to the owning Relay. Versioned ownership fences old Runtimes; pause, resume, snapshots, restart policy, and reconciliation converge state after failures. | `gateway/`, `platform/adxlet/`, Redis, checkpoint storage |
 

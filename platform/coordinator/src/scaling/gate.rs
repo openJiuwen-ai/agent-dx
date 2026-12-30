@@ -110,10 +110,9 @@ impl Pool {
     pub(crate) fn allowed_until(&self, id: &NodeIdentity, now: u64) -> u64 {
         let Some(f) = self.current(now) else { return 0 };
         let Some(ops) = &f.operations else { return 0 };
-        if !f
-            .members
-            .iter()
-            .any(|m| m.identity.as_ref() == Some(id) && !m.isolated)
+        if !self
+            .member(&id.node_id)
+            .is_some_and(|m| m.identity.as_ref() == Some(id) && !m.isolated)
             || ops
                 .retired
                 .iter()
@@ -129,32 +128,6 @@ impl Pool {
             return 0;
         }
         f.valid_until_ms
-    }
-    pub(crate) fn eta(&self, now: u64) -> u64 {
-        self.current(now)
-            .filter(|f| cloud::verified(f) && !f.dry_run)
-            .and_then(|f| f.operations.as_ref())
-            .into_iter()
-            .flat_map(|ops| &ops.up)
-            .filter(|o| {
-                o.cloud_confirmed
-                    && !o.cloud_rejected
-                    && now.saturating_sub(o.cloud_intent_at_ms) < 1_800_000
-            })
-            .flat_map(|o| &o.slots)
-            .filter(|s| {
-                !s.ever_ready
-                    && !self.ready.contains(&s.instance_id)
-                    && matches!(
-                        s.state(),
-                        pb::DeliveryState::ConfirmedFuture | pb::DeliveryState::Bound
-                    )
-                    && s.eta_ms > now
-                    && s.eta_ms - now <= self.config.limits.max_wait_seconds * 1000
-            })
-            .map(|s| s.eta_ms)
-            .min()
-            .unwrap_or(0)
     }
 }
 
@@ -196,9 +169,9 @@ impl Pool {
                 if d.phase() == DrainPhase::Restoring
                     && d.uncordon_confirmed
                     && base_open
-                    && f.members
-                        .iter()
-                        .any(|m| m.identity.as_ref() == Some(id) && !m.isolated) =>
+                    && self
+                        .member(&id.node_id)
+                        .is_some_and(|m| m.identity.as_ref() == Some(id) && !m.isolated) =>
             {
                 if self
                     .resumed

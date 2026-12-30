@@ -81,6 +81,14 @@ async fn check_controller_service(enabled: bool) {
     };
     if !enabled {
         assert_eq!(
+            controller
+                .subscribe_plans(scope.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unimplemented
+        );
+        assert_eq!(
             controller.sync_cloud_facts(probe).await.unwrap_err().code(),
             tonic::Code::Unimplemented
         );
@@ -126,7 +134,18 @@ async fn check_controller_service(enabled: bool) {
         .unwrap()
         .into_inner();
     assert!(!ack.need_full);
+    let mut stream = controller
+        .subscribe_plans(scope.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    let pushed = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let plan = controller.watch_plans(scope).await.unwrap().into_inner();
+    assert_eq!(pushed, plan);
     assert_eq!((plan.action(), plan.delta), (pb::PlanAction::Expand, 1));
     let output = scrape_metrics(scrape).await;
     assert!(output

@@ -6,6 +6,9 @@ use super::*;
 pub(crate) struct Overlay {
     pub(crate) runtimes: Option<Arc<BTreeSet<String>>>,
     pub(crate) queue_revision: u64,
+    // Created only for subscribed runtime classes. Dropping the scheduler
+    // during recovery terminates subscriptions bound to the old queue.
+    queues: BTreeMap<String, tokio::sync::watch::Sender<()>>,
     pub(crate) retry_at: Option<tokio::time::Instant>,
 }
 
@@ -26,9 +29,18 @@ impl Overlay {
     pub(crate) fn manages(&self, runtime: &str) -> bool {
         self.runtimes.as_ref().is_some_and(|r| r.contains(runtime))
     }
-    pub(crate) fn queue_changed(&mut self) {
+    pub(crate) fn subscribe(&mut self, runtime: String) -> tokio::sync::watch::Receiver<()> {
+        self.queues
+            .entry(runtime)
+            .or_insert_with(|| tokio::sync::watch::channel(()).0)
+            .subscribe()
+    }
+    pub(crate) fn queue_changed(&mut self, runtime: &str) {
         if self.runtimes.is_some() {
             self.queue_revision += 1;
+            if let Some(changes) = self.queues.get(runtime) {
+                let _ = changes.send(());
+            }
         }
     }
 }
@@ -71,7 +83,7 @@ impl crate::Coordinator {
         // by the receiving shard and transfer preserves the original ticket.
         if at > tokio::time::Instant::now() {
             let excluded = self.shards[shard].exclusions(&entry.spec.id);
-            match self.best_candidate(&entry.spec, &excluded, Some(shard), None) {
+            match self.best_candidate(&entry.spec, &excluded, Some(shard)) {
                 Ok(Some((node, target)))
                     if self
                         .scale_gate(&node)

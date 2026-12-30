@@ -683,7 +683,7 @@ impl ShardScheduler {
         excluded: &BTreeSet<String>,
         placement: Option<&VolumePlacement>,
         image_peers: Option<&LabelPeers>,
-        balance: Option<&crate::scaling::Balance>,
+        delivery: Option<(&crate::scaling::Balance, &[&str])>,
     ) -> Result<Option<(crate::scaling::CandidateRank, String)>> {
         if placement.is_some_and(|placement| placement.waiting_for.is_some()) {
             return Ok(None);
@@ -692,26 +692,20 @@ impl ShardScheduler {
         let mut prepared = Prepared::new(request, snapshot);
         prepared.preferred_peers = image_peers.cloned();
         let mut best = None;
-        // Skip negative label matches before taking resource locks. After
-        // the first match, leave the check to the regular NodeAffinity filter.
-        let nodes = self
-            .nodes
-            .values()
-            .skip_while(|state| !request.scheduling.matches_node(&state.node.labels));
-        for state in nodes {
+        let mut evaluate = |state: &NodeState| -> Result<()> {
             let gate = self.gates.get(&state.node.id);
             if gate.is_some_and(|g| !g.open())
                 || excluded.contains(&state.node.id)
                 || placement.is_some_and(|placement| !placement.allows(&state.node.id))
             {
-                continue;
+                return Ok(());
             }
             self.stats.candidate_evaluations += 1;
             let (available, devices) = state.available_resources();
-            if balance
-                .is_some_and(|b| !b.preferred(gate, state.node.capacity.saturating_sub(available)))
-            {
-                continue;
+            if delivery.is_some_and(|(b, _)| {
+                !b.preferred(gate, state.node.capacity.saturating_sub(available))
+            }) {
+                return Ok(());
             }
             let candidate = Candidate {
                 node: &state.node,
@@ -728,6 +722,23 @@ impl ShardScheduler {
                 {
                     best = Some((score, state.node.id.clone()));
                 }
+            }
+            Ok(())
+        };
+        if let Some((_, ids)) = delivery {
+            for id in ids {
+                if let Some(state) = self.nodes.get(*id) {
+                    evaluate(state)?;
+                }
+            }
+        } else {
+            // Skip initial negative label matches before taking resource locks.
+            for state in self
+                .nodes
+                .values()
+                .skip_while(|state| !request.scheduling.matches_node(&state.node.labels))
+            {
+                evaluate(state)?;
             }
         }
         Ok(best)

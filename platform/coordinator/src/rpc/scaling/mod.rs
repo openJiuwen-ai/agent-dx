@@ -25,11 +25,7 @@ impl State {
             p.config.mode == Mode::Coordinator
                 && (Some(&p.config.pool_id) == label
                     || p.history.contains_key(&node.id)
-                    || p.facts.as_ref().is_some_and(|f| {
-                        f.members
-                            .iter()
-                            .any(|m| m.identity.as_ref().is_some_and(|i| i.node_id == node.id))
-                    }))
+                    || p.member(&node.id).is_some())
         })
     }
 
@@ -105,6 +101,7 @@ impl State {
             if let Some((pool, identity)) = self.scaling.pools.get_mut(&pool_id).zip(binding) {
                 if pool.ready.insert(identity.instance_id) {
                     self.scheduler.delivery_ready(id);
+                    let _ = pool.changes.send(());
                 }
             }
         }

@@ -95,12 +95,7 @@ impl State {
                 input.incomplete = true;
                 continue;
             }
-            if !input
-                .facts
-                .members
-                .iter()
-                .any(|m| m.identity.as_ref() == Some(&id))
-            {
+            if pool.member(node_id).and_then(|m| m.identity.as_ref()) != Some(&id) {
                 if !input
                     .facts
                     .operations
@@ -172,12 +167,9 @@ impl State {
                 inventory_known: false,
             });
         }
-        if input.facts.members.iter().any(|m| {
-            !input
-                .workers
-                .iter()
-                .any(|w| Some(&w.id) == m.identity.as_ref())
-        }) {
+        // The installed frame has unique node IDs. Each captured worker
+        // matched one full identity above, so any shortfall is a missing worker.
+        if input.workers.len() != input.facts.members.len() {
             input.incomplete = true;
         }
         Ok(Capture {

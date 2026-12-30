@@ -2,6 +2,9 @@ use super::*;
 use pb::scaling_service_server::ScalingService;
 use pb::{AdmissionChange, AdmissionResult, CloudAck, PlanCheck, PlanProof};
 
+mod subscription;
+use subscription::Read;
+
 type Reply<T> = std::result::Result<Response<T>, Status>;
 
 impl CoordinatorRpc {
@@ -61,6 +64,9 @@ impl CoordinatorRpc {
         };
         let refresh =
             pool.config.mode == Mode::Coordinator && before != (pool.revision, pool.need_full);
+        if before != (pool.revision, pool.need_full) {
+            let _ = pool.changes.send(());
+        }
         if refresh {
             state.rebuild_scale_gates();
         }
@@ -93,7 +99,7 @@ impl CoordinatorRpc {
             self.0.changed.notify_waiters();
         }
         if observing {
-            match self.compute_scaling(&s, None, false).await {
+            match self.compute_scaling(&s, Read::Observe).await {
                 Ok(d) => ack.observations = d.observations,
                 Err(Error::Conflict) => (), // Retry the observation on the next frame. The facts are already installed.
                 Err(error) => return Err(status(error)),
@@ -102,12 +108,12 @@ impl CoordinatorRpc {
         Ok(Response::new(ack))
     }
 
-    async fn compute_scaling(
-        &self,
-        s: &ScalingScope,
-        check: Option<&PlanCheck>,
-        publish: bool,
-    ) -> Result<planner::Decision> {
+    async fn compute_scaling(&self, s: &ScalingScope, read: Read<'_>) -> Result<planner::Decision> {
+        let check = match read {
+            Read::Check(c) => Some(c),
+            _ => None,
+        };
+        let publish = matches!(read, Read::Pull | Read::Subscription);
         let (capture, revision, version, queue, generation) = {
             let state = self.0.state.lock().await;
             let pool = state.scaling.pools.get(&s.pool_id).ok_or(Error::NotFound)?;
@@ -117,6 +123,11 @@ impl CoordinatorRpc {
                 .ok_or(Error::Unavailable("full cloud sync required".into()))?;
             if current.scope.as_ref() != Some(s) || s.leader_epoch != state.session.epoch() {
                 return Err(Error::Invalid("scaling scope or epoch mismatch".into()));
+            }
+            // Do not let an unsolicited publication replace the baseline
+            // while SC is between recording the intent and its final proof.
+            if matches!(read, Read::Subscription) && pool.proving(current, now) {
+                return Err(Error::Conflict);
             }
             let facts = match check {
                 Some(c) => pool.baseline_for_check(c, now)?,
@@ -197,10 +208,15 @@ impl ScalingService for CoordinatorRpc {
     async fn report_operation(&self, r: Request<CloudUpdate>) -> Reply<CloudAck> {
         self.sync_cloud(r, true).await
     }
+    type SubscribePlansStream = subscription::Stream;
+    async fn subscribe_plans(&self, r: Request<ScalingScope>) -> Reply<Self::SubscribePlansStream> {
+        self.scaling_request(&r).map_err(|e| *e)?;
+        subscription::open(self.clone(), r.into_inner()).await
+    }
     async fn watch_plans(&self, r: Request<ScalingScope>) -> Reply<ScalingPlan> {
         self.scaling_request(&r).map_err(|e| *e)?;
         Ok(Response::new(
-            self.compute_scaling(r.get_ref(), None, true)
+            self.compute_scaling(r.get_ref(), Read::Pull)
                 .await
                 .map_err(|e| match e {
                     // A read crossed a queue or ownership mutation. No decision
@@ -227,7 +243,7 @@ impl ScalingService for CoordinatorRpc {
             reason: "PoolChanged".into(),
             ..Default::default()
         };
-        match self.compute_scaling(scope, Some(&check), false).await {
+        match self.compute_scaling(scope, Read::Check(&check)).await {
             Ok(d) if same_decision(old, &d.plan) => {
                 let mut fresh = d.plan;
                 fresh.plan_id.clone_from(&old.plan_id);
@@ -284,6 +300,7 @@ impl ScalingService for CoordinatorRpc {
         pool.apply(&change, admission.accepting_allocations, now)
             .map_err(|_| Status::failed_precondition("admission precondition failed"))?;
         let revision = pool.revision;
+        let _ = pool.changes.send(());
         state.refresh_scale_gate(&id.node_id);
         if !state.scale_open(&id.node_id) {
             admission.accepting_allocations = false;

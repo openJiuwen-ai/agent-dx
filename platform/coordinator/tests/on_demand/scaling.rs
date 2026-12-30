@@ -49,7 +49,7 @@ impl Leader {
             mode,
             Placement::Pack,
             spec().resources,
-            0,
+            (0, 0),
         )
         .await
     }
@@ -60,7 +60,7 @@ impl Leader {
         mode: &str,
         placement: Placement,
         capacity: Resources,
-        balance_wait_ms: u64,
+        (balance_wait_ms, grace): (u64, u64),
     ) -> Self {
         let session = redis.store().await.begin(shards).await.unwrap();
         let rpc = CoordinatorRpc::new(
@@ -81,7 +81,7 @@ impl Leader {
             "mode":mode,"cluster_id":"cluster","controller_id":"sc","pool_id":"pool",
             "runtime_class":"runsc","policy_version":1,"template_revision":1,"labels":labels,
             "template":capacity,"scale_down":true,"parent_memory":true,
-            "limits":{"min_nodes":min,"pending_grace_seconds":0,"balance_wait_ms":balance_wait_ms}
+            "limits":{"min_nodes":min,"pending_grace_seconds":grace,"balance_wait_ms":balance_wait_ms}
         });
         let pools = if mode == "legacy" {
             vec![]
@@ -997,7 +997,7 @@ async fn delivery(
         "coordinator",
         placement,
         capacity,
-        wait_ms,
+        (wait_ms, 0),
     )
     .await;
     let mut sc = MockSc::connect(&l, 1).await;
@@ -1131,4 +1131,75 @@ async fn balance_deliveries() {
         delivery(10, 2, Placement::Pack, 1000, 300, 850).await,
         [4, 3, 3]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "dedicated real Redis"]
+async fn subscription_rechecks_grace_and_preserves_the_final_proof() {
+    let redis = common::Redis::new().await;
+    let l = Leader::pool(
+        &redis,
+        1,
+        8,
+        "coordinator",
+        Placement::Pack,
+        spec().resources,
+        (0, 1),
+    )
+    .await;
+    let (_worker, member) = l.join("full").await;
+    let mut sc = MockSc::connect(&l, 1).await;
+    let mut store = sc.bootstrap(vec![member]).await;
+    let mut api = l.api().await;
+    api.create_environment(request("first")).await.unwrap();
+    let mut wrong = ScalingServiceClient::new(channel(&l.address, Principal::ApiServer).await);
+    assert_eq!(
+        wrong
+            .subscribe_plans(sc.scope.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    let mut stream = sc
+        .rpc
+        .subscribe_plans(sc.scope.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    let initial = stream.message().await.unwrap().unwrap();
+    assert_eq!(initial.action(), PlanAction::Hold);
+    let start = tokio::time::Instant::now();
+    let waiting = tokio::spawn(async move { api.create_environment(request("queued")).await });
+    let plan = timeout(Duration::from_secs(3), async {
+        loop {
+            let plan = stream.message().await.unwrap().unwrap();
+            if plan.action() == PlanAction::Expand {
+                break plan;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(plan.delta, 1);
+    assert_eq!(plan.reason.as_ref().unwrap().pending_nodes, 1);
+    drop(stream);
+    let mut stream = sc
+        .rpc
+        .subscribe_plans(sc.scope.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(stream.message().await.unwrap().unwrap(), plan);
+    sc.order(&mut store, &plan).await;
+    sc.confirm(&mut store).await;
+    let hold = timeout(Duration::from_secs(2), stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(hold.action(), PlanAction::Hold);
+    assert_eq!(hold.reason.unwrap().future_nodes, 1);
+    waiting.abort();
 }

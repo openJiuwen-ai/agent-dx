@@ -20,6 +20,7 @@ mod cloud;
 mod config;
 mod gate;
 mod history;
+mod index;
 mod metrics;
 mod overlay;
 pub(crate) use metrics::Gauges;
@@ -68,6 +69,8 @@ pub(crate) struct Scaling {
 pub(crate) type WakeKey = (String, u64, String);
 
 pub(crate) struct Pool {
+    index: index::Index,
+    pub(crate) changes: tokio::sync::watch::Sender<()>,
     pub(crate) config: Arc<PoolConfig>,
     pub(crate) facts: Option<Arc<CloudUpdate>>,
     pub(crate) need_full: bool,
@@ -114,6 +117,8 @@ impl Scaling {
                 Pool {
                     config: Arc::new(config),
                     facts: None,
+                    index: index::Index::default(),
+                    changes: tokio::sync::watch::channel(()).0,
                     need_full: true,
                     last_full: 0,
                     revision: 0,

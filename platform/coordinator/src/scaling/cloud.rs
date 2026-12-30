@@ -253,11 +253,11 @@ impl Pool {
         }
         if previous.is_some_and(|old| {
             old.members.len() != update.members.len()
-                || old.members.iter().any(|old_member| {
-                    !update
-                        .members
-                        .iter()
-                        .any(|member| old_member.identity == member.identity)
+                || update.members.iter().any(|m| {
+                    m.identity
+                        .as_ref()
+                        .and_then(|id| self.member(&id.node_id))
+                        .is_none_or(|old| old.identity != m.identity)
                 })
         }) {
             self.history.clear();
@@ -288,20 +288,36 @@ impl Pool {
                         && !submitted(d)
                 })
             });
-            self.ready.retain(|i| {
-                update
-                    .members
-                    .iter()
-                    .any(|m| m.identity.as_ref().is_some_and(|id| id.instance_id == *i))
-                    || ops
-                        .up
-                        .iter()
-                        .any(|o| o.slots.iter().any(|s| s.instance_id == *i))
-            });
         }
+        self.index = index::Index::build(
+            &update,
+            self.config.limits.balance_wait_ms != 0,
+            &mut self.ready,
+        );
         self.facts = Some(Arc::new(update));
         self.revision += 1;
         Ok(())
+    }
+
+    pub(crate) fn proving(&self, frame: &CloudUpdate, now: u64) -> bool {
+        let Some(plan) = self
+            .last
+            .as_ref()
+            .filter(|p| p.plan_seq == frame.accepted_plan_seq && p.valid_until_ms > now)
+        else {
+            return false;
+        };
+        let Some(ops) = &frame.operations else {
+            return false;
+        };
+        match plan.action() {
+            PlanAction::Expand => ops
+                .up
+                .iter()
+                .any(|op| !op.cloud_confirmed && !op.cloud_rejected),
+            PlanAction::Remove => ops.down.iter().any(submitted),
+            _ => false,
+        }
     }
 
     pub(crate) fn baseline_for_check(&self, check: &PlanCheck, now: u64) -> Result<CloudUpdate> {

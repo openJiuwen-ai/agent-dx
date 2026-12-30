@@ -16,8 +16,10 @@ pub(crate) struct Balance {
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Delivery {
-    operation: String,
-    slot: usize,
+    operation: Arc<str>,
+    nodes: Arc<[String]>,
+    order: usize,
+    slot: u32,
     eta: u64,
 }
 
@@ -101,9 +103,9 @@ impl planner::Decision {
 
 impl Balance {
     fn member<'a>(&self, gate: &'a Gate) -> Option<&'a Delivery> {
-        gate.delivery
-            .as_ref()
-            .filter(|d| Arc::ptr_eq(&gate.config, &self.config) && d.operation == self.operation)
+        gate.delivery.as_ref().filter(|d| {
+            Arc::ptr_eq(&gate.config, &self.config) && d.operation.as_ref() == self.operation
+        })
     }
 
     pub(crate) fn reconsider(&self, gate: &Gate, used: Option<Resources>) -> bool {
@@ -113,7 +115,9 @@ impl Balance {
     }
 
     fn target(&self, gate: &Gate) -> Option<u64> {
-        self.cpu_by_slot.get(self.member(gate)?.slot).copied()
+        self.cpu_by_slot
+            .get(usize::try_from(self.member(gate)?.slot).ok()?)
+            .copied()
     }
 
     pub(crate) fn preferred(&self, gate: Option<&Gate>, used: Resources) -> bool {
@@ -146,40 +150,56 @@ impl Balance {
     }
 }
 
-impl Pool {
-    pub(super) fn delivery(&self, id: &NodeIdentity, now: u64) -> Option<Delivery> {
-        if self.config.limits.balance_wait_ms == 0 {
-            return None;
-        }
-        let facts = self
-            .current(now)
-            .filter(|f| cloud::verified(f) && !f.dry_run)?;
-        let (op, slot) = facts
-            .operations
-            .as_ref()?
-            .up
-            .iter()
-            .filter(|op| {
-                now.saturating_sub(op.cloud_intent_at_ms) < 1_800_000
-                    && op.cloud_confirmed
-                    && !op.cloud_rejected
-            })
-            .find_map(|op| {
-                let slot = op.slots.iter().find(|s| {
-                    s.instance_id == id.instance_id
-                        && matches!(s.state(), DeliveryState::Bound | DeliveryState::Accepting)
-                })?;
-                Some((op, slot))
-            })?;
+impl Delivery {
+    pub(super) fn index(
+        op: &pb::Expansion,
+        order: usize,
+        nodes: &BTreeMap<&String, &String>,
+        out: &mut BTreeMap<String, Self>,
+    ) {
         if op.slots.iter().any(|s| {
             matches!(
                 s.state(),
                 DeliveryState::Failed | DeliveryState::Deferred | DeliveryState::Removed
             )
         }) {
+            return;
+        }
+        let bound = op
+            .slots
+            .iter()
+            .filter(|s| matches!(s.state(), DeliveryState::Bound | DeliveryState::Accepting));
+        let peers: Arc<[String]> = bound
+            .clone()
+            .filter_map(|s| nodes.get(&s.instance_id).copied().cloned())
+            .collect();
+        let operation: Arc<str> = op.operation_id.as_str().into();
+        for s in bound {
+            out.insert(
+                s.instance_id.clone(),
+                Self {
+                    operation: operation.clone(),
+                    order,
+                    slot: s.slot_index,
+                    nodes: peers.clone(),
+                    eta: 0,
+                },
+            );
+        }
+    }
+}
+
+impl Pool {
+    pub(super) fn delivery(&self, id: &NodeIdentity, now: u64) -> Option<Delivery> {
+        let mut d = self.index.deliveries.get(&id.instance_id)?.clone();
+        let facts = self
+            .current(now)
+            .filter(|f| cloud::verified(f) && !f.dry_run)?;
+        let op = &facts.operations.as_ref()?.up[d.order];
+        if now.saturating_sub(op.cloud_intent_at_ms) >= 1_800_000 {
             return None;
         }
-        let eta = op
+        d.eta = op
             .slots
             .iter()
             .filter(|s| {
@@ -194,11 +214,7 @@ impl Pool {
             .map(|s| s.eta_ms)
             .min()
             .unwrap_or(0);
-        Some(Delivery {
-            operation: op.operation_id.clone(),
-            slot: usize::try_from(slot.slot_index).ok()?,
-            eta,
-        })
+        Some(d)
     }
 }
 
@@ -213,7 +229,14 @@ impl crate::Coordinator {
         else {
             return;
         };
-        for gate in self.shards.iter_mut().flat_map(|s| s.gates.values_mut()) {
+        for id in next.nodes.iter() {
+            let Some(gate) = self
+                .node_shards
+                .get(id)
+                .and_then(|&shard| self.shards[shard].gates.get_mut(id))
+            else {
+                continue;
+            };
             if Arc::ptr_eq(&gate.config, &config) {
                 if let Some(peer) = gate
                     .delivery
@@ -224,6 +247,46 @@ impl crate::Coordinator {
                 }
             }
         }
+    }
+
+    pub(super) fn delivery_candidate(
+        &mut self,
+        node: &str,
+        spec: &EnvironmentSpec,
+        excluded: &BTreeSet<String>,
+        balance: &Balance,
+    ) -> Result<Option<(String, usize)>> {
+        let Some(nodes) = self
+            .scale_gate(node)
+            .and_then(|g| balance.member(g))
+            .map(|d| d.nodes.clone())
+        else {
+            return Ok(None);
+        };
+        let mut owners: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+        for id in nodes.iter() {
+            if let Some(&shard) = self.node_shards.get(id) {
+                owners.entry(shard).or_default().push(id);
+            }
+        }
+        let mut best: Option<(CandidateRank, String, usize)> = None;
+        for (owner, ids) in owners {
+            if let Some((score, id)) = self.shards[owner].best_candidate(
+                spec,
+                &self.snapshot,
+                excluded,
+                self.volume_placement.get(&spec.id),
+                None,
+                Some((balance, &ids)),
+            )? {
+                if best.as_ref().is_none_or(|(prior, name, _)| {
+                    score > *prior || (score == *prior && id < *name)
+                }) {
+                    best = Some((score, id, owner));
+                }
+            }
+        }
+        Ok(best.map(|(_, id, owner)| (id, owner)))
     }
 
     pub(crate) fn balance_or_reserve(
@@ -239,7 +302,7 @@ impl crate::Coordinator {
             .and_then(|t| Some((t, t.balance.as_deref()?)))
         {
             let excluded = self.shards[shard].exclusions(&entry.spec.id);
-            match self.best_candidate(&entry.spec, &excluded, None, Some(balance)) {
+            match self.delivery_candidate(&node, &entry.spec, &excluded, balance) {
                 Ok(Some((target, owner))) if owner == shard => {
                     return self.shards[shard]
                         .reserve(shard, generation, entry, target)

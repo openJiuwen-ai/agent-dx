@@ -770,3 +770,58 @@ fn failed_delivery_releases_balance_without_waiting_for_eta() {
     pool.install(failed, NOW).unwrap();
     assert!(pool.delivery(id, NOW).is_none());
 }
+
+#[test]
+fn delivery_probe_reads_only_its_bound_nodes_across_shards() {
+    let mut config = mock_pool();
+    config.limits.balance_wait_ms = 1000;
+    let mut scaling = Scaling::new(vec![config], Duration::from_secs(30)).unwrap();
+    let pool = scaling.pools.get_mut("p").unwrap();
+    let mut view = input(32, 0);
+    order(
+        &mut view,
+        &[
+            (DeliveryState::Bound, "i0"),
+            (DeliveryState::Bound, "i1"),
+            (DeliveryState::Bound, "i2"),
+        ],
+    );
+    let now = now_millis().unwrap();
+    view.facts.observed_at_ms = now;
+    view.facts.valid_until_ms = now + 45_000;
+    view.facts.last_add_ms = now;
+    view.facts.operations.as_mut().unwrap().up[0].cloud_intent_at_ms = now;
+    pool.install(view.facts, now).unwrap();
+    let mut c = crate::Coordinator::new(8, Placement::Pack).unwrap();
+    c.scaling.runtimes = Some(Arc::new(BTreeSet::from(["runsc".into()])));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    for w in view.workers {
+        c.register(w.node).unwrap();
+        c.set_scale_gate(
+            &w.id.node_id,
+            Some(pool.gate(Some(&w.id), None, Some(deadline), now, None)),
+        );
+    }
+    let mut pending = input(0, 9);
+    pending.config = pool.config.clone();
+    let spec = pending.requests[0].spec.clone();
+    let mut decision = pending.run().unwrap();
+    let check = pb::PlanCheck {
+        plan: Some(decision.plan.clone()),
+        operation_id: "first".into(),
+        final_check: true,
+        ..Default::default()
+    };
+    let mut tickets = BTreeMap::from([(spec.id.clone(), QueueDeadline::new(deadline, None))]);
+    decision.guide_delivery(&check, &mut tickets);
+    let hint = tickets[&spec.id].balance.as_deref().unwrap();
+    let excluded = BTreeSet::from(["n0".into(), "n1".into()]);
+    assert_eq!(
+        c.delivery_candidate("n0", &spec, &excluded, hint).unwrap(),
+        Some(("n2".into(), 2))
+    );
+    let reads: u64 = (0..8)
+        .map(|i| c.stats(i).unwrap().candidate_evaluations)
+        .sum();
+    assert_eq!(reads, 1);
+}

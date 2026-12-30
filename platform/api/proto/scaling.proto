@@ -43,6 +43,8 @@ message NodeSafetySample {
 service ScalingService {
   rpc SyncCloudFacts(CloudUpdate) returns (CloudAck);
   rpc WatchPlans(ScalingScope) returns (ScalingPlan);
+  // Initial snapshot followed by current plans. Reconnect for a fresh snapshot.
+  rpc SubscribePlans(ScalingScope) returns (stream ScalingPlan);
   rpc ApplyAdmission(AdmissionChange) returns (AdmissionResult);
   rpc RevalidatePlan(PlanCheck) returns (PlanProof);
   rpc ReportOperation(CloudUpdate) returns (CloudAck);

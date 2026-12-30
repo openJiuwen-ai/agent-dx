@@ -176,6 +176,15 @@ deferral. An ETA outside that budget or within one second of queue expiry
 does not justify waiting. A failed delivery releases the preference.
 Balancing never extends the queue deadline or moves an assigned environment.
 
+Installing a validated SC frame builds an in-memory member index and maps
+confirmed instances to their order and stable slots. An extra balance probe
+groups just that order's bound node IDs by their current shard, then uses
+the normal admission, exclusion, placement and scoring checks. First readiness
+updates the next ETA only on peers in that order. The initial scheduling
+pass and ordinary cross-shard capacity search retain their existing scope.
+A replacement frame replaces these indexes, including failed slots and
+rebindings. A restart requires a new full frame.
+
 This is a best-effort tradeoff. Early workers can have free capacity while
 some requests wait for later workers. Measure creation latency with the
 pool's actual delivery gaps. To roll back, omit the setting or set it to
@@ -193,10 +202,14 @@ internal Coordinator gRPC port. All calls originate at SC.
    complete set of facts and operations. An incremental frame also requires
    the immediately preceding base revision. After a gap, send a new full frame.
    Set a validity interval of at most 45 seconds and refresh every 15 seconds.
-2. Call `WatchPlans` to evaluate the latest view. This is a unary pull.
-   Retry an aborted read against the latest state. A scope or epoch mismatch
-   requires a new handshake. Re-evaluate on demand, delivery or admission
-   changes and at grace expiry.
+2. After installing facts, open `SubscribePlans(ScalingScope)` on the same
+   authenticated connection for each pool. Read the initial plan and then
+   the latest recommendations from this server stream. `WatchPlans` remains
+   a unary query. An older SC can continue polling. A new SC encountering
+   `UNIMPLEMENTED` on an older Coordinator can use the unary method when the
+   pool is configured. Retry aborted reads against a fresh view. After a
+   disconnect or epoch change, re-establish the scope and facts before
+   subscribing again. There is no history replay.
    Deduplicate on both epochs, pool and plan sequence. Respect the exact
    delta or target set. A five-second proof cannot outlive the plan.
 3. For expansion call `RevalidatePlan`, atomically record the accepted
@@ -216,6 +229,23 @@ internal Coordinator gRPC port. All calls originate at SC.
 5. To cancel a reversible drain, win the competing Restoring write, call
    `RESUME_CHECK`, uncordon, report its confirmation and call `RESUME`.
    Administrative and upgrade pauses retain their own ownership.
+
+### Subscription behavior
+
+The SC initiates the stream. A subscription observes the queue for its
+runtime class and cloud, admission and first-ready changes for its pool.
+The Coordinator coalesces bursts for up to 10 ms and recomputes on grace
+or cloud retry expiry. A periodic check at the configured sample interval
+covers changes such as water windows, even without another enqueue.
+A slow reader does not hold a scheduler lock. Repeated results with the
+same plan sequence are suppressed. Each published plan has a short lifetime.
+Discard expired plans and query again if needed.
+
+The stream carries recommendations only. Keep the SC journal, intent
+report, both validation steps, periodic facts refresh and reconciliation.
+A pending final proof retains its original comparison baseline during
+subscription refresh. To roll back the subscription, close the stream
+and resume unary queries. No persisted state or new listener is required.
 
 High water uses 5-minute CPU and memory windows independently at 70% and 80%.
 Low water requires both 15-minute means strictly below 20% and 30%. Empty
@@ -247,5 +277,8 @@ execution, object storage, node cgroup fixtures, SC journal and cloud are local
 test doubles. To isolate delivery balancing, replace the second filter
 with `scaling::balance_deliveries`. It prints per-request gRPC create times
 in milliseconds including queue time, in ascending order, for both settings.
+Use `scaling::subscription_rechecks_grace_and_preserves_the_final_proof`
+to exercise authenticated subscription, grace, reconnection and final
+validation with a live Redis instance.
 These tests do not establish cloud API behavior, production resource
 calibration or multi-host rollout readiness.

@@ -455,7 +455,7 @@ impl Coordinator {
             shard
         });
         self.requests.insert(spec.id.clone(), (shard, spec.clone()));
-        self.scaling.queue_changed();
+        self.scaling.queue_changed(&spec.runtime_class);
         self.shards[shard].enqueue(spec, recovery);
         self.wake(shard);
         Ok(shard)
@@ -470,7 +470,7 @@ impl Coordinator {
         skip: Option<usize>,
     ) -> Result<Option<usize>> {
         Ok(self
-            .best_candidate(spec, excluded, skip, None)?
+            .best_candidate(spec, excluded, skip)?
             .map(|(_, shard)| shard))
     }
 
@@ -479,7 +479,7 @@ impl Coordinator {
     pub(crate) fn recovery_candidate(&mut self, spec: &EnvironmentSpec) -> Result<Option<String>> {
         spec.validate()?;
         Ok(self
-            .best_candidate(spec, &BTreeSet::new(), None, None)?
+            .best_candidate(spec, &BTreeSet::new(), None)?
             .map(|(node, _)| node))
     }
 
@@ -488,7 +488,6 @@ impl Coordinator {
         spec: &EnvironmentSpec,
         excluded: &BTreeSet<String>,
         skip: Option<usize>,
-        balance: Option<&scaling::Balance>,
     ) -> Result<Option<(String, usize)>> {
         let mut best: Option<(scaling::CandidateRank, String, usize)> = None;
         for (id, shard) in self.shards.iter_mut().enumerate() {
@@ -501,7 +500,7 @@ impl Coordinator {
                 excluded,
                 self.volume_placement.get(&spec.id),
                 None, // No implicit image preference for global probes or recovery.
-                balance,
+                None,
             )? {
                 if best.as_ref().is_none_or(|(old, old_node, _)| {
                     score > *old || (score == *old && node < *old_node)
@@ -550,14 +549,18 @@ impl Coordinator {
         };
         *owner = target;
         self.shards[shard].forget_queued(&entry.spec.id);
-        self.scaling.queue_changed();
+        self.scaling.queue_changed(&entry.spec.runtime_class);
         self.shards[target].accept_transfer(entry, excluded);
         self.wake(target);
         Ok(())
     }
 
     pub fn set_volume_placement(&mut self, id: &str, placement: VolumePlacement) {
-        self.scaling.queue_changed();
+        self.scaling.queue_changed(
+            self.requests
+                .get(id)
+                .map_or("", |(_, s)| s.runtime_class.as_str()),
+        );
         self.volume_placement.insert(id.to_owned(), placement);
         if let Some((shard, _)) = self.requests.get(id) {
             self.wake(*shard);
@@ -589,7 +592,7 @@ impl Coordinator {
     /// Remove an unassigned request after its central queue deadline.
     /// Once a shard has reserved an Assignment, lifecycle completion owns cleanup.
     pub fn cancel_pending(&mut self, id: &str) -> bool {
-        let Some((shard, _)) = self.requests.get(id) else {
+        let Some((shard, spec)) = self.requests.get(id) else {
             return false;
         };
         if self.shards[*shard].assignment(id).is_some() {
@@ -598,7 +601,7 @@ impl Coordinator {
         for shard in &mut self.shards {
             shard.forget_queued(id);
         }
-        self.scaling.queue_changed();
+        self.scaling.queue_changed(&spec.runtime_class);
         self.requests.remove(id);
         self.recovery_requests.remove(id);
         self.volume_placement.remove(id);
@@ -863,6 +866,7 @@ impl Coordinator {
             match reservation {
                 Ok(Some((assignment, spec))) => {
                     self.generation = generation;
+                    self.scaling.queue_changed(&spec.runtime_class);
                     Arc::make_mut(&mut self.snapshot).place(PlacedEnvironment {
                         shard_id: assignment.shard_id,
                         spec,
@@ -900,20 +904,20 @@ impl Coordinator {
     /// Retains request identity, rolls back the old reservation and excludes
     /// rejected nodes for this request. A live Environment must not use this path.
     pub fn retry(&mut self, assignment: &Assignment) -> Result<()> {
-        let spec = self
+        let spec = &self
             .requests
             .get(&assignment.environment_id)
             .ok_or(Error::NotFound)?
-            .1
-            .clone();
+            .1;
         self.shards
             .get_mut(assignment.shard_id)
             .ok_or(Error::NotFound)?
             .retry(
                 assignment,
-                spec,
+                spec.clone(),
                 self.recovery_requests.contains(&assignment.environment_id),
             )?;
+        self.scaling.queue_changed(&spec.runtime_class);
         Arc::make_mut(&mut self.snapshot).remove(&assignment.environment_id);
         self.journal.record(&assignment.node_id);
         self.wake_pending(None);

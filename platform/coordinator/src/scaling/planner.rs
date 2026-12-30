@@ -57,6 +57,7 @@ pub(crate) struct Worker {
 
 pub(crate) struct Decision {
     pub(super) batch: Option<balance::Batch>,
+    pub(crate) recheck_ms: u64,
     pub matched: BTreeMap<String, u64>,
     pub plan: ScalingPlan,
     pub observations: Vec<ScalingTarget>,
@@ -269,7 +270,22 @@ impl Input {
             valid_until_ms,
             ..Default::default()
         };
+        // Time alone can make pending work eligible, without another enqueue.
+        let grace = self
+            .config
+            .limits
+            .pending_grace_seconds
+            .saturating_mul(1000);
+        let recheck_ms = self
+            .requests
+            .iter()
+            .map(|d| d.at.saturating_add(grace))
+            .chain([self.facts.retry_after_ms, self.facts.valid_until_ms])
+            .filter(|t| *t > self.now)
+            .min()
+            .unwrap_or(self.facts.valid_until_ms);
         Ok(Decision {
+            recheck_ms,
             batch,
             matched,
             plan,
