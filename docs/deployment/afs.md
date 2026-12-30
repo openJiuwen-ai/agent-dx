@@ -1564,6 +1564,8 @@ native 清理和 C/C++ 退出处理器，阻塞耗尽预算时以 `124` 退出�
 
 `[hixl].transport` 选择链路，`buffer_pool` 控制 HIXL 中转池，`fabric_mem` 选择 Host Fabric 窗口。默认值依次为 `"roce"`、`false`、`false`。有效组合见[版本与配套要求](#hixl-版本与配套要求)。
 
+**ACL 工作线程栈**：每个 HIXL 设备线程申请至少 8 MiB。若已设置更大的 `RUST_MIN_STACK`（十进制字节数），该线程沿用更大的值；未设置、无法解析或小于下限时使用 8 MiB。AFS 不修改进程环境变量，其他线程不受此下限影响。启用多卡时按每条 lane 一份线程栈评估地址空间，无需调整 Host 窗口或 HBM 池配置。
+
 UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设备。Node 启动时检查本地设备的超节点 ID，跨节点协商时拒绝缺失或不匹配的 ID。两端 OwnerFs 均须显式配置 `transport = "ub-ctp"`，`data_mode` 可为 `hixl` 或 `auto`。`auto` 不根据设备型号推断链路。两端均须使用与 Node 配套的 `libafs_hixl.so`，保留 mTLS、`cluster_nodes` 和 `trusted_peers`，省略 `device_listen_port` 和 `fabric_mem_*`。`HCCL_INTRA_ROCE_ENABLE` 须缺省或为 `0`。
 
 `link_priority` 仅用于 UB CTP，可省略或设为 `PEER2NET`、`PEER2PEER`。显式配置时，部署方须确认实际加载的 HIXL 9.3.0 系列 SDK 支持该选项，Node 不检测此能力。健康检查的 `ub_super_pod_id` 表示硬件域，`configured_link_priority` 仅表示本地配置偏好。首选链路不可用时，SDK 可选择其他链路，实际选路以 SDK 匹配日志为准。切换前排空并停止两端 Node，同步更新二进制、模块和配置。
