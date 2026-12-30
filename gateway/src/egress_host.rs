@@ -119,7 +119,7 @@ impl EgressHost {
                 "egress configuration: control_socket is placed by the hosting process".into(),
             );
         }
-        let mut config: EgressServiceConfig = serde_json::from_value(section.clone())
+        let mut config: EgressServiceConfig = adx_core::compat::from_value(section.clone())
             .map_err(|error| format!("egress configuration: {error}"))?;
         config.control_socket = node.control_socket.unwrap_or_else(|| {
             node.route_socket
@@ -286,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn the_embedded_form_rejects_node_only_and_unknown_keys() {
+    fn embedded_requires_endpoint_and_reserves_the_node_control_socket() {
         let node = EmbeddedNode {
             control_socket: None,
             route_socket: PathBuf::from("/run/adx/route.sock"),
@@ -298,16 +298,15 @@ mod tests {
                 "sandbox_cidr": "10.233.16.0/20",
                 "control_socket": "/run/adx/x.sock"
             }),
-            serde_json::json!({
-                "endpoint": "0.0.0.0:18080",
-                "sandbox_cidr": "10.233.16.0/20",
-                "diversion_address": "0.0.0.0:18080"
-            }),
-            serde_json::json!({"endpoint": "0.0.0.0:18080", "tls": null}),
+            serde_json::json!({"endpoint": "0.0.0.0:18080", "head_read_timeout_seconds": null}),
             serde_json::json!({"sandbox_cidr": "10.233.16.0/20", "providers": []}),
             serde_json::json!({"providers": []}),
         ] {
             assert!(EgressHost::embedded(&section, node.clone()).is_err());
         }
+        let section = serde_json::json!({"endpoint":"0.0.0.0:18080", "sandbox_cidr":"10.233.16.0/20", "diversion_address":"0.0.0.0:19000", "tls":null});
+        let config = EgressHost::embedded(&section, node).unwrap();
+        assert_eq!(config.endpoint, "0.0.0.0:18080");
+        assert!(config.internal_endpoints.is_empty());
     }
 }

@@ -24,9 +24,11 @@ pub mod scheduling;
 pub mod secret_storage;
 pub mod volumes;
 
-/// Reject ignored fields at request and configuration boundaries for structs
-/// that also appear in extensible records. Serde buffers internally tagged
-/// enums, so their variant fields need separate checks.
+pub use adx_compat as compat;
+
+/// Retain the strict reader for earlier adx-run releases. Use native Serde
+/// for extensible records and messages. Reserve `compat` diagnostics for
+/// configuration and public input.
 pub fn reject_ignored_fields<'de, D, T>(input: D) -> std::result::Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,

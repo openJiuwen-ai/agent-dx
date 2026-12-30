@@ -224,13 +224,21 @@ async fn managed_lifecycle_routes_report_binding_and_platform_state() {
     assert_eq!(resumed["ready"], true);
     assert_eq!(resumed["binding"], created["binding"]);
 
-    for (method, action, body, expected) in [
+    for (action, extra, phase) in [
         (
-            "POST",
             "activate",
             serde_json::json!({"unexpected":true}),
-            StatusCode::BAD_REQUEST,
+            "running",
         ),
+        ("pause", serde_json::json!({"extra":1}), "paused"),
+        ("resume", serde_json::json!({}), "running"),
+    ] {
+        let (status, body) = call(&mut sender, "POST", &format!("{path}/{action}"), extra).await;
+        assert_eq!(status, StatusCode::OK, "{action}: {body}");
+        assert_eq!(body["runtime_phase"], phase);
+        assert_eq!(body["binding"], created["binding"]);
+    }
+    for (method, action, body, expected) in [
         (
             "POST",
             "activate",
@@ -247,12 +255,6 @@ async fn managed_lifecycle_routes_report_binding_and_platform_state() {
             "POST",
             "pause",
             serde_json::json!({"timeout_seconds":3601}),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            "POST",
-            "pause",
-            serde_json::json!({"extra":1}),
             StatusCode::BAD_REQUEST,
         ),
         (

@@ -42,6 +42,7 @@ impl S3Source {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "MountSource")]
 pub enum StorageSource {
     Image(String),
     S3(S3Source),
@@ -74,7 +75,6 @@ impl Rootfs {
 
 /// Creation attributes for a new Local bind source; existing directories are unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CreateOptions {
     pub uid: u32,
     pub gid: u32,
@@ -104,11 +104,60 @@ impl CreateOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum MountSource {
     Inline(StorageSource),
     Volume(crate::volumes::VolumeRef),
+}
+
+// The wire object has one source, plus optional metadata. An untagged
+// fallback could silently reinterpret malformed inline storage as a volume.
+impl<'de> Deserialize<'de> for MountSource {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+            d: D,
+        ) -> std::result::Result<Option<T>, D::Error> {
+            T::deserialize(d).map(Some)
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Source {
+            #[serde(rename = "Image", deserialize_with = "present")]
+            image: Option<String>,
+            #[serde(rename = "S3", deserialize_with = "present")]
+            s3: Option<S3Source>,
+            #[serde(rename = "Local", deserialize_with = "present")]
+            local: Option<String>,
+            #[serde(deserialize_with = "present")]
+            volume_id: Option<String>,
+            #[serde(deserialize_with = "present")]
+            volume_uid: Option<Option<String>>,
+        }
+        let s: Source = crate::compat::object(input)?;
+        match (s.image, s.s3, s.local, s.volume_id, s.volume_uid) {
+            (Some(image), None, None, None, None) => Ok(StorageSource::Image(image).into()),
+            (None, Some(s3), None, None, None) => Ok(StorageSource::S3(s3).into()),
+            (None, None, Some(local), None, None) => Ok(StorageSource::Local(local).into()),
+            (None, None, None, Some(id), uid) => Ok(Self::Volume(crate::volumes::VolumeRef {
+                id,
+                uid: uid.flatten(),
+            })),
+            _ => Err(serde::de::Error::custom(
+                "exactly one mount source is required",
+            )),
+        }
+    }
+}
+
+impl TryFrom<MountSource> for StorageSource {
+    type Error = &'static str;
+    fn try_from(source: MountSource) -> std::result::Result<Self, Self::Error> {
+        match source {
+            MountSource::Inline(inline) => Ok(inline),
+            MountSource::Volume(_) => Err("inline storage source required"),
+        }
+    }
 }
 
 impl MountSource {
@@ -473,7 +522,6 @@ impl WorkloadProcess {
 
 /// Numeric identity configured in sandboxd's target OCI bundle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProcessUser {
     pub uid: u32,
     pub gid: u32,

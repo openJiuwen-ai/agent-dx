@@ -18,9 +18,8 @@ use std::{
 };
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "adx_agent_core::compat::flattened")]
     activator: ActivatorConfig,
     listen: SocketAddr,
     environment_url: String,
@@ -35,6 +34,7 @@ struct Settings {
     #[serde(default = "shutdown_timeout_seconds")]
     shutdown_timeout_seconds: u64,
 }
+
 fn shutdown_timeout_seconds() -> u64 {
     15
 }
@@ -91,8 +91,9 @@ async fn index_command(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut settings: Settings =
-        serde_json::from_slice(&std::fs::read(std::env::var("ADX_ACTIVATOR_CONFIG")?)?)?;
+    let mut settings: Settings = adx_agent_core::compat::from_slice(&std::fs::read(
+        std::env::var("ADX_ACTIVATOR_CONFIG")?,
+    )?)?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     if !args.is_empty() {
         return index_command(&settings.activator, &args).await;
@@ -403,6 +404,12 @@ mod tests {
         assert!(settings.environment_api_key_envs.is_empty());
 
         config["request_timeout_second"] = json!(10);
+        let extended: Settings = adx_core::compat::from_value(config.clone()).unwrap();
+        assert_eq!(
+            extended.activator.request_timeout(),
+            settings.activator.request_timeout()
+        );
+        config["request_timeout_seconds"] = json!("bad");
         assert!(serde_json::from_value::<Settings>(config).is_err());
     }
 }

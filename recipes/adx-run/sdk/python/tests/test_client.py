@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "src"))
@@ -24,7 +25,16 @@ from adx_run.errors import (  # noqa: E402
     UnavailableError,
 )
 from adx_run.models import (  # noqa: E402
-    AliasRule, AliasSnapshot, Resources, Service, TemplateDraft, TemplateRef, VersionWeight,
+    AliasRule,
+    AliasSnapshot,
+    LifecycleHook,
+    LifecycleHooks,
+    LifecyclePolicy,
+    Resources,
+    Service,
+    TemplateDraft,
+    TemplateRef,
+    VersionWeight,
 )
 
 TOKEN = "tenant-token-abcdef0123456789"
@@ -95,6 +105,31 @@ class RequestShapeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.headers["x-trace-id"], "trace-req")
         self.assertEqual(json.loads(request.content), draft.to_json())
         self.assertEqual(template["version"], "1")
+
+    async def test_publish_template_preserves_lifecycle_hooks_and_grace(self):
+        gateway = MockGateway()
+        draft = replace(
+            make_draft(),
+            lifecycle=LifecyclePolicy(
+                hooks=LifecycleHooks(
+                    pre_pause=LifecycleHook(command=("/app/pre.sh",), timeout_seconds=10),
+                    post_resume=LifecycleHook(command=("/app/post.sh",), timeout_seconds=5),
+                ),
+                termination_grace_period_seconds=30,
+            ),
+        )
+        gateway.queue(
+            httpx.Response(200, json={"template": {**draft.to_json(), "version": "1"}})
+        )
+        client = make_client(gateway)
+        await client.publish_template(draft)
+        await client.close()
+        body = json.loads(gateway.requests[0].content)
+        self.assertEqual(body["lifecycle"], draft.lifecycle.to_json())
+        self.assertEqual(
+            body["lifecycle"]["hooks"]["pre_pause"]["exec"]["command"], ["/app/pre.sh"]
+        )
+        self.assertEqual(body["lifecycle"]["termination_grace_period_seconds"], 30)
 
     async def test_invalid_draft_never_reaches_the_network(self):
         gateway = MockGateway()

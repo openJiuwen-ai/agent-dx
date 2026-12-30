@@ -70,7 +70,6 @@ impl std::fmt::Display for ShutdownMode {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Service {
     pub id: String,
     pub role: Role,
@@ -80,7 +79,7 @@ pub struct Service {
     pub env: BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Tracing {
     /// OTLP/HTTP endpoints. Empty disables tracing. The first entry is used;
     /// the remaining entries are deployment-level reserves.
@@ -192,9 +191,8 @@ fn redis_url_uses_tls(url: &str) -> bool {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Deployment {
-    #[serde(default, deserialize_with = "adx_core::reject_ignored_fields")]
+    #[serde(default)]
     pub runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
     #[serde(default)]
     pub logging: crate::logging::Policy,
@@ -290,7 +288,6 @@ impl Profile {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ProfileDeployment {
     schema_version: u32,
     profile: Profile,
@@ -337,7 +334,6 @@ struct ProfileDeployment {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ServiceOverride {
     #[serde(default)]
     config: Option<Value>,
@@ -345,7 +341,6 @@ struct ServiceOverride {
     env: BTreeMap<String, String>,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct RedisConfig {
     pub bind: std::net::IpAddr,
     pub port: u16,
@@ -363,8 +358,8 @@ pub(crate) enum Fsync {
 }
 impl RedisConfig {
     pub(crate) fn parse(value: &Value) -> Result<Self> {
-        let config: Self =
-            serde_json::from_value(value.clone()).map_err(|_| "invalid managed Redis config")?;
+        let config: Self = adx_core::compat::from_value(value.clone())
+            .map_err(|_| "invalid managed Redis config")?;
         if config.port == 0
             || !config.data_dir.is_absolute()
             || config
@@ -431,16 +426,26 @@ pub struct Process {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AfsServiceConfig {
     config_file: PathBuf,
     #[serde(default)]
     health_url: Option<String>,
 }
 
+#[cfg(test)]
+#[test]
+fn afs_service_extension_does_not_change_the_selected_config() {
+    let parsed = AfsServiceConfig::parse(
+        &serde_json::json!({"config_file":"/tmp/meta.toml","unknown":true}),
+    )
+    .unwrap();
+    assert_eq!(parsed.config_file, PathBuf::from("/tmp/meta.toml"));
+    assert!(parsed.health_url.is_none());
+}
+
 impl AfsServiceConfig {
     fn parse(value: &Value) -> Result<Self> {
-        let config: Self = serde_json::from_value(value.clone())
+        let config: Self = adx_core::compat::from_value(value.clone())
             .map_err(|error| format!("invalid AFS config: {error}"))?;
         if !config.config_file.is_absolute() {
             return Err("AFS config_file must be absolute".into());
@@ -514,32 +519,41 @@ impl Deployment {
             return Err("deployment configuration must use a .yaml or .yml extension".into());
         }
         let bytes = fs::read(path)?;
-        let mut value: Value = serde_saphyr::from_slice(&bytes)
+        let value: Value = serde_saphyr::from_slice(&bytes)
             .map_err(|error| format!("invalid deployment YAML: {error}"))?;
-        map_string_values(&mut value, expand_environment_string)?;
+        if value.get("profile").is_none() {
+            for key in [
+                "service_overrides",
+                "internal_security",
+                "ingress_http_listen",
+                "unauthenticated_tenant",
+            ] {
+                if value.get(key).is_some() {
+                    return Err(format!("{key} requires a profile").into());
+                }
+            }
+        }
+        if value.get("profile").is_some() && value.get("services").is_some() {
+            return Err("profile and services are mutually exclusive".into());
+        }
         // Preserve the distinction between an inherited profile default and an explicit bind.
         let root_only = value.get("profile").is_some()
             && value
                 .pointer("/runtime_profile/bootstrap")
                 .and_then(Value::as_object)
-                .is_some_and(|fields| fields.len() == 1 && fields.contains_key("root"));
-        let mut deployment = if value.get("profile").is_some() {
-            let profile: ProfileDeployment = serde_json::from_value(value)
-                .map_err(|error| format!("invalid profile configuration: {error}"))?;
-            resolve_profile(profile)?
-        } else {
-            let runtime = &value["runtime_profile"];
-            if runtime.get("bootstrap").is_none() && runtime["rootfs"]["type"] == "local" {
-                let package = value["package_dir"].as_str().ok_or("missing package_dir")?;
-                let class = runtime["rootfs"]["runtime_class"]
-                    .as_str()
-                    .unwrap_or_default();
-                value["runtime_profile"]["bootstrap"] =
-                    serde_json::to_value(local_bootstrap(Path::new(package), class)?)?;
-            }
-            serde_json::from_value(value)
-                .map_err(|error| format!("invalid deployment configuration: {error}"))?
-        };
+                .is_some_and(|fields| {
+                    fields.contains_key("root")
+                        && ![
+                            "type",
+                            "image",
+                            "target",
+                            "entrypoint",
+                            "image_process_config",
+                        ]
+                        .iter()
+                        .any(|key| fields.contains_key(*key))
+                });
+        let mut deployment = resolve_config(value)?;
         if let Some(env_var) = deployment.redis_password_env.take() {
             deployment.redis_url =
                 adx_core::redis_url::resolve(&deployment.redis_url, Some(&env_var))?;
@@ -670,7 +684,7 @@ impl Deployment {
     /// Serialize resolved configuration with literal dollar signs preserved on reload.
     pub fn effective_yaml(&self) -> Result<String> {
         let mut value = serde_json::to_value(self)?;
-        map_string_values(&mut value, |text| Ok(text.replace('$', "$$")))?;
+        map_string_values(&mut value, &mut |text| Ok(text.replace('$', "$$")))?;
         serde_saphyr::to_string(&value)
             .map_err(|error| format!("cannot serialize effective deployment: {error}").into())
     }
@@ -1330,13 +1344,13 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
     if let Some(patch) = input.logging {
         let mut logging = serde_json::to_value(&deployment.logging)?;
         merge_value(&mut logging, patch);
-        deployment.logging = serde_json::from_value(logging)
+        deployment.logging = adx_core::compat::from_value(logging)
             .map_err(|error| format!("invalid logging override: {error}"))?;
     }
     if let Some(patch) = input.tracing {
         let mut tracing = serde_json::to_value(&deployment.tracing)?;
         merge_value(&mut tracing, patch);
-        deployment.tracing = serde_json::from_value(tracing)
+        deployment.tracing = adx_core::compat::from_value(tracing)
             .map_err(|error| format!("invalid tracing override: {error}"))?;
     }
     if let Some(patch) = input.runtime_profile {
@@ -1351,19 +1365,35 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
         }
         let mut environment = serde_json::to_value(&deployment.runtime_profile)?;
         merge_value(&mut environment, patch);
-        deployment.runtime_profile = adx_core::reject_ignored_fields(environment)
+        deployment.runtime_profile = adx_core::compat::from_value(environment)
             .map_err(|error| format!("invalid environment override: {error}"))?;
     }
-    let http_listeners = input.ingress_http_listen.map(
-        |listen| serde_json::json!([{"listen":listen,"tls":false,"allow_http_credentials":true}]),
-    );
+    #[derive(Deserialize, Serialize, PartialEq)]
+    struct Listener {
+        listen: std::net::SocketAddr,
+        #[serde(default)]
+        tls: bool,
+        #[serde(default)]
+        allow_http_credentials: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        allowed_routes: Option<Vec<Value>>,
+    }
+    let http_listeners = input.ingress_http_listen.map(|listen| {
+        [Listener {
+            listen,
+            tls: false,
+            allow_http_credentials: true,
+            allowed_routes: None,
+        }]
+    });
     for (role, patch) in input.service_overrides {
         if role == Role::Ingress {
             if let (Some(expected), Some(listeners)) = (
                 &http_listeners,
                 patch.env.get("ADX_DATA_PLANE_INGRESS_LISTENERS"),
             ) {
-                if serde_json::from_str::<Value>(listeners)? != *expected {
+                let actual: Vec<Listener> = adx_core::compat::from_str(listeners)?;
+                if actual.as_slice() != expected {
                     return Err("ingress_http_listen conflicts with service_overrides.ingress.env.ADX_DATA_PLANE_INGRESS_LISTENERS".into());
                 }
             }
@@ -1450,7 +1480,7 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
             .ok_or("ingress_http_listen requires an Ingress role")?;
         ingress.env.insert(
             "ADX_DATA_PLANE_INGRESS_LISTENERS".into(),
-            listeners.to_string(),
+            serde_json::to_string(&listeners)?,
         );
         for key in [
             "ADX_DATA_PLANE_INGRESS_TLS_CERT",
@@ -1499,7 +1529,104 @@ fn merge_value(target: &mut Value, patch: Value) {
     }
 }
 
-fn map_string_values(value: &mut Value, transform: fn(&str) -> Result<String>) -> Result<()> {
+fn default_local_bootstrap(value: &mut Value) -> Result<()> {
+    let runtime = &value["runtime_profile"];
+    if runtime.get("bootstrap").is_none() && runtime["rootfs"]["type"] == "local" {
+        let package = value["package_dir"].as_str().ok_or("missing package_dir")?;
+        let class = runtime["rootfs"]["runtime_class"]
+            .as_str()
+            .unwrap_or_default();
+        value["runtime_profile"]["bootstrap"] =
+            serde_json::to_value(local_bootstrap(Path::new(package), class)?)?;
+    }
+    Ok(())
+}
+
+// Resolve the profile once. A missing variable is an error only if the
+// corresponding input survives decoding, including partial profile overrides.
+fn resolve_config(mut source: Value) -> Result<Deployment> {
+    use adx_core::compat::decode_known;
+
+    let mut expanded = source.clone();
+    let mut failed = false;
+    map_string_values(&mut expanded, &mut |text| {
+        expand_environment_string(text).or_else(|_| {
+            failed = true;
+            Ok(text.to_owned())
+        })
+    })?;
+    let profile = expanded.get("profile").is_some();
+    let mut deployment = if profile {
+        let input = decode_known::<ProfileDeployment>(&mut expanded)
+            .map_err(|error| format!("invalid profile configuration: {error}"))?;
+        resolve_profile(input)?
+    } else {
+        default_local_bootstrap(&mut expanded)?;
+        decode_known::<Deployment>(&mut expanded)
+            .map_err(|error| format!("invalid deployment configuration: {error}"))?
+    };
+
+    // Only these service configs are consumed by deployment itself. Others
+    // belong to the target binary and must not be projected onto a local schema.
+    for (index, service) in deployment.services.iter_mut().enumerate() {
+        match service.role {
+            Role::Redis => {
+                decode_known::<RedisConfig>(&mut service.config)
+                    .map_err(|_| "invalid managed Redis config")?;
+            }
+            Role::AfsMeta | Role::AfsNode => {
+                decode_known::<AfsServiceConfig>(&mut service.config)
+                    .map_err(|error| format!("invalid AFS config: {error}"))?;
+            }
+            _ => continue,
+        }
+        if failed {
+            let entry = if profile {
+                expanded["service_overrides"].get_mut(service.role.name())
+            } else {
+                expanded["services"].get_mut(index)
+            };
+            if let Some(config) = entry.and_then(|entry| entry.get_mut("config")) {
+                retain_fields(config, &service.config);
+            }
+        }
+    }
+    if failed {
+        // Profile overrides are untyped until merged with their defaults.
+        if profile {
+            expanded["logging"] = serde_json::to_value(&deployment.logging)?;
+            expanded["tracing"] = serde_json::to_value(&deployment.tracing)?;
+            expanded["runtime_profile"] = serde_json::to_value(&deployment.runtime_profile)?;
+        }
+        retain_fields(&mut source, &expanded);
+        map_string_values(&mut source, &mut expand_environment_string)?;
+    }
+    Ok(deployment)
+}
+
+fn retain_fields(input: &mut Value, shape: &Value) {
+    match (input, shape) {
+        (Value::Object(fields), Value::Object(known)) => fields.retain(|key, value| {
+            if let Some(child) = known.get(key) {
+                retain_fields(value, child);
+                true
+            } else {
+                false
+            }
+        }),
+        (Value::Array(items), Value::Array(known)) => {
+            for (item, child) in items.iter_mut().zip(known) {
+                retain_fields(item, child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn map_string_values(
+    value: &mut Value,
+    transform: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<()> {
     match value {
         Value::String(text) => *text = transform(text)?,
         Value::Array(values) => {

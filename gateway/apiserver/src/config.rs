@@ -1,7 +1,6 @@
 use serde::Deserialize;
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Discovery {
     pub redis_url: String,
     pub namespace: String,
@@ -49,7 +48,6 @@ pub enum WorkspaceAffinityErrorPolicy {
 }
 /// Optional Workspace ownership affinity; disabled when the section is absent.
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkspaceAffinity {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -67,7 +65,6 @@ pub struct WorkspaceAffinity {
 pub use adx_core::oversubscription::Oversubscription;
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Config {
     /// An explicit object enables limit-derived requests; absence preserves caller requests.
     #[serde(default)]
@@ -77,7 +74,7 @@ pub struct Config {
     pub oversubscription_file: Option<PathBuf>,
     #[serde(default)]
     pub e2b: Option<crate::e2b::Config>,
-    #[serde(default, deserialize_with = "adx_core::reject_ignored_fields")]
+    #[serde(default)]
     pub runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
     /// Deployment-owned parent directories for explicit Local rootfs sources.
     #[serde(default)]

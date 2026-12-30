@@ -167,7 +167,7 @@ flowchart LR
 
 ## 网关鉴权
 
-启用 E2B 兼容入口即使用 Gateway 鉴权，无独立 `gatewayEnvdAuth` 开关。旧配置中的该字段会因未知字段校验在启动时拒绝，升级时必须移除；不提供 legacy alias。原生 envd 服务配置仍可显式使用 guest-token 模式。该入口须使用 ACL 后端和当前鉴权模式产生的快照。配置片段如下，地址须替换为实际观测且验证过的同节点 Relay 来源，通常为 sandbox bridge IP：
+启用 E2B 兼容入口即使用 Gateway 鉴权，无独立 `gatewayEnvdAuth` 开关。旧配置中的该字段会被忽略并限频告警。即使其值为 `false`，Gateway 鉴权仍然启用，可信来源和运行时配置校验仍然生效。原生 envd 服务配置仍可显式使用 guest-token 模式。该入口须使用 ACL 后端和当前鉴权模式产生的快照。配置片段如下，地址须替换为实际观测且验证过的同节点 Relay 来源，通常为 sandbox bridge IP：
 
 ```json
 {

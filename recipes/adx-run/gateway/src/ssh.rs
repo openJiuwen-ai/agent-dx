@@ -40,13 +40,11 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct KeyGrant {
     pub public_key: String,
     pub tenant_id: String,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SshConfig {
     pub bind: SocketAddr,
     pub host_key: PathBuf,

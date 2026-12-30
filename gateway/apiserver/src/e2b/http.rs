@@ -308,7 +308,6 @@ fn create_execution_error(status: Status) -> Status {
     }
 }
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ListCursor {
     after: String,
     query_digest: String,
@@ -596,7 +595,7 @@ async fn action(
                     "snapshot request must be an object",
                 ));
             }
-            let input: SnapshotRequest = serde_json::from_value(value).map_err(|_| {
+            let input: SnapshotRequest = adx_core::compat::from_value(value).map_err(|_| {
                 validation(ValidationError::unsupported(
                     "snapshot option is not supported",
                 ))
@@ -684,7 +683,7 @@ async fn connect(
     caller: &pb::CallerContext,
 ) -> Result<(u16, Value), Status> {
     let input: ConnectRequest =
-        serde_json::from_value(body(request.into_body(), BODY_LIMIT).await?)
+        adx_core::compat::from_value(body(request.into_body(), BODY_LIMIT).await?)
             .map_err(|_| Status::invalid_argument("invalid connect request"))?;
     input.validate().map_err(validation)?;
     let timeout = input.timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
@@ -714,8 +713,9 @@ async fn resume(
     id: &str,
     caller: &pb::CallerContext,
 ) -> Result<(u16, Value), Status> {
-    let input: ResumeRequest = serde_json::from_value(body(request.into_body(), BODY_LIMIT).await?)
-        .map_err(|_| Status::invalid_argument("invalid resume request"))?;
+    let input: ResumeRequest =
+        adx_core::compat::from_value(body(request.into_body(), BODY_LIMIT).await?)
+            .map_err(|_| Status::invalid_argument("invalid resume request"))?;
     input.validate().map_err(validation)?;
     let owner = sandbox_owner(api, id, caller, true).await?;
     let record = owner
@@ -782,7 +782,7 @@ fn snapshot_payload(input: SnapshotRequest) -> Value {
         .map_or_else(|| json!({}), |name| json!({"name": name}))
 }
 fn pause_request(value: Value) -> Result<PauseRequest, Status> {
-    serde_json::from_value(value).map_err(|_| Status::invalid_argument("invalid E2B request"))
+    adx_core::compat::from_value(value).map_err(|_| Status::invalid_argument("invalid E2B request"))
 }
 async fn snapshots(api: &Api, query: &str, caller: &pb::CallerContext) -> Result<Value, Status> {
     let query: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
@@ -859,7 +859,7 @@ async fn delete_snapshot(api: &Api, id: &str, caller: &pb::CallerContext) -> Res
 pub(super) async fn decode<T: serde::de::DeserializeOwned>(
     request: Request<Incoming>,
 ) -> Result<T, Status> {
-    serde_json::from_value(body(request.into_body(), BODY_LIMIT).await?)
+    adx_core::compat::from_value(body(request.into_body(), BODY_LIMIT).await?)
         .map_err(|_| Status::invalid_argument("invalid E2B request"))
 }
 fn operation_id(prefix: &str) -> String {

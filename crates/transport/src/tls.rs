@@ -163,7 +163,6 @@ pub enum PeerMode {
     CaOnly,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TlsFiles {
     #[serde(default)]
     pub mode: crate::rpc::SecurityMode,

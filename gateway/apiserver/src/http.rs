@@ -154,7 +154,8 @@ impl Api {
             trace::traceparent_header(request.headers().get("traceparent")),
             header(&request, "tracestate"),
             correlation,
-        );
+        )
+        .with_request_correlation_headers(request.headers());
         let trace_id_header = if trace.is_recording() {
             trace.trace_id()
         } else {
@@ -176,6 +177,7 @@ impl Api {
         };
         let _ = request_context.inject(request.headers_mut());
         let request_id = request_context.request_id;
+        trace.attribute("request.id", request_id.clone());
         let context = trace.scope(trace::traceparent).unwrap_or_default();
         let mut response = trace
             .run(async {
@@ -461,8 +463,9 @@ impl Api {
                         "Activator service identity required",
                     ));
                 }
-                let change = serde_json::from_value(body(request.into_body(), 4096).await?)
-                    .map_err(|_| Status::invalid_argument("invalid snapshot reference change"))?;
+                let change = crate::snapshot_preparation::parse_change(
+                    body(request.into_body(), 4096).await?,
+                )?;
                 self.environment_service
                     .update_snapshot_reference(&caller, id, &change)
                     .await?;
@@ -514,6 +517,7 @@ impl Api {
                 "host-path-lookup-v1",
                 "workspace-quota-termination-v1",
                 "inline-access-v1",
+                "lifecycle-hooks-v1",
             ];
             return plain(200, json!({"capabilities": capabilities}));
         }
@@ -682,7 +686,9 @@ impl Api {
                 Err(error) => error_response(error, &request_id, None, None, false),
             };
         }
-        let mut input = match body(request.into_body(), 1048576).await {
+        // Network PUT uses an explicit {} to clear the policy. Do not synthesize it.
+        let allow_empty = method != "PUT" || !path.ends_with("/network");
+        let mut input = match json_body(request.into_body(), 1_048_576, allow_empty).await {
             Ok(v) => v,
             Err(error) => return error_response(error, &request_id, None, None, false),
         };
@@ -1010,13 +1016,18 @@ impl Api {
         let value = match (method, path.strip_prefix("/api/admin/v1/keys/")) {
             ("POST", None) => {
                 #[derive(serde::Deserialize)]
-                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                #[serde(rename_all = "camelCase")]
                 struct Input {
                     tenant_id: String,
                     #[serde(default)]
                     expires_at_unix_seconds: u64,
                 }
-                let input: Input = serde_json::from_value(body)
+                if body.get("administrator").is_some() {
+                    return Err(Status::invalid_argument(
+                        "cannot issue an administrator key",
+                    ));
+                }
+                let input: Input = adx_core::compat::from_value(body)
                     .map_err(|_| Status::invalid_argument("invalid key request"))?;
                 let result = self
                     .clients
@@ -1097,7 +1108,7 @@ impl Api {
         match method {
             "POST" => {
                 #[derive(serde::Deserialize)]
-                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                #[serde(rename_all = "camelCase")]
                 struct Input {
                     path: String,
                     #[serde(default)]
@@ -1108,12 +1119,12 @@ impl Api {
                     denial: Option<DenialInput>,
                 }
                 #[derive(serde::Deserialize)]
-                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                #[serde(rename_all = "camelCase")]
                 struct DenialInput {
                     code: String,
                     message: String,
                 }
-                let input: Input = serde_json::from_value(body)
+                let input: Input = adx_core::compat::from_value(body)
                     .map_err(|_| Status::invalid_argument("invalid denied host path request"))?;
                 contract::validate_denied_host_path(&input.path)?;
                 let denial = input
@@ -1346,7 +1357,6 @@ fn page_size(query: &HashMap<String, String>) -> Result<u32, Status> {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct InstancePageCursor {
     after: String,
     tenant_id: String,
@@ -1503,6 +1513,10 @@ pub(crate) fn parse_json_body(bytes: &[u8]) -> Result<Value, serde_json::Error> 
 }
 
 pub(crate) async fn body(body: Incoming, limit: usize) -> Result<Value, Status> {
+    json_body(body, limit, true).await
+}
+
+async fn json_body(body: Incoming, limit: usize, allow_empty: bool) -> Result<Value, Status> {
     let bytes = tokio::time::timeout(
         Duration::from_secs(10),
         http_body_util::Limited::new(body, limit).collect(),
@@ -1511,7 +1525,7 @@ pub(crate) async fn body(body: Incoming, limit: usize) -> Result<Value, Status> 
     .map_err(|_| Status::deadline_exceeded("request body timeout"))?
     .map_err(|_| Status::out_of_range("request body too large"))?
     .to_bytes();
-    if bytes.is_empty() {
+    if allow_empty && bytes.is_empty() {
         return Ok(json!({}));
     }
     parse_json_body(&bytes).map_err(|_| Status::invalid_argument("invalid JSON request"))

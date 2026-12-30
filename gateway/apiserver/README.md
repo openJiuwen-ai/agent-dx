@@ -168,8 +168,28 @@ falling back to the request when the limit is omitted or zero, and reserves
 conversion. Runtime limits remain unchanged. With neither supplied, CPU and
 memory limits default to 1000 millicores and 2048 MiB; disk defaults to zero.
 Native snapshot preparations use the same conversion and reuse the first
-registered resources for the same tenant, preparation UUID and input. A queued
-or Pending create with the same tenant, Environment ID and nonempty request ID
+registered resources for the same tenant, preparation UUID and input.
+Retry a preparation with the same UUID and request body, including optional
+fields. The registration digest covers the complete parsed JSON, even fields
+this server ignores during execution. Adding, removing or changing a field
+under the same UUID returns HTTP 409 for a different valid input. The digest
+excludes `registration_deadline_unix_ms`, which limits first registration,
+and `environment.access`, which seeds never inherit.
+
+A `rootfs` object and a string encoding the same JSON object share one
+registration. Whitespace, member order and equivalent escapes do not
+affect retries. Both forms reject duplicate keys with HTTP 400. Plain
+image names remain strings.
+
+An older API Server that hashes the original embedded JSON string assigns a
+different registration name to the same request. A retry across that boundary
+can return HTTP 409 in either direction. Before upgrading or rolling back,
+stop submitting new preparations with embedded JSON strings and finish
+outstanding retries on replicas using the original registration rule.
+Use a JSON object or the top-level `image` for new preparations throughout
+the mixed-version and rollback window. Keep the original body on retries.
+
+A queued or Pending create with the same tenant, Environment ID and nonempty request ID
 keeps its first admitted requests and limits, including after a ratio change.
 Existing Environments and resumes keep their persisted resources. New
 snapshot-based Environments resolve source defaults and apply the current

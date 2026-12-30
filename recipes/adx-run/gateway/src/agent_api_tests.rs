@@ -260,6 +260,44 @@ async fn json(response: Response<Incoming>) -> serde_json::Value {
     serde_json::from_slice(&response.collect().await.unwrap().to_bytes()).unwrap()
 }
 
+fn assert_environment_trace_spans(
+    exporter: &opentelemetry_sdk::trace::InMemorySpanExporter,
+    provider: &opentelemetry_sdk::trace::SdkTracerProvider,
+    expected: &str,
+) {
+    provider.force_flush().unwrap();
+    let spans = exporter.get_finished_spans().unwrap();
+    let attribute = |span: &opentelemetry_sdk::trace::SpanData, key: &str| {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == key)
+            .map(|attribute| attribute.value.to_string())
+    };
+    let ingress = spans
+        .iter()
+        .find(|span| attribute(span, "adx.component").is_some())
+        .expect("ingress span missing");
+    let relay = spans
+        .iter()
+        .find(|span| span.name == "relay.connect")
+        .expect("relay.connect span missing");
+    assert_eq!(
+        ingress.span_context.trace_id(),
+        relay.span_context.trace_id(),
+        "Ingress and Relay must share the trace"
+    );
+    for span in [ingress, relay] {
+        for key in ["instance_id", "instance.id", "environment.id"] {
+            assert_eq!(
+                attribute(span, key).as_deref(),
+                Some(expected),
+                "{} missing {key}={expected}",
+                span.name
+            );
+        }
+    }
+}
+
 async fn remote_control_arc(
     inner: Arc<adx_activator::Activator>,
 ) -> adx_agent_api::activator::ActivatorClient {
@@ -310,10 +348,12 @@ async fn agent_configuration_builds_client_and_validates_deadline() {
             Some(adx_agent_api::Error::Invalid(_))
         ));
     }
-    assert!(serde_json::from_value::<AgentConfig>(serde_json::json!({
+    let legacy: AgentConfig = adx_agent_core::compat::from_value(serde_json::json!({
         "embedded": {"redis_url": "redis://127.0.0.1:6379", "namespace": "agent"}
     }))
-    .is_err());
+    .unwrap();
+    assert!(legacy.activator.is_none());
+    assert!(AgentApi::new(legacy).await.is_err());
 }
 
 #[tokio::test]
@@ -1068,6 +1108,31 @@ async fn agent_routes_require_only_the_adx_auth_header() {
 #[tokio::test]
 async fn unified_access_forwards_payloads_and_returns_binding_headers() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const ISOLATED: &str = "ADX_AGENT_API_UNIFIED_TRACE_CHILD";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "agent_api_tests::unified_access_forwards_payloads_and_returns_binding_headers",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && (stdout.contains("1 passed") || stderr.contains("1 passed")),
+            "isolated test did not pass: status={} stdout={stdout} stderr={stderr}",
+            output.status
+        );
+        return;
+    }
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
     const QUERY: &str = "instance=desk&token=a%2fb&room=A%20B&room&flag=&q=a+b&&q=%2F";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1174,6 +1239,7 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         binding_id: "user:a/中文%2F".into(),
     };
     let binding = state.create_binding(scope).await.unwrap();
+    let binding_environment = binding.current.environment_id.clone();
     for id in ["api", &binding.current.environment_id] {
         let route: RouteInfo = serde_json::from_value(serde_json::json!({"instanceID":id,"instanceStatus":{"code":3},"tenantID":"tenant","environmentID":format!("runtime-{id}"),"environmentIP":"127.0.0.1","nodeProxyAddress":node_address.to_string()})).unwrap();
         node.activate_route(
@@ -1267,7 +1333,13 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         } else {
             IngressSecurity::AuthenticatedHttp
         };
+        let expected_environment = if selector.contains("urn:adx:instance:") {
+            "api"
+        } else {
+            binding_environment.as_str()
+        };
         let (mut sender, server, client) = connection(gateway.clone(), security).await;
+        exporter.reset();
         let mut req = Request::builder()
             .method("POST")
             .uri(format!("/agent/http/chat?{selector}&port={port}&{QUERY}"))
@@ -1310,10 +1382,12 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         assert!(!headers.contains_key("x-auth"));
         assert!(!headers.contains_key("x-adx-parameters"));
         assert!(!headers.contains_key("x-adx-binding-id"));
+        assert_environment_trace_spans(&exporter, &provider, expected_environment);
         client.abort();
         server.abort();
 
         let (mut sender, server, client) = connection(gateway.clone(), security).await;
+        exporter.reset();
         let mut req = Request::builder()
             .uri(format!("/agent/ws/socket?{selector}&port={port}&{QUERY}"))
             .header("host", "public.example")
@@ -1353,6 +1427,7 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         assert!(!headers.contains_key("x-auth"));
         assert_eq!(headers["sec-websocket-protocol"], "chat");
         assert!(!headers.contains_key("x-adx-binding-id"));
+        assert_environment_trace_spans(&exporter, &provider, expected_environment);
         client.abort();
         server.abort();
         if tenant_key.is_none() {
@@ -2004,12 +2079,16 @@ async fn websocket_retry_uses_the_final_template_version_after_alias_switch() {
         .await
         .unwrap();
     assert_eq!(selected.template_version(), "1");
+    let old_environment = selected.environment_id().to_owned();
     activator.delete_binding(&scope).await.unwrap();
     let mut update = alias("2");
     update.expected_revision = Some(created.revision);
     activator.update_alias(&update).await.unwrap();
     assert!(access.retry(&mut selected).await.unwrap());
     assert_eq!(selected.template_version(), "2");
+    let current = state.binding(&scope).await.unwrap().unwrap();
+    assert_eq!(selected.environment_id(), current.current.environment_id);
+    assert_ne!(selected.environment_id(), old_environment);
 }
 
 async fn offline_api(discovery: bool) -> Arc<AgentApi> {

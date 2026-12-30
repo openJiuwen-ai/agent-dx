@@ -3220,10 +3220,19 @@ impl adxlet::checkpoint::CheckpointCooperation for LocalChecks {
     async fn resumed(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
         Ok(())
     }
-    async fn prepare(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn prepare_plan(
+        &self,
+        _: &EnvironmentRecord,
+        _: adxlet::checkpoint::PreparePlan,
+    ) -> Result<()> {
         Ok(())
     }
-    async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
+    async fn abort_unstarted_until(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+        _: tokio::time::Instant,
+    ) -> Result<()> {
         Ok(())
     }
 }
@@ -4523,6 +4532,7 @@ async fn shared_checkpoint_recovery(
             record: Some(duplicate.try_into().unwrap()),
             node_session_id: "target-boot".into(),
             coordinator_epoch: 0,
+            restore_purpose: pb::RestorePurpose::Other as i32,
         })
         .await
         .unwrap();

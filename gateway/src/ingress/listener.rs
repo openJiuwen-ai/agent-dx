@@ -4,7 +4,6 @@ use serde::Deserialize;
 use std::net::SocketAddr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ListenerConfig {
     pub listen: SocketAddr,
     #[serde(default)]
@@ -18,7 +17,6 @@ pub struct ListenerConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ListenerRoute {
     #[serde(default)]
     pub method: Option<String>,

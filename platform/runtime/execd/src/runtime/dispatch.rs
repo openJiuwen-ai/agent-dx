@@ -179,14 +179,25 @@ pub(super) fn exec_argument_error(message: String) -> rmpv::Value {
 }
 
 fn exec_args(kw: &std::collections::BTreeMap<String, rmpv::Value>) -> Result<ExecArgs<'_>, String> {
-    for key in kw.keys() {
-        if !matches!(
-            key.as_str(),
-            "cmd" | "command" | "cwd" | "working_dir" | "envs" | "env" | "timeout"
-        ) {
-            return Err(format!("unknown process.exec argument: args.{key}"));
+    // The environment fixes execution identity. This action cannot switch it.
+    for key in ["user", "uid"] {
+        if kw.contains_key(key) {
+            return Err(format!("args.{key} cannot select a process identity"));
         }
     }
+    adx_core::compat::warn_unknown(
+        "process.exec",
+        kw.keys(),
+        &[
+            "cmd",
+            "command",
+            "cwd",
+            "working_dir",
+            "envs",
+            "env",
+            "timeout",
+        ],
+    );
     for key in ["cmd", "command", "cwd", "working_dir"] {
         if let Some(value) = kw.get(key) {
             let nullable = matches!(key, "cwd" | "working_dir");
@@ -841,6 +852,7 @@ mod tests {
             "cmd".to_string(),
             rmpv::Value::from("printf environment-invoke"),
         );
+        kw.insert("futureHint".into(), true.into());
         let result = execute_environment_action("process.exec", &kw, "trace-test")
             .expect("environment action should dispatch through the shared path");
         if let rmpv::Value::Map(fields) = result {

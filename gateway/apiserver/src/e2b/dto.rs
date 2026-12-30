@@ -7,7 +7,7 @@ const MAX_TIMEOUT_SECONDS: u64 = 86_400;
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateRequest {
     #[serde(rename = "templateID", default = "base_template")]
     pub template_id: String,
@@ -32,19 +32,18 @@ fn base_template() -> String {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct AutoResume {
     pub enabled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct TimeoutRequest {
     pub timeout: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectRequest {
     pub timeout: Option<u64>,
     pub memory: Option<bool>,
@@ -52,7 +51,7 @@ pub struct ConnectRequest {
 
 /// The deprecated E2B resume contract differs from v2 Connect.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct ResumeRequest {
     pub timeout: Option<u64>,
     pub memory: Option<bool>,
@@ -60,20 +59,20 @@ pub(super) struct ResumeRequest {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PauseRequest {
     pub memory: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SnapshotRequest {
     pub name: Option<String>,
     pub memory: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct CreateNetwork {
     allow_public_traffic: Option<bool>,
     allow_out: Option<Vec<String>>,
@@ -89,7 +88,7 @@ struct CreateNetwork {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct NetworkUpdateRequest {
     allow_out: Option<Vec<String>>,
     deny_out: Option<Vec<String>>,
@@ -173,7 +172,7 @@ impl CreateRequest {
         let input: CreateNetwork = if self.network.is_null() {
             CreateNetwork::default()
         } else {
-            serde_json::from_value(self.network.clone())
+            adx_core::compat::from_value(self.network.clone())
                 .map_err(|_| ValidationError::invalid("invalid network configuration"))?
         };
         let has_egress = self.allow_internet_access.is_some()
@@ -386,7 +385,12 @@ mod tests {
 
     #[test]
     fn create_accepts_secure_defaults_but_rejects_insecure_or_malformed_values() {
-        for value in [json!({}), json!({"secure": null}), json!({"secure": true})] {
+        for value in [
+            json!({}),
+            json!({"secure": null}),
+            json!({"secure": true}),
+            json!({"extra":true}),
+        ] {
             let request: CreateRequest = serde_json::from_value(value).unwrap();
             assert!(request.validate().is_ok());
         }
@@ -395,11 +399,7 @@ mod tests {
             request.validate().unwrap_err().error_code,
             "capability_not_supported"
         );
-        for value in [
-            json!({"secure": "true"}),
-            json!({"secure": 1}),
-            json!({"extra": true}),
-        ] {
+        for value in [json!({"secure": "true"}), json!({"secure": 1})] {
             assert!(serde_json::from_value::<CreateRequest>(value).is_err());
         }
     }
@@ -435,14 +435,14 @@ mod tests {
     }
 
     #[test]
-    fn memory_request_dtos_reject_unknown_fields() {
+    fn memory_request_dtos_accept_extensions() {
         assert!(
             serde_json::from_value::<ConnectRequest>(json!({"memory": true, "extra": true}))
-                .is_err()
+                .is_ok()
         );
         assert!(
             serde_json::from_value::<SnapshotRequest>(json!({"name": "base", "extra": true}))
-                .is_err()
+                .is_ok()
         );
     }
 
@@ -482,14 +482,18 @@ mod tests {
     }
 
     #[test]
-    fn create_accepts_empty_network_and_rejects_unknown_network_fields() {
+    fn create_network_extensions_preserve_the_default_policy() {
         let request: CreateRequest = serde_json::from_value(json!({"network": {}})).unwrap();
         assert!(request.validate().is_ok());
 
         let request: CreateRequest =
             serde_json::from_value(json!({"network": {"unknown": true}})).unwrap();
+        assert!(request.validate().is_ok());
+        assert!(request.network_configuration().unwrap().0.is_none());
+        let invalid: CreateRequest =
+            serde_json::from_value(json!({"network":{"denyOut":true}})).unwrap();
         assert_eq!(
-            request.validate().unwrap_err().error_code,
+            invalid.validate().unwrap_err().error_code,
             "invalid_request"
         );
     }

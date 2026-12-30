@@ -405,6 +405,31 @@ impl CheckpointAccess for FilesystemCheckpointStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn storage_backend_selection_rejects_foreign_targets_and_caches() {
+        use crate::{reclaim::ReclaimerConfig, StorageConfig};
+        use serde_json::{from_value, json};
+        let mut s3 =
+            json!({"kind":"s3","alias":"store","bucket":"b","region":"r","prefix":"p","hint":1});
+        assert!(from_value::<ReclaimerConfig>(s3.clone()).is_ok());
+        s3["root"] = "/cache".into();
+        assert!(from_value::<ReclaimerConfig>(s3.clone()).is_err());
+        assert!(from_value::<StorageConfig>(s3.clone()).is_ok());
+        s3["kind"] = "local".into();
+        assert!(from_value::<StorageConfig>(s3).is_err());
+        assert!(
+            from_value::<StorageConfig>(json!({"kind":"local","root":"/d","hint":true})).is_ok()
+        );
+        assert!(
+            from_value::<StorageConfig>(json!({"kind":"local","root":"/d","mount_root":null}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<StorageConfig>(r#"{"kind":"local","root":"a","root":"b"}"#)
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn shared_scope_binds_captures_to_the_physical_namespace() {
         let root = tempfile::tempdir().unwrap();
@@ -437,10 +462,35 @@ mod tests {
             "mount_root":"/mnt/shared", "prefix":"adx/checkpoints"});
         assert!(serde_json::from_value::<crate::StorageConfig>(config.clone()).is_ok());
         assert!(serde_json::from_value::<crate::reclaim::ReclaimerConfig>(config.clone()).is_ok());
-        let mut invalid = config;
-        invalid["filesystem"] = serde_json::json!("juicefs");
-        assert!(serde_json::from_value::<crate::StorageConfig>(invalid.clone()).is_err());
-        assert!(serde_json::from_value::<crate::reclaim::ReclaimerConfig>(invalid).is_err());
+        for key in [
+            "bucket",
+            "region",
+            "endpoint",
+            "allow_http",
+            "root",
+            "cache_budget_bytes",
+            "cache_max_entries",
+        ] {
+            let mut conflict = config.clone();
+            conflict[key] = 123.into();
+            assert!(
+                serde_json::from_value::<crate::StorageConfig>(conflict.clone()).is_err(),
+                "{key}"
+            );
+            assert!(
+                serde_json::from_value::<crate::reclaim::ReclaimerConfig>(conflict).is_err(),
+                "{key}"
+            );
+        }
+        let mut extended = config;
+        extended["filesystem"] = serde_json::json!("juicefs");
+        let storage = serde_json::from_value::<crate::StorageConfig>(extended.clone()).unwrap();
+        let reclaim =
+            serde_json::from_value::<crate::reclaim::ReclaimerConfig>(extended.clone()).unwrap();
+        assert_eq!(storage.shared_scope(), reclaim.shared_scope());
+        extended["mount_root"] = 3.into();
+        assert!(serde_json::from_value::<crate::StorageConfig>(extended.clone()).is_err());
+        assert!(serde_json::from_value::<crate::reclaim::ReclaimerConfig>(extended).is_err());
     }
 
     #[tokio::test]

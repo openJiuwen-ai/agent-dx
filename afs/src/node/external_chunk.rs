@@ -118,7 +118,6 @@ pub struct S3ChunkCacheOptions {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Credentials {
     access_key_id: String,
     secret_access_key: String,
@@ -258,7 +257,7 @@ fn load_credentials(source: &S3CredentialsSource) -> Result<Credentials> {
             if bytes.len() as u64 > MAX_CREDENTIAL_BYTES {
                 return Err(invalid("S3 credentials file is too large"));
             }
-            serde_json::from_slice::<Credentials>(&bytes)
+            adx_compat::from_slice::<Credentials>(&bytes)
                 .map_err(|_| invalid("invalid S3 credentials file JSON"))?
         }
     };

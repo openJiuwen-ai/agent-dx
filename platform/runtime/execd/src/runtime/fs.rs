@@ -104,11 +104,7 @@ fn invalid_argument(message: impl Into<String>) -> Value {
 }
 
 fn file_arguments(kw: &BTreeMap<String, Value>, allowed: &[&str]) -> Result<String, Value> {
-    if let Some(key) = kw.keys().find(|key| !allowed.contains(&key.as_str())) {
-        return Err(invalid_argument(format!(
-            "unsupported file argument: {key}"
-        )));
-    }
+    adx_core::compat::warn_unknown("file", kw.keys(), allowed);
     let Some(path) = kw_str(kw, "path") else {
         return Err(invalid_argument("path must be a nonempty string"));
     };
@@ -726,13 +722,14 @@ mod tests {
     }
 
     #[test]
-    fn native_file_actions_reject_unknown_arguments() {
+    fn native_file_actions_ignore_extensions_and_validate_known_arguments() {
         let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("not-created");
-        let input = args(&[
+        let target = directory.path().join("child");
+        let mut input = args(&[
             ("path", Value::from(target.to_str().unwrap())),
             ("extra", Value::from(true)),
         ]);
+        input.insert("path".into(), Value::from(42));
         for result in [fs_make_dir(&input), fs_list(&input)] {
             assert_eq!(
                 field(&result, "error_code"),
@@ -740,6 +737,10 @@ mod tests {
             );
         }
         assert!(!target.exists());
+        input.insert("path".into(), Value::from(target.to_str().unwrap()));
+        assert!(field(&fs_make_dir(&input), "error").is_nil());
+        assert!(field(&fs_list(&input), "error").is_nil());
+        assert!(target.is_dir());
     }
 
     #[test]

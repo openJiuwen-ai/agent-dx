@@ -131,12 +131,9 @@ impl ExecutionSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CreateEnvironment {
     pub id: String,
     pub tenant: String,
-    // Preparation jobs also read ExecutionSpec. Reject unknown fields only on create.
-    #[serde(deserialize_with = "crate::reject_ignored_fields")]
     pub execution: ExecutionSpec,
     /// Request metadata, not part of environment identity or execution specification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,7 +202,7 @@ pub struct EnvironmentInfo {
 }
 /// The Agent service owns template recipes and the Environment identities reserved by Bindings.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SnapshotOwner {
     Template {
         name: String,
@@ -217,7 +214,7 @@ pub enum SnapshotOwner {
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "operation", rename_all = "snake_case")]
 pub enum SnapshotChange {
     Acquire { owner: SnapshotOwner },
     AcquireBinding { owner: SnapshotOwner, revision: u64 },

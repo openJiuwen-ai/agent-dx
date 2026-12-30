@@ -40,7 +40,10 @@ struct Operation {
     assignment: pb::Assignment,
     expected: u64,
     kind: Kind,
-    body: Value,
+    timeout: u64,
+    retention: Option<adx_core::lifecycle::RetentionPolicy>,
+    snapshot: Option<(String, pb::SnapshotKind)>,
+    termination: Option<pb::Termination>,
     network: Option<pb::NetworkPolicy>,
 }
 struct OperationInput {
@@ -149,7 +152,15 @@ impl Operations {
             return self.resume(id, caller, None).await;
         }
         let network = if kind == Kind::Network {
-            crate::contract::network_policy(body.clone())?.map(Into::into)
+            let Some(fields) = body.as_object() else {
+                return Err(Status::invalid_argument("network policy must be an object"));
+            };
+            let policy = crate::contract::network_policy(body.clone())?;
+            // None clears the policy on the node. Ignored fields cannot request a clear.
+            if policy.is_none() && !fields.is_empty() {
+                return Err(Status::invalid_argument("expected a network policy or {}"));
+            }
+            policy.map(Into::into)
         } else {
             None
         };
@@ -344,6 +355,11 @@ impl Operations {
             .transpose()
             .map_err(adx_protocol::status)?
             .unwrap_or_default();
+        let termination_grace_seconds = record
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.lifecycle.as_ref())
+            .map_or(0, |lifecycle| lifecycle.termination_grace_period_seconds);
         let retention = if kind == Kind::Pause {
             crate::contract::pause_retention(&body, default_retention)?
         } else {
@@ -372,6 +388,9 @@ impl Operations {
         // other lifecycle commands use the gateway's request replay cache.
         let key =
             (kind != Kind::Stop).then(|| (caller.tenant_id.clone(), id.into(), request_id.into()));
+        // Compare only the arguments sent to the node. A retry may carry new hints.
+        let pause = (kind == Kind::Pause).then_some(retention);
+        let snapshot = (kind == Kind::Snapshot).then(|| (name.to_owned(), snapshot_kind));
         let make_operation = || -> Result<_, Status> {
             let expected = record
                 .last_operation
@@ -384,7 +403,10 @@ impl Operations {
                 })?,
                 expected,
                 kind,
-                body: body.clone(),
+                timeout: seconds,
+                retention: pause,
+                snapshot: snapshot.clone(),
+                termination: termination.clone(),
                 network: network.clone(),
             })))
         };
@@ -399,7 +421,10 @@ impl Operations {
         };
         let operation = operation.lock().await;
         if operation.kind != kind
-            || operation.body != body
+            || operation.timeout != seconds
+            || operation.retention != pause
+            || operation.snapshot != snapshot
+            || operation.termination != termination
             || operation.network != network
             || Some(&operation.assignment)
                 != owner
@@ -420,8 +445,11 @@ impl Operations {
             let mut snapshot = None;
             let result = match kind {
                 Kind::Delete | Kind::Stop => {
-                    Box::pin(clients.rpc(
+                    let delete_timeout =
+                        delete_rpc_timeout(clients.config.timeout(), termination_grace_seconds);
+                    Box::pin(clients.rpc_with_timeout(
                         "apiserver.delete",
+                        delete_timeout,
                         node.delete_environment(trace::inject(pb::DeleteEnvironmentRequest {
                             expected_revision: None,
                             failed_revision: None,
@@ -674,6 +702,28 @@ impl Operations {
             }
         }
         unreachable!()
+    }
+}
+
+fn delete_rpc_timeout(base: Duration, termination_grace_seconds: u64) -> Duration {
+    base + Duration::from_secs(termination_grace_seconds)
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::delete_rpc_timeout;
+    use std::time::Duration;
+
+    #[test]
+    fn delete_rpc_timeout_includes_termination_grace() {
+        assert_eq!(
+            delete_rpc_timeout(Duration::from_secs(90), 0),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            delete_rpc_timeout(Duration::from_secs(90), 300),
+            Duration::from_secs(390)
+        );
     }
 }
 pub fn number(value: &Value, key: &str, default: u64, max: u64) -> Result<u64, Status> {

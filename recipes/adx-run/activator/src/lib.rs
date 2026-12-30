@@ -27,7 +27,7 @@ use tokio::time::Instant;
 
 /// Process-local AgentBinding cache limits. Zero capacity disables caching.
 #[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct CacheSettings {
     pub capacity: usize,
     pub idle_seconds: u64,

@@ -19,7 +19,7 @@ use tokio::{
 };
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ReconcileSettings {
     pub concurrency: usize,
     pub request_timeout_seconds: u64,

@@ -26,19 +26,19 @@ async fn upgrade_authority_fences_scope_revision_session_and_accepted_work() {
         assignment_generation: 2,
         actions: vec!["pause".into(), "resume".into()],
     });
-    // An unknown constraint on a grant must never silently expand its scope.
+    // Optional annotations cannot add an action or change the grant identity.
     let mut wire = serde_json::to_value(&granted).unwrap();
     wire["future"] = true.into();
-    assert_eq!(
-        serde_json::from_value::<NodeControl>(wire.clone()).unwrap(),
-        granted
-    );
-    wire["grants"][0]["future_constraint"] = true.into();
-    assert!(serde_json::from_value::<NodeControl>(wire).is_err());
+    wire["grants"][0]["hint"] = true.into();
+    let decoded = serde_json::from_value::<NodeControl>(wire.clone()).unwrap();
+    assert_eq!(decoded, granted);
+    wire["grants"][0]["actions"][0] = "unknown_action".into();
+    let invalid = serde_json::from_value::<NodeControl>(wire).unwrap();
+    assert!(gate.apply(invalid).await.is_err());
     let mut unversioned = granted.clone();
     unversioned.grants[0].assignment_generation = 0;
     assert!(gate.apply(unversioned).await.is_err());
-    gate.apply(granted.clone()).await.unwrap();
+    gate.apply(decoded).await.unwrap();
     for (id, generation, action) in [
         ("business", 2, "create"),
         ("business", 2, "resume"),

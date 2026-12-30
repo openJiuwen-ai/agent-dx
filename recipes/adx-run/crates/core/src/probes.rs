@@ -129,8 +129,8 @@ const fn default_failure_threshold() -> u32 {
     3
 }
 
-// Serde buffers flattened fields, hiding unknown keys from the request
-// deserializer. Read the wire fields directly so only requests reject them.
+// Decode the object directly so public readers can observe probe extensions
+// without enabling path tracking on stored templates and private messages.
 impl<'de> Deserialize<'de> for Healthcheck {
     fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -147,20 +147,7 @@ impl<'de> Deserialize<'de> for Healthcheck {
             #[serde(default = "default_failure_threshold")]
             failure_threshold: u32,
         }
-        // A flattened probe has always required an object, never a positional array.
-        struct Object;
-        impl<'de> serde::de::Visitor<'de> for Object {
-            type Value = Fields;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a healthcheck object")
-            }
-
-            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Fields, M::Error> {
-                Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-            }
-        }
-        let fields = input.deserialize_map(Object)?;
+        let fields: Fields = crate::compat::object(input)?;
         Ok(Self {
             probe: ReadinessProbe {
                 http_get: fields.http_get,

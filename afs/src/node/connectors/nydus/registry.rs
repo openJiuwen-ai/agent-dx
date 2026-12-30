@@ -20,7 +20,6 @@ const MANIFEST_CACHE_LIMIT: usize = 16 * 1024 * 1024;
 const MANIFEST_CACHE_ENTRIES: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct RegistrySource {
     pub source_key: String,
     pub registry: String,
@@ -30,7 +29,6 @@ pub struct RegistrySource {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct ImagePlan {
     pub source_key: String,
     pub registry: String,
@@ -707,6 +705,24 @@ fn unavailable(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_plan_extensions_do_not_change_the_registry_binding() {
+        let mut wire = serde_json::json!({
+            "source_key":"images", "registry":"registry.test", "repository":"repo",
+            "manifest_digest":"m", "future":true, "blobs":[{
+                "source_key":"images", "registry":"registry.test", "repository":"repo",
+                "blob_digest":"b", "size":7, "future":42
+            }]
+        });
+        let plan: super::ImagePlan = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(plan.blobs[0].size, 7);
+        let written = serde_json::to_value(plan).unwrap();
+        assert!(written.get("future").is_none());
+        assert!(written["blobs"][0].get("future").is_none());
+        wire["blobs"][0]["size"] = "bad".into();
+        assert!(serde_json::from_value::<super::ImagePlan>(wire).is_err());
+    }
 
     #[test]
     fn registry_requires_https_without_explicit_opt_in() {

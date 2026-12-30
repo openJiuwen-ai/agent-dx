@@ -259,8 +259,8 @@ impl IngressConfig {
         let tls_key = env::var("ADX_DATA_PLANE_INGRESS_TLS_KEY").unwrap_or_default();
         let listeners = match env::var("ADX_DATA_PLANE_INGRESS_LISTENERS") {
             Ok(value) => {
-                let values: Vec<crate::ingress::ListenerConfig> = serde_json::from_str(&value)
-                    .map_err(|error| {
+                let values: Vec<crate::ingress::ListenerConfig> =
+                    adx_core::compat::from_str(&value).map_err(|error| {
                         ConfigError::Invalid(format!("invalid Ingress listeners: {error}"))
                     })?;
                 if values.is_empty() {

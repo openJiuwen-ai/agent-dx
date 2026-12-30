@@ -841,8 +841,20 @@ fn legacy_upgrade_tasks_require_settled_terminal_evidence() {
 #[tokio::test]
 #[ignore = "requires isolated real Redis"]
 async fn rolling_upgrade_accepts_nested_extensions_on_takeover() {
-    let (rig, session, record) = paused_fixture().await;
+    let (rig, session, mut record) = paused_fixture().await;
     let mut env = serde_json::to_value(session.get("sleep").await.unwrap()).unwrap();
+    let spec = &mut env["spec"];
+    spec["access"] =
+        serde_json::json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]}});
+    spec["compatibility"] = serde_json::json!({
+        "template_id":"template", "envd_access_token":"a".repeat(32),
+        "traffic_access_token":"b".repeat(32), "allow_public_traffic":false
+    });
+    record.spec = serde_json::from_value(spec.clone()).unwrap();
+    spec["access"]["future"] = true.into();
+    spec["access"]["inlinePolicy"]["future"] = true.into();
+    spec["compatibility"]["future"] = true.into();
+    env["result"]["spec"] = env["spec"].clone();
     env["spec"]["lifecycle"]["future"] = true.into();
     env["result"]["spec"]["scheduling"]["future"] = true.into();
     env["spec"]["runtime_profile"]["bootstrap"]["future"] = true.into();
@@ -857,7 +869,10 @@ async fn rolling_upgrade_accepts_nested_extensions_on_takeover() {
         .unwrap();
 
     let next = rig.store().await.begin(1).await.unwrap();
-    assert_eq!(next.get("sleep").await.unwrap().result, Some(record));
+    assert_eq!(
+        next.get("sleep").await.unwrap().result.as_ref(),
+        Some(&record)
+    );
     next.request_resume("sleep", 1).await.unwrap();
     let raw: String = redis::cmd("HGET")
         .arg("adx:{test}:control:v1")
@@ -866,6 +881,10 @@ async fn rolling_upgrade_accepts_nested_extensions_on_takeover() {
         .await
         .unwrap();
     let rewritten: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        rewritten["spec"],
+        serde_json::to_value(&record.spec).unwrap()
+    );
     assert!(rewritten["spec"]["lifecycle"].get("future").is_none());
     assert!(next.get("sleep").await.unwrap().resume.is_some());
 }

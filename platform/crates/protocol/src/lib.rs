@@ -228,7 +228,24 @@ mod tests {
             }),
             runtime_profile: None,
             snapshot_id: None,
-            lifecycle: Default::default(),
+            lifecycle: adx_core::lifecycle::LifecyclePolicy {
+                hooks: Some(adx_core::lifecycle::LifecycleHooks {
+                    pre_pause: Some(adx_core::lifecycle::LifecycleHook {
+                        exec: adx_core::lifecycle::HookExec {
+                            command: vec!["/app/pre".into()],
+                        },
+                        timeout_seconds: 10,
+                    }),
+                    post_resume: Some(adx_core::lifecycle::LifecycleHook {
+                        exec: adx_core::lifecycle::HookExec {
+                            command: vec!["/app/post".into(), "--ready".into()],
+                        },
+                        timeout_seconds: 5,
+                    }),
+                }),
+                termination_grace_period_seconds: 30,
+                ..Default::default()
+            },
             env: Default::default(),
             scheduling: Default::default(),
             id: "a".into(),
@@ -759,6 +776,8 @@ impl TryFrom<control::LifecyclePolicy> for adx_core::lifecycle::LifecyclePolicy 
                 initial_backoff_seconds: r.initial_backoff_seconds,
                 max_backoff_seconds: r.max_backoff_seconds,
             }),
+            hooks: v.hooks.map(TryInto::try_into).transpose()?,
+            termination_grace_period_seconds: v.termination_grace_period_seconds,
         };
         policy.validate()?;
         Ok(policy)
@@ -786,6 +805,74 @@ impl From<adx_core::lifecycle::LifecyclePolicy> for control::LifecyclePolicy {
                 initial_backoff_seconds: r.initial_backoff_seconds,
                 max_backoff_seconds: r.max_backoff_seconds,
             }),
+            hooks: v.hooks.map(Into::into),
+            termination_grace_period_seconds: v.termination_grace_period_seconds,
+        }
+    }
+}
+
+impl TryFrom<control::LifecycleHooks> for adx_core::lifecycle::LifecycleHooks {
+    type Error = Error;
+    fn try_from(value: control::LifecycleHooks) -> Result<Self> {
+        let convert = |hook: control::LifecycleHook| {
+            let exec = hook
+                .exec
+                .ok_or_else(|| Error::Invalid("lifecycle hook exec required".into()))?;
+            let hook = adx_core::lifecycle::LifecycleHook {
+                exec: adx_core::lifecycle::HookExec {
+                    command: exec.command,
+                },
+                timeout_seconds: hook.timeout_seconds,
+            };
+            hook.validate()?;
+            Ok(hook)
+        };
+        let hooks = Self {
+            pre_pause: value.pre_pause.map(convert).transpose()?,
+            post_resume: value.post_resume.map(convert).transpose()?,
+        };
+        hooks.validate()?;
+        Ok(hooks)
+    }
+}
+impl From<adx_core::lifecycle::LifecycleHooks> for control::LifecycleHooks {
+    fn from(value: adx_core::lifecycle::LifecycleHooks) -> Self {
+        let convert = |hook: adx_core::lifecycle::LifecycleHook| control::LifecycleHook {
+            exec: Some(control::HookExec {
+                command: hook.exec.command,
+            }),
+            timeout_seconds: hook.timeout_seconds,
+        };
+        Self {
+            pre_pause: value.pre_pause.map(convert),
+            post_resume: value.post_resume.map(convert),
+        }
+    }
+}
+
+impl From<adx_core::runtime::RestorePurpose> for control::RestorePurpose {
+    fn from(value: adx_core::runtime::RestorePurpose) -> Self {
+        match value {
+            adx_core::runtime::RestorePurpose::Other => Self::Other,
+            adx_core::runtime::RestorePurpose::Pause => Self::Pause,
+            adx_core::runtime::RestorePurpose::Reload => Self::Reload,
+            adx_core::runtime::RestorePurpose::Clone => Self::Clone,
+            adx_core::runtime::RestorePurpose::Snapshot => Self::Snapshot,
+        }
+    }
+}
+
+impl TryFrom<control::RestorePurpose> for adx_core::runtime::RestorePurpose {
+    type Error = Error;
+    fn try_from(value: control::RestorePurpose) -> Result<Self> {
+        match value {
+            control::RestorePurpose::Unspecified | control::RestorePurpose::Other => {
+                Ok(Self::Other)
+            }
+            control::RestorePurpose::Pause => Ok(Self::Pause),
+            control::RestorePurpose::Reload => Ok(Self::Reload),
+            control::RestorePurpose::Clone => Ok(Self::Clone),
+            control::RestorePurpose::Snapshot => Ok(Self::Snapshot),
         }
     }
 }

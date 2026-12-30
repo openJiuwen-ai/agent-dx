@@ -37,9 +37,15 @@ fn creates_with_platform_and_template_egress_in_one_network_policy() {
             {"cidr":"10.247.149.23/32","protocol":"tcp","ports":{"first":4000,"last":4000}}
         ]}}
     });
+    template["network"]["egress"]["allow"][0]["futureHint"] = json!(true);
     let draft: adx_agent_core::TemplateDraft = serde_json::from_value(template.clone()).unwrap();
-    template["network"]["egress"]["allow"][0]["priority"] = json!(400);
-    assert!(serde_json::from_value::<adx_agent_core::TemplateDraft>(template).is_err());
+    for list in ["allow", "deny"] {
+        let mut invalid = template.clone();
+        let mut rule = template["network"]["egress"]["allow"][0].clone();
+        rule["priority"] = json!(400);
+        invalid["network"]["egress"][list] = json!([rule]);
+        assert!(serde_json::from_value::<adx_agent_core::TemplateDraft>(invalid).is_err());
+    }
     let mut request = request();
     request.execution = (&draft.with_version("1".into())).into();
     let input = create_input(&request, Duration::from_secs(60), Some(&config)).unwrap();
@@ -246,6 +252,45 @@ fn template_idle_pause_policy_reaches_the_public_environment_request() {
         input["pauseOptions"],
         json!({"retention":{"kind":"forever"},"timeoutSeconds":300,"storage":"shared"})
     );
+}
+
+#[test]
+fn template_lifecycle_hooks_and_grace_reach_the_public_environment_request() {
+    let template: adx_agent_core::TemplateVersion = serde_json::from_value(json!({
+        "name":"app", "version":"1", "image":"app:1", "isolation_runtime":"runsc",
+        "resources":{"cpu_millis":500,"memory_mib":1024},
+        "lifecycle":{
+            "hooks":{
+                "pre_pause":{"exec":{"command":["/app/pre.sh"]},"timeout_seconds":10},
+                "post_resume":{"exec":{"command":["/app/post.sh","--ready"]},"timeout_seconds":5}
+            },
+            "termination_grace_period_seconds":30
+        }
+    }))
+    .unwrap();
+    template.validate().unwrap();
+    let mut hook_request = request();
+    hook_request.execution = (&template).into();
+    let input = create_input(&hook_request, Duration::from_secs(60), None).unwrap();
+    assert_eq!(
+        input["lifecycleHooks"],
+        json!({
+            "prePause":{"exec":{"command":["/app/pre.sh"]},"timeoutSeconds":10},
+            "postResume":{"exec":{"command":["/app/post.sh","--ready"]},"timeoutSeconds":5}
+        })
+    );
+    assert_eq!(input["terminationGracePeriodSeconds"], 30);
+
+    let default: adx_agent_core::TemplateVersion = serde_json::from_value(json!({
+        "name":"app", "version":"1", "image":"app:1", "isolation_runtime":"runsc",
+        "resources":{"cpu_millis":500,"memory_mib":1024}
+    }))
+    .unwrap();
+    let mut default_request = request();
+    default_request.execution = (&default).into();
+    let input = create_input(&default_request, Duration::from_secs(60), None).unwrap();
+    assert!(input.get("lifecycleHooks").is_none());
+    assert!(input.get("terminationGracePeriodSeconds").is_none());
 }
 
 #[test]

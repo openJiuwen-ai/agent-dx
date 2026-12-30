@@ -376,6 +376,24 @@ Agent 模板无需逐镜像注册预装 profile。Environment Running 仍不等�
 
 Platform 检测空闲、保存 checkpoint 并释放执行资源。持续 HTTP/WS/SSH 业务流仍视为活跃；长时间连接会阻止空闲暂停，断开后才开始计时。不能把网关连接存活检查的 `idle_timeout_seconds` 当成模板空闲回收策略。后台进程本身不一定阻止休眠，具体语义见 [节点生命周期](../../docs/testing/node-lifecycle.md)。
 
+模板 `lifecycle` 还可声明暂停/恢复钩子和运行中实例的优雅退出宽限期，由 Activator 透传为公共 Environment 的 `lifecycleHooks` 与 `terminationGracePeriodSeconds`：
+
+```yaml
+lifecycle:
+  hooks:
+    pre_pause:
+      exec:
+        command: ["/app/hooks/pre-pause.sh"]
+      timeout_seconds: 10
+    post_resume:
+      exec:
+        command: ["/app/hooks/post-resume.sh"]
+      timeout_seconds: 10
+  termination_grace_period_seconds: 30
+```
+
+钩子命令直接执行 argv，不经隐式 shell，执行身份、工作目录和环境与 Exec 探针一致；仅 Pause/Resume 执行，冷启动、快照制备、克隆、reload 和主动 checkpoint 不触发。`pre_pause` 在关闭准入后、捕获检查点前执行，失败或超时记录后继续；暂停撤销且钩子已成功 spawn 时，恢复流程最多补偿一次 `post_resume`。正常恢复在恢复执行上下文后、就绪检查前执行 `post_resume`。退出宽限期为正时，运行中实例的 DELETE、`/stop` 和空闲删除先关流并确认，再由 Execd 向受管业务进程组发送 SIGTERM；全部退出即清理，到期强制回收。删除已暂停实例不唤醒运行时。完整语义与边界见 [Environment 生命周期 API](../../gateway/apiserver/docs/environment-lifecycle-api.md#lifecycle-hooks-and-graceful-termination)。
+
 Paused/Pausing/Resuming 保留原 AgentBinding generation 和 Sandbox ID；`resolve` 在冷缓存和 bypass 查询时都可以返回该身份，不创建第二个 Sandbox，也不调用 resume。鉴权后的业务 HTTP/WS/SSH 或文件访问经共享 Gateway 请求 Platform EnsureRunning，等待已提交 Running 路由后转发。并发首请求的恢复去重由 Platform 负责；管理查询、未授权访问和被动健康探测不唤醒。`Target` 表示可路由身份，不保证业务进程已 Ready；Failed/Deleted 和未就绪的创建仍返回原有错误。恢复超时沿用原身份重试，不能据此重建实例。
 
 调用方也可以主动暂停和恢复：`pause` 请求 Platform 保存检查点，`resume` 请求 Platform 恢复运行并等到提交 Running 后返回，两者都不改变 Binding 的 generation 和 Environment ID，见 [显式激活、状态、暂停与恢复](#显式激活状态暂停与恢复)。显式暂停不会阻止唤醒，暂停后继续访问业务入口仍会恢复 Environment。恢复由请求触发，Activator 不在后台轮询或恢复 Environment。
@@ -556,7 +574,7 @@ Activator 在相同 Redis namespace 注册实例 ID 和可直达地址。Gateway
 
 ## 创建重试与删除
 
-预装镜像、Execd 与匹配的启动 profile 仍可用于验证。删除 Environment 明确返回 NotFound 时，Activator 条件清理对应 generation 的 Binding 及其 parameters；删除成功返回 Deleted 同样清理。超时、断连、权限错误或其他未知结果保留记录供重试。元数据清理不证明迟到的平台创建已被取消。idle 触发的自动 pause/resume 由 Platform 全权负责，不属于 ADX 适配范围；但灰度升级时 Activator 会主动对候选调用 `Environment::pause` 做 checkpoint（见 [休眠沙箱升级时立即 checkpoint](activator/README.md#休眠沙箱升级时立即-checkpoint)），pause 能力是该升级路径的硬依赖——`Environment::pause` 默认返回 `Unsupported`，未实现的部署在候选就绪且 E1 已休眠时会停止主动重试、等待外部触发，而非降级为"不 checkpoint 直接切"。模板可配置 `init_timeout_seconds` 和一次性 `readiness_probe`；Activator 通过 Environment 能力接口透传，Platform 在成功后才发布 Running 和绑定路由；模板也可配置周期 `healthcheck`（同样的 action/timing 字段，加正整数 `failure_threshold`，默认 3），由 Platform 执行并处理失败。
+预装镜像、Execd 与匹配的启动 profile 仍可用于验证。删除 Environment 明确返回 NotFound 时，Activator 条件清理对应 generation 的 Binding 及其 parameters；删除成功返回 Deleted 同样清理。超时、断连、权限错误或其他未知结果保留记录供重试。删除请求的 HTTP 等待上限取入口剩余期限与 Activator `request_timeout_seconds`（默认 60 秒）的较小值，不自动叠加模板的退出宽限期；当模板 `termination_grace_period_seconds` 超过可用请求预算时，请求可能先返回 OutcomeUnknown 并保留 Deleting 记录，调用方需增大入口或 Activator 超时后以同一 AgentBinding 重试，不能换成新身份重建。元数据清理不证明迟到的平台创建已被取消。idle 触发的自动 pause/resume 由 Platform 全权负责，不属于 ADX 适配范围；但灰度升级时 Activator 会主动对候选调用 `Environment::pause` 做 checkpoint（见 [休眠沙箱升级时立即 checkpoint](activator/README.md#休眠沙箱升级时立即-checkpoint)），pause 能力是该升级路径的硬依赖——`Environment::pause` 默认返回 `Unsupported`，未实现的部署在候选就绪且 E1 已休眠时会停止主动重试、等待外部触发，而非降级为"不 checkpoint 直接切"。模板可配置 `init_timeout_seconds` 和一次性 `readiness_probe`；Activator 通过 Environment 能力接口透传，Platform 在成功后才发布 Running 和绑定路由；模板也可配置周期 `healthcheck`（同样的 action/timing 字段，加正整数 `failure_threshold`，默认 3），由 Platform 执行并处理失败。
 
 流量激活时会先保存稳定身份，再提交平台创建。创建失败、响应丢失或进程中断可能留下尚未激活成功的 AgentBinding；该记录供原身份重试，并非独立的创建功能。如果删除明确返回不存在，则清理绑定；如果删除结果未知，则保留 Deleting 记录并沿用原身份重试。冷启动还可能遇到 Running 与共享路由发布之间的短暂窗口；HTTP/WS 或 SSH 已返回 AgentBinding 身份后，调用方应使用该身份重试，不能通过换用新身份重试来绕过该绑定的生命周期。
 

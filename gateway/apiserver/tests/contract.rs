@@ -8,6 +8,20 @@ fn caller() -> pb::CallerContext {
     }
 }
 #[test]
+fn network_extensions_do_not_activate_or_replace_policy() {
+    for policy in [json!({}), json!({"blockNetwork": true})] {
+        let mut input = json!({"image":"image", "network":policy, "dataPlane":{}});
+        let base = create_spec(input.clone(), &caller()).unwrap();
+        input["network"]["futureConstraint"] = true.into();
+        input["dataPlane"]["hint"] = 1.into();
+        let ext = create_spec(input.clone(), &caller()).unwrap();
+        assert_eq!(base.execution, ext.execution);
+        input["network"]["blockNetwork"] = "invalid".into();
+        assert!(create_spec(input, &caller()).is_err());
+    }
+}
+
+#[test]
 fn explicit_forever_pause_retention_is_accepted() {
     let result = create_spec(
         json!({"image":"image","idleTimeoutSeconds":30,"idleAction":"pause",
@@ -33,6 +47,108 @@ fn idle_pause_options_are_typed_and_validated() {
     ] {
         assert!(create_spec(value.clone(), &caller()).is_err(), "{value}");
     }
+}
+
+#[test]
+fn lifecycle_hooks_and_termination_grace_are_typed_and_validated() {
+    let spec = create_spec(
+        json!({
+            "image": "image",
+            "lifecycleHooks": {
+                "prePause": {"exec": {"command": ["/hooks/pre"]}, "timeoutSeconds": 10},
+                "postResume": {"exec": {"command": ["/hooks/post", "--ready"]}, "timeoutSeconds": 5}
+            },
+            "terminationGracePeriodSeconds": 30
+        }),
+        &caller(),
+    )
+    .unwrap();
+    let lifecycle = spec.lifecycle.unwrap();
+    assert_eq!(lifecycle.termination_grace_period_seconds, 30);
+    let hooks = lifecycle.hooks.unwrap();
+    assert_eq!(
+        hooks.pre_pause.unwrap().exec.unwrap().command,
+        ["/hooks/pre"]
+    );
+    assert_eq!(
+        hooks.post_resume.unwrap().exec.unwrap().command,
+        ["/hooks/post", "--ready"]
+    );
+
+    let only_pre = create_spec(
+        json!({
+            "image": "image",
+            "lifecycleHooks": {
+                "prePause": {"exec": {"command": ["/hooks/pre"]}, "timeoutSeconds": 1}
+            }
+        }),
+        &caller(),
+    )
+    .unwrap();
+    let only_pre = only_pre.lifecycle.unwrap().hooks.unwrap();
+    assert!(only_pre.pre_pause.is_some());
+    assert!(only_pre.post_resume.is_none());
+
+    let only_grace = create_spec(
+        json!({"image": "image", "terminationGracePeriodSeconds": 1}),
+        &caller(),
+    )
+    .unwrap();
+    assert!(only_grace.lifecycle.unwrap().hooks.is_none());
+
+    let omitted = create_spec(json!({"image": "image"}), &caller()).unwrap();
+    let lifecycle = omitted.lifecycle.unwrap();
+    assert!(lifecycle.hooks.is_none());
+    assert_eq!(lifecycle.termination_grace_period_seconds, 0);
+
+    for value in [
+        json!({"image":"image","terminationGracePeriodSeconds":-1}),
+        json!({"image":"image","terminationGracePeriodSeconds":3601}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"exec":{"command":[]},"timeoutSeconds":1}}}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"exec":{"command":["/bin/hook"]},"timeoutSeconds":0}}}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"exec":{"command":["/bin/hook"]},"timeoutSeconds":3601}}}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"httpGet":{"port":80},"timeoutSeconds":1}}}),
+        json!({"image":"image","lifecycleHooks":{"unknown":{"exec":{"command":["/bin/hook"]},"timeoutSeconds":1}}}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"exec":{"command":["/bin/hook"]},"timeoutSeconds":1,"extra":true}}}),
+        json!({"image":"image","lifecycleHooks":{"prePause":{"exec":{"command":[format!("/{}", "a".repeat(16384))]},"timeoutSeconds":1}}}),
+        json!({"image":"image","lifecycleHooks":{
+            "prePause":{"exec":{"command":[format!("/{}", "a".repeat(16383))]},"timeoutSeconds":1},
+            "postResume":{"exec":{"command":[format!("/{}", "b".repeat(16383))]},"timeoutSeconds":1}
+        }}),
+    ] {
+        assert!(create_spec(value.clone(), &caller()).is_err(), "{value}");
+    }
+    // The same validation applies to snapshot-based creates.
+    let snapshot = create_spec(
+        json!({
+            "snapshotId": "golden-snapshot",
+            "lifecycleHooks": {"prePause": {"exec": {"command": ["/hooks/pre"]}, "timeoutSeconds": 2}},
+            "terminationGracePeriodSeconds": 5
+        }),
+        &caller(),
+    )
+    .unwrap();
+    let snapshot_lifecycle = snapshot.lifecycle.unwrap();
+    assert_eq!(snapshot_lifecycle.termination_grace_period_seconds, 5);
+    assert_eq!(
+        snapshot_lifecycle
+            .hooks
+            .unwrap()
+            .pre_pause
+            .unwrap()
+            .exec
+            .unwrap()
+            .command,
+        ["/hooks/pre"]
+    );
+    assert!(create_spec(
+        json!({
+            "snapshotId": "golden-snapshot",
+            "lifecycleHooks": {"prePause": {"exec": {"command": []}, "timeoutSeconds": 1}}
+        }),
+        &caller()
+    )
+    .is_err());
 }
 #[test]
 fn public_create_maps_directly_to_instance_and_uses_verified_identity() {
@@ -225,6 +341,7 @@ fn rootfs_overlay_rejects_ambiguous_or_incomplete_sources_before_rpc() {
         "object":"base.erofs"
     });
     for body in [
+        json!({"image":"image:v1","rootfs":r#"{"readonly":false,"readonly":true}"#}),
         json!({"rootfs":{"runtime":""}}),
         json!({"rootfs":{"runtime":false}}),
         json!({"rootfs":{"readonly":"true"}}),
@@ -979,16 +1096,12 @@ fn termination_reason_is_a_closed_enumeration() {
 }
 
 #[test]
-fn termination_rejects_unknown_fields() {
+fn termination_ignores_extensions_without_changing_quota_evidence() {
     let mut body = json!({"reason": "WorkspaceQuotaExceeded", "quota": quota_evidence()});
+    let expected = delete_termination(&body, &admin()).unwrap();
     body["hostPath"] = json!("/tmp/x");
-    let error = delete_termination(&body, &admin()).unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    let mut quota = quota_evidence();
-    quota["quota"] = json!(1);
-    let body = json!({"reason": "WorkspaceQuotaExceeded", "quota": quota});
-    let error = delete_termination(&body, &admin()).unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    body["quota"]["quota"] = json!(1);
+    assert_eq!(delete_termination(&body, &admin()).unwrap(), expected);
 }
 
 #[test]
@@ -1048,7 +1161,7 @@ fn create_carries_inline_access_configuration_for_administrators() {
     let spec = create_spec(
         json!({
             "image":"image",
-            "access":{"inlinePolicy":{"rules":[{
+            "access":{"revision":1, "inlinePolicy":{"hint":true,"rules":[{
                 "match":{
                     "scheme":"http","host":"reports.example.test","port":80,
                     "method":"POST","pathExact":"/v1/reports"
@@ -1117,7 +1230,7 @@ fn create_carries_inline_access_configuration_for_administrators() {
             {"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"one"}},
             {"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"two"}}
         ]}}),
-        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]},"revision":1}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","method":42}}]}}),
     ] {
         let error =
             create_spec(json!({"image":"image","access":access.clone()}), &admin()).unwrap_err();
@@ -1176,8 +1289,38 @@ fn vm_bootstrap_selects_the_deployment_drive_before_rpc() {
 }
 
 #[test]
-fn process_extensions_are_internal_only() {
+fn process_extensions_are_ignored_at_both_create_readers() {
     let body = json!({"image":"image", "process":{"commands":[["true"]], "future":true}});
-    assert!(create_spec(body.clone(), &caller()).is_err());
-    assert!(adx_apiserver::contract::create_timeouts(&body).is_err());
+    assert!(create_spec(body.clone(), &caller()).is_ok());
+    assert!(adx_apiserver::contract::create_timeouts(&body).is_ok());
+}
+
+#[test]
+fn ordinary_extensions_do_not_relax_policy_or_retention_checks() {
+    let defaults = adx_core::lifecycle::PausePolicy::default().retention;
+    let extended = json!({"retention":{"kind":"ttl","ttlSeconds":60,"future":true}});
+    assert_eq!(
+        adx_apiserver::contract::pause_retention(&extended, defaults).unwrap(),
+        adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 60 }
+    );
+    for retention in [
+        json!(["ttl", 60]),
+        json!({"kind":"forever","ttlSeconds":60}),
+        json!({"kind":"forever","ttlSeconds":null}),
+        json!({"kind":"ttl"}),
+        json!({"kind":"unsupported"}),
+    ] {
+        assert!(adx_apiserver::contract::pause_retention(
+            &json!({"retention":retention}),
+            defaults
+        )
+        .is_err());
+    }
+    for policy in [
+        json!({"schemaVersion":3,"futureConstraint":true}),
+        json!({"traffic":{"rules":[{"peer":{"futureConstraint":true}}]}}),
+    ] {
+        let body = json!({"image":"image","network":policy});
+        assert!(create_spec(body, &caller()).is_err());
+    }
 }

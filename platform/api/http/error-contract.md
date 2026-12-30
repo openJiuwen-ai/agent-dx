@@ -337,7 +337,7 @@ Pause 的节点排队计入 checkpoint 预算。没有在预算内取得节点�
 
 带原因删除（`DELETE` 携带 `reason: WorkspaceQuotaExceeded` 请求体，administrator 专属，能力串 `workspace-quota-termination-v1`）把 Environment 终止为 `Failed` 并保留 `failure`（含结构化 `quota` 证据）：记录与名字一并保留，同名 create 持续 409，`GET /api/instances` 的视图带 `recovery_blocked: true`。空体保持普通删除语义完全不变。
 
-请求体校验失败（未知 `reason`、缺 `quota`、未知字段、`message` 超 256 字节、非法 `host_path`）返回 400 `INVALID_ARGUMENT / never / not_started`；非 administrator 携带 `reason` 返回 403 `PERMISSION_DENIED / never / not_started`。对已配额终止且清理已完成的记录重放同一请求返回 200 与当前记录（幂等成功，不重复停止）；若 `resources_held` 仍为 true 或仍保留 checkpoint，请求回到节点重试清理并可能返回 503，不能用 200 掩盖未释放的持有。对已 `Deleted` 的记录或 `NOT_FOUND` 沿删除幂等返回 200 空数据。
+请求体校验失败（未知 `reason`、缺 `quota`、携带不支持的 `timeoutSeconds`、`message` 超 256 字节、非法 `host_path`）返回 400 `INVALID_ARGUMENT / never / not_started`；非 administrator 携带 `reason` 返回 403 `PERMISSION_DENIED / never / not_started`。对已配额终止且清理已完成的记录重放同一请求返回 200 与当前记录（幂等成功，不重复停止）；若 `resources_held` 仍为 true 或仍保留 checkpoint，请求回到节点重试清理并可能返回 503，不能用 200 掩盖未释放的持有。对已 `Deleted` 的记录或 `NOT_FOUND` 沿删除幂等返回 200 空数据。
 
 自动恢复闸门：该记录存在期间，节点重启策略（`schedule_restart`）、Coordinator 恢复规划与自动 GC 全部关闭——失败记录的保留期 = 从终止到显式普通删除，由监控按恢复窗口驱动。`EnsureRunning` / resume 命中该记录时返回 409 `CONFLICT / never / not_started`（gRPC `FailedPrecondition`，details 携带 `RuntimeFailure` JSON，`adx_protocol::quota_recovery_blocked` 可分类），message 指明 `WorkspaceQuotaExceeded`；Agent/Activator 把该 409 视为终态拒绝，不得换新身份重建。清除顺序为：解禁黑名单 → 空体普通 DELETE 清记录释放名字 → 显式重建。
 

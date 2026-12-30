@@ -13,7 +13,6 @@ use std::{
 };
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DiscoveryConfig {
     pub redis_url: String,
     #[serde(default)]

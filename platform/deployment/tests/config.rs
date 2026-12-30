@@ -194,7 +194,7 @@ fn tracing_without_endpoints_renders_no_trace_environment() {
 }
 
 #[test]
-fn tracing_rejects_unsupported_schemes_bad_ports_and_removed_sample() {
+fn tracing_rejects_unsupported_schemes_bad_ports_and_paths() {
     let root = tempfile::tempdir().unwrap();
     for (tracing, expected) in [
         (
@@ -202,10 +202,6 @@ fn tracing_rejects_unsupported_schemes_bad_ports_and_removed_sample() {
             "https://",
         ),
         ("tracing:\n  endpoints: [\"collector:0\"]\n", "1..65535"),
-        (
-            "tracing:\n  endpoints: [\"collector:4318\"]\n  sample: \"on\"\n",
-            "unknown field",
-        ),
         (
             "tracing:\n  endpoints: [\"collector:4318/other\"]\n",
             "path must be",
@@ -346,6 +342,32 @@ service_overrides:
 }
 
 #[test]
+fn full_configuration_rejects_profile_only_fields_but_accepts_hints() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("full.yaml");
+    std::fs::write(
+        &path,
+        format!("{MINIMAL_YAML}future_hint: ${{ADX_TEST_DEPLOYMENT_UNSET}}\n"),
+    )
+    .unwrap();
+    let config = Deployment::load(&path).unwrap();
+    assert!(serde_json::to_value(config)
+        .unwrap()
+        .get("future_hint")
+        .is_none());
+    for (key, value) in [
+        ("internal_security", "network"),
+        ("ingress_http_listen", "127.0.0.1:8080"),
+        ("unauthenticated_tenant", "tenant"),
+        ("service_overrides", "{}"),
+    ] {
+        std::fs::write(&path, format!("{MINIMAL_YAML}{key}: {value}\n")).unwrap();
+        let error = Deployment::load(&path).err().unwrap();
+        assert!(error.to_string().contains(key), "{error}");
+    }
+}
+
+#[test]
 fn profile_configuration_rejects_unknown_roles_and_full_service_lists() {
     let root = tempfile::tempdir().unwrap();
     for (name, body, expected) in [
@@ -367,7 +389,7 @@ schema_version: 1
 profile: coordinator
 services: []
 "#,
-            "unknown field",
+            "profile and services are mutually exclusive",
         ),
     ] {
         let path = root.path().join(name);
@@ -644,6 +666,17 @@ fn afs_roles_are_explicit_and_render_from_existing_toml_files() {
     }))
     .unwrap();
 
+    let mut extended = serde_json::to_value(&deployment).unwrap();
+    for service in extended["services"].as_array_mut().unwrap() {
+        service["config"]["future_hint"] = json!("${ADX_TEST_DEPLOYMENT_UNSET}");
+    }
+    let path = root.path().join("deployment.yaml");
+    std::fs::write(&path, extended.to_string()).unwrap();
+    let loaded = Deployment::load(&path).unwrap();
+    assert_eq!(
+        loaded.effective_yaml().unwrap(),
+        deployment.effective_yaml().unwrap()
+    );
     let processes = deployment.render(&rendered).unwrap();
 
     assert_eq!(
@@ -690,46 +723,21 @@ fn afs_roles_require_explicit_afs_enablement() {
 }
 
 #[test]
-fn afs_roles_reject_legacy_with_dfs_field() {
+fn legacy_with_dfs_never_enables_afs() {
     let root = tempfile::tempdir().unwrap();
-    let error = serde_json::from_value::<Deployment>(json!({
-        "schema_version": 1,
-        "with_dfs": true,
-        "package_dir": root.path().join("package"),
-        "state_dir": root.path().join("state"),
-        "redis_url": "redis://localhost:6379/",
-        "namespace": "test",
-        "restart_delay_ms": 20,
-        "stop_timeout_seconds": 3,
-        "services": [],
-    }))
-    .err()
-    .expect("legacy field must fail")
-    .to_string();
-
-    assert!(error.contains("with_dfs"), "unexpected error: {error}");
-}
-
-#[test]
-fn profile_deployment_rejects_legacy_with_dfs_field() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("deployment.yaml");
-    std::fs::write(
-        &path,
-        r#"
-schema_version: 1
-profile: standalone
-with_dfs: true
-"#,
-    )
-    .unwrap();
-
-    let error = Deployment::load(&path)
-        .err()
-        .expect("legacy field must fail")
-        .to_string();
-
-    assert!(error.contains("with_dfs"), "unexpected error: {error}");
+    for yaml in [
+        MINIMAL_YAML.to_string(),
+        "schema_version: 1\nprofile: standalone\n".into(),
+    ] {
+        let path = root.path().join("deployment.yaml");
+        std::fs::write(&path, format!("{yaml}\nwith_dfs: true\n")).unwrap();
+        let deployment = Deployment::load(&path).unwrap();
+        assert!(!deployment.with_afs);
+        assert!(serde_json::to_value(deployment)
+            .unwrap()
+            .get("with_dfs")
+            .is_none());
+    }
 }
 
 #[test]
@@ -743,10 +751,6 @@ fn afs_roles_reject_implicit_or_unsafe_configuration() {
         (
             json!({"config_file":root.path().join("meta.toml"),"health_url":"https://127.0.0.1/health"}),
             "AFS health_url",
-        ),
-        (
-            json!({"config_file":root.path().join("meta.toml"),"unknown":true}),
-            "invalid AFS config",
         ),
     ] {
         let deployment: Deployment = serde_json::from_value(json!({
@@ -1295,13 +1299,79 @@ fn legacy_packaged_bootstrap_upgrades_only_with_split_layout() {
 }
 
 #[test]
-fn runtime_profile_override_rejects_unknown_fields() {
+fn unknown_variables_do_not_change_resolved_profiles() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    let load = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        Deployment::load(&path).unwrap().effective_yaml().unwrap()
+    };
+    for (base, extra) in [
+        ("schema_version: 1\nprofile: standalone\nlogging: null\n", "future_hint: ${ADX_TEST_DEPLOYMENT_UNSET}"),
+        ("schema_version: 1\nprofile: standalone\ntracing: null\n", "future_hint: ${ADX_TEST_DEPLOYMENT_UNSET}"),
+        ("schema_version: 1\nprofile: ${ADX_REVIEW_PROFILE:-coordinator}\n", "future_hint: ${ADX_TEST_DEPLOYMENT_UNSET}"),
+        ("schema_version: 1\nprofile: standalone\npackage_dir: /srv/adx/current\nruntime_profile:\n  rootfs:\n    readonly: true\n", "    future_hint: '${ADX_TEST_DEPLOYMENT_UNSET}'"),
+    ] {
+        assert_eq!(load(base), load(&format!("{base}{extra}")));
+    }
+    std::fs::write(&path, "schema_version: 1\nprofile: standalone\nfuture: ${ADX_FUTURE_HINT}\nnamespace: ${ADX_TEST_DEPLOYMENT_UNSET}").unwrap();
+    let err = Deployment::load(&path).err().unwrap();
+    assert!(
+        err.to_string().contains("ADX_TEST_DEPLOYMENT_UNSET"),
+        "{err}"
+    );
+}
+
+#[test]
+fn managed_redis_extensions_are_ignored_before_variable_errors_and_on_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    let load = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        Deployment::load(&path)
+    };
+    let profile = "schema_version: 1\nprofile: standalone\nservice_overrides:\n  redis:\n    config:\n      port: 6380\n";
+    let effective = load(profile).unwrap().effective_yaml().unwrap();
+    for extra in ["abc", "${ADX_TEST_DEPLOYMENT_UNSET}"] {
+        let extended = format!("{profile}      future_hint: {extra}");
+        let output = load(&extended).unwrap().effective_yaml().unwrap();
+        assert_eq!(output, effective);
+        assert_eq!(load(&output).unwrap().effective_yaml().unwrap(), effective);
+        let mut full: serde_json::Value = serde_saphyr::from_str(&effective).unwrap();
+        let redis = full["services"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["role"] == "redis")
+            .unwrap();
+        redis["config"]["future_hint"] = json!(extra);
+        assert_eq!(
+            load(&full.to_string()).unwrap().effective_yaml().unwrap(),
+            effective
+        );
+    }
+    assert!(load(&profile.replace("6380", "0")).is_err());
+    let invalid = format!("{profile}      data_dir: /data/${{ADX_TEST_DEPLOYMENT_UNSET}}");
+    assert!(load(&invalid)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("ADX_TEST_DEPLOYMENT_UNSET"));
+}
+
+#[test]
+fn deployment_accepts_extensions_without_retaining_them() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("standalone.yaml");
-    let config = format!("schema_version: 1\nprofile: standalone\npackage_dir: {}\nruntime_profile:\n  rootfs: {{readonyl: true}}\n", root.path().display());
+    let config = format!("schema_version: 1\nprofile: standalone\npackage_dir: {}\nfuture: 42\ntracing: {{sample: '${{ADX_TEST_DEPLOYMENT_UNSET}}'}}\nruntime_profile:\n  rootfs: {{readonyl: true}}\n", root.path().display());
     std::fs::write(&path, config).unwrap();
-    let error = Deployment::load(&path).err().unwrap().to_string();
-    assert!(error.contains("readonyl"), "{error}");
+    let deployment = Deployment::load(&path).unwrap();
+    let output = serde_json::to_value(deployment).unwrap();
+    assert!(output.get("future").is_none());
+    assert!(output["tracing"].get("sample").is_none());
+    assert!(output["runtime_profile"]["rootfs"]
+        .get("readonyl")
+        .is_none());
 }
 
 #[test]
@@ -1321,6 +1391,15 @@ fn legacy_root_only_profile_keeps_custom_runtime_image() {
     assert_eq!(
         runtime.bootstrap.root,
         root.path().join("runtime/execd").to_str().unwrap()
+    );
+    std::fs::write(
+        &path,
+        config.replace("bootstrap: {root:", "bootstrap: {future: 1, root:"),
+    )
+    .unwrap();
+    assert_eq!(
+        Deployment::load(&path).unwrap().runtime_profile.unwrap(),
+        runtime
     );
     // A multi-stage image copies bin/ and manifest.json but supplies its own RootFS.
     std::fs::remove_file(root.path().join("runtime/adx-runtime-rootfs.json")).unwrap();
@@ -1357,6 +1436,7 @@ fn bootstrap_defaults_follow_package_layout_and_preserve_overrides() {
         assert!(Deployment::load(&path).is_err());
         for (extra, expected) in [
             ("", "/srv/adx/runtime/execd"),
+            ("  future_hint: ${ADX_TEST_DEPLOYMENT_UNSET}", "/srv/adx/runtime/execd"),
             ("  bootstrap: {type: bind, root: /custom/execd, target: /__adx, entrypoint: [/__adx_init/adx-init]}", "/custom/execd"),
         ] {
             std::fs::write(&path, format!("{config}{extra}")).unwrap();

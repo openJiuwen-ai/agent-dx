@@ -70,7 +70,6 @@ pub enum VolumeSource {
 
 /// Trusted deployment mapping; paths are relative to the same backend on every node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StorageDomain {
     pub backend_id: String,
     /// Accept roots verified and reported by current node sessions.
@@ -152,7 +151,6 @@ impl StorageDomain {
 
 /// Node-local root of a configured storage backend, verified before reporting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StorageMount {
     pub backend_id: String,
     pub root: String,
@@ -221,7 +219,6 @@ impl VolumeSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct VolumeRef {
     #[serde(rename = "volume_id")]
     pub id: String,

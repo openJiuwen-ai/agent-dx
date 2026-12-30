@@ -17,6 +17,8 @@ from adx_run.models import (  # noqa: E402
     ExecProbe,
     Healthcheck,
     HttpGetProbe,
+    LifecycleHook,
+    LifecycleHooks,
     LifecyclePolicy,
     Mount,
     PausePolicy,
@@ -335,6 +337,84 @@ class LifecycleTests(unittest.TestCase):
             pause=PausePolicy(retention_ttl_seconds=86400),
         ).validate()
 
+    def test_hooks_and_grace_round_trip(self):
+        policy = LifecyclePolicy(
+            hooks=LifecycleHooks(
+                pre_pause=LifecycleHook(command=("/app/pre.sh",), timeout_seconds=10),
+                post_resume=LifecycleHook(command=("/app/post.sh", "--ready"), timeout_seconds=5),
+            ),
+            termination_grace_period_seconds=30,
+        )
+        policy.validate()
+        wire = policy.to_json()
+        self.assertEqual(
+            wire["hooks"],
+            {
+                "pre_pause": {
+                    "exec": {"command": ["/app/pre.sh"]},
+                    "timeout_seconds": 10,
+                },
+                "post_resume": {
+                    "exec": {"command": ["/app/post.sh", "--ready"]},
+                    "timeout_seconds": 5,
+                },
+            },
+        )
+        self.assertEqual(wire["termination_grace_period_seconds"], 30)
+        self.assertEqual(LifecyclePolicy.from_json(wire), policy)
+        self.assertFalse(policy.is_default())
+
+    def test_hooks_and_grace_reject_invalid_values(self):
+        for value in (-1, 3601, True):
+            with self.subTest(grace=value):
+                assert_fails(
+                    self,
+                    "termination",
+                    LifecyclePolicy(termination_grace_period_seconds=value).validate,
+                )
+        for hook in (
+            LifecycleHook(command=(), timeout_seconds=1),
+            LifecycleHook(command=("",), timeout_seconds=1),
+            LifecycleHook(command=("x" * 16385,), timeout_seconds=1),
+            LifecycleHook(command=("/h",), timeout_seconds=0),
+            LifecycleHook(command=("/h",), timeout_seconds=3601),
+            LifecycleHook(command=("/h",), timeout_seconds=True),
+        ):
+            with self.subTest(hook=hook):
+                assert_fails(self, "hook", hook.validate)
+        assert_fails(
+            self,
+            "control message budget",
+            LifecyclePolicy(
+                hooks=LifecycleHooks(
+                    pre_pause=LifecycleHook(command=("/" + "a" * 16383,), timeout_seconds=1),
+                    post_resume=LifecycleHook(command=("/" + "b" * 16383,), timeout_seconds=1),
+                )
+            ).validate,
+        )
+        LifecyclePolicy(
+            hooks=LifecycleHooks(
+                pre_pause=LifecycleHook(command=("/" + "中" * 5460,), timeout_seconds=1)
+            )
+        ).validate()
+        assert_fails(
+            self,
+            "control message budget",
+            LifecyclePolicy(
+                hooks=LifecycleHooks(
+                    pre_pause=LifecycleHook(command=('"' * 16383,), timeout_seconds=1)
+                )
+            ).validate,
+        )
+        for data in (
+            {"hooks": {"pre_puase": {"exec": {"command": ["/h"]}, "timeout_seconds": 1}}},
+            {"hooks": {"pre_pause": {"exec": {"command": ["/h"]}, "timeout_seconds": 1, "extra": 1}}},
+            {"hooks": {"pre_pause": {"exec": {"command": "/h"}, "timeout_seconds": 1}}},
+            {"unknown_lifecycle_field": True},
+        ):
+            with self.subTest(data=data):
+                assert_fails(self, "field", LifecyclePolicy.from_json, data)
+
     def test_invalid_policies(self):
         cases = [
             (LifecyclePolicy(idle_action="pause"), "pause without timeout"),
@@ -598,6 +678,35 @@ class TemplateDraftTests(unittest.TestCase):
         self.assertEqual(TemplateDraft.from_json({**base, "lifecycle": {}}).lifecycle, LifecyclePolicy())
         # A present value is still checked: the default only covers a missing key.
         assert_fails(self, "must be an integer", LifecyclePolicy.from_json, {"idle_timeout_seconds": None})
+
+    def test_lifecycle_hooks_and_grace_round_trip_in_template_draft(self):
+        base = {
+            "name": "a",
+            "image": "i",
+            "isolation_runtime": "runc",
+            "resources": {"cpu_millis": 1, "memory_mib": 1},
+        }
+        lifecycle = {
+            "hooks": {
+                "pre_pause": {
+                    "exec": {"command": ["/app/pre.sh"]},
+                    "timeout_seconds": 10,
+                },
+                "post_resume": {
+                    "exec": {"command": ["/app/post.sh", "--ready"]},
+                    "timeout_seconds": 5,
+                },
+            },
+            "termination_grace_period_seconds": 30,
+        }
+        draft = TemplateDraft.from_json({**base, "lifecycle": lifecycle})
+        draft.validate()
+        emitted = draft.to_json()
+        self.assertEqual(emitted["lifecycle"]["hooks"], lifecycle["hooks"])
+        self.assertEqual(
+            emitted["lifecycle"]["termination_grace_period_seconds"], 30
+        )
+        self.assertEqual(TemplateDraft.from_json(emitted), draft)
 
     def test_admission_wait_timeout_must_be_a_u32_integer(self):
         def draft(value):

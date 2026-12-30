@@ -310,7 +310,7 @@ Redis 使用明文连接、不带认证配置（URL 可带口令，打印配置�
 
 ## 配置分类
 
-Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，CLI 把下划线写成连字符。TOML 拒绝未知键。下表列出配置键，其中 `config` 和 `print_config` 仅支持 CLI。除标注"仅 TOML"的键和这两个 CLI 项外，其余键两边都能设置。
+Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，CLI 把下划线写成连字符。TOML 顶层和嵌套对象均忽略普通扩展键，按脱敏字段路径限频告警。已知参数继续校验。当前二进制不支持的 connector 可以省略或设置 `enabled = false`，显式设置 `enabled = true` 会报错。CLI 仍拒绝未知参数。详见[读取规则](../development/rust-coding-guidelines.md#afs-readers)。下表列出配置键，其中 `config` 和 `print_config` 仅支持 CLI。除标注"仅 TOML"的键和这两个 CLI 项外，其余键两边都能设置。
 
 - **产品差异**：不同部署按需选择的功能或拓扑。
 - **调优**：资源与性能预算，默认值可以直接用于部署。
@@ -352,6 +352,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |
 | `ownerfs_peer_forward_o_direct` | 产品差异 | Home Node | `false` | 在 Home 节点的 `node.toml` 设置。默认只读远端句柄在 Home 以缓冲方式打开；设为 `true`（或启动时传 `--ownerfs-peer-forward-o-direct true`）恢复透传。可写句柄不受影响 |
 | `ownerfs_mkdir_load_balance` | 产品差异 | Meta | `false` | 新 OwnerFs workspace 由 Meta 按 HRW 放置；写在 Node 配置里会启动失败 |
+| `[ownerfs_workspace_init]` | 产品差异 | Node | 默认关闭 | 在 Home 本机为新 workspace 初始化九问用户配置和工作区资源，见下文 |
 | `ownerfs_adopt_on_startup` | 产品差异 | Node | `false` | 启动时把 OwnerFs 数据根下已存在的一级目录纳管为 workspace；隐藏项、`lost+found`、非 ASCII/非 UTF-8 名、挂载点与超长名跳过并告警；Meta tombstone 记录为已删除的 workspace 不纳管，其目录移入 trash 回收；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |
 | `dfs_mount` | 产品差异 | Node | 无 | DFS FUSE 挂载点；不设则不挂载 |
 | `dfs_external_backend` | 产品差异 | 两者 | 无 | 外部 S3 持久化；不设则用原生副本，子键见[DFS 外部 S3 连接](#dfs-外部-s3-连接)。仅 TOML |
@@ -443,6 +444,28 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 OwnerFs workspace bind 的 3 个键目前没有启动 WARN。
 
 **Meta 专用键写在 Node 配置里**。`meta_*` 13 个调优键、`dfs_desired_copies`、`dfs_sync_required_copies`、`dfs_min_distinct_nodes`、`dfs_min_distinct_failure_domains`、`dfs_local_copy`、`dfs_replica_failure_policy`、`dfs_min_degraded_copies`、`dfs_gc_grace_ms` 写在 Node 配置里不会报错：Node 只解析和校验，不使用这些值，修改它们不会改变 Meta 的行为，副本策略以 Meta 配置为准。配置了 `dfs_external_backend` 时，Node 还会校验那 4 个副本计数都是 `1`、`dfs_local_copy` 是 `required`，否则启动失败。`meta_store` 写成 `local-file` 或 `memory` 时在 Node 配置里同样不生效，Node 通过注册结果判断 Meta 的持久能力；写成 `redis` 或 `etcd` 时 Node 一定启动失败（这两个取值要求的 `meta_redis_url`／`meta_etcd_endpoints` 在 Node 上被拒绝）。例外共 5 个键，写在 Node 配置里（TOML 或 CLI）会启动失败（`CONFIG_INVALID`）：`ownerfs_mkdir_load_balance`、`meta_redis_url`、`meta_etcd_endpoints`、`meta_etcd_max_request_bytes`、`meta_store_prefix`（`afs/src/config/common.rs`）。Node 专用键写在 Meta 配置里也只解析和校验，例外是 `experimental_ownerfs_workspace_bind = true` 与 `dfs_peer_cache`，在 Meta 上会启动失败（`afs/src/config/dfs.rs`）。
+
+## OwnerFs 新建 workspace 初始化
+
+升级所有候选 Home 的 `afs-node` 后，在各节点的 `node.toml` 中添加以下配置段。省略配置段或 `enabled` 默认为关闭。回退旧版本前先移除整个配置段。
+
+```toml
+[ownerfs_workspace_init]
+enabled = true
+```
+
+首次通过 Workspace API 或 FUSE 一级 `mkdir` 创建 workspace 时，Home 在设置配额后从本机 `/root/.jiuwenswarm/` 读取以下内容，写入新 workspace 的 `.jiuwenswarm/`。已有目录、重复请求、纳管和重启恢复不重复复制。
+
+| 本机来源 | 新工作区 |
+| --- | --- |
+| `config/agentos-user-template.yaml` | `config/config.yaml` |
+| `config/agentos-user-template.env` | `config/.env` |
+| `agent/workspace/` | 递归复制到 `agent/workspace/`，含隐藏文件 |
+
+- 仅创建空目录 `agent/sessions/`、`agent/.checkpoint/`、`agent/.logs/`、`.agent_teams/agent_groups/built_in/` 和 `.agent_teams/agent_groups/local/`。源目录的其他内容不复制。
+- 初始化的文件和目录归 workspace 的 UID/GID 所有。两份配置权限为 `0600`，新建的目录为 `0700`，递归复制的文件和目录仅保留普通权限位。
+- OwnerFs 数据目录和挂载点不得与 `/root/.jiuwenswarm/` 重叠。确保复制范围内的内容适合分发给所有用户。创建时才读取源文件，缺少所需文件或目录、复制范围内含符号链接或特殊文件、复制失败时中止创建。
+- 复制在数据卷的私有目录 `.ownerfs-init/` 中完成，成功后才原子改名并激活。不要向此目录写入业务数据。
 
 ## OwnerFs workspace bind ON
 
@@ -768,9 +791,7 @@ Header后出错中止流。该路径不改变RDMA或B端整对象核根要求，
 当前仍可依法使用，但不进入缓存，不提供保底例外项。仅可选ID跳过512B以上的值，
 最多128项的每份新增advisory字符串正文≤64KiB，String槽与请求／集合副本须另计。
 
-未发布接口统一为`dfs_source_cache_max_ms`，旧`dfs_read_source_cache_ttl_ms`／
-`--dfs-read-source-cache-ttl-ms`已移除，会明确报未知字段／参数；请更新为新名，不能继续
-依赖旧配置或静默回落。新名按默认值＜TOML＜CLI解析，最终组合再校验。
+请使用 `dfs_source_cache_max_ms`。TOML 中的旧键 `dfs_read_source_cache_ttl_ms` 会被忽略，旧 CLI 参数 `--dfs-read-source-cache-ttl-ms` 仍会报错。新名按默认值＜TOML＜CLI解析，最终组合再校验。
 
 
 版本缓存不保存权限或正文，不代替新open的在线检查。entries与bytes双上限均在启动时
@@ -1388,7 +1409,7 @@ ADX 保留原调度策略。反查不要求修改 `workspace_affinity.root`。
 - **查询**：`GET /v1/workspaces/<owner>/quota`。`limit` 以 Meta 为准，`used` 来自 Home
   内核 project quota 账目；未启用配额的 workspace → 404。
 - **调额**：`PUT /v1/workspaces/<owner>/quota`，body `{"limit_bytes": <u64>}`。0、缺字段、
-  未知字段（含未实现的 `epoch`）→ 400；workspace 不存在或未纳管 → 404。顺序按方向：
+  指定不支持的条件写入参数 `epoch` 均返回 400。普通扩展字段可忽略。workspace 不存在或未纳管返回 404。
   **提额**先由 Meta 做容量准入并持久化，再由 Home 本地 set+verify；**降额/持平**先由
   Home 本地 set+verify，再落 Meta，且不受容量线约束。内核步骤失败时 Home 回滚，
   回滚不完整时保留“内核不高于 Meta”的欠配状态，

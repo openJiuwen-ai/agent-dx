@@ -21,9 +21,14 @@ Commands/files use Ingress → Relay → EXECD. See
 [placement](../../../docs/testing/http-node-placement.md) and
 [node lifecycle](../../../docs/testing/node-lifecycle.md).
 
-Create requests accept and ignore unknown top-level fields for caller
-compatibility; those fields do not configure the runtime. Declared fields and
-nested objects retain their documented types and constraints.
+The API Server ignores optional extensions on ordinary request objects,
+including nested process, probe and pause settings. It logs rate-limited
+warnings with sanitized field paths and drops the extensions when building
+typed requests. Known types, mutually exclusive settings and required
+fields still apply. The server continues to check authorization, network rules,
+process identity, ownership and administrator termination evidence. Confirm
+support before relying on a new constraint. The server rejects unsupported
+operations, conflicting identities and known options in the wrong operation.
 
 `name` and `namespace` each accept at most 256 UTF-8 bytes and reject slash,
 backslash and control characters. Unicode, spaces and dots are accepted within
@@ -95,7 +100,7 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 
 | Operation | Method and path | Request body | Decoded successful `data` |
 | --- | --- | --- | --- |
-| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1","host-path-denylist-v1","host-path-lookup-v1","workspace-quota-termination-v1","inline-access-v1"]}` (authenticated; no envelope); node readiness is checked separately |
+| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1","host-path-denylist-v1","host-path-lookup-v1","workspace-quota-termination-v1","inline-access-v1","lifecycle-hooks-v1"]}` (authenticated; no envelope); node readiness is checked separately |
 | Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId`, `failover` and `access` | `{"environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested; access-managed Environments include `access` with the applied state |
 | Create reusable snapshot | `POST /api/environment/v1/environments/{environmentID}/snapshots` | `{"name":"optional","timeoutSeconds":300}` | `{"snapshotId":"...","names":["optional"]}` |
 | Get reusable snapshot | `GET /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
@@ -107,6 +112,13 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 | Reload latest recovery point | `POST /api/environment/v1/environments/{environmentID}/reload` | none | `{"success":true}` after a new backend execution reaches Running and is published |
 | Replace network policy | `PUT /api/environment/v1/environments/{environmentID}/network` | complete network policy, or `{}` to clear it | `{"success":true}` after sandboxd accepts the replacement and the operation is published |
 | Instance details | `GET /api/instances?instance_id=<environmentID>` | none | one-element array of the caller-visible instance view |
+
+For network replacement, send the policy directly, for example
+`{"blockNetwork":true}`. Only an explicit `{}` clears the policy. An empty
+body, `null`, or an object with no recognized policy fields (including
+the Create wrapper `{"network":{"blockNetwork":true}}`) returns HTTP 400
+without changing the policy or revision. A valid policy can include optional
+extensions.
 
 Instance queries by ID read published metadata. A missing or unsynchronized API
 directory triggers a read-only Coordinator lookup; both paths enforce tenant
@@ -308,8 +320,9 @@ may not set different headers. `setRequestHeaders` is a case-insensitively
 unique map of header names to non-empty, non-whitespace printable ASCII values
 of at most 8192 bytes without newlines. Control headers such as `Host`,
 `Content-Length`, `Transfer-Encoding`, `Connection` and `Upgrade` are rejected.
-Unknown fields inside `access`, `inlinePolicy`, `match` and rules are rejected;
-`access: null` is invalid, and duplicate JSON object keys are rejected.
+Optional fields inside `access`, `inlinePolicy`, `match` and rules are ignored.
+The server rejects `access: null`, duplicate JSON object keys and invalid known
+matchers. Only supported selectors restrict the match.
 
 Configuring `access` requires an administrator API key. Callers without that
 permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the
@@ -408,6 +421,88 @@ The same operation-prefixed request ID rules apply. Manual and traffic-triggered
 resume converge on one intent even when they race. Either requires an unexpired,
 valid checkpoint; local-only restore requires the owning node. After successful
 resume the idle policy remains enabled and may pause the Environment again.
+
+## Lifecycle hooks and graceful termination
+
+Create accepts optional `lifecycleHooks` and `terminationGracePeriodSeconds`.
+The hook pair is independent of idle policy and of each other:
+
+```json
+{
+  "lifecycleHooks": {
+    "prePause": {
+      "exec": {"command": ["/app/hooks/pre-pause.sh"]},
+      "timeoutSeconds": 10
+    },
+    "postResume": {
+      "exec": {"command": ["/app/hooks/post-resume.sh"]},
+      "timeoutSeconds": 10
+    }
+  },
+  "terminationGracePeriodSeconds": 30
+}
+```
+
+`prePause` and `postResume` are optional. Each hook requires only
+`exec.command` and `timeoutSeconds` (1–3600). Commands execute directly as argv
+without an implicit shell, with the same command identity, working directory and
+environment semantics as an Exec probe. The argv is non-empty, has at most 256
+arguments, contains no NUL, and totals at most 16384 UTF-8 bytes. The compact
+JSON encoding of both hooks together is limited to 32768 bytes so runtime
+identity and operation fields fit in the 64 KiB control message bound. Unknown
+actions, fields, negative or out-of-range values and oversized commands are
+rejected at creation time. The same validation applies to snapshot-based
+creation, persisted restore and idempotent replay. Omitted values remain omitted
+from normalized configuration.
+
+These two fields require API Server, Coordinator, adxlet and Execd to be
+upgraded before use. API Server advertises `lifecycle-hooks-v1` in
+`GET /api/environment/v1/capabilities`; the Python SDK checks it before sending
+a create that configures hooks or grace, so an older server cannot silently
+ignore the policy. New Execd control requests and persisted lifecycle records
+tolerate unknown optional fields from this version onward. Old strict versions
+still reject fields they do not know: upgrade the control plane and nodes first,
+and inventory/drain/recreate or migrate existing old-Execd instances and paused
+points before enabling these fields or rolling back to a strict old reader.
+
+`prePause` runs after pause admission is closed and before checkpoint capture.
+Completion, non-zero exit, timeout or spawn failure are recorded and the pause
+continues; a hook never sends SIGTERM to the workload. If a started pre hook is
+rolled back because the original execution continues (pause revocation or
+prepare failure), `postResume` runs once as compensation before admission may
+reopen. A hook that never spawned does not trigger compensation. Normal resume
+and traffic-triggered wake-up run `postResume` after restoring the execution
+context and before readiness using the restore request's remaining budget; a
+configured readiness probe still gates traffic. Compensation uses the bounded
+recovery budget (at most five seconds), reserves one second plus the readiness
+probe's `initialDelaySeconds`, then splits the remaining time between the hook
+and one probe attempt (the probe reserve is at most half the remaining time and
+at most `timeoutSeconds`); the configured hook timeout is still an upper bound
+and insufficient budget is recorded as skipped rather than completed. If the
+readiness probe does not pass before the recovery deadline, Abort confirmation
+fails and admission stays closed while failure handling runs.
+Ordinary cold creation, reusable snapshot preparation, cloning, reload and
+workload-originated checkpoints never trigger these hooks. Hook failure is
+observable with operation identity, hook name, duration, result and available
+exit code; commands are idempotent because crash recovery does not guarantee
+exactly-once execution.
+
+`terminationGracePeriodSeconds` accepts 0–3600 and defaults to 0 (disabled). For
+a running Environment deleted by `DELETE`, same-generation `/stop` or idle
+deletion, a positive grace period first closes new Relay stream admission,
+confirms the close, then asks Execd to send SIGTERM to every managed workload
+process group. Existing streams may continue within the grace window. Earlier
+exit of all managed groups proceeds to the existing route retirement, network
+and control-channel teardown, backend removal and resource release; reaching the
+deadline forces the same cleanup. Repeated delete shares the original deadline
+and does not signal again. If the control stream is lost with an unknown outcome,
+the caller waits at most until that deadline. Deleting a paused Environment uses
+the ordinary cleanup path without waking its runtime. Quota termination and
+failure cleanup do not enter the graceful path. Signals, process exit or
+accounting release alone are not success proofs: `/stop` still requires the
+matching generation's published `Deleted` state with `resourcesHeld=false`.
+The API Server delete/stop RPC timeout includes the Environment's configured
+grace period in addition to its normal RPC timeout.
 
 ## Reusable snapshots
 

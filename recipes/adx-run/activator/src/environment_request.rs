@@ -152,6 +152,28 @@ pub fn create_input(
             };
             input["pauseOptions"] = json!({"retention":retention,"timeoutSeconds":pause.timeout_seconds,"storage":pause.storage});
         }
+        if let Some(hooks) = &execution.lifecycle.hooks {
+            let hook = |value: &adx_core::lifecycle::LifecycleHook| {
+                json!({
+                    "exec": {"command": value.exec.command},
+                    "timeoutSeconds": value.timeout_seconds,
+                })
+            };
+            let mut encoded = serde_json::Map::new();
+            if let Some(pre_pause) = &hooks.pre_pause {
+                encoded.insert("prePause".into(), hook(pre_pause));
+            }
+            if let Some(post_resume) = &hooks.post_resume {
+                encoded.insert("postResume".into(), hook(post_resume));
+            }
+            if !encoded.is_empty() {
+                input["lifecycleHooks"] = serde_json::Value::Object(encoded);
+            }
+        }
+        if execution.lifecycle.termination_grace_period_seconds > 0 {
+            input["terminationGracePeriodSeconds"] =
+                json!(execution.lifecycle.termination_grace_period_seconds);
+        }
     }
     if !execution.mounts.is_empty() {
         input["mounts"] = json!(execution.mounts);

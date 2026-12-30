@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RegistrationConfig {
     #[serde(default)]
     pub instance_id: String,

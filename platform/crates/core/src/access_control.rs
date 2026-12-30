@@ -75,7 +75,7 @@ pub const MAX_MONITOR_CONFIG_BYTES: usize = 64 * 1024;
 /// monitors; the shape is checked by [`MonitorBinding::validate`], the
 /// name's registration by the Coordinator's publish-time reference check.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct MonitorBinding {
     pub name: String,
     #[serde(default)]
@@ -156,7 +156,7 @@ impl AccessErrorCode {
 /// Versioned reference to a credential-binding artifact of the same tenant.
 /// Policies pin exact versions: a rule never floats on a mutable binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct CredentialBindingRef {
     pub id: String,
     pub version: u64,
@@ -164,11 +164,11 @@ pub struct CredentialBindingRef {
 
 /// One rule's match dimension: an HTTP target. The wire form is the plain
 /// `scheme`/`host`/`port` object of the requirement doc's policy example;
-/// unknown fields fail shape validation. `method` and `path_exact` only
+/// `method` and `path_exact` only
 /// narrow; scheme, host and port form the credential-target boundary
 /// checked at publish time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct HttpMatch {
     pub scheme: String,
     pub host: String,
@@ -180,7 +180,7 @@ pub struct HttpMatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct PolicyRule {
     pub id: String,
     #[serde(rename = "match")]
@@ -194,7 +194,7 @@ pub struct PolicyRule {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct PolicyDefinition {
     pub id: String,
     pub rules: Vec<PolicyRule>,
@@ -335,7 +335,7 @@ pub const CURRENT_VERSION: &str = "current";
 /// Reference to a secret stored by an external credential service.
 /// `secret_id` is opaque to ADX; its structure is defined by the provider.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct CredentialRef {
     pub provider: String,
     pub secret_id: String,
@@ -344,7 +344,7 @@ pub struct CredentialRef {
 
 /// Destination boundary the credential may be used on at egress time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct EgressTarget {
     pub scheme: String,
     pub host: String,
@@ -353,7 +353,7 @@ pub struct EgressTarget {
 
 /// Injection location for a credential binding. Never carries a secret value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct CredentialInject {
     pub header: String,
     pub scheme: String,
@@ -362,7 +362,7 @@ pub struct CredentialInject {
 /// Publishable credential-binding definition: pure metadata binding one
 /// credential reference to one egress target and injection location.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct CredentialBindingDefinition {
     pub id: String,
     pub credential_ref: CredentialRef,
@@ -419,7 +419,7 @@ pub const MAX_POLICY_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// Create-time policy attachment. The Coordinator resolves the exact
 /// published version and converts `ttl_seconds` into an expiry timestamp.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct AccessPolicyRequest {
     pub id: String,
     pub version: u64,
@@ -431,7 +431,7 @@ pub struct AccessPolicyRequest {
 /// the environment egress-managed even with an empty policy set; the runtime
 /// default stays deny until resolved configuration is applied.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct EnvironmentAccessRequest {
     #[serde(default)]
     pub policy_refs: Vec<AccessPolicyRequest>,
@@ -465,7 +465,7 @@ impl EnvironmentAccessRequest {
 
 /// One attached policy version with its resolved lifetime.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct AccessPolicyRef {
     pub id: String,
     pub version: u64,
@@ -484,7 +484,7 @@ impl AccessPolicyRef {
 /// Last execution-side confirmation observed by the Coordinator. Serves the
 /// read model; the runtime remains the authority on its own state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct AccessAppliedObservation {
     pub revision: u64,
     pub runtime_id: String,
@@ -496,7 +496,7 @@ pub struct AccessAppliedObservation {
 /// `revision` advances on every accepted change; `operation_id` names the
 /// change whose receipt is currently outstanding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct EnvironmentAccess {
     pub managed: bool,
     pub revision: u64,
@@ -672,7 +672,7 @@ impl AccessUpdateState {
 /// One change receipt. `operation_id` equals the caller's request id, so an
 /// idempotent retry returns the identical handle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct AccessUpdateReceipt {
     pub operation_id: String,
     pub request_id: String,
@@ -687,7 +687,7 @@ pub struct AccessUpdateReceipt {
 /// Idempotency index entry: the request digest proving that a replayed
 /// request id carries the same content as the accepted change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct AccessRequestIndex {
     pub operation_id: String,
     pub digest: String,
@@ -699,7 +699,7 @@ pub struct AccessRequestIndex {
 /// exact definition travels with the reference so the node never reads the
 /// artifact store.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct ResolvedAccessPolicy {
     pub id: String,
     pub version: u64,
@@ -736,7 +736,7 @@ impl ResolvedAccessPolicy {
 /// travels with the entry so shared-node credential leases are keyed by
 /// `(tenant, id, version)` and never collide across tenants.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct ResolvedCredentialBinding {
     pub tenant_id: String,
     pub id: String,
@@ -773,7 +773,7 @@ impl ResolvedCredentialBinding {
 /// one unit. `removed` is the tombstone marking an environment no longer
 /// access-managed on that node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct AccessConfigEnvironment {
     pub environment_id: String,
     pub access_revision: u64,
@@ -1121,10 +1121,16 @@ mod tests {
         assert!(policy.validate().is_ok());
         assert_eq!(policy.rules[0].match_.host, "code.example.com");
 
+        let mut extended = serde_json::to_value(&policy).unwrap();
+        extended["rules"][0]["match"]["extra"] = true.into();
+        assert_eq!(
+            serde_json::from_value::<PolicyDefinition>(extended).unwrap(),
+            policy
+        );
         // Anything other than an HTTP target is not a rule match.
         for raw in [
             r#"{"id": "p", "rules": [{"id": "r", "match": {"adapter": "x", "action": "b", "resource": "c"}}]}"#,
-            r#"{"id": "p", "rules": [{"id": "r", "match": {"scheme": "https", "host": "a.com", "port": 443, "extra": true}}]}"#,
+            r#"{"id": "p", "rules": [{"id": "r", "match": {"scheme": "https", "host": "a.com", "port": 443, "method": true}}]}"#,
             r#"{"id": "p", "rules": [{"id": "r", "match": {"scheme": "https", "host": "a.com"}}]}"#,
         ] {
             assert!(
@@ -1401,6 +1407,14 @@ mod tests {
             "policyRefs": [{"id": "code-pr", "version": 2, "expiresAtUnixMs": 3601000}]
         }"#;
         let access: EnvironmentAccess = serde_json::from_str(raw).unwrap();
+        let mut extended = serde_json::to_value(&access).unwrap();
+        extended["future"] = true.into();
+        extended["policyRefs"][0]["hint"] = 42.into();
+        let reread: EnvironmentAccess = serde_json::from_value(extended).unwrap();
+        assert_eq!(reread, access);
+        let rewritten = serde_json::to_value(reread).unwrap();
+        assert!(rewritten.get("future").is_none());
+        assert!(rewritten["policyRefs"][0].get("hint").is_none());
         assert_eq!(access.policy_refs[0].id, "code-pr");
         assert!(access.validate().is_ok());
 
