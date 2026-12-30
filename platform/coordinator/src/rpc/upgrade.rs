@@ -1532,7 +1532,7 @@ impl CoordinatorRpc {
                         stored.spec.access.is_some(),
                     )?)
                     .await
-                    .map_err(adx_protocol::dependency_status)?
+                    .map_err(create_dispatch::restore_error)?
                     .into_inner();
                 let restored = result.record.ok_or(Error::Conflict)?.try_into()?;
                 if result.durability != pb::Durability::Published as i32 || !resumed_here(&restored)
@@ -2784,7 +2784,7 @@ impl CoordinatorRpc {
                     stored.spec.access.is_some(),
                 )?)
                 .await
-                .map_err(adx_protocol::dependency_status)?
+                .map_err(create_dispatch::restore_error)?
                 .into_inner();
             let restored = result.record.ok_or(Error::Conflict)?.try_into()?;
             if result.durability != pb::Durability::Published as i32 || !resumed(&restored) {
@@ -3595,6 +3595,15 @@ impl CoordinatorRpc {
                     Duration::from_secs(600),
                     true,
                     session.epoch(),
+                    if stored
+                        .result
+                        .as_ref()
+                        .is_some_and(|record| record.checkpoint.is_some())
+                    {
+                        adx_core::runtime::RestorePurpose::Pause
+                    } else {
+                        adx_core::runtime::RestorePurpose::Other
+                    },
                 )
                 .await?;
                 stored = session.get(&r.environment_id).await?;

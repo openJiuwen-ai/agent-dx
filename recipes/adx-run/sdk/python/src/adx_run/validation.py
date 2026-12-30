@@ -8,6 +8,7 @@ Every rule is a faithful port of the server-side check it names, so that
 from __future__ import annotations
 
 import ipaddress
+import json
 import unicodedata
 from typing import Any, Mapping
 
@@ -349,6 +350,54 @@ def validate_lifecycle(policy: Any) -> None:
             _fail("pause timeout must be between 1 and 3600 seconds")
         if pause.retention_kind == "ttl" and pause.retention_ttl_seconds == 0:
             _fail("pause retention TTL must be positive")
+    if policy.hooks is not None:
+        validate_lifecycle_hooks(policy.hooks)
+    _require_uint(
+        "termination_grace_period_seconds",
+        policy.termination_grace_period_seconds,
+        _U64_MAX,
+    )
+    if policy.termination_grace_period_seconds > 3600:
+        _fail("termination grace period must be between 0 and 3600 seconds")
+
+
+_MAX_HOOK_ARGV_BYTES = 16384
+_MAX_ENCODED_HOOKS_BYTES = 32768
+
+
+def validate_lifecycle_hook(hook: Any, name: str = "hook") -> None:
+    """One bounded argv hook with a timeout in the platform range."""
+    command = hook.command
+    invalid_command = f"{name}.exec.command must be a bounded nonempty argv without NUL"
+    if isinstance(command, (str, bytes)) or not isinstance(command, (tuple, list)):
+        _fail(invalid_command)
+    if not command or not isinstance(command[0], str) or not command[0]:
+        _fail(invalid_command)
+    if len(command) > 256:
+        _fail(invalid_command)
+    if any(not isinstance(argument, str) or "\0" in argument for argument in command):
+        _fail(invalid_command)
+    if sum(_byte_len(argument) for argument in command) > _MAX_HOOK_ARGV_BYTES:
+        _fail(invalid_command)
+    timeout = hook.timeout_seconds
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int)
+        or not 1 <= timeout <= 3600
+    ):
+        _fail(f"{name}.timeout_seconds must be an integer from 1 through 3600")
+
+
+def validate_lifecycle_hooks(hooks: Any) -> None:
+    for name in ("pre_pause", "post_resume"):
+        hook = getattr(hooks, name)
+        if hook is not None:
+            validate_lifecycle_hook(hook, name)
+    encoded = json.dumps(
+        hooks.to_json(), separators=(",", ":"), ensure_ascii=False
+    ).encode()
+    if len(encoded) > _MAX_ENCODED_HOOKS_BYTES:
+        _fail("encoded lifecycle hooks exceed the control message budget")
 
 
 _PROBE_TIMING = "readiness probe timing is out of range"

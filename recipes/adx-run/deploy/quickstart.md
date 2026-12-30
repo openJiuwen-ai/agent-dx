@@ -19,7 +19,7 @@
 
 按本页部署无 TLS、单租户时，先在 `adx-demo` 命名空间部署 Core，确认 `adx-node-0` 可调度。[Core Helm 快速部署](../../../docs/deployment/helm-quickstart.md)
 
-准备在 `/opt/adx/bin` 包含 `adx-activator` 和 `adx-run-ingress` 的镜像。[构建与打包](README.md#构建与打包)
+准备在 `/opt/adx/bin` 包含 `adx-activator` 和 `adx-run-ingress` 的镜像。已有镜像可直接使用；自行构建见[构建并推送 adx-run 镜像](#构建并推送-adx-run-镜像)。
 
 在主仓根目录，将下面的配置保存为 `out/helm-quickstart/run-values.yaml`，替换镜像地址。两份 values 中的通信模式和租户名必须相同。按 Core 快速开始的默认配置，Agent release 复用同一命名空间的 `runtime-credentials`、镜像拉取 Secret、API Server 和 Redis。
 
@@ -111,11 +111,12 @@ grep -i '^x-adx-binding-id:' out/helm-quickstart/response.headers
 
 ## 查询和清理
 
-查询 Binding 对应的 Environment ID。在两次调用后分别查询，可对比返回的 `.current.environment_id`。
+查询 Binding 对应的 Environment ID。在两次调用后分别查询，可对比返回的 `.binding.current.environment_id`。
 
 ```bash
 curl "${curl_args[@]}" --fail-with-body --silent --show-error \
-  "$run_url/api/agent/v2/templates/hello-http/versions/$template_version/bindings/first-demo"
+  "$run_url/api/agent/v2/templates/hello-http/versions/$template_version/bindings/first-demo" |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["binding"]["current"]["environment_id"])'
 ```
 
 练习结束后，删除这条 Binding 及对应的 Environment，再关闭端口转发。已发布的模板版本可继续使用。
@@ -128,3 +129,26 @@ curl "${curl_args[@]}" --fail-with-body --silent --show-error -X DELETE \
 更多模板、别名和转发参数见 [接口与配置参考](../reference.md)。
 
 继续尝试业务网关或工具沙箱，见 [adx-run 快速开始](../quickstart.md)。
+
+## 构建并推送 adx-run 镜像
+
+在与 Worker 同架构的 Linux 构建机上，按[构建与打包](README.md#构建与打包)准备编译环境。以下命令从仓库根目录执行，使用独立发布目录和 Ubuntu 24.04 兼容的二进制。先登录镜像仓库并替换地址。
+
+```bash
+set -euo pipefail
+run_image=registry.example.com/team/adx-run:$(git rev-parse --short HEAD)
+mkdir -p out/helm-quickstart
+run_package=$(mktemp -d "$PWD/out/helm-quickstart/run.XXXXXXXX")
+ADX_RUN_RELEASE_OUTPUT="$run_package" make -C recipes/adx-run release JOBS=4
+(cd "$run_package" && sha256sum -c SHA256SUMS)
+docker build -t "$run_image" -f - "$run_package" <<'DOCKERFILE'
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3t64 \
+    && rm -rf /var/lib/apt/lists/*
+COPY bin/adx-activator bin/adx-run-ingress /opt/adx/bin/
+DOCKERFILE
+docker push "$run_image"
+printf 'images:\n  run: %s\n' "$run_image"
+```
+
+将输出的镜像地址填入 `run-values.yaml` 的 `images.run`，继续[安装 adx-run](#安装-adx-run)。

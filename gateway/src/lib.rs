@@ -8,3 +8,6 @@ pub mod config;
 pub mod egress_host;
 pub mod ingress;
 pub mod node;
+
+#[cfg(test)]
+mod test_support;

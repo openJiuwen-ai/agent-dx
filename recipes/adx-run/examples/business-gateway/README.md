@@ -2,7 +2,34 @@
 
 用户注册时分配一个 Binding ID，登录后用令牌发送 HTTP 请求或建立 WebSocket 连接。业务网关根据账号找到绑定并请求 `adx-run-ingress`。ADX 在首次访问时按模板启动沙箱，沙箱内的[模拟 Agent](mock_agent.py)提供 HTTP 响应和 WebSocket 回显。同一账号的两种请求复用同一个 Binding。
 
-先完成 [ADX Core 和 adx-run 的 Helm 快速部署](../../deploy/quickstart.md#安装-adx-run)，保持 `run-ingress` 的端口转发 `127.0.0.1:18081`。以下命令在 `recipes/adx-run/examples/business-gateway` 目录的同一 Bash 会话中执行，需要 Docker、Python 3.10+ 和 `curl`。
+先完成 [ADX Core 和 adx-run 的 Helm 快速部署](../../deploy/quickstart.md#安装-adx-run)，保持 `run-ingress` 的端口转发。以下命令在 `recipes/adx-run/examples/business-gateway` 目录的同一 Bash 会话中执行，需要 Git、Docker、Python 3.10+ 和 `curl`。
+
+## 连接 adx-run
+
+默认使用固定租户 HTTP 部署。先初始化连接参数，再按部署方式执行下面的可选步骤。
+
+```bash
+ingress=http://127.0.0.1:18081
+curl_args=()
+tenant_key=''
+gateway_env=()
+config_dir="$(git rev-parse --show-toplevel)/out/helm-quickstart"
+```
+
+启用 [TLS](../../deploy/README.md#tls-部署) 时，使用转发到本机 18443 的 HTTPS 入口和已导出的 CA。Python 网关通过 `SSL_CERT_FILE` 信任同一 CA。
+
+```bash
+ingress=https://localhost:18443
+gateway_env=("SSL_CERT_FILE=$config_dir/ca.pem")
+curl_args+=(--cacert "$config_dir/ca.pem")
+```
+
+启用[多租户鉴权](../../deploy/README.md#签发租户-key) 时，读取已签发的示例租户 Key。同时启用 TLS 时依次执行两段。示例网关的所有业务账号共用该租户，浏览器或客户端只需持有业务登录令牌。
+
+```bash
+tenant_key=$(cat "$config_dir/team-a.key")
+curl_args+=(-H "X-ADX-AUTH: $tenant_key")
+```
 
 ## 构建模拟 Agent 镜像
 
@@ -27,9 +54,8 @@ docker push "$image"
 模板声明模拟 Agent 的镜像、HTTP 和 WebSocket 服务端口。`adx-run` 在首次访问该模板的绑定时启动沙箱。
 
 ```bash
-ingress=http://127.0.0.1:18081
 template=$(
-  curl -fsS "$ingress/api/agent/v2/templates" -H 'Content-Type: application/json' -d @- <<JSON
+  curl -fsS "${curl_args[@]}" "$ingress/api/agent/v2/templates" -H 'Content-Type: application/json' -d @- <<JSON
 {
   "name": "mock-agent",
   "image": "$image",
@@ -50,7 +76,8 @@ version=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["template"]["
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-ADX_RUN_INGRESS_URL="$ingress" ADX_AGENT_TARGET="urn:adx:template:mock-agent:$version" .venv/bin/python gateway.py &
+env "${gateway_env[@]}" ADX_RUN_INGRESS_URL="$ingress" ADX_TENANT_KEY="$tenant_key" \
+  ADX_AGENT_TARGET="urn:adx:template:mock-agent:$version" .venv/bin/python gateway.py &
 gateway_pid=$!
 ```
 
@@ -94,8 +121,8 @@ PY
 
 ```bash
 binding_url="$ingress/api/agent/v2/templates/mock-agent/versions/$version/bindings/$binding"
-curl -fsS "$binding_url" |
+curl -fsS "${curl_args[@]}" "$binding_url" |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["binding"]["current"]["environment_id"])'
-curl -fsS -X DELETE "$binding_url"
+curl -fsS "${curl_args[@]}" -X DELETE "$binding_url"
 kill "$gateway_pid"
 ```

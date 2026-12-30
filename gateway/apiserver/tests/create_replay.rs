@@ -131,51 +131,59 @@ async fn grpc_rejects_the_second_requirement_before_create() {
 
 #[tokio::test]
 async fn required_capabilities_gate_create_before_dispatch() {
-    let fixture = Fixture::new().await;
-    for (value, status) in [
-        ("inline-access-v1,missing-v1", 501),
-        ("inline-access-v1,,workload-probes-v1", 400),
-        ("inline-access-v1, workload-probes-v1", 200),
+    for path in [
+        "/api/environment/v1/environments",
+        "/api/environment/create",
     ] {
-        let response = http::request(
-            fixture.api.clone(),
-            "POST",
-            "/api/environment/v1/environments",
-            &[
-                (
-                    "Authorization",
-                    "Bearer admin-detail-key-00000000000000000000".into(),
-                ),
-                ("Content-Type", "application/json".into()),
-                ("X-ADX-Required-Capabilities", value.into()),
-            ],
-            r#"{"image":"tools:1"}"#,
-        )
-        .await;
-        assert_eq!(response.status().as_u16(), status, "{:?}", response.body());
-        if status != 200 {
-            let error = &serde_json::from_slice::<Value>(response.body()).unwrap()["error"];
-            assert_eq!(error["retry"], "never");
-            assert_eq!(error["outcome"], "not_started");
+        let fixture = Fixture::new().await;
+        for (value, status) in [
+            ("inline-access-v1,missing-v1", 501),
+            ("inline-access-v1,,workload-probes-v1", 400),
+            (
+                "inline-access-v1, workload-probes-v1, lifecycle-hooks-v1",
+                200,
+            ),
+        ] {
+            let response = http::request(
+                fixture.api.clone(),
+                "POST",
+                path,
+                &[
+                    (
+                        "Authorization",
+                        "Bearer admin-detail-key-00000000000000000000".into(),
+                    ),
+                    ("Content-Type", "application/json".into()),
+                    ("X-ADX-Required-Capabilities", value.into()),
+                ],
+                r#"{"image":"tools:1"}"#,
+            )
+            .await;
+            assert_eq!(response.status().as_u16(), status, "{:?}", response.body());
+            if status != 200 {
+                let error = &serde_json::from_slice::<Value>(response.body()).unwrap()["error"];
+                assert_eq!(error["retry"], "never");
+                assert_eq!(error["outcome"], "not_started");
+                assert_eq!(
+                    error["code"],
+                    if status == 501 {
+                        "UNSUPPORTED"
+                    } else {
+                        "INVALID_ARGUMENT"
+                    }
+                );
+            }
             assert_eq!(
-                error["code"],
-                if status == 501 {
-                    "UNSUPPORTED"
-                } else {
-                    "INVALID_ARGUMENT"
-                }
+                fixture.state.create_calls.load(Ordering::SeqCst),
+                usize::from(status == 200)
             );
         }
+        // Requirements for this HTTP hop do not leak into an ordinary central create.
         assert_eq!(
-            fixture.state.create_calls.load(Ordering::SeqCst),
-            usize::from(status == 200)
+            *fixture.state.required.lock().unwrap(),
+            [Vec::<String>::new()]
         );
     }
-    // Requirements for this HTTP hop do not leak into an ordinary central create.
-    assert_eq!(
-        *fixture.state.required.lock().unwrap(),
-        [Vec::<String>::new()]
-    );
 }
 
 #[tokio::test]
@@ -3400,6 +3408,97 @@ async fn traced_create(
     let metrics = api.environment_service.metrics();
     http.abort();
     (result, metrics)
+}
+
+#[tokio::test]
+async fn http_entry_span_records_request_id_and_external_correlation() {
+    let _serial = TRACE_TEST_LOCK.lock().await;
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    let fixture = Fixture::new().await;
+    let authorization = (
+        "Authorization",
+        format!("Bearer {}", "ordinary-key-00000000000000000000"),
+    );
+    let long = "a".repeat(adx_observability::trace::MAX_CORRELATION_BYTES + 1);
+    let cases = [
+        (
+            Some("trace-http-request-1"),
+            Some("gw-parent-1"),
+            Some("session-1"),
+            Some("gw-parent-1"),
+            Some("session-1"),
+        ),
+        (Some("trace-correlation-missing"), None, None, None, None),
+        (
+            Some("trace-correlation-invalid"),
+            Some(long.as_str()),
+            Some("bad value"),
+            None,
+            None,
+        ),
+        (None, None, None, None, None),
+    ];
+    for (supplied, parent, session, expected_parent, expected_session) in cases {
+        exporter.reset();
+        let mut headers = vec![authorization.clone()];
+        if let Some(request_id) = supplied {
+            headers.push(("X-Request-Id", request_id.to_owned()));
+        }
+        for (name, value) in [
+            ("X-AgentOS-Parent-Request-Id", parent),
+            ("X-AgentOS-Session-Id", session),
+        ] {
+            if let Some(value) = value {
+                headers.push((name, value.to_owned()));
+            }
+        }
+        let response =
+            http::request(fixture.api.clone(), "GET", "/api/instances", &headers, "").await;
+        assert!(
+            response.status().is_success(),
+            "unexpected status {}",
+            response.status()
+        );
+        let response_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .expect("x-request-id response header")
+            .to_owned();
+        assert!(!response_id.is_empty());
+        let expected_request_id = supplied
+            .map(str::to_owned)
+            .unwrap_or_else(|| response_id.clone());
+        assert_eq!(response_id, expected_request_id);
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        let attribute = |span: &opentelemetry_sdk::trace::SpanData, key: &str| {
+            span.attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == key)
+                .map(|attribute| attribute.value.to_string())
+        };
+        let root = spans
+            .iter()
+            .find(|span| {
+                span.name == "GET /api/instances"
+                    && attribute(span, "request.id").as_deref()
+                        == Some(expected_request_id.as_str())
+            })
+            .unwrap_or_else(|| panic!("root span missing request.id={expected_request_id}"));
+        assert_eq!(
+            attribute(root, "adx.parent_request_id").as_deref(),
+            expected_parent
+        );
+        assert_eq!(
+            attribute(root, "gen_ai.conversation.id").as_deref(),
+            expected_session
+        );
+    }
 }
 
 #[tokio::test]

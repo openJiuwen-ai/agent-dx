@@ -80,6 +80,7 @@ Base path: `/api/environment/v1/environments` on `ADX_SERVER_ADDRESS`.
 
 `CreateV1Request` fields used by SDKs include `name`, `namespace`, `tenant`,
 `runtime`, `image`/`rootfs`, `ports`, `idleTimeoutSeconds`,
+`lifecycleHooks`, `terminationGracePeriodSeconds`,
 `createTimeoutSeconds`, `scheduleTimeoutSeconds`, `cpu`, `memory`,
 `cpu_limit`, `mem_limit`, `storage_limit_mb`, `env`, `mounts`, `extra_config`,
 `tunnel`, and the

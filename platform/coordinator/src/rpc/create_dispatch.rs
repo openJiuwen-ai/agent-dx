@@ -10,6 +10,17 @@ pub(super) fn restore_request<T>(message: T, inline_access: bool) -> Result<Requ
     .map_err(adx_protocol::dependency_status)
 }
 
+/// A node that rejected restore before dispatch did not experience a transport failure.
+pub(super) fn restore_error(error: Status) -> Error {
+    if error.code() == tonic::Code::Unimplemented {
+        return Error::BackendFailure {
+            code: adx_core::BackendFailureCode::Unimplemented,
+            message: "node does not support the requested restore".into(),
+        };
+    }
+    adx_protocol::dependency_status(error)
+}
+
 pub(super) struct Plan {
     pub(super) stored: Arc<StoredEnvironment>,
     pub(super) node: StoredNode,
@@ -223,6 +234,19 @@ impl CoordinatorRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_preserves_capability_rejection_and_transport_ambiguity() {
+        for (error, expected) in [
+            (
+                Status::unimplemented("required capability is not supported"),
+                tonic::Code::Unimplemented,
+            ),
+            (Status::unavailable("offline"), tonic::Code::Unavailable),
+        ] {
+            assert_eq!(status(restore_error(error)).code(), expected);
+        }
+    }
 
     #[test]
     fn restore_rebuilds_the_requirement_from_the_saved_execution() {

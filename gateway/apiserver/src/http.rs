@@ -45,6 +45,7 @@ const CAPABILITIES: &[&str] = &[
     "host-path-lookup-v1",
     "workspace-quota-termination-v1",
     adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1,
+    "lifecycle-hooks-v1",
 ];
 const DEFAULT_INSTANCE_PAGE_SIZE: usize = 100;
 const MAX_INSTANCE_PAGE_SIZE: usize = 1000;
@@ -163,7 +164,8 @@ impl Api {
             trace::traceparent_header(request.headers().get("traceparent")),
             header(&request, "tracestate"),
             correlation,
-        );
+        )
+        .with_request_correlation_headers(request.headers());
         let trace_id_header = if trace.is_recording() {
             trace.trace_id()
         } else {
@@ -185,6 +187,7 @@ impl Api {
         };
         let _ = request_context.inject(request.headers_mut());
         let request_id = request_context.request_id;
+        trace.attribute("request.id", request_id.clone());
         let context = trace.scope(trace::traceparent).unwrap_or_default();
         let mut response = trace
             .run(async {
@@ -352,7 +355,7 @@ impl Api {
         if agent_route(&method, &path) {
             return Box::pin(self.agent(request, &caller)).await;
         }
-        if path.starts_with("/api/environment/v1/") {
+        if path.starts_with("/api/environment/") {
             let values = request.headers().get_all(capabilities::REQUIRED);
             if let Err(error) =
                 capabilities::check(values.iter().map(|v| v.as_bytes()), CAPABILITIES)

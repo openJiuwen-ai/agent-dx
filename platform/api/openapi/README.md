@@ -53,6 +53,9 @@ The [runtime data reference](../http/runtime-data.md) lists arguments, wire
 results, timeout behavior and error mappings with their current support bounds.
 
 Idle pause uses `idleTimeoutSeconds`, `idleAction: pause` and `pauseOptions`.
+Optional pause/resume hooks use `lifecycleHooks` and running-instance graceful
+exit uses `terminationGracePeriodSeconds`; see the
+[lifecycle API](../../../gateway/apiserver/docs/environment-lifecycle-api.md#lifecycle-hooks-and-graceful-termination).
 The resulting Paused Environment supports either manual resume or authorized
 traffic-triggered resume. Both share the same durable intent; no separate
 auto-resume flag is required. See the

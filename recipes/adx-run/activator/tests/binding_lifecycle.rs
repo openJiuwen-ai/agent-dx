@@ -48,6 +48,8 @@ struct Platform {
     created_phase: Mutex<Option<EnvironmentPhase>>,
     /// Replaces the default result of the next pause or resume.
     pause_error: Mutex<Option<EnvironmentError>>,
+    /// Replaces the default result of the next environment delete.
+    delete_error: Mutex<Option<EnvironmentError>>,
     /// Environments resumed since their last pause. Platform accepts an operation identity
     /// for one state transition, so `pause`, which repeats its identity, rejects them.
     resumed: Mutex<HashSet<String>>,
@@ -192,6 +194,9 @@ impl Environment for Platform {
         id: &str,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
         self.log("delete");
+        if let Some(error) = self.delete_error.lock().unwrap().take() {
+            return Err(error);
+        }
         self.observations
             .lock()
             .unwrap()
@@ -1644,6 +1649,33 @@ async fn an_unconfirmed_resume_is_an_unknown_outcome_with_the_identity_intact() 
             .runtime_phase,
         Some(EnvironmentPhase::Running)
     );
+}
+
+#[tokio::test]
+async fn unconfirmed_delete_preserves_deleting_binding_for_bounded_retry() {
+    let fixture = fixture().await;
+    let binding = activate(&fixture, "delete-timeout").await;
+    *fixture.platform.delete_error.lock().unwrap() = Some(EnvironmentError::OutcomeUnknown(
+        "delete request timed out before the template termination grace period".into(),
+    ));
+    assert!(matches!(
+        fixture.activator.delete_binding(&binding.scope).await,
+        Err(Error::OutcomeUnknown(_))
+    ));
+    let stored = fixture
+        .state
+        .binding(&binding.scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.phase, BindingPhase::Deleting);
+    assert_eq!(stored.generation, binding.generation);
+    assert_eq!(fixture.platform.count("delete"), 1);
+    // The caller retries the same AgentBinding with a sufficient request budget;
+    // it must not create a new identity before the platform confirms deletion.
+    fixture.activator.delete_binding(&binding.scope).await.unwrap();
+    assert!(fixture.state.binding(&binding.scope).await.unwrap().is_none());
+    assert_eq!(fixture.platform.count("delete"), 2);
 }
 
 #[tokio::test]

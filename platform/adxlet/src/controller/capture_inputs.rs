@@ -157,7 +157,11 @@ impl Controller {
         // its reservation intact. A different operation cannot claim them.
         services
             .cooperation
-            .abort_unstarted(&self.record, id)
+            .abort_unstarted_until(
+                &self.record,
+                id,
+                crate::checkpoint::abort_deadline(self.services.operation_timeout),
+            )
             .await?;
         self.discard_unstarted_capture(services.store.as_ref(), staged)
             .await?;
