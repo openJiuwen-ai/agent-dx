@@ -241,7 +241,7 @@ fn dfs_gc_plan_still_valid(state: &State, guard: &super::GcPlanGuard) -> bool {
             })
             .take_while(|(key, _)| matches!(key, MetaKey::CurrentNodeSession { .. }))
             .filter_map(|(_, versioned)| match &versioned.entity {
-                MetaEntity::NodeSession(session) if session.is_live_at_unix_ms(now_ms) => {
+                MetaEntity::NodeSession(session) if session_is_live(state, session, now_ms) => {
                     Some((session.node_id.clone(), session.session_id.clone()))
                 }
                 _ => None,
@@ -351,6 +351,12 @@ fn dfs_parent_of(state: &State, namespace_id: &NamespaceId, inode_id: &InodeId) 
     }
 }
 
+/// A node session's liveness at `now`, counting the deadline a pure
+/// heartbeat renewed in memory. Conditions and reads use this one rule.
+pub(super) fn session_is_live(state: &State, session: &NodeSession, now: u64) -> bool {
+    renewals::effective(session, &state.renewals).is_live_at_unix_ms(now)
+}
+
 /// Whether the node currently holds any live session, regardless of which one.
 fn node_has_live_session(state: &State, node_id: &str) -> bool {
     let now_ms = now_unix_ms();
@@ -359,11 +365,9 @@ fn node_has_live_session(state: &State, node_id: &str) -> bool {
         .get(&MetaKey::CurrentNodeSession {
             node_id: node_id.to_owned(),
         })
-        .is_some_and(|entity| {
-            matches!(
-                &entity.entity,
-                MetaEntity::NodeSession(session) if session.is_live_at_unix_ms(now_ms)
-            )
+        .is_some_and(|entity| match &entity.entity {
+            MetaEntity::NodeSession(session) => session_is_live(state, session, now_ms),
+            _ => false,
         })
 }
 
@@ -374,13 +378,11 @@ pub(super) fn current_session_matches(state: &State, node_id: &str, session_id: 
         .get(&MetaKey::CurrentNodeSession {
             node_id: node_id.to_owned(),
         })
-        .is_some_and(|entity| {
-            matches!(
-                &entity.entity,
-                MetaEntity::NodeSession(session)
-                    if session.session_id == session_id
-                        && session.is_live_at_unix_ms(now_ms)
-            )
+        .is_some_and(|entity| match &entity.entity {
+            MetaEntity::NodeSession(session) => {
+                session.session_id == session_id && session_is_live(state, session, now_ms)
+            }
+            _ => false,
         })
 }
 

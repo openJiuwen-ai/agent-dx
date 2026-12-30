@@ -558,10 +558,16 @@ pub(super) fn node_state(
         readiness.note_initial_registration_capability(registration);
     }
 
+    // The registration that just succeeded is the session's first heartbeat.
+    let session_liveness = Arc::new(crate::node::registration::SessionLiveness::new());
+    if let Some(registration) = &registered_readiness {
+        session_liveness.renewed(registration.session_deadline);
+    }
     let state = Arc::new(Node {
         config: cfg.clone(),
         observability: obs,
         session_id: startup.session_id.clone(),
+        session_liveness,
         readiness: readiness.clone(),
         #[cfg(feature = "dfs")]
         read_work_metrics: backends.dfs.storage.read_work_metrics.clone(),

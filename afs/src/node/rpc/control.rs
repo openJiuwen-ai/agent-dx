@@ -44,8 +44,8 @@ use std::{
 };
 
 use afs_protocol::node_control::{
-    CloseDataReply, CloseDataRequest, NegotiateDataReply, NegotiateDataRequest, PingReply,
-    PingRequest,
+    CloseDataReply, CloseDataRequest, ConfirmSessionReply, ConfirmSessionRequest,
+    NegotiateDataReply, NegotiateDataRequest, PingReply, PingRequest,
     node_control_server::{NodeControl, NodeControlServer},
 };
 use afs_tracing::Instrument;
@@ -548,16 +548,34 @@ impl BlockingLockWaits {
     }
 }
 
-/// Backend-neutral Node control: Ping and the diagnostic `NodeData` RDMA session.
+/// The Node's own identity as registered with Meta, for `ConfirmSession`.
+#[derive(Clone, Debug)]
+pub struct NodeIdentity {
+    pub node_id: String,
+    pub session_id: String,
+    pub lease_epoch: u64,
+    /// Whether the Node still holds the session valid, renewed by each
+    /// successful heartbeat and ended when the heartbeat loop gives it up.
+    pub liveness: Arc<crate::node::SessionLiveness>,
+}
+
+/// Backend-neutral Node control: Ping, session confirmation for a restarted
+/// Meta, and the diagnostic `NodeData` RDMA session.
 #[derive(Clone)]
 pub struct NodeControlService {
     registry: RdmaSessionRegistry,
+    identity: Option<NodeIdentity>,
 }
 
 impl NodeControlService {
     #[must_use]
     pub fn new(registry: RdmaSessionRegistry) -> Self {
-        Self { registry }
+        Self::with_identity(registry, None)
+    }
+
+    #[must_use]
+    pub fn with_identity(registry: RdmaSessionRegistry, identity: Option<NodeIdentity>) -> Self {
+        Self { registry, identity }
     }
 
     pub fn into_server(self) -> NodeControlServer<Self> {
@@ -609,6 +627,38 @@ impl NodeControl for NodeControlService {
         }
         .instrument(afs_tracing::tracing::info_span!("node.control.ping"))
         .await
+    }
+
+    async fn confirm_session(
+        &self,
+        request: Request<ConfirmSessionRequest>,
+    ) -> Result<Response<ConfirmSessionReply>, Status> {
+        let challenge = request.into_inner().challenge;
+        if challenge.is_empty() {
+            return Err(Status::invalid_argument("challenge is required"));
+        }
+        // A session the Node no longer holds valid, and a Node registered with
+        // no Meta, are both reported as no session Meta should restore.
+        let reply = match &self.identity {
+            Some(identity) if identity.liveness.is_valid() => ConfirmSessionReply {
+                challenge,
+                node_id: identity.node_id.clone(),
+                session_id: identity.session_id.clone(),
+                lease_epoch: identity.lease_epoch,
+                session_valid_ms: u64::try_from(identity.liveness.remaining().as_millis())
+                    .unwrap_or(u64::MAX),
+            },
+            Some(identity) => ConfirmSessionReply {
+                challenge,
+                node_id: identity.node_id.clone(),
+                ..Default::default()
+            },
+            None => ConfirmSessionReply {
+                challenge,
+                ..Default::default()
+            },
+        };
+        Ok(Response::new(reply))
     }
 }
 

@@ -32,7 +32,7 @@ fn node_control_rpcs_are_split_by_backend() {
     assert_eq!(proto.matches("\nservice ").count(), 3);
     assert_eq!(
         rpcs_of(proto, "NodeControl"),
-        ["NegotiateData", "CloseData", "Ping"]
+        ["NegotiateData", "CloseData", "Ping", "ConfirmSession"]
     );
     assert_eq!(
         rpcs_of(proto, "OwnerControl"),
@@ -96,8 +96,9 @@ fn service_paths_keep_the_package() {
 /// Generation 13 adds the OwnerFs workspace disk-quota RPCs
 /// (`WorkspaceQuota` accounting lookup and `WorkspaceQuotaUpdate` limit
 /// adjustment), so mixed-version nodes must not interact.
-/// Generation 14 adds OwnerFiles.CopyFileRange for same-Home copies.
+/// Generation 15 adds a Node's clean departure (Meta.UnregisterNode) and the
+/// session confirmation a restarted Meta asks it for (NodeControl.ConfirmSession).
 #[test]
 fn cluster_protocol_generation_includes_the_split_layout() {
-    assert_eq!(CLUSTER_PROTOCOL_VERSION, 14);
+    assert_eq!(CLUSTER_PROTOCOL_VERSION, 15);
 }

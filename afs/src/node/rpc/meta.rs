@@ -28,7 +28,7 @@ use afs_protocol::meta::{
 };
 use afs_protocol::meta::{
     MetaBackendPersistence, PingRequest, RegisterNodeReply, RegisterNodeRequest,
-    meta_client::MetaClient,
+    UnregisterNodeRequest, meta_client::MetaClient,
 };
 use afs_transport::grpc::{GrpcConfig, SecurityManager, TlsConfig};
 #[cfg(feature = "ownerfs")]
@@ -72,7 +72,7 @@ pub(crate) use dfs_wire::{domain_replication_claim, wire_replication_claim};
 use registration::*;
 pub use registration::{
     MetaPersistenceCapability, NodeRegistrationReadiness, ping, register_node,
-    register_node_with_readiness, registration_readiness_from_reply,
+    register_node_with_readiness, registration_readiness_from_reply, unregister_node,
 };
 
 /// 同步 VFS/FUSE 回调的 Meta adapter。调用方必须在 FUSE 线程或

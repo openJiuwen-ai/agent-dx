@@ -54,6 +54,12 @@ impl MetaService for FaultMeta {
     ) -> Result<tonic::Response<afs_protocol::meta::RegisterNodeReply>, tonic::Status> {
         self.inner.register_node(request).await
     }
+    async fn unregister_node(
+        &self,
+        request: tonic::Request<afs_protocol::meta::UnregisterNodeRequest>,
+    ) -> Result<tonic::Response<afs_protocol::meta::UnregisterNodeReply>, tonic::Status> {
+        self.inner.unregister_node(request).await
+    }
     async fn lookup_node(
         &self,
         request: tonic::Request<afs_protocol::meta::LookupNodeRequest>,
@@ -437,6 +443,7 @@ impl Fixture {
         let node = Arc::new(Node {
             config,
             session_id: "session".into(),
+            session_liveness: Arc::new(crate::node::registration::SessionLiveness::new()),
             readiness: Arc::new(NodeReadiness::new(
                 true,
                 Some(1),

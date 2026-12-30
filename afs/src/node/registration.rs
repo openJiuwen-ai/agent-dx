@@ -8,7 +8,6 @@ use super::{NodeReadiness, rpc};
 use crate::runtime::{Services, cancelled};
 #[cfg(feature = "dfs")]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "dfs")]
 use std::time::Instant;
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -111,6 +110,82 @@ where
     }
 }
 
+/// The Node's own record of whether its Meta session is still valid, kept
+/// with the Node's monotonic clock so it does not depend on Meta's clock.
+///
+/// Every successful heartbeat moves the deadline out; once the deadline has
+/// passed, or the heartbeat loop gives the session up, the session is dead for
+/// good. A later heartbeat cannot revive it: the Node must register again as
+/// a new session. A restarted Meta asks the Node for this record when it
+/// recovers node liveness, and decides from it whether the session may be
+/// live again; the Node never claims a session is valid because Meta asked.
+#[derive(Debug, Default)]
+pub struct SessionLiveness {
+    state: std::sync::Mutex<SessionLivenessState>,
+}
+
+#[derive(Debug, Default)]
+struct SessionLivenessState {
+    deadline: Option<Instant>,
+    dead: bool,
+}
+
+impl SessionLiveness {
+    pub fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(SessionLivenessState::default()),
+        }
+    }
+
+    /// A heartbeat succeeded: the session is valid until `deadline`.
+    pub(super) fn renewed(&self, deadline: Instant) {
+        self.with(|state| {
+            if !state.dead {
+                state.deadline = Some(deadline);
+            }
+        });
+    }
+
+    /// The session is over: the heartbeat loop gave it up, or the Node is
+    /// leaving.
+    pub(super) fn end(&self) {
+        self.with(|state| {
+            state.dead = true;
+            state.deadline = None;
+        });
+    }
+
+    /// Whether the session is valid now: a heartbeat renewed it and its
+    /// deadline has not passed.
+    pub(super) fn is_valid(&self) -> bool {
+        let now = Instant::now();
+        self.with(|state| !state.dead && state.deadline.is_some_and(|deadline| deadline > now))
+    }
+
+    /// How long the session is still valid for; zero when it is not.
+    pub(super) fn remaining(&self) -> Duration {
+        let now = Instant::now();
+        self.with(|state| {
+            if state.dead {
+                return Duration::ZERO;
+            }
+            state.deadline.map_or(Duration::ZERO, |deadline| {
+                deadline.saturating_duration_since(now)
+            })
+        })
+    }
+
+    /// `read` runs with the lock held; a poisoned lock only means another
+    /// thread panicked while holding it, and the record is still whole.
+    fn with<T>(&self, read: impl FnOnce(&mut SessionLivenessState) -> T) -> T {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        read(&mut state)
+    }
+}
+
 /// Successful heartbeat cadence.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 /// Cadence after a retryable Meta failure, shared with the workspace-bind loop.
@@ -136,6 +211,9 @@ pub(super) struct MetaHeartbeat {
     pub(super) timeout: Duration,
     pub(super) tls: afs_transport::grpc::TlsConfig,
     pub(super) readiness: Arc<NodeReadiness>,
+    /// Renewed by each successful heartbeat; ended when the loop gives the
+    /// session up, so a restarted Meta is never told a dead session is valid.
+    pub(super) session_liveness: Arc<SessionLiveness>,
     pub(super) registered_node_epoch: u64,
     #[cfg(feature = "dfs")]
     pub(super) read_authority: Option<Arc<read::engine::LocalReadAuthority>>,
@@ -152,6 +230,7 @@ impl MetaHeartbeat {
             timeout,
             tls,
             readiness,
+            session_liveness,
             registered_node_epoch,
             #[cfg(feature = "dfs")]
             read_authority,
@@ -182,6 +261,7 @@ impl MetaHeartbeat {
                         {
                             Ok(registration) => {
                                 if registration.lease_epoch != registered_node_epoch {
+                                    session_liveness.end();
                                     #[cfg(feature = "dfs")]
                                     if let Some(authority) = &read_authority {
                                         authority.stop();
@@ -203,9 +283,11 @@ impl MetaHeartbeat {
                                         &shutting_down,
                                     ) {
                                     authority.stop();
+                                    session_liveness.end();
                                     return Err(error.into());
                                 }
                                 readiness.note_registration_capability(&registration);
+                                session_liveness.renewed(registration.session_deadline);
                                 last_success = tokio::time::Instant::now();
                                 next_delay = HEARTBEAT_INTERVAL;
                             }
@@ -214,6 +296,7 @@ impl MetaHeartbeat {
                                 if !heartbeat_error_is_retryable(&error)
                                     || last_success.elapsed() >= META_FAIL_CLOSED_AFTER
                                 {
+                                    session_liveness.end();
                                     #[cfg(feature = "dfs")]
                                     if let Some(authority) = &read_authority {
                                         authority.stop();

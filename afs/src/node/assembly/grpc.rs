@@ -99,7 +99,16 @@ pub(super) fn start(
     let incoming =
         grpc_config.configure_tcp_incoming(tonic::transport::server::TcpIncoming::from(grpc));
     let incoming = grpc_security.incoming(incoming)?;
-    let control = rpc::control::NodeControlService::new(sessions.clone()).into_server();
+    let control = rpc::control::NodeControlService::with_identity(
+        sessions.clone(),
+        Some(rpc::control::NodeIdentity {
+            node_id: cfg.id.clone(),
+            session_id: state.session_id.clone(),
+            lease_epoch: registered_node_epoch,
+            liveness: state.session_liveness.clone(),
+        }),
+    )
+    .into_server();
     // One bound on long advisory lock waits across both backends' control services.
     #[cfg(any(feature = "ownerfs", feature = "dfs"))]
     let lock_waits = rpc::control::BlockingLockWaits::default();

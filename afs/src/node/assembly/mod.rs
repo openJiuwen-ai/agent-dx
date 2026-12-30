@@ -264,6 +264,7 @@ fn start_background(
             timeout: Duration::from_millis(cfg.timeout_ms),
             tls: cfg.tls_config(),
             readiness: readiness.clone(),
+            session_liveness: state.session_liveness.clone(),
             registered_node_epoch: registration.epoch,
             #[cfg(feature = "dfs")]
             read_authority: backends.dfs.read.authority.clone(),

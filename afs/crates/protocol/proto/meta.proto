@@ -7,6 +7,10 @@ package afs.meta.v1;
 service Meta {
   rpc Ping(PingRequest) returns (PingReply);
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeReply);
+  // A Node leaving cleanly gives up its session, so Meta records it offline
+  // at once instead of waiting for the lease to expire. A late or replayed
+  // request for a session that is no longer current changes nothing.
+  rpc UnregisterNode(UnregisterNodeRequest) returns (UnregisterNodeReply);
   rpc LookupNode(LookupNodeRequest) returns (LookupNodeReply);
 }
 
@@ -64,6 +68,20 @@ message RegisterNodeReply {
   // expires_at_unix_ms is diagnostic and must not use the client's wall clock.
   // Missing/zero lifetime cannot authorize a new or renewed Node session.
   uint64 lease_remaining_ms = 8;
+}
+
+message UnregisterNodeRequest {
+  string request_id = 1;
+  string node_id = 2;
+  // The session giving itself up. It must be the node's current session.
+  string session_id = 3;
+  uint32 protocol_version = 4;
+}
+
+message UnregisterNodeReply {
+  // True when this request took the session offline. False when the session
+  // was already offline or superseded, which is not an error for the caller.
+  bool offline = 1;
 }
 
 enum MetaBackendPersistence {

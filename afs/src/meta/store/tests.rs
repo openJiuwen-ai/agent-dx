@@ -981,6 +981,579 @@ async fn expired_session_id_cannot_be_registered_again() {
     assert!(error.message().contains("expired node session"));
 }
 
+/// A heartbeat that renews the same live session, with unchanged attributes,
+/// is served from Meta memory: no WAL record, no new revision, no request
+/// outcome and no watch event. Only the first registration is persisted.
+#[tokio::test]
+async fn pure_heartbeat_is_served_from_memory_without_a_log_record() {
+    let store = Store::open_log(Arc::new(
+        journal::MemoryLog::new(Default::default()).unwrap(),
+    ))
+    .await
+    .unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "register-1"), lease("session-1"))
+        .await
+        .unwrap();
+    assert_eq!(store.visible.metrics.wal_records.get(), 1);
+    let registered = store.committed().await.unwrap();
+    let revision = registered.revision;
+    let persisted = match registered
+        .entities
+        .get(&MetaKey::NodeSession {
+            node_id: "node-a".into(),
+            session_id: "session-1".into(),
+        })
+        .map(|versioned| &versioned.entity)
+    {
+        Some(MetaEntity::NodeSession(session)) => session.clone(),
+        other => panic!("session must be recorded, got {other:?}"),
+    };
+
+    let heartbeat = store
+        .register_node_session(RequestKey::new("node-a", "heartbeat-1"), lease("session-1"))
+        .await
+        .unwrap();
+
+    // Nothing was persisted.
+    assert_eq!(store.visible.metrics.wal_records.get(), 1);
+    let after = store.committed().await.unwrap();
+    assert_eq!(
+        after.revision, revision,
+        "a pure heartbeat must not advance the revision"
+    );
+    assert!(
+        !after
+            .requests
+            .contains_key(&RequestKey::new("node-a", "heartbeat-1")),
+        "a pure heartbeat must not leave a request outcome"
+    );
+    assert!(
+        after.events.iter().all(|event| event.revision <= revision),
+        "a pure heartbeat must not leave a watch event"
+    );
+    assert_eq!(
+        after.node_epochs.get("node-a"),
+        Some(&1),
+        "a pure heartbeat must not advance the node epoch"
+    );
+    // The persisted deadline is unchanged, so a checkpoint does not carry it.
+    assert_eq!(
+        after
+            .entities
+            .get(&MetaKey::NodeSession {
+                node_id: "node-a".into(),
+                session_id: "session-1".into(),
+            })
+            .map(|versioned| &versioned.entity),
+        Some(&MetaEntity::NodeSession(persisted.clone())),
+        "the persisted session must not change"
+    );
+    // The reply still carries the live session.
+    assert!(matches!(
+        heartbeat,
+        TxnOutcome::Committed {
+            outcome: RequestOutcome {
+                result: OperationResult::NodeSession(ref session),
+                ..
+            },
+            ..
+        } if session.session_id == "session-1"
+            && session.expires_at_unix_ms >= persisted.expires_at_unix_ms
+    ));
+}
+
+/// Readers must see the renewed deadline: the persisted one is only a floor.
+/// The reply carries it too, so the Node keeps its own local deadline fresh.
+#[tokio::test]
+async fn pure_heartbeat_extends_the_deadline_seen_by_readers() {
+    let store = Store::open_log(Arc::new(
+        journal::MemoryLog::new(Default::default()).unwrap(),
+    ))
+    .await
+    .unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "register-1"), lease("session-1"))
+        .await
+        .unwrap();
+    let registered = store
+        .read(MetaRead::CurrentNodeSession {
+            node_id: "node-a".into(),
+        })
+        .await
+        .unwrap()
+        .entity;
+    let registered = match &registered {
+        Some(MetaEntity::NodeSession(session)) => session.clone(),
+        other => panic!("session must be recorded, got {other:?}"),
+    };
+
+    // A full lease again: the deadline the reader must see is one lease out.
+    store
+        .register_node_session(RequestKey::new("node-a", "heartbeat-1"), lease("session-1"))
+        .await
+        .unwrap();
+    assert_eq!(store.visible.metrics.wal_records.get(), 1);
+
+    let seen = store
+        .read(MetaRead::CurrentNodeSession {
+            node_id: "node-a".into(),
+        })
+        .await
+        .unwrap()
+        .entity;
+    assert!(
+        matches!(seen, Some(MetaEntity::NodeSession(ref session)) if session.is_live_at_unix_ms(now_unix_ms())),
+        "readers must see a live session: {seen:?}"
+    );
+    // The persisted record itself is untouched.
+    let persisted = store.committed().await.unwrap();
+    assert_eq!(
+        persisted
+            .entities
+            .get(&MetaKey::NodeSession {
+                node_id: "node-a".into(),
+                session_id: "session-1".into(),
+            })
+            .map(|versioned| &versioned.entity),
+        Some(&MetaEntity::NodeSession(registered)),
+        "the persisted session must not change"
+    );
+}
+
+/// A registration whose lease is shorter than the deadline the session already
+/// holds is a real change, not a heartbeat: it takes the durable path, where
+/// the shorter deadline is recorded and the session expires as the node asked.
+/// A pure heartbeat must never keep a node online past the lease it requested.
+#[tokio::test]
+async fn a_shorter_lease_is_a_change_and_takes_the_durable_path() {
+    let store = Store::open_log(Arc::new(
+        journal::MemoryLog::new(Default::default()).unwrap(),
+    ))
+    .await
+    .unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "register-1"), lease("session-1"))
+        .await
+        .unwrap();
+    // The first registration is the only durable record so far.
+    assert_eq!(store.visible.metrics.wal_records.get(), 1);
+
+    // The same session asks for a lease far shorter than the 30s it holds.
+    let mut shorter = lease("session-1");
+    shorter.lease_ttl = Duration::from_millis(1);
+    store
+        .register_node_session(RequestKey::new("node-a", "shorter-lease"), shorter)
+        .await
+        .unwrap();
+
+    // It was not a pure heartbeat: the shorter lease was recorded.
+    assert_eq!(
+        store.visible.metrics.wal_records.get(),
+        2,
+        "the shorter lease must take the durable path"
+    );
+    let recorded = store
+        .read(MetaRead::CurrentNodeSession {
+            node_id: "node-a".into(),
+        })
+        .await
+        .unwrap()
+        .entity;
+    let Some(MetaEntity::NodeSession(_)) = recorded else {
+        panic!("the session must be recorded");
+    };
+    // One millisecond after it asked for a 1ms lease, the node is offline.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(
+        !session_is_current(&store, "expired", "node-a", "session-1").await,
+        "the node must be offline one lease after it asked for the shorter lease"
+    );
+}
+
+/// A registration whose attributes changed is not a pure heartbeat: it takes
+/// the persistent path and is recorded.
+#[tokio::test]
+async fn registration_with_changed_attributes_is_recorded() {
+    let store = Store::open_log(Arc::new(
+        journal::MemoryLog::new(Default::default()).unwrap(),
+    ))
+    .await
+    .unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "register-1"), lease("session-1"))
+        .await
+        .unwrap();
+    assert_eq!(store.visible.metrics.wal_records.get(), 1);
+
+    let mut moved = lease("session-1");
+    moved.grpc_addr = "http://node-a:7499".into();
+    store
+        .register_node_session(RequestKey::new("node-a", "register-2"), moved)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.visible.metrics.wal_records.get(),
+        2,
+        "a changed address must be persisted"
+    );
+    let current = store
+        .read(MetaRead::CurrentNodeSession {
+            node_id: "node-a".into(),
+        })
+        .await
+        .unwrap()
+        .entity;
+    assert!(matches!(
+        current,
+        Some(MetaEntity::NodeSession(ref session)) if session.grpc_addr == "http://node-a:7499"
+    ));
+}
+
+/// A new session for the same node is a real change: it is recorded and it
+/// advances the epoch, which fences the previous session.
+#[tokio::test]
+async fn new_session_for_the_same_node_is_recorded_and_fences() {
+    let store = Store::open_log(Arc::new(
+        journal::MemoryLog::new(Default::default()).unwrap(),
+    ))
+    .await
+    .unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "register-1"), lease("session-1"))
+        .await
+        .unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "heartbeat"), lease("session-1"))
+        .await
+        .unwrap();
+    assert_eq!(store.visible.metrics.wal_records.get(), 1);
+
+    store
+        .register_node_session(RequestKey::new("node-a", "register-2"), lease("session-2"))
+        .await
+        .unwrap();
+
+    assert_eq!(store.visible.metrics.wal_records.get(), 2);
+    let state = store.committed().await.unwrap();
+    assert_eq!(state.node_epochs.get("node-a"), Some(&2));
+    assert!(matches!(
+        state
+            .entities
+            .get(&MetaKey::CurrentNodeSession {
+                node_id: "node-a".into(),
+            })
+            .map(|versioned| &versioned.entity),
+        Some(MetaEntity::NodeSession(session)) if session.session_id == "session-2"
+    ));
+}
+
+/// The log the restart tests reopen, as the trait object `open_log` takes.
+fn restart_log() -> Arc<dyn journal::MetaLog> {
+    Arc::new(journal::MemoryLog::new(Default::default()).unwrap())
+}
+
+/// Reopen the log, which stands in for a Meta restart: the in-memory
+/// renewals are gone and only what was persisted is left.
+async fn restarted_store(backend: Arc<dyn journal::MetaLog>) -> Store {
+    Store::open_log(backend).await.unwrap()
+}
+
+/// A Node that kept running keeps its session across a Meta restart that
+/// happens while its persisted deadline is still ahead.
+///
+/// The restart loses the in-memory renewals, so only the persisted deadline
+/// is left. It was written when the session was registered and is one lease
+/// long, so it is still ahead for a Node registered less than a lease ago,
+/// and the Node's next heartbeat, the same session with the same attributes,
+/// renews the session again.
+#[tokio::test]
+async fn a_running_node_renews_its_session_after_a_meta_restart() {
+    let backend = restart_log();
+    let store = Store::open_log(Arc::clone(&backend)).await.unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "register-1"), lease("session-1"))
+        .await
+        .unwrap();
+    drop(store);
+
+    let store = restarted_store(Arc::clone(&backend)).await;
+    let revision = store.committed().await.unwrap().revision;
+    // Still inside the persisted deadline: the session may be renewed.
+    store
+        .register_node_session(RequestKey::new("node-a", "heartbeat-1"), lease("session-1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.committed().await.unwrap().revision,
+        revision,
+        "the renewal after the restart is a pure heartbeat: no new revision"
+    );
+    // Records are handed out as persisted, so liveness is asked of the store
+    // itself: a transaction conditioned on the node's session being current.
+    let mut probe = MetaTxn::new(
+        RequestKey::new("probe", "after-restart"),
+        StoreOperation::RegisterNode,
+    );
+    probe
+        .conditions
+        .push(TxnCondition::RequestAbsent(probe.request.clone()));
+    probe.conditions.push(TxnCondition::NodeSessionCurrent {
+        node_id: "node-a".into(),
+        session_id: "session-1".into(),
+    });
+    probe
+        .mutations
+        .push(TxnMutation::RecordRequestOutcome(RequestOutcome {
+            request: probe.request.clone(),
+            operation: StoreOperation::RegisterNode,
+            result: OperationResult::Empty,
+        }));
+    assert!(
+        matches!(
+            store.compare_and_commit(probe).await.unwrap(),
+            TxnOutcome::Committed { .. }
+        ),
+        "the node must be online again"
+    );
+}
+
+/// The persisted deadline keeps the meaning it had: one lease after the
+/// registration. Business code reads it directly to tell whether a node is
+/// live, so lengthening it would keep a Node that stopped sending heartbeats
+/// online for longer than one lease.
+#[tokio::test]
+async fn the_persisted_deadline_is_one_lease_after_the_registration() {
+    let store = Store::open_log(restart_log()).await.unwrap();
+    let before = now_unix_ms();
+    let registered = store
+        .register_node_session(RequestKey::new("node-a", "register-1"), lease("session-1"))
+        .await
+        .unwrap();
+    let after = now_unix_ms();
+    let TxnOutcome::Committed {
+        outcome:
+            RequestOutcome {
+                result: OperationResult::NodeSession(persisted),
+                ..
+            },
+        ..
+    } = registered
+    else {
+        panic!("the registration must be committed");
+    };
+    let lease_ms = u64::try_from(lease("session-1").lease_ttl.as_millis()).unwrap();
+    assert!(
+        (before + lease_ms..=after + lease_ms).contains(&persisted.expires_at_unix_ms),
+        "the persisted deadline must be one lease after the registration, got {}",
+        persisted.expires_at_unix_ms
+    );
+    // A reader gets the record as persisted: callers compare it with the
+    // persisted one in `EntityEquals`.
+    assert_eq!(
+        store
+            .read(MetaRead::CurrentNodeSession {
+                node_id: "node-a".into(),
+            })
+            .await
+            .unwrap()
+            .entity,
+        Some(MetaEntity::NodeSession(persisted)),
+        "a reader must get the record as persisted"
+    );
+}
+
+/// The rule that an expired session id cannot be registered again is not
+/// relaxed. After a Meta restart, a session whose persisted deadline has
+/// passed is refused as it always was, and a superseded session is refused
+/// even while the node's newer session is live.
+#[tokio::test]
+async fn an_expired_or_superseded_session_is_still_refused_after_a_restart() {
+    let backend = restart_log();
+    let store = Store::open_log(Arc::clone(&backend)).await.unwrap();
+    // Two sessions of the node, the second fencing the first. Both are
+    // registered with the shortest possible lease, so their persisted
+    // deadlines, two leases out, have passed by the time they are recorded.
+    for (index, session) in ["session-1", "session-2"].into_iter().enumerate() {
+        store
+            .register_node_session(
+                RequestKey::new("node-a", format!("register-{index}")),
+                NodeSessionLease {
+                    lease_ttl: Duration::from_nanos(1),
+                    ..lease(session)
+                },
+            )
+            .await
+            .unwrap();
+    }
+    drop(store);
+
+    let store = restarted_store(backend).await;
+    let revision = store.committed().await.unwrap().revision;
+    // Both ask for a full lease again; the persisted deadlines have passed.
+    for session in ["session-1", "session-2"] {
+        let error = store
+            .register_node_session(
+                RequestKey::new("node-a", format!("late-{session}")),
+                lease(session),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("expired node session"),
+            "{session} must stay refused after the restart, got: {error}"
+        );
+    }
+    assert_eq!(
+        store.committed().await.unwrap().revision,
+        revision,
+        "a refused registration must not be recorded"
+    );
+}
+
+/// Whether a transaction conditioned on `node` holding `session` commits,
+/// which is so only while Meta treats that session as current and live.
+async fn session_is_current(store: &Store, probe_id: &str, node: &str, session: &str) -> bool {
+    let mut probe = MetaTxn::new(
+        RequestKey::new("probe", probe_id),
+        StoreOperation::RegisterNode,
+    );
+    probe
+        .conditions
+        .push(TxnCondition::RequestAbsent(probe.request.clone()));
+    probe.conditions.push(TxnCondition::NodeSessionCurrent {
+        node_id: node.into(),
+        session_id: session.into(),
+    });
+    probe
+        .mutations
+        .push(TxnMutation::RecordRequestOutcome(RequestOutcome {
+            request: probe.request.clone(),
+            operation: StoreOperation::RegisterNode,
+            result: OperationResult::Empty,
+        }));
+    matches!(
+        store.compare_and_commit(probe).await.unwrap(),
+        TxnOutcome::Committed { .. }
+    )
+}
+
+/// A registration that is refused must not take the node's renewal away. The
+/// node kept its session alive by heartbeats, and a registration that was
+/// refused changed nothing about it.
+#[tokio::test]
+async fn a_refused_registration_leaves_the_nodes_renewal_in_place() {
+    let store = Store::open_log(Arc::new(
+        journal::MemoryLog::new(Default::default()).unwrap(),
+    ))
+    .await
+    .unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "register-1"), lease("session-1"))
+        .await
+        .unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "heartbeat-1"), lease("session-1"))
+        .await
+        .unwrap();
+    assert!(session_is_current(&store, "before", "node-a", "session-1").await);
+
+    // A registration the store refuses before it writes anything: a request
+    // with no request id is invalid whoever sends it.
+    let error = store
+        .register_node_session(RequestKey::new("node-a", ""), lease("session-2"))
+        .await
+        .unwrap_err();
+    assert!(
+        error.message().contains("request key"),
+        "the registration must be refused as invalid, got: {error}"
+    );
+
+    assert!(
+        session_is_current(&store, "after", "node-a", "session-1").await,
+        "the refused registration must not take node-a's renewal away"
+    );
+    // The refused registration left no session behind either.
+    assert!(
+        store
+            .read(MetaRead::CurrentNodeSession {
+                node_id: "node-a".into(),
+            })
+            .await
+            .unwrap()
+            .entity
+            .is_some_and(|entity| matches!(
+                entity,
+                MetaEntity::NodeSession(ref session) if session.session_id == "session-1"
+            )),
+        "session-1 must still be the node's current session"
+    );
+}
+
+/// A retried registration is answered with its recorded outcome and changes
+/// nothing, so the node's renewal, which later heartbeats extended, stays.
+#[tokio::test]
+async fn a_retried_registration_leaves_the_nodes_renewal_in_place() {
+    let store = Store::open_log(Arc::new(
+        journal::MemoryLog::new(Default::default()).unwrap(),
+    ))
+    .await
+    .unwrap();
+    let request = RequestKey::new("node-a", "register-1");
+    store
+        .register_node_session(request.clone(), lease("session-1"))
+        .await
+        .unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "heartbeat-1"), lease("session-1"))
+        .await
+        .unwrap();
+
+    let retry = store
+        .register_node_session(request, lease("session-1"))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        retry,
+        TxnOutcome::ConditionFailed {
+            existing_outcome: Some(_),
+            ..
+        }
+    ));
+    assert!(session_is_current(&store, "after", "node-a", "session-1").await);
+}
+
+/// A committed registration of a new session replaces the node's renewal:
+/// the old session's renewal must not stand in for the new session, and the
+/// old session is no longer current.
+#[tokio::test]
+async fn a_committed_new_session_replaces_the_nodes_renewal() {
+    let store = Store::open_log(Arc::new(
+        journal::MemoryLog::new(Default::default()).unwrap(),
+    ))
+    .await
+    .unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "register-1"), lease("session-1"))
+        .await
+        .unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "heartbeat-1"), lease("session-1"))
+        .await
+        .unwrap();
+    assert!(session_is_current(&store, "old", "node-a", "session-1").await);
+
+    store
+        .register_node_session(RequestKey::new("node-a", "register-2"), lease("session-2"))
+        .await
+        .unwrap();
+
+    assert!(!session_is_current(&store, "was-old", "node-a", "session-1").await);
+    assert!(session_is_current(&store, "new", "node-a", "session-2").await);
+}
+
 #[tokio::test]
 async fn concurrent_commands_keep_distinct_ordered_logical_revisions() {
     let store = Store::open_log(Arc::new(
@@ -1492,7 +2065,9 @@ async fn p3_retention_local_runtime_expiry_checkpoint_reopen_keeps_removal() {
     ));
     assert!(matches!(
         store
-            .register_node_session(key, lease("session"))
+            // A new session: re-registering the old one would be a pure
+            // heartbeat, which is served from memory and records nothing.
+            .register_node_session(key, lease("session-after-expiry"))
             .await
             .unwrap(),
         TxnOutcome::Committed {
@@ -1993,7 +2568,9 @@ async fn p3_retention_runtime_idle_expiry_is_a_durable_management_change() {
     assert!(!replayed.requests.contains_key(&key));
     assert_eq!(replayed.compacted_to, StoreRevision(1));
     let retry = store
-        .register_node_session(key, lease("session"))
+        // A new session: re-registering the old one would be a pure
+        // heartbeat, which is served from memory and records nothing.
+        .register_node_session(key, lease("session-after-expiry"))
         .await
         .unwrap();
     assert!(
@@ -2058,7 +2635,10 @@ async fn p3_retention_runtime_busy_requests_do_not_reset_cleanup_deadline() {
     for record in recovered.records {
         replayed = replayed.replay_record(&record).unwrap();
     }
-    assert_eq!(replayed.revision, StoreRevision(2));
+    // Only the registration and the expiry record were written. The accepted
+    // retry re-registered the unchanged live session, which is a pure
+    // heartbeat: it is served from memory and records nothing.
+    assert_eq!(replayed.revision, StoreRevision(1));
     assert_eq!(replayed.compacted_to, StoreRevision(1));
 }
 #[tokio::test]
@@ -2597,6 +3177,39 @@ async fn p3_log_failed_ack_poisons_store_and_does_not_publish() {
             .is_err()
     );
 }
+
+/// A Meta that has lost its log must not keep a node alive. A pure heartbeat
+/// writes nothing, so Meta probes the backend before answering; when the
+/// backend has been fenced by a newer writer, the renewal is never granted and
+/// the node learns it must register again.
+#[tokio::test]
+async fn a_heartbeat_is_refused_once_the_log_is_lost() {
+    let memory = Arc::new(journal::MemoryLog::new(Default::default()).unwrap());
+    let log: Arc<dyn MetaLog> = memory.clone();
+    let store = Arc::new(Store::open_log(log).await.unwrap());
+    store
+        .register_node_session(RequestKey::new("node-a", "register-1"), lease("session-1"))
+        .await
+        .unwrap();
+    assert!(session_is_current(&store, "before", "node-a", "session-1").await);
+
+    // A newer Meta takes the log: the old handle is fenced and every operation
+    // on it, the pure heartbeat included, is refused with `META_LOG_FENCED`.
+    let _newer_writer = memory.reopen();
+    let error = store
+        .register_node_session(
+            RequestKey::new("node-a", "heartbeat-after-loss"),
+            lease("session-1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        afs_error::META_LOG_FENCED,
+        "a Meta whose log was taken over must refuse to renew, got: {error}"
+    );
+}
+
 #[tokio::test]
 async fn p3_log_groups_ready_requests_preserving_all_outcomes_and_events() {
     let log = Arc::new(journal::MemoryLog::new(Default::default()).unwrap());
