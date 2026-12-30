@@ -254,7 +254,9 @@ impl ReverseProxy {
                 .pool_timer(TokioTimer::new())
                 .pool_idle_timeout(config.idle_timeout)
                 .pool_max_idle_per_host(config.max_idle_connections)
-                .retry_canceled_requests(false)
+                // Hyper can retry a stale pooled connection only when it
+                // returns the unstarted request. Never replay a sent POST.
+                .retry_canceled_requests(true)
                 .build(connector.clone()),
             // Execd's tunnel port selects HTTP or WebSocket on the first
             // request. A WebSocket must start on a fresh upstream connection,
