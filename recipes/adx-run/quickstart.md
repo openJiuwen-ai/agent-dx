@@ -1,6 +1,6 @@
 # adx-run 快速开始
 
-「启动第一个 Agent」默认使用无 TLS、单租户部署。可以在安装前选择启用多租户鉴权或 TLS。后续案例复用已安装的 `adx-run`。[选择部署方式](deploy/quickstart.md#选择部署方式)
+「启动第一个 Agent」默认使用无 TLS、单租户部署。可以在安装前选择启用多租户鉴权或 TLS。业务网关案例默认使用单租户 HTTP，也提供租户 Key 和 HTTPS 配置。Agent Core 工具沙箱案例只适用于固定租户 HTTP 部署。[选择部署方式](deploy/quickstart.md#选择部署方式)
 
 | 案例 | 内容 |
 | --- | --- |
