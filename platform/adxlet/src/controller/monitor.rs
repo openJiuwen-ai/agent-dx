@@ -75,6 +75,9 @@ impl Controller {
             if self.workload_checkpoint().await? {
                 return Ok(());
             }
+            // A lost Prepare reply can leave a healthy guest behind its barrier.
+            // Try to release it before asking readiness to require Running.
+            let rollback = self.reconcile_snapshot_rollback().await;
             // Explicit mandatory services remain health dependencies even when
             // optional idle and periodic health policies are disabled.
             let services_require_health = self.record.spec.required_services().next().is_some();
@@ -82,12 +85,9 @@ impl Controller {
                 || self.services.health_failure_threshold.is_some()
                 || services_require_health
             {
-                tokio::time::timeout(
-                    self.services.operation_timeout,
-                    self.services.readiness.activity(&self.record),
-                )
-                .await
-                .unwrap_or_else(|_| Err(Error::Unavailable("runtime health timed out".into())))
+                tokio::time::timeout(self.services.operation_timeout, self.monitor_activity())
+                    .await
+                    .unwrap_or_else(|_| Err(Error::Unavailable("runtime health timed out".into())))
             } else {
                 Ok((0, 0))
             };
@@ -97,6 +97,8 @@ impl Controller {
             if self.runtime_health_failed(runtime_activity.is_ok()) {
                 return self.unexpected_exit().await;
             }
+            // An unresolved rollback must not suppress periodic health checks.
+            rollback?;
             if self.record.spec.lifecycle.idle_timeout_seconds == 0 {
                 return Ok(());
             }
@@ -184,6 +186,28 @@ impl Controller {
             self.cleanup_failed().await?;
         }
         Ok(())
+    }
+
+    async fn monitor_activity(&self) -> Result<(u64, u64)> {
+        if let (
+            Some(super::snapshots::SnapshotRollback::Confirm(_)),
+            Some((op, _)),
+            Some(control),
+        ) = (
+            self.events.snapshot_rollback,
+            &self.capture_preparation,
+            &self.services.runtime_control,
+        ) {
+            // Verify the pending barrier or its probe recovery against a fresh
+            // status. Transport, probe and mandatory service failures count.
+            let status = control.status(&self.record).await?;
+            return crate::readiness::ExecdReadiness::checked_activity(
+                &self.record,
+                &status,
+                Some(&op.id),
+            );
+        }
+        self.services.readiness.activity(&self.record).await
     }
 
     pub(super) async fn cleanup_failed(&mut self) -> Result<()> {

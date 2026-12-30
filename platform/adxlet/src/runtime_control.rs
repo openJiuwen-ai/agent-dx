@@ -659,22 +659,34 @@ impl RuntimeControlClient {
         operation_id: &str,
         expected_revision: u64,
     ) -> Result<RuntimeStatus> {
+        self.abort_request_until(record, operation_id, expected_revision, None)
+            .await
+    }
+    pub(crate) async fn abort_request_until(
+        &self,
+        record: &EnvironmentRecord,
+        operation_id: &str,
+        expected_revision: u64,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<RuntimeStatus> {
         let request = AbortCheckpoint {
             identity: Self::identity(record),
             operation_id: operation_id.into(),
             expected_revision,
-            abort_deadline_unix_millis: None,
+            abort_deadline_unix_millis: deadline.and_then(abort_deadline_unix_millis),
         };
         let status = self
-            .request(
+            .request_until(
                 record,
                 "checkpoint/abort-unstarted",
                 Some(serde_json::to_vec(&request).map_err(unavailable)?),
+                deadline.unwrap_or_else(|| tokio::time::Instant::now() + self.timeout),
             )
             .await?;
-        if status.identity != Self::identity(record)
-            || status.checkpoint.as_ref().is_none_or(|c| {
-                c.operation_id != operation_id || c.phase != CheckpointPhase::Aborted
+        if status.identity != request.identity
+            || status.checkpoint.as_ref().is_none_or(|checkpoint| {
+                checkpoint.operation_id != operation_id
+                    || checkpoint.phase != CheckpointPhase::Aborted
             })
         {
             return Err(unavailable("runtime did not acknowledge checkpoint abort"));
@@ -726,30 +738,11 @@ impl RuntimeControlClient {
             if conflicted == Some(key) {
                 return Err(Error::Conflict);
             }
-            let request = AbortCheckpoint {
-                identity: expected.clone(),
-                operation_id: operation_id.into(),
-                expected_revision: status.revision,
-                abort_deadline_unix_millis: abort_deadline_unix_millis(deadline),
-            };
             match self
-                .request_until(
-                    record,
-                    "checkpoint/abort-unstarted",
-                    Some(serde_json::to_vec(&request).map_err(unavailable)?),
-                    deadline,
-                )
+                .abort_request_until(record, operation_id, status.revision, Some(deadline))
                 .await
             {
                 Ok(status) => {
-                    if status.identity != expected
-                        || status.checkpoint.as_ref().is_none_or(|checkpoint| {
-                            checkpoint.operation_id != operation_id
-                                || checkpoint.phase != CheckpointPhase::Aborted
-                        })
-                    {
-                        return Err(unavailable("runtime did not acknowledge checkpoint abort"));
-                    }
                     if status.phase == RuntimePhase::Running {
                         return Ok(());
                     }
