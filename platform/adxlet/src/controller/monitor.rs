@@ -7,9 +7,6 @@ impl Controller {
     pub(super) async fn tick(&mut self) -> Result<Option<crate::OperationResult>> {
         // Keep lifecycle-sized state out of the caller's dispatch future.
         Box::pin(self.tick_inner()).await?;
-        if self.pending_discard.is_some() {
-            Box::pin(self.retry_discard()).await?;
-        }
         Ok(self.published_delete())
     }
 

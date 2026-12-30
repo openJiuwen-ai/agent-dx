@@ -277,7 +277,7 @@ impl Controller {
             }
             return Err(Error::Conflict);
         }
-        if self.pending_discard.is_some() || self.has_reservation() {
+        if self.has_reservation() {
             return Err(Error::Unavailable(
                 "prior capture outcome unconfirmed".into(),
             ));
@@ -911,8 +911,8 @@ impl Controller {
                     }
                     return Err(abort);
                 }
-                self.discard_or_defer(services.store.as_ref(), &staged)
-                    .await;
+                self.discard_unstarted_capture(services.store.as_ref(), &staged)
+                    .await?;
                 // pause_with_admission publishes removal with the cleared intent.
                 return Err(Error::Unavailable(
                     "capture input reservation publication pending".into(),
@@ -955,8 +955,8 @@ impl Controller {
                     "route retirement failed: {error}; abort failed: {abort}"
                 )));
             }
-            self.discard_or_defer(services.store.as_ref(), &staged)
-                .await;
+            self.discard_unstarted_capture(services.store.as_ref(), &staged)
+                .await?;
             self.transition(Event::Rollback)?;
             if let Err(activate) = self.services.activate_route(&self.record).await {
                 self.transition(Event::Fail)?;

@@ -344,8 +344,7 @@ impl CheckpointAccess for FilesystemCheckpointStore {
                 .root
                 .join("manifests")
                 .join(format!("{id}.json"))
-                .try_exists()
-                .map_err(io_error)?
+                .exists()
             {
                 return Ok(());
             }

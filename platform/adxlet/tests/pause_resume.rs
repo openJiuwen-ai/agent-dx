@@ -28,8 +28,6 @@ mod upgrade_idle;
 
 #[derive(Default)]
 struct Backend {
-    committed: tokio::sync::Notify,
-    commit_unavailable: tokio::sync::Notify,
     declared_capture: std::sync::atomic::AtomicBool,
     declare_running_inputs: std::sync::atomic::AtomicBool,
     journal_after_capture: Mutex<bool>,
@@ -682,14 +680,12 @@ impl StateSink for Backend {
                 .unwrap()
                 .is_none_or(|state| state == r.state)
         {
-            self.commit_unavailable.notify_one();
             Err(Error::Unavailable("Coordinator unavailable".into()))
         } else {
             self.committed_records
                 .lock()
                 .unwrap()
                 .insert(r.spec.id.clone(), r.clone());
-            self.committed.notify_one();
             Ok(Durability::Published)
         }
     }
