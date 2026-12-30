@@ -69,6 +69,7 @@ async fn with_redis_clock<T>(run: impl AsyncFnOnce(common::Redis) -> T) -> T {
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
         access: None,
+        policy_access: None,
         envd: None,
         run_policy: None,
         compatibility: None,

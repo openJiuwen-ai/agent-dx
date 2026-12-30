@@ -1527,6 +1527,7 @@ impl CoordinatorRpc {
                         run_timeout_seconds: None,
                         expected_revision: None,
                         coordinator_epoch: session.epoch(),
+                        access_config: None,
                     })
                     .await
                     .map_err(adx_protocol::dependency_status)?
@@ -2776,6 +2777,7 @@ impl CoordinatorRpc {
                     run_timeout_seconds: None,
                     expected_revision: Some(expected_revision),
                     coordinator_epoch: session.epoch(),
+                    access_config: None,
                 })
                 .await
                 .map_err(adx_protocol::dependency_status)?

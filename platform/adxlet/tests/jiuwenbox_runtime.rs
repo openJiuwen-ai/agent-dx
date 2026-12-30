@@ -1393,6 +1393,29 @@ async fn unsupported_limits_fail_before_mount_or_create() {
 }
 
 #[tokio::test]
+async fn access_managed_specs_are_rejected_before_create() {
+    for policy in [false, true] {
+        let fixture = Fixture::new();
+        let driver = fixture.driver().await;
+        let mut wanted = spec("conch");
+        if policy {
+            wanted.policy_access = Some(Default::default());
+        } else {
+            wanted.access = Some(Default::default());
+        }
+        let error = driver
+            .start((&wanted).into(), "tenant-agent-1", 1, &[])
+            .await
+            .expect_err("Jiuwenbox does not support selective egress");
+        assert!(
+            matches!(&error, Error::Invalid(message) if message.contains("selective egress")),
+            "{error:?}"
+        );
+        assert_eq!(fixture.backend.count("POST", "/api/v1/sandboxes"), 0);
+    }
+}
+
+#[tokio::test]
 async fn checkpoint_is_explicitly_unsupported() {
     let fixture = Fixture::new();
     let driver = fixture.driver().await;

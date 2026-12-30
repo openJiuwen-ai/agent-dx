@@ -19,6 +19,8 @@ fn config(directory: &Path) -> EgressServiceConfig {
             .join("egress-control.sock")
             .to_string_lossy()
             .into_owned(),
+        lease_tick_seconds: 10,
+        tls: None,
         head_read_timeout_seconds: 10,
         internal_endpoints: Vec::new(),
     }

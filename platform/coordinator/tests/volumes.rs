@@ -42,6 +42,7 @@ fn volume(id: &str, path: &str) -> VolumeSpec {
 fn environment(id: &str, reference: &str) -> EnvironmentSpec {
     EnvironmentSpec {
         access: None,
+        policy_access: None,
         envd: None,
         compatibility: None,
         run_policy: None,

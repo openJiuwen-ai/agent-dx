@@ -55,6 +55,10 @@ runtime_control:
 分进程的 adxlet 只配置 `egress: {}` 或指定 `control_socket`。Relay 配置
 `ADX_EGRESS_ENDPOINT=0.0.0.0:19004`；
 `ADX_EGRESS_CONTROL_SOCKET` 默认是 Relay 控制目录下的 `egress-control.sock`。
+分进程 Relay 启用 Egress HTTPS 终止时从环境变量读取 TLS 配置：
+`ADX_EGRESS_TLS_CA_CERT`、`ADX_EGRESS_TLS_CA_KEY`、`ADX_EGRESS_TLS_CA_DISTRIBUTION_DIR`
+必填，`ADX_EGRESS_TLS_UPSTREAM_ROOTS`、`ADX_EGRESS_TLS_JAVA_TRUSTSTORE` 可选；
+任一 TLS 变量出现时必须同时设置三个必填变量。
 两种部署都在 sandboxd 的 `[plugin.network]` 配置
 `trusted_local_endpoints = ["10.88.0.1:19003"]`，与 Execd 看到的节点 IPv4 和端口完全一致。
 先排空节点，升级为支持该配置的 sandboxd，再更新 ADX；仅上报 `selective_egress_v1` 的旧实验版本不保证支持。

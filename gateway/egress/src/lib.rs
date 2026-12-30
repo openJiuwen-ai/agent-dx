@@ -15,3 +15,4 @@ mod egress_pool;
 pub mod egress_proxy;
 pub mod egress_service;
 pub mod egress_source;
+pub mod egress_tls;

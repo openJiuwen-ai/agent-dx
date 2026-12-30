@@ -835,6 +835,7 @@ impl CoordinatorRpc {
                         record: Some(record.try_into().map_err(status)?),
                         node_session_id: session.clone(),
                         coordinator_epoch,
+                        access_config: None,
                     })
                     .await
             } else {
@@ -846,6 +847,7 @@ impl CoordinatorRpc {
                         node_session_id: session.clone(),
                         expected_revision: None,
                         coordinator_epoch,
+                        access_config: None,
                     })
                     .await
             };

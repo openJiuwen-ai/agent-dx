@@ -1273,6 +1273,7 @@ mod tests {
                 id: "tenant-worker".into(),
                 tenant_id: "tenant".into(),
                 access: Some(access),
+                policy_access: None,
                 ..Default::default()
             }),
             creation_request_id: "create-a".into(),
