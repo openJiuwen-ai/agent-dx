@@ -731,16 +731,17 @@ impl Controller {
                 crate::EscalationMode::All => true,
             }
         };
-        let escalation = if eligible(options.escalate_checkpoint_storage, policy.storage)
-            && self.services.checkpoint.as_ref().is_some_and(|services| {
+        let shared = adx_core::lifecycle::CheckpointStorage::Shared;
+        let escalation = match &self.services.checkpoint {
+            Some(services) if eligible(options.escalate_checkpoint_storage, policy.storage) => {
                 services
                     .store
-                    .validate_policy(adx_core::lifecycle::CheckpointStorage::Shared)
-                    .is_ok()
-            }) {
-            Some(adx_core::lifecycle::CheckpointStorage::Shared)
-        } else {
-            None
+                    .validate_capture_policy(shared)
+                    .await
+                    .ok()
+                    .map(|()| shared)
+            }
+            _ => None,
         };
         let result = self
             .auto_pause(

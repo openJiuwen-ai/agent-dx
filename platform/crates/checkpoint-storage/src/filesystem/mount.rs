@@ -3,7 +3,7 @@ use crate::io_error;
 use adx_core::{Error, Result};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Identity {
     id: u64,
     device: String,
@@ -12,6 +12,7 @@ struct Identity {
     source: String,
 }
 
+#[derive(Clone)]
 pub(super) struct MountGuard {
     path: PathBuf,
     identity: Identity,

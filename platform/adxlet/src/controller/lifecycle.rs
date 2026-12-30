@@ -564,22 +564,22 @@ impl Controller {
             Ok(()) => None,
             Err(error) => {
                 if retain_reference {
-                    let references =
-                        services
-                            .store
-                            .capture_references(staged)
-                            .unwrap_or_else(|_| {
-                                if services.store.storage_alias() == "local" {
-                                    vec![adx_core::CheckpointArtifact {
-                                        storage: "local".into(),
-                                        scope: String::new(),
-                                        location: staged.to_string_lossy().into_owned(),
-                                        size_bytes: 0,
-                                    }]
-                                } else {
-                                    Vec::new()
-                                }
-                            });
+                    let references = services
+                        .store
+                        .capture_references(staged)
+                        .await
+                        .unwrap_or_else(|_| {
+                            if services.store.storage_alias() == "local" {
+                                vec![adx_core::CheckpointArtifact {
+                                    storage: "local".into(),
+                                    scope: String::new(),
+                                    location: staged.to_string_lossy().into_owned(),
+                                    size_bytes: 0,
+                                }]
+                            } else {
+                                Vec::new()
+                            }
+                        });
                     for reference in references {
                         if !self.record.execution_artifacts.contains(&reference) {
                             self.record.execution_artifacts.push(reference);
@@ -847,7 +847,7 @@ impl Controller {
                 return synced.map(Some);
             }
         }
-        let references = match services.store.capture_references(&staged) {
+        let references = match services.store.capture_references(&staged).await {
             Ok(references) => references,
             Err(error) => {
                 let abort = services
