@@ -43,6 +43,17 @@ struct OwnerFilesFactory {
     hixl_trusted_peers: std::collections::HashSet<String>,
 }
 
+/// Window trust is narrower than ordinary file access. Once HIXL is selected,
+/// an ineligible Home uses gRPC directly, never Auto's RDMA selection.
+#[cfg(feature = "ownerfs")]
+fn home_mode(selected: rpc::peer::DataMode, trusted: bool) -> rpc::peer::DataMode {
+    if selected == rpc::peer::DataMode::Hixl && !trusted {
+        rpc::peer::DataMode::Grpc
+    } else {
+        selected
+    }
+}
+
 #[cfg(feature = "ownerfs")]
 impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
     fn prepare_root(
@@ -84,7 +95,18 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
         grant: &vfs::ownerfs::root::RootGrant,
     ) -> afs_error::Result<Arc<dyn vfs::ownerfs::remote::RemoteFiles>> {
         let home_node_id = grant.home_node_id.as_str();
-        let (uri, node_epoch) = self.meta.lookup_node_location(home_node_id)?;
+        let (uri, node_epoch, home_session) = self.meta.lookup_node_registration(home_node_id)?;
+        let trusted = self.hixl_trusted_peers.contains(home_node_id);
+        let hixl_reader = self.hixl_reader.as_ref().filter(|_| trusted);
+        if let Some(reader) = hixl_reader {
+            if home_session != grant.home_session_id {
+                return Err(afs_error::Error::coded(
+                    afs_error::NODE_OWNER_STALE_HANDLE,
+                    "OwnerFs Home registration changed",
+                ));
+            }
+            reader.observe_home(home_node_id, node_epoch, &home_session)?;
+        }
         let channels = bridge::block_on(
             &self.runtime,
             self.peers
@@ -94,19 +116,16 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
             &self.runtime,
             self.peers.long_wait_channel(home_node_id, node_epoch, &uri),
         )?;
+        let mode = home_mode(self.data_mode, trusted);
         let client = rpc::peer::OwnerPeerClient::from_channels(
             channels,
             bridge::SyncRuntime::Existing(self.runtime.clone()),
             Some(self.metrics.clone()),
         )
-        .with_data_transport(self.data_mode, self.rdma_device.clone(), self.timeout)
+        .with_data_transport(mode, self.rdma_device.clone(), self.timeout)
         .with_rdma_admission(self.rdma_admission.clone())
         .with_long_wait_channel(long_wait_channel);
-        let client = match self
-            .hixl_reader
-            .as_ref()
-            .filter(|_| self.hixl_trusted_peers.contains(home_node_id))
-        {
+        let client = match hixl_reader {
             Some(reader) => client.with_hixl(reader.clone(), home_node_id.to_owned()),
             None => client,
         };
@@ -116,6 +135,7 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
 
 /// What `assemble` hands to the later stages.
 pub(super) struct OwnerFsAssembly {
+    pub(super) rdma_device: Option<String>,
     pub(super) instance: Option<Arc<vfs::ownerfs::OwnerFs>>,
     /// Present only with `experimental_ownerfs_workspace_bind`; taken by
     /// `start_workspace_bind_root_commands`.
@@ -141,6 +161,13 @@ pub(super) async fn assemble(
     let timeout = startup.timeout;
     let mut workspace_bind_root_control = None;
     let mut outlet_control = None;
+    let hixl_reader = hixl.reader();
+    let (owner_data_mode, rdma_device) = super::hixl::owner_transport(
+        cfg.data_mode,
+        hixl_reader.is_some(),
+        cfg.rdma_device.as_deref(),
+    );
+    let rdma_device = rdma_device.map(str::to_owned);
     let ownerfs_instance = if cfg.ownerfs {
         let endpoint = meta_endpoint.expect("OwnerFs checked meta_endpoint");
         let root_meta = Arc::new(rpc::meta::GrpcRootMeta::new(
@@ -154,8 +181,7 @@ pub(super) async fn assemble(
         let recovery_disk = disk.clone();
         let recovery_node_id = cfg.id.clone();
         let recovery_session_id = session_id.clone();
-        let owner_data_mode = cfg.data_mode;
-        if owner_data_mode == rpc::peer::DataMode::Rdma && cfg.rdma_device.is_none() {
+        if owner_data_mode == rpc::peer::DataMode::Rdma && rdma_device.is_none() {
             return Err(afs_error::Error::coded(
                 afs_error::CONFIG_INVALID,
                 "OwnerFs RDMA requires rdma_device",
@@ -165,7 +191,7 @@ pub(super) async fn assemble(
         #[cfg(feature = "rdma")]
         if (owner_data_mode == rpc::peer::DataMode::Rdma
             || (owner_data_mode == rpc::peer::DataMode::Auto && !cfg.dfs))
-            && let Some(device) = cfg.rdma_device.clone()
+            && let Some(device) = rdma_device.clone()
         {
             crate::node::bridge::spawn_blocking(move || {
                 afs_transport::rdma::RdmaEndpoint::open(&device)
@@ -182,12 +208,12 @@ pub(super) async fn assemble(
             runtime: tokio::runtime::Handle::current(),
             metrics: owner_rpc_metrics.clone(),
             data_mode: owner_data_mode,
-            rdma_device: cfg.rdma_device.clone(),
+            rdma_device: rdma_device.clone(),
             timeout,
             rdma_admission: Arc::new(tokio::sync::Semaphore::new(
                 rpc::peer::OWNER_RDMA_MAX_CLIENT_WINDOWS,
             )),
-            hixl_reader: hixl.reader(),
+            hixl_reader,
             hixl_trusted_peers: cfg.hixl.trusted_peers.iter().cloned().collect(),
         });
         let recovery_root_meta = root_meta.clone();
@@ -201,6 +227,7 @@ pub(super) async fn assemble(
         } else {
             None
         };
+        let workspace_init_enabled = cfg.ownerfs_workspace_init.enabled;
         let roots = Arc::new(
             crate::node::bridge::spawn_blocking(move || {
                 vfs::ownerfs::root::RootManager::open(
@@ -209,6 +236,7 @@ pub(super) async fn assemble(
                     recovery_root_meta,
                     recovery_disk,
                 )
+                .map(|roots| roots.with_workspace_init(workspace_init_enabled))
             })
             .await??,
         );
@@ -300,6 +328,7 @@ pub(super) async fn assemble(
         None
     };
     Ok(OwnerFsAssembly {
+        rdma_device,
         instance: ownerfs_instance,
         workspace_bind_root_control,
         outlet_control,
@@ -1254,6 +1283,26 @@ mod tests {
     use super::*;
     use crate::config::{Cli, Role};
     use clap::Parser;
+
+    #[test]
+    fn hixl_trust_selects_each_home_without_reenabling_rdma() {
+        use rpc::peer::DataMode;
+
+        let (selected, device) =
+            super::super::hixl::owner_transport(DataMode::Auto, true, Some("ib0"));
+        assert_eq!(device, None);
+        for trusted in [false, true, false] {
+            let expected = if trusted {
+                DataMode::Hixl
+            } else {
+                DataMode::Grpc
+            };
+            assert_eq!(home_mode(selected, trusted), expected);
+        }
+        for mode in [DataMode::Auto, DataMode::Rdma, DataMode::Grpc] {
+            assert_eq!(home_mode(mode, false), mode);
+        }
+    }
 
     fn quota_cfg(dir: &std::path::Path) -> Config {
         let mut cfg = Config::resolve(Role::Node, Cli::parse_from(["afs-node"])).unwrap();

@@ -18,7 +18,7 @@ use std::{
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct NydusConfig {
     pub enabled: bool,
     pub root_name: String,
@@ -46,7 +46,6 @@ impl Default for NydusConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct RegistryConfig {
     pub registry: String,
     /// Only enable for a trusted development Registry on an isolated network.

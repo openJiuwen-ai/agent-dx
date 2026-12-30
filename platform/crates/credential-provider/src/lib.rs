@@ -37,7 +37,7 @@ pub const LEASE_CACHE_SECONDS: u64 = 60;
 
 /// Metadata about a referenced secret, without its value.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct SecretMetadata {
     pub exists: bool,
     pub version_resolvable: bool,
@@ -113,7 +113,6 @@ pub trait CredentialProvider: Send + Sync {
 /// Deployment-owned provider registration. Provider authentication material
 /// belongs to this configuration, not to business requests.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     /// Registry name referenced by credential bindings.
     pub name: String,
@@ -264,6 +263,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn metadata_extensions_do_not_grant_read_access() {
+        let mut wire = serde_json::json!({
+            "exists": true, "versionResolvable": true, "withinReadableScope": false,
+            "futureHint": "available"
+        });
+        let metadata: SecretMetadata = serde_json::from_value(wire.clone()).unwrap();
+        assert!(precheck(&metadata).is_err());
+        assert!(serde_json::to_value(metadata)
+            .unwrap()
+            .get("futureHint")
+            .is_none());
+        wire["withinReadableScope"] = "yes".into();
+        assert!(serde_json::from_value::<SecretMetadata>(wire.clone()).is_err());
+        wire.as_object_mut().unwrap().remove("withinReadableScope");
+        assert!(serde_json::from_value::<SecretMetadata>(wire).is_err());
+    }
+
+    #[test]
     fn precheck_requires_existence_resolution_and_scope() {
         let passing = SecretMetadata {
             exists: true,
@@ -391,10 +408,12 @@ mod tests {
                 .map(|s| s.value.as_str()),
             Some("token")
         );
-        let removed_fields = serde_json::from_str::<Vec<ProviderConfig>>(
+        let extended = serde_json::from_str::<Vec<ProviderConfig>>(
             r#"[{"name":"demo","backend":"mock","endpoint":"https://broker.internal","auth_token":"t"}]"#,
         );
-        assert!(removed_fields.is_err());
+        let extended = extended.unwrap();
+        assert_eq!(extended[0].backend, "mock");
+        assert!(extended[0].secrets.is_empty());
     }
 
     #[test]

@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 mod authority;
+mod capture_inputs;
 mod events;
 use events::RuntimeFence;
 
@@ -1523,7 +1524,10 @@ impl Controller {
         access: crate::checkpoint::RestoreAccess,
     ) {
         self.record.execution_artifacts.retain(|a| {
-            a.size_bytes != 0 || a.storage != artifact.storage || a.location != artifact.location
+            a.size_bytes != 0
+                || a.storage != artifact.storage
+                || a.scope != artifact.scope
+                || a.location != artifact.location
         });
         if !self.record.execution_artifacts.contains(&artifact) {
             self.record.execution_artifacts.push(artifact.clone());
@@ -1588,6 +1592,9 @@ impl Controller {
             .execution_artifacts
             .iter()
             .chain(self.protection_pending.iter().map(|input| &input.artifact))
+            // Startup can supply the same reservation through both the record
+            // and PrepareRecovery. Keep its inventory hold without opening it.
+            .filter(|artifact| artifact.size_bytes != 0)
             .cloned()
             .collect::<Vec<_>>()
         {
@@ -1725,13 +1732,15 @@ impl Controller {
         {
             return self.replay_or_sync().await;
         }
-        if self
-            .record
-            .execution_artifacts
-            .iter()
-            .any(|a| a.size_bytes == 0)
+        if self.record.state == EnvironmentState::Failed
+            && !self.record.restart_pending
+            && (!self.has_reservation() || self.has_pause_reservation())
         {
-            // Capture RPC outcome was not durably sealed. Stop the writer before dropping its reservation.
+            self.cleanup_failed().await?;
+            return self.replay_or_sync().await;
+        }
+        if self.has_reservation() && !self.recover_running_reservation().await? {
+            // Stop the writer. An interrupted pause still owns its unsealed output.
             self.cleanup(EgressTeardown::Terminal).await?;
             self.record.runtime.ip = None;
             if self.record.state == EnvironmentState::Failed {
@@ -1745,10 +1754,6 @@ impl Controller {
                 self.transition(Event::Fail)?;
             }
             return self.sync().await;
-        }
-        if self.record.state == EnvironmentState::Failed && !self.record.restart_pending {
-            self.cleanup_failed().await?;
-            return self.replay_or_sync().await;
         }
         let mut runtime_admission = None;
         let observation = if self.record.state == EnvironmentState::Running {
@@ -2039,11 +2044,20 @@ impl Controller {
         if let (Some(cp), Some(services)) = (&self.record.checkpoint, &self.services.checkpoint) {
             services.store.committed(&cp.artifact).await?;
         }
-        // A restored backend may still map an older recovery point. Keep it until stop.
-        if self.recovery_files.is_some() {
-            return Ok(());
-        }
-        while let Some(artifact) = self.obsolete_checkpoints.last() {
+        // A lazy restore can still use an older input after the recovery slot
+        // changes. Keep that input without pinning every later checkpoint.
+        for i in (0..self.obsolete_checkpoints.len()).rev() {
+            let artifact = &self.obsolete_checkpoints[i];
+            if self.retains_input(artifact)
+                || self
+                    .record
+                    .execution_artifacts
+                    .iter()
+                    .chain(self.protection_pending.iter().map(|input| &input.artifact))
+                    .any(|input| input.aliases(artifact))
+            {
+                continue;
+            }
             self.services
                 .checkpoint
                 .as_ref()
@@ -2051,7 +2065,7 @@ impl Controller {
                 .store
                 .release(artifact)
                 .await?;
-            self.obsolete_checkpoints.pop();
+            self.obsolete_checkpoints.swap_remove(i);
         }
         Ok(())
     }
@@ -2560,7 +2574,16 @@ impl Controller {
         self.recovery_files = None;
         self.execution_files.clear();
         self.protection_pending.clear();
-        self.record.execution_artifacts.clear();
+        // Keep the unconfirmed output through failed cleanup and reconciliation.
+        // Delete transfers it to the existing checkpoint cleanup outbox.
+        let interrupted_pause =
+            self.record.state != EnvironmentState::Deleting && self.has_pause_reservation();
+        self.record
+            .execution_artifacts
+            .retain(|a| interrupted_pause && a.size_bytes == 0);
+        if !interrupted_pause {
+            self.clear_capture();
+        }
         self.services.metrics.remove(&self.metrics_registration);
         self.release_capacity()
     }

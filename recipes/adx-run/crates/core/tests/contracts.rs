@@ -17,7 +17,7 @@ fn legacy_receipt_without_retry_fields_deserializes_safely() {
                 "tenant": "tenant",
                 "template": "chat",
                 "alias": "prod",
-                "session": "S1"
+                "affinity": "S1"
             },
             "request_id": "request-1",
             "owner": "ingress",
@@ -38,7 +38,14 @@ fn legacy_receipt_without_retry_fields_deserializes_safely() {
         "lease_until_unix_ms": 2000,
         "forwarding_unix_ms": null
     });
-    let receipt: adx_agent_core::session::Receipt = serde_json::from_value(legacy).unwrap();
+    let mut extended = legacy.clone();
+    extended["request"]["scope"]["futureHint"] = true.into();
+    let receipt: adx_agent_core::affinity::Receipt = serde_json::from_value(legacy).unwrap();
+    let parsed: adx_agent_core::affinity::Receipt = serde_json::from_value(extended).unwrap();
+    assert_eq!(parsed.request.scope, receipt.request.scope);
+    let clean = serde_json::to_value(&parsed.request.scope).unwrap();
+    assert!(clean.get("futureHint").is_none());
+    assert_eq!(clean["affinity"], "S1");
     assert_eq!(receipt.attempt, 0);
     assert!(!receipt.unsent);
 }
@@ -48,6 +55,74 @@ fn template_preserves_shared_http_ws_port() {
     let t: TemplateVersion = serde_json::from_value(template()).unwrap();
     t.validate().unwrap();
     assert_eq!(t.service.len(), 2);
+}
+
+#[test]
+fn template_extensions_are_ignored_on_publication_and_read() {
+    let mut wire = template();
+    wire["lifecycle"] = json!({"pause":{"retention":{"kind":"ttl","ttl_seconds":90}}});
+    wire["readiness_probe"] = json!({"tcp_socket":{"port":8080}});
+    wire["healthcheck"] = json!({"http_get":{"port":8080},"failure_threshold":5});
+    let version: TemplateVersion = serde_json::from_value(wire.clone()).unwrap();
+    let draft = TemplateDraft::from(&version);
+    let execution = environment::ExecutionSpec::from(&version);
+    let publish = serde_json::to_value(&draft).unwrap();
+    let create = |execution| json!({"tenant":"t","id":"e","execution":execution});
+    let input = serde_json::to_value(&execution).unwrap();
+    assert_eq!(
+        serde_json::from_value::<TemplateDraft>(publish.clone()).unwrap(),
+        draft
+    );
+    assert_eq!(
+        serde_json::from_value::<environment::CreateEnvironment>(create(input.clone()))
+            .unwrap()
+            .execution,
+        execution
+    );
+    let mut malformed = input.clone();
+    malformed["healthcheck"] = json!([{"port":8080}, null, null, 0, 2, 1, 3]);
+    assert!(serde_json::from_value::<environment::CreateEnvironment>(create(malformed)).is_err());
+    for pointer in [
+        "",
+        "/service/0",
+        "/resources",
+        "/lifecycle",
+        "/lifecycle/pause",
+        "/lifecycle/pause/retention",
+        "/readiness_probe",
+        "/readiness_probe/tcp_socket",
+        "/healthcheck",
+        "/healthcheck/http_get",
+    ] {
+        let extend = |mut value: serde_json::Value| {
+            value.pointer_mut(pointer).unwrap()["future"] = true.into();
+            value
+        };
+        assert_eq!(
+            serde_json::from_value::<TemplateVersion>(extend(wire.clone())).unwrap(),
+            version
+        );
+        let publish = extend(publish.clone());
+        assert_eq!(
+            compat::from_value::<TemplateDraft>(publish).unwrap(),
+            draft,
+            "{pointer}"
+        );
+        let extended = extend(input.clone());
+        assert_eq!(
+            serde_json::from_value::<environment::CreateEnvironment>(create(extended.clone()))
+                .unwrap()
+                .execution,
+            execution,
+            "{pointer}"
+        );
+        let seed = json!({"execution":extended,"volume":{"id":"v","source":{
+            "type":"directory","storage_domain":"a","path":"test/v"
+        }}});
+        let stored: prewarm::SeedExecution = serde_json::from_value(seed).unwrap();
+        assert_eq!(stored.execution, execution);
+        assert_eq!(serde_json::to_value(stored.execution).unwrap(), input);
+    }
 }
 
 #[test]
@@ -81,7 +156,12 @@ fn binding_identity_round_trips_between_wire_scope_and_target() {
         "service": [{"protocol": "ws", "port": 8080}]
     });
     let resolved: adx_agent_core::activator::Target = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(serde_json::to_value(resolved).unwrap(), wire);
+    assert_eq!(serde_json::to_value(&resolved).unwrap(), wire);
+    let mut extended = wire.clone();
+    extended["binding"]["future"] = true.into();
+    extended["binding"]["current"]["future"] = true.into();
+    let next: activator::Target = serde_json::from_value(extended).unwrap();
+    assert_eq!(next.binding, resolved.binding);
 
     let urn = "urn:adx:template:assistant:1";
     let target: adx_agent_core::target::Target = urn.parse().unwrap();
@@ -111,7 +191,7 @@ fn isolation_and_reserved_environment_are_not_silently_changed() {
 }
 
 #[test]
-fn internal_response_additions_are_allowed_but_write_specs_remain_strict() {
+fn internal_requests_and_responses_accept_additions() {
     let observation = serde_json::json!({"id":"i", "tenant":"t", "phase":"running", "ready":true, "runtime_id":null, "message":null, "future_field":42});
     assert!(
         serde_json::from_value::<adx_agent_core::environment::EnvironmentObservation>(observation)
@@ -121,7 +201,10 @@ fn internal_response_additions_are_allowed_but_write_specs_remain_strict() {
     assert!(serde_json::from_value::<adx_agent_core::activator::Target>(target).is_ok());
     let execution = serde_json::json!({"image":"app", "isolation_runtime":"runc", "entrypoint":[], "working_dir":"/", "user":null, "env":{}, "resources":{"cpu_millis":1,"memory_mib":1}, "service":[], "future_field":42});
     assert!(
-        serde_json::from_value::<adx_agent_core::environment::ExecutionSpec>(execution).is_err()
+        serde_json::from_value::<environment::CreateEnvironment>(json!({
+            "tenant": "t", "id": "e", "execution": execution
+        }))
+        .is_ok()
     );
 }
 
@@ -149,10 +232,16 @@ fn managed_template_inherits_image_process_without_overrides() {
     for (field, value) in [
         ("entrypoint", json!(["/override"])),
         ("working_dir", json!("/override")),
+        ("execution_image", json!("alternate:1")),
     ] {
         let mut changed = wire.clone();
         changed[field] = value;
-        assert!(serde_json::from_value::<TemplateVersion>(changed).is_err());
+        // The persisted version is read across upgrades. The publication
+        // request must still reject attempts to override the image process.
+        let restored: TemplateVersion = serde_json::from_value(changed.clone()).unwrap();
+        assert_eq!(restored, template);
+        changed.as_object_mut().unwrap().remove("version");
+        assert!(serde_json::from_value::<TemplateDraft>(changed).is_err());
     }
 }
 
@@ -253,7 +342,7 @@ fn shared_service_publication_freezes_optional_wait_budget() {
         ("service", json!([])),
         ("lifecycle", json!({"idle_timeout_seconds":60})),
         ("env", json!({"WORKSPACE":"${workspace}"})),
-        ("session_idle_timeout_seconds", json!(30)),
+        ("affinity_idle_timeout_seconds", json!(30)),
     ] {
         let mut invalid_wire = wire.clone();
         invalid_wire[field] = invalid;
@@ -291,6 +380,11 @@ fn an_activation_that_does_not_wait_keeps_the_wire_form_of_an_older_request() {
     let mut waiting = request;
     waiting.wait_ready = true;
     assert_eq!(serde_json::to_value(&waiting).unwrap()["wait_ready"], true);
-    let decoded: activator::ActivationRequest = serde_json::from_value(wire).unwrap();
+    let decoded: activator::ActivationRequest = serde_json::from_value(wire.clone()).unwrap();
     assert!(!decoded.wait_ready);
+    let mut extended = wire;
+    extended["future"] = true.into();
+    let next: activator::ActivationRequest = serde_json::from_value(extended).unwrap();
+    assert_eq!(next.scope, scope);
+    assert!(!next.wait_ready);
 }

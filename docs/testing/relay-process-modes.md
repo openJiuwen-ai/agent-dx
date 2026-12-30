@@ -65,6 +65,11 @@ runtime_control:
 - 省略 Access：完全沿用原网络策略，未配置网络时不创建策略，不登记普通来源。
 - 指定 Access：1～100 条 HTTP 规则。业务目标直接使用域名与 TCP 端口，不查询
   `network_peer_aliases`。这个配置仍只用于原有 ACL 的逻辑地址映射。
+  如需在默认 ALLOW 下对具有固定 IP/VIP 的业务目标做不依赖 DNS 观测 TTL 的强制引流，
+  可在 adxlet 节点配置独立的 `access_peer_cidrs`（精确域名到非空 IPv4 CIDR 列表，
+  不含 `0.0.0.0/0`）：默认 ALLOW 下在保留域名 `PROXY` 选择器的同时补充优先级 1 的
+  CIDR `PROXY` 选择器（同优先级仍由显式 DENY 优先），默认 DENY 下仅标注已有的精确
+  CIDR 出站 TCP 许可，不自动授权。
   选中的地址和端口只能承载 HTTP/1.1，不覆盖 IPv6 或混合协议。
 - 域名学习：沙箱通过 sandboxd DNS 查询，sandboxd 在返回应答前按沙箱记录匹配的
   IPv4 地址。多条 A 记录都参与引流，同一问题的新应答替换旧地址。无需 ADX 主动轮询。

@@ -1,5 +1,12 @@
 {{- $v := include "adx.config" . | fromYaml -}}
 {{- if has $v.deployment_component (list "all" "control" "apiserver") -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: adx-oversubscription
+  namespace: {{ $v.namespace }}
+data:
+  oversubscription.json: {{ dict "oversubscription" $v.oversubscription | toJson | quote }}
 {{ include "adx.workload" (dict "root" . "config" $v "role" "apiserver" "objects" (list (include "adx.apiserver.deployment" . | fromYaml) (include "adx.apiserver.service" . | fromYaml))) }}
 {{- end -}}
 
@@ -68,6 +75,9 @@ spec:
           name: work
         - mountPath: /tmp
           name: tmp
+        - mountPath: /etc/adx-oversubscription
+          name: oversubscription
+          readOnly: true
       dnsPolicy: ClusterFirst
       enableServiceLinks: false
       restartPolicy: Always
@@ -102,6 +112,9 @@ spec:
       - configMap:
           defaultMode: 420
         name: configuration
+      - configMap:
+          name: adx-oversubscription
+        name: oversubscription
 {{- end -}}
 
 {{- define "adx.apiserver.service" -}}

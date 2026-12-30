@@ -310,7 +310,7 @@ Redis 使用明文连接、不带认证配置（URL 可带口令，打印配置�
 
 ## 配置分类
 
-Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，CLI 把下划线写成连字符。TOML 拒绝未知键。下表列出配置键，其中 `config` 和 `print_config` 仅支持 CLI。除标注"仅 TOML"的键和这两个 CLI 项外，其余键两边都能设置。
+Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，CLI 把下划线写成连字符。TOML 顶层和嵌套对象均忽略普通扩展键，按脱敏字段路径限频告警。已知参数继续校验。当前二进制不支持的 connector 可以省略或设置 `enabled = false`，显式设置 `enabled = true` 会报错。CLI 仍拒绝未知参数。详见[读取规则](../development/rust-coding-guidelines.md#afs-readers)。下表列出配置键，其中 `config` 和 `print_config` 仅支持 CLI。除标注"仅 TOML"的键和这两个 CLI 项外，其余键两边都能设置。
 
 - **产品差异**：不同部署按需选择的功能或拓扑。
 - **调优**：资源与性能预算，默认值可以直接用于部署。
@@ -352,6 +352,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |
 | `ownerfs_peer_forward_o_direct` | 产品差异 | Home Node | `false` | 在 Home 节点的 `node.toml` 设置。默认只读远端句柄在 Home 以缓冲方式打开；设为 `true`（或启动时传 `--ownerfs-peer-forward-o-direct true`）恢复透传。可写句柄不受影响 |
 | `ownerfs_mkdir_load_balance` | 产品差异 | Meta | `false` | 新 OwnerFs workspace 由 Meta 按 HRW 放置；写在 Node 配置里会启动失败 |
+| `[ownerfs_workspace_init]` | 产品差异 | Node | 默认关闭 | 在 Home 本机为新 workspace 初始化九问用户配置和工作区资源，见下文 |
 | `ownerfs_adopt_on_startup` | 产品差异 | Node | `false` | 启动时把 OwnerFs 数据根下已存在的一级目录纳管为 workspace；隐藏项、`lost+found`、非 ASCII/非 UTF-8 名、挂载点与超长名跳过并告警；Meta tombstone 记录为已删除的 workspace 不纳管，其目录移入 trash 回收；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |
 | `dfs_mount` | 产品差异 | Node | 无 | DFS FUSE 挂载点；不设则不挂载 |
 | `dfs_external_backend` | 产品差异 | 两者 | 无 | 外部 S3 持久化；不设则用原生副本，子键见[DFS 外部 S3 连接](#dfs-外部-s3-连接)。仅 TOML |
@@ -443,6 +444,28 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 OwnerFs workspace bind 的 3 个键目前没有启动 WARN。
 
 **Meta 专用键写在 Node 配置里**。`meta_*` 13 个调优键、`dfs_desired_copies`、`dfs_sync_required_copies`、`dfs_min_distinct_nodes`、`dfs_min_distinct_failure_domains`、`dfs_local_copy`、`dfs_replica_failure_policy`、`dfs_min_degraded_copies`、`dfs_gc_grace_ms` 写在 Node 配置里不会报错：Node 只解析和校验，不使用这些值，修改它们不会改变 Meta 的行为，副本策略以 Meta 配置为准。配置了 `dfs_external_backend` 时，Node 还会校验那 4 个副本计数都是 `1`、`dfs_local_copy` 是 `required`，否则启动失败。`meta_store` 写成 `local-file` 或 `memory` 时在 Node 配置里同样不生效，Node 通过注册结果判断 Meta 的持久能力；写成 `redis` 或 `etcd` 时 Node 一定启动失败（这两个取值要求的 `meta_redis_url`／`meta_etcd_endpoints` 在 Node 上被拒绝）。例外共 5 个键，写在 Node 配置里（TOML 或 CLI）会启动失败（`CONFIG_INVALID`）：`ownerfs_mkdir_load_balance`、`meta_redis_url`、`meta_etcd_endpoints`、`meta_etcd_max_request_bytes`、`meta_store_prefix`（`afs/src/config/common.rs`）。Node 专用键写在 Meta 配置里也只解析和校验，例外是 `experimental_ownerfs_workspace_bind = true` 与 `dfs_peer_cache`，在 Meta 上会启动失败（`afs/src/config/dfs.rs`）。
+
+## OwnerFs 新建 workspace 初始化
+
+升级所有候选 Home 的 `afs-node` 后，在各节点的 `node.toml` 中添加以下配置段。省略配置段或 `enabled` 默认为关闭。回退旧版本前先移除整个配置段。
+
+```toml
+[ownerfs_workspace_init]
+enabled = true
+```
+
+首次通过 Workspace API 或 FUSE 一级 `mkdir` 创建 workspace 时，Home 在设置配额后从本机 `/root/.jiuwenswarm/` 读取以下内容，写入新 workspace 的 `.jiuwenswarm/`。已有目录、重复请求、纳管和重启恢复不重复复制。
+
+| 本机来源 | 新工作区 |
+| --- | --- |
+| `config/agentos-user-template.yaml` | `config/config.yaml` |
+| `config/agentos-user-template.env` | `config/.env` |
+| `agent/workspace/` | 递归复制到 `agent/workspace/`，含隐藏文件 |
+
+- 仅创建空目录 `agent/sessions/`、`agent/.checkpoint/`、`agent/.logs/`、`.agent_teams/agent_groups/built_in/` 和 `.agent_teams/agent_groups/local/`。源目录的其他内容不复制。
+- 初始化的文件和目录归 workspace 的 UID/GID 所有。两份配置权限为 `0600`，新建的目录为 `0700`，递归复制的文件和目录仅保留普通权限位。
+- OwnerFs 数据目录和挂载点不得与 `/root/.jiuwenswarm/` 重叠。确保复制范围内的内容适合分发给所有用户。创建时才读取源文件，缺少所需文件或目录、复制范围内含符号链接或特殊文件、复制失败时中止创建。
+- 复制在数据卷的私有目录 `.ownerfs-init/` 中完成，成功后才原子改名并激活。不要向此目录写入业务数据。
 
 ## OwnerFs workspace bind ON
 
@@ -768,9 +791,7 @@ Header后出错中止流。该路径不改变RDMA或B端整对象核根要求，
 当前仍可依法使用，但不进入缓存，不提供保底例外项。仅可选ID跳过512B以上的值，
 最多128项的每份新增advisory字符串正文≤64KiB，String槽与请求／集合副本须另计。
 
-未发布接口统一为`dfs_source_cache_max_ms`，旧`dfs_read_source_cache_ttl_ms`／
-`--dfs-read-source-cache-ttl-ms`已移除，会明确报未知字段／参数；请更新为新名，不能继续
-依赖旧配置或静默回落。新名按默认值＜TOML＜CLI解析，最终组合再校验。
+请使用 `dfs_source_cache_max_ms`。TOML 中的旧键 `dfs_read_source_cache_ttl_ms` 会被忽略，旧 CLI 参数 `--dfs-read-source-cache-ttl-ms` 仍会报错。新名按默认值＜TOML＜CLI解析，最终组合再校验。
 
 
 版本缓存不保存权限或正文，不代替新open的在线检查。entries与bytes双上限均在启动时
@@ -1388,7 +1409,7 @@ ADX 保留原调度策略。反查不要求修改 `workspace_affinity.root`。
 - **查询**：`GET /v1/workspaces/<owner>/quota`。`limit` 以 Meta 为准，`used` 来自 Home
   内核 project quota 账目；未启用配额的 workspace → 404。
 - **调额**：`PUT /v1/workspaces/<owner>/quota`，body `{"limit_bytes": <u64>}`。0、缺字段、
-  未知字段（含未实现的 `epoch`）→ 400；workspace 不存在或未纳管 → 404。顺序按方向：
+  指定不支持的条件写入参数 `epoch` 均返回 400。普通扩展字段可忽略。workspace 不存在或未纳管返回 404。
   **提额**先由 Meta 做容量准入并持久化，再由 Home 本地 set+verify；**降额/持平**先由
   Home 本地 set+verify，再落 Meta，且不受容量线约束。内核步骤失败时 Home 回滚，
   回滚不完整时保留“内核不高于 Meta”的欠配状态，
@@ -1412,7 +1433,7 @@ ADX 保留原调度策略。反查不要求修改 `workspace_affinity.root`。
 | RoCE 中转 | `"roce"` | `true` | `false` | HIXL Buffer Pool、HCCL 通信域 | 按机型和 CANN 发行包配套，未单独确认中转模式的最低 HDK 版本 | 按 HDK 配套 |
 | HCCS 中转 | `"hccs"` | `true` | `false` | HIXL Buffer Pool、HCCL 通信域 | 同上；限同一 super-pod 内受支持的 A3 | 按 HDK 配套 |
 | HCCS FabricMem 直传 | `"hccs"` | `false` | `true` | 需支持 Host FabricMem | HDK ≥ 25.5.0、灵衢计算网络 ≥ 1.5.0；限同一 super-pod 内受支持的 A3 | **≥ 5.10.0**（物理 A3 的 Host P2P 大页路径），且须与 HDK 配套 |
-| A5 UB CTP 直传 | `"ub-ctp"` | `false` | `false` | 支持 `ub_ctp:device` 和普通 Host 窗口注册的配套 HIXL | 限同一超节点内的 `Ascend950` 系列设备，须显式配置 `data_mode = "hixl"` | 按 HDK 配套 |
+| A5 UB CTP 直传 | `"ub-ctp"` | `false` | `false` | 支持 `ub_ctp:device` 和普通 Host 窗口注册的配套 HIXL | 限同一超节点内的 `Ascend950` 系列设备，须显式配置 `transport = "ub-ctp"` | 按 HDK 配套 |
 
 - **宿主机内核**：容器共用宿主机内核。两端都要按设备型号、发行版和完整内核版本核对 HDK 支持范围，并确认 OwnerFs 能使用 `/dev/fuse` 完成挂载。FUSE 挂载通过不能证明 FabricMem 可用。
 - **FabricMem 的内核下限**：[HIXL v9.2.0 的 ADXL 分配器](https://gitcode.com/cann/hixl/blob/60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a/src/hixl/fabric_mem/fabric_mem_allocator.cc#L158)和 [AFS 外部 VMM 分配器](../../afs/crates/transport/native/hixl_fabric.cc)都通过 `aclrtMallocPhysical` 申请 Host P2P 大页。所核对的 [驱动内核适配层](https://gitcode.com/cann/driver/blob/ef377e950a32b1641c108c59481e39e9643b7d63/src/sdk_driver/kernel_adapt/include/ka_memory_pub.h#L792)仅在编译目标内核 ≥ 5.10.0 时支持 OBMM。[物理 A3 的 HCCS 分配路径](https://gitcode.com/cann/driver/blob/ef377e950a32b1641c108c59481e39e9643b7d63/src/sdk_driver/svm/v2/master/comm/svm_master_phy_allocator.c#L32)申请 1 GiB 和 2 MiB 连续页都依赖 OBMM 初始化，回退到 2 MiB 不能绕过此限制。这是该驱动实现的必要条件，不代表所有 5.10.0 及以上内核都已通过实测。
@@ -1425,13 +1446,15 @@ ADX 保留原调度策略。反查不要求修改 `workspace_affinity.root`。
 
 `afs-node` 和 `libafs_hixl.so` 必须来自同一次构建（原生模块 ABI v1）。升级或回退时一起替换，FabricMem 还要同步替换 `libafs_hixl_fabric.so`。模块 ABI 与节点间的 OwnerFs HIXL 线协议 v1 相互独立。
 
-Node 在每条 lane 的 ACL 上下文就绪后、初始化 HIXL 引擎前检查本机能力。`grpc`、`rdma` 和未配置设备的 `auto` 不加载模块，也不触发探测。
+Node 取得 ACL 进程租约后、首次绑定设备前调用 `aclrtGetDeviceCount`。多条 lane 共享可见性检查；数量不用于挑卡或改写指定 ID。每条 lane 的 ACL 上下文就绪后、初始化 HIXL 引擎前再检查本机能力。`grpc`、`rdma` 和未配置设备的 `auto` 不加载模块，也不触发探测。
 
 AFS 分别检查 `runtime` 和 `hixl`。任一已知版本低于 9.2.0 正式版时返回 `Unsupported`，不调用引擎 `Initialize`。`9.2.0-beta.2` 不达标，`9.2.0.P257` 和 `9.3.0-beta.1` 达标。版本缺失或无法解析时，探测阶段即输出带设备号和包名的 `AFS_HIXL_VERSION` 告警，仍检查另一包的版本。
 
 Linux 内核版本、HDK 版本和 `GetCapability` 结果仅用于诊断。通过上述检查后，即使 `client_server_comm` 为 `false` 或 `null`，RoCE 直传仍按配置调用 `Initialize`。是否可用以实际初始化、分配、注册及建链结果为准。
 
-实际初始化、内存分配和注册的错误处理及资源清理规则不变。`auto` 仅在明确不支持且清理完成时跳过 HIXL；显式 `hixl` 启动失败。资源不足、模块 ABI 错误和清理不完整均不会触发回退。
+`auto` 根据失败步骤区分未编入功能、缺少模块或依赖、成功查询但无可见设备、版本过低、机型不支持，以及 HIXL 引擎初始化明确返回 `UNSUPPORTED`。这些情形须无需清理或所有已启动及失败 lane 都已回滚，才可跳过 HIXL。模块 ABI 1 保持布局不变，使用能力快照的首个保留字节标记失败步骤。无步骤标记的原生失败不按裸状态码降级。
+
+ACL 初始化、设备数量查询、绑定、上下文或超节点查询报错时，即使数值与 HIXL 的 `UNSUPPORTED` 相同，也不会当作无设备。缺少驱动版本文件不代表驱动不存在；驱动故障如果表现为未分类的 ACL 错误，仍须修复后重启。权限错误、无效设备 ID、资源不足、分配或注册失败、模块 ABI 错误、超时和清理不完整都不能通过换通道绕过。
 
 启动成功后，查看 `ownerfs.hixl_capabilities` 日志或 `/health` 的 `checks.hixl.lanes[].capabilities`。字段为启动快照，未知值为 `null`，查询健康状态不会调用 SDK。Linux 或 HDK 版本缺失时，该启动日志以警告级别输出。
 
@@ -1459,26 +1482,55 @@ Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不�
 | `grpc`（默认） | gRPC | gRPC | gRPC |
 | `rdma` | RDMA | RDMA | RDMA |
 | `hixl` | HIXL 缓冲读 | HIXL 缓冲写，须协商能力并校验授权 | Node 启动配置拒绝 |
-| `auto` | 缓冲读优先 HIXL，其后为 RDMA、gRPC | 缓冲写优先 HIXL，其后为 RDMA、gRPC | RDMA、gRPC |
+| `auto` | 启动时优先 HIXL，否则选 RDMA 或 gRPC | 与读共用启动首选，分别校验能力和授权 | RDMA、gRPC |
 
 `rdma` 需要 `rdma` feature 和 `rdma_device`。`hixl` 需要 `hixl` feature、`fs = "ownerfs"`
 和至少一个 `[[hixl.devices]]` 条目。HIXL 要求加密 mTLS，并要求在 `[hixl].trusted_peers` 中列出
 允许使用同一窗口内存池的节点 ID。每个 ID 都必须由 `cluster_nodes` 中的 IP 推导，两端分别配置对端。
-设备网络只向这些受信节点开放。普通 Release 只释放软件槽位占用，已注册的窗口保持注册。
-在双机验证超时隔绝、保留与槽复用前保持生产 HIXL 关闭。`auto` 在设备列表为空时不启用 HIXL；列表非空时，也只在 HIXL 支持对应文件操作时尝试。
+设备网络只向这些受信节点开放。未列入本端名单的 Home 不建 HIXL 会话；普通文件授权有效时直接经 gRPC 打开、创建和读写，不尝试 RDMA。对端明确拒绝认证或授权时不能以回退绕过。普通 Release 只释放软件槽位占用，已注册的窗口保持注册。
+在双机验证超时隔离、保留与槽复用前保持生产 HIXL 关闭。
+
+启用 OwnerFs 时，`auto` 和 `hixl` 只使用 `[[hixl.devices]]`，不扫描设备、不默认绑定 0 号卡。空清单不调用 SDK。清单非空时共用配置校验和一次运行时初始化：
+
+- 就绪：两种模式都复用该实例，OwnerFs 首选 HIXL，即使配置了 `rdma_device` 也不为 OwnerFs 打开 RDMA。`auto` 仍显示为 `auto`，同节点 DFS 独立选择 RDMA 或 gRPC。
+- 空清单或上述已确认不可用且清理完成的情况：显式 `hixl` 启动失败；`auto` 在构建支持且已指定设备时尝试 RDMA，否则使用 gRPC。未编入 `hixl` 时，`auto` 能解析配置不代表能使用 HIXL。
+- 非法配置、认证失败、其他初始化错误或清理不完整：两种模式都报错。不要通过更换设备或关闭鉴权绕过错误。
+
 支持的远端缓冲读写不设文件大小或请求长度门槛。显式 `hixl` 或 `auto` 选中 HIXL 时，若开启 `ownerfs_snapshot_reads`，不超过 4096 字节的只读文件可复用 OPEN 回复中的内联正文，未命中时走单文件 HIXL。非快照、可写、截断、`O_DIRECT` 和 `O_PATH` 打开不使用该特例。
-`auto` 仅在本地或对端明确报告不支持且可安全回退时选择下一候选。普通 gRPC 的只读 OPEN 预取规则不变。
-显式 HIXL 不回退。鉴权、协议、校验失败、临时资源不足和提交结果未知均返回错误，不换通道重放失败的写入。
+普通 gRPC 的只读 OPEN 预取规则不变。两端默认提供缓冲写能力，仍须协议协商，读写授权分别校验。远端 `create` 通过 gRPC 控制面创建普通文件，返回的句柄用于 HIXL 缓冲读写。`mknod` 也走 gRPC 控制面，不向应用返回文件句柄。不支持的传输请求在 FUSE `Create` 和 `Open` 边界返回 `EOPNOTSUPP`，避免内核按 `ENOSYS` 回退到 `mknod` 并创建空文件。
 
-配置 `data_mode = "hixl"` 和 `fs = "ownerfs"` 后，远端缓冲读走 HIXL。两端默认提供缓冲写能力，仍须协议协商，读写授权分别校验。显式 HIXL 在远端可写或截断的 `Open`、`Create` 前确认写能力，协商失败时不创建或截断文件。远端 `create` 通过 gRPC 控制面创建普通文件，返回的句柄用于 HIXL 缓冲读写。`mknod` 也走 gRPC 控制面，不向应用返回文件句柄。不支持的传输请求在 FUSE `Create` 和 `Open` 边界返回 `EOPNOTSUPP`，避免内核按 `ENOSYS` 回退到 `mknod` 并创建空文件。
+HIXL 在带 `O_DIRECT` 的 `Open` 和 `Create` 前检查 Home 的 `direct_io_supported`。这个协商字段不保证底层文件系统接受任意偏移或长度。HIXL 与 gRPC 都将原始标志交给 Home：只读句柄默认使用缓冲 I/O，设置 `ownerfs_peer_forward_o_direct = true` 后保留 `O_DIRECT`；可写句柄始终保留。直接读取绕过 OPEN 内联、快照窗口、预取和目录批读。
 
-显式 `hixl` 在带 `O_DIRECT` 的 `Open` 和 `Create` 前检查 Home 的 `direct_io_supported` 能力。未声明时，`O_DIRECT` 请求返回 `EOPNOTSUPP`，不创建或截断文件；普通缓冲读写不受影响。该能力通过现有 HIXL v1 协商回复提供，不是配置项，也不代表支持滚动升级或混部。
+#### HIXL 运行时降级与恢复
 
-显式 `hixl` 与 gRPC 将 `Open`、`Create` 的原始标志交给 Home。请求 `O_DIRECT` 时，只读句柄默认在 Home 使用缓冲 I/O，设置 `ownerfs_peer_forward_o_direct = true` 后保留 `O_DIRECT`；可写句柄始终保留 `O_DIRECT`。显式 HIXL 在访问节点绕过页缓存、OPEN 内联、快照窗口、预取和目录批读，按需传输正文。`auto` 的 `O_DIRECT` 仍走原有非 HIXL 路径。
+两种入口选中 HIXL 后共用以下规则。双机验证范围见[测试说明](../testing/afs.md#ownerfs-hixl-双机回退验证)。不要用 `/health` 的本地就绪或 SDK 版本信息判断某个 Home 的读写已恢复。
+
+- 建链失败、能力缺失或熔断时，仅在确认尚未派发、没有在途任务或未决写且原授权有效时，才可用剩余期限改走一次 gRPC，不经 RDMA。`Open`、`Create` 预检必须先于文件操作，不能重复创建或截断。鉴权、文件语义和校验错误直接返回。
+- 已发 Prepare、已消费后继窗口、已派发 DMA 或已交付部分正文时，不跨通道重放或拼接。如果本次读只复制了缓存前缀，下一窗口未能准入且尚未确认 EOF，整次读返回 `NODE_TRANSFER_UNAVAILABLE`，不能把前缀作为成功短读交给应用。尚未复制任何字节时仍可按派发边界整次回退。写响应丢失只查原会话和 `write_id` 的回执，查不到不能认定未写；结果未知时禁止再次追加。
+- Home 已确认整个 HIXL 运行时或所有 lane 都完成隔离时，协商向有权访问的对端报告该通道不支持，新请求可在派发前走 gRPC。不会释放旧窗口。隔离未完成、服务关闭、授权失效或一般 `Unavailable` 不等于能力缺失。会话额度耗尽不计入建链故障。
+- 多 lane 仅一条建链失败时，继续使用健康 lane。失败 lane 连续 3 次建链失败后冷却 4 秒，再有需求时重试；其他 lane 探测成功不能清除它的失败记录。全部路径均不可用时才把建链失败计入 Home 级熔断。Prepare 丢回包耗尽重试只记一次方向故障，Home 拒绝正文校验也计入写故障；取消、配额和文件错误不作链路故障处理。
+- 按 Home 和读写方向检查恢复。冷却后用独立窗口探测数据传输，不用业务文件试写；同方向两次验证通过后，才允许后续独立请求重新首选 HIXL。探测成功不解除未决写或 DMA 隔离。引擎故障需人工检查和处置，不能依赖自动重建。
+
+`/health` 的 `checks.hixl.ownerfs_routing` 在访问端装配 HIXL 后显示启动首选 `preferred_backend`、当前跟踪的 Home 数 `tracked_homes`、暂停读写的 Home 数 `homes_with_paused_reads` / `homes_with_paused_writes` 和在途探测数 `active_probes`。同一 Home 可同时计入两个方向。`ready` 描述本地运行时，路由计数不改变节点就绪判定；判断实际传输请使用 `afs_ownerfiles_payload_bytes_total`。
+
+`afs_ownerfs_hixl_route_events_total{op,reason}` 统计选路事件，不是请求数。`op` 为 `open`、`link`、`read` 或 `write`；`reason` 区分 `unsupported`、`connect_failure`、`fallback`、`tripped`、`bypass`、`home_pool_full`、`partial_unavailable`、`probe_ok`、`probe_failed` 和 `recovered`。例如持续故障时，`tripped` 表示进入熔断，`bypass` 表示后续请求绕过故障通道。恢复需要同方向两次成功，不以一次 `probe_ok` 为准。`home_pool_full` 表示访问端的 64 个 Home 池都无法回收。按每次选路检查的方向计一次，不重复记录同方向的 `bypass` 或 `fallback`，也不视为链路故障。`Open` 预检和后续正文可分别检查，前者可另有 `open/fallback`。
+
+- 已复制非 EOF 前缀、后续窗口无法准入时，`afs_ownerfs_hixl_reads_total{outcome="partial_unavailable"}` 和 `afs_ownerfs_hixl_route_events_total{op="read",reason="partial_unavailable"}` 各增加一次。两者描述同一次读失败，不应相加。此次读不算成功短读或 gRPC 回退，正常 EOF 和未复制前缀的整次回退均不触发该指标。
+- 表满时，已熔断但无人再用的 Home 在所有方向的重试时间均已过去至少 60 秒后可让出位置。仍有引用、已调度或在途探测、未交还的窗口、待确认的 Release 或未决 DMA 的池不可回收。这不是定时恢复：未被回收的池仍须通过探测；被回收后再次访问需重新协商。
+- Home 已答复协商，但建链超时、失败或被取消，访问端在后台用独立的 1 秒预算尝试关闭尚未发布的控制会话。它不延长本次 I/O 或 gRPC 回退的截止时间。Close 未获确认时仍依赖 Home 侧过期清理，不能据此释放在途 DMA。
+- 探测等待本地 Home 窗口许可超过期限属于资源竞争，不计入 `probe_failed` 或 `probe_ok`，不增加故障退避或成功次数。后续有需求时才会再次探测。
+
+最近 30 秒内连续失败 3 次，或至少 10 次尝试中失败比例达到 50%，会暂停相应范围。明确不支持时直接暂停。后续有需求时在冷却结束后异步验证 4 KiB 数据，连续两次成功至少间隔 1 秒；初始冷却约 5 秒，失败后指数退避，上限 60 秒。探测不访问用户文件。旧版对端不支持探测或查询回执时，不据此判定已恢复或写入未执行；请排空在途写入后成套升级或回滚访问端和 Home，不混用旧的全局编号和新的按通道编号实现。回执只保存在 Home 进程内，不提供跨进程重启的恰好一次保证。
+
+带回执的写入在访问端进程内共用 4096 条逻辑通道，全部占用时在派发前返回 `NODE_TRANSFER_RESOURCE_EXHAUSTED`。每条通道独立递增编号，允许跳号；Home 只保存该通道最新的结果或在途记录。同通道的旧写未结束时不接受新写；更新后的旧编号即使迟到也不能再次执行。
+
+Home 的逻辑写回执表最多同时跟踪 1024 个持有方进程会话，每个会话最多保留 4096 条写结果或在途记录。Home 每 10 秒检查持有方会话，即使最后一个文件句柄已关闭也会检查。Meta 确认会话已失效或换代后，Home 封住旧会话；表满时，新会话可回收一个已封住且无在途写入的会话。不会根据空闲时间或 Meta 查询失败丢弃去重记录。若所有位置仍受保护，新会话的写入在执行前返回 `NODE_OWNER_WRITE_NOT_EXECUTED`，应检查活跃会话数、Meta 连通性和未完成写入。旧回执查不到不代表未执行，不能重放追加写。
+
+#### HIXL 读写与窗口管理
 
 Home 对直接 I/O 的内部缓冲区按文件描述符报告的内存对齐要求分配，无法获取时按系统页大小对齐。文件偏移和长度不变，底层文件系统可拒绝未对齐的请求（例如返回 `EINVAL`）。`O_DIRECT` 不代替 `fsync`。
 
-HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）。设备 WRITE 完成后由 Home 复核实际正文，再提交文件写入。Home 确认摘要不匹配时，本次写返回错误，原句柄可继续写入和同步。Commit 结果未知时，应用应检查文件状态后处理，尤其是追加写。由于 Home 可能稍后才写入，本节点的 HIXL reader 对该 Home 的该文件持续按需读取，关闭或重开 FD 不会重新启用缓存。该 reader 最多记录 4096 个未决文件身份；再遇到新的未决文件时，统一绕过读缓存。
+HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）。设备 WRITE 完成后由 Home 复核实际正文，再提交文件写入。Home 确认摘要不匹配时，本次写返回错误，原句柄可继续写入和同步。Commit 结果未知时，应用应检查文件状态后处理，尤其是追加写。由于 Home 可能稍后才写入，本节点的 HIXL reader 对该 Home 的该文件持续按需读取，关闭或重开 FD 不会重新启用缓存。超过 4096 个未决身份或无法确定身份时，统一绕过读缓存，但不会全局禁写。降级写按 Home、会话和文件身份检查冲突；身份缺失时保护整个对应会话。单个 Home 的保护记录超过 8192 条后，保守阻止该 Home 的降级写，不影响其他 Home。关闭文件或探测成功都不会清除这些保护。
 
 同一客户端通过其他句柄写入或截断时，会按文件身份清理 gRPC OPEN 预取，即使当前没有 HIXL 适配器。
 若 OPEN 等待期间发生失效，客户端丢弃回复中的预取正文，后续读重新从 Home 取数。
@@ -1489,7 +1541,7 @@ HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）�
 
 普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1，协商阶段对其他版本报告不支持。
 两种模式都要求请求与应答显式携带有类型的 `memory_kind`；缺省、`unspecified`（`0`）、未知值或两端不一致时均拒绝协商。
-Auto 可在明确报告能力不足时切换到 RDMA 或 gRPC；显式 Fabric HIXL 要求双方配置匹配。Close 必须携带 Home 代际；空代际
+Fabric HIXL 要求双方配置匹配。启动后发现对端能力不足时，按上述派发边界处理，不重新选择 RDMA。Close 必须携带 Home 代际；空代际
 会被拒绝，未收尾会话由过期流程保守处理。原生 engine endpoint 被新进程复用时，已绑定旧代际的 reader 会拒绝复用连接，恢复前需退出旧 reader runtime。
 
 Home 最多同时接受 64 个活跃的 OwnerFs HIXL 会话。已关闭且已排空的会话仅保留有界的重试记录，不占活跃名额。
@@ -1498,8 +1550,7 @@ Home 最多同时接受 64 个活跃的 OwnerFs HIXL 会话。已关闭且已排
 已完成并校验的读槽会依票据安排一次后台发送流程。临时失败时，客户端在 20 秒总预算内退避补发，每次
 RPC 最多 1 秒。预算用尽仍保留票据。若 30 秒后 Home 仍有未确认的槽，继续按原规则隔离资源。
 
-`/health` 的 `checks.hixl.data_mode` 报告配置模式。`startup_fallback` 表示 Auto 已配置的 HIXL
-候选在本地报告不支持，后续正文仍按对应操作的候选选择。
+`/health` 的 `checks.hixl.data_mode` 报告配置模式。`auto` 未配置设备时，`configured=false`、`startup_fallback=false`。已配置但安全降级时，`startup_fallback=true`，`ready` 仍可能为 `true`。`fallback_reason` 保留 `phase` 和 `native_status`，同时报告 `step`、`reason` 和 `cleanup`。例如 `device_count` / `no_visible_device` / `complete` 表示 ACL 查询成功但进程看不到设备，`native_status=null`。启动降级没有可重连的 HIXL 实例；修复后重启 Node，不会在后台加载模块。核对实际正文通道请看 `afs_ownerfiles_payload_bytes_total`。
 
 停机时，Home 在 gRPC 退场前停止新协商和新 Prepare，继续处理 `ReleaseHixlRead` 和 Prepare
 携带的 `prior_release`。已发布导出槽等待释放，已准入的 Prepare 等待完成或回滚。排空使用同一个
@@ -1513,7 +1564,7 @@ native 清理和 C/C++ 退出处理器，阻塞耗尽预算时以 `124` 退出�
 
 `[hixl].transport` 选择链路，`buffer_pool` 控制 HIXL 中转池，`fabric_mem` 选择 Host Fabric 窗口。默认值依次为 `"roce"`、`false`、`false`。有效组合见[版本与配套要求](#hixl-版本与配套要求)。
 
-UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设备。Node 启动时检查本地设备的超节点 ID，跨节点协商时拒绝缺失或不匹配的 ID。两端 OwnerFs 均须显式配置 `data_mode = "hixl"`，使用与 Node 配套的 `libafs_hixl.so`，保留 mTLS、`cluster_nodes` 和 `trusted_peers`，省略 `device_listen_port` 和 `fabric_mem_*`。`HCCL_INTRA_ROCE_ENABLE` 须缺省或为 `0`。
+UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设备。Node 启动时检查本地设备的超节点 ID，跨节点协商时拒绝缺失或不匹配的 ID。两端 OwnerFs 均须显式配置 `transport = "ub-ctp"`，`data_mode` 可为 `hixl` 或 `auto`。`auto` 不根据设备型号推断链路。两端均须使用与 Node 配套的 `libafs_hixl.so`，保留 mTLS、`cluster_nodes` 和 `trusted_peers`，省略 `device_listen_port` 和 `fabric_mem_*`。`HCCL_INTRA_ROCE_ENABLE` 须缺省或为 `0`。
 
 `link_priority` 仅用于 UB CTP，可省略或设为 `PEER2NET`、`PEER2PEER`。显式配置时，部署方须确认实际加载的 HIXL 9.3.0 系列 SDK 支持该选项，Node 不检测此能力。健康检查的 `ub_super_pod_id` 表示硬件域，`configured_link_priority` 仅表示本地配置偏好。首选链路不可用时，SDK 可选择其他链路，实际选路以 SDK 匹配日志为准。切换前排空并停止两端 Node，同步更新二进制、模块和配置。
 

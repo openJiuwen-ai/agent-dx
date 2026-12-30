@@ -49,6 +49,47 @@ async fn competing_local_claims_return_one_owner_and_replay_without_mutation() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn pending_claim_replays_first_admitted_requests_and_limits() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    let claimant = LocalClaim {
+        request_id: "same-request".into(),
+        ..claimant(&session, "a").await
+    };
+    let mut original = spec("pending-resources");
+    original.execution.limits.cpu_millis = 200;
+    let owned = session.claim(original.clone(), &claimant).await.unwrap();
+    for limit in [200, 400] {
+        let mut retry = original.clone();
+        retry.resources.cpu_millis = 50;
+        retry.execution.limits.cpu_millis = limit;
+        assert_eq!(
+            session.claim(retry.clone(), &claimant).await.unwrap(),
+            owned
+        );
+        assert_eq!(
+            session
+                .claim_batch(vec![(retry.clone(), claimant.clone())])
+                .await
+                .unwrap(),
+            vec![Ok(owned.clone())]
+        );
+        let other = LocalClaim {
+            request_id: "different-request".into(),
+            ..claimant.clone()
+        };
+        assert_eq!(
+            session.claim(retry.clone(), &other).await,
+            Err(Error::Conflict)
+        );
+        retry.image = "other-image".into();
+        assert_eq!(session.claim(retry, &claimant).await, Err(Error::Conflict));
+    }
+    assert_eq!(&session.get(&original.id).await.unwrap(), owned.record());
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
 async fn same_node_concurrent_claims_share_assignment_but_changed_specs_conflict() {
     let rig = common::Redis::new().await;
     let db = rig.store().await;
@@ -377,14 +418,7 @@ async fn batch_claims_isolate_expired_and_missing_nodes() {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires isolated Redis; run storage suite"]
-async fn claim_rejects_corrupt_persisted_node() {
-    let rig = common::Redis::new().await;
-    let s = rig.store().await.begin(1).await.unwrap();
-    let candidate = claimant(&s, "node").await;
-    // A new Coordinator has no live overlay; exercise the Redis decode boundary.
-    let s = rig.store().await.begin(1).await.unwrap();
+async fn corrupt_persisted_node(rig: &common::Redis) {
     let client = redis::Client::open(rig.url.as_str()).unwrap();
     let mut connection = client.get_multiplexed_async_connection().await.unwrap();
     let key = "adx:{test}:control:v1";
@@ -403,5 +437,41 @@ async fn claim_rejects_corrupt_persisted_node() {
         .query_async(&mut connection)
         .await
         .unwrap();
-    assert!(s.claim(spec("corrupt-node"), &candidate).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn claim_rejects_corrupt_persisted_node() {
+    let rig = common::Redis::new().await;
+    let s = rig.store().await.begin(1).await.unwrap();
+    let candidate = claimant(&s, "node").await;
+    // A new Coordinator has no live overlay; exercise the Redis decode boundary.
+    let s = rig.store().await.begin(1).await.unwrap();
+    corrupt_persisted_node(&rig).await;
+    assert!(matches!(
+        s.claim(spec("corrupt-node"), &candidate).await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(s.get("corrupt-node").await, Err(Error::NotFound));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn batch_claim_isolates_corrupt_persisted_node_despite_live_heartbeat() {
+    let rig = common::Redis::new().await;
+    let s = rig.store().await.begin(1).await.unwrap();
+    let candidate = claimant(&s, "node").await;
+    let good = claimant(&s, "good").await;
+    corrupt_persisted_node(&rig).await;
+    let results = s
+        .claim_batch(vec![
+            (spec("corrupt-node"), candidate),
+            (spec("healthy"), good),
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(results[0], Err(Error::Invalid(_))));
+    assert!(matches!(results[1], Ok(ClaimOutcome::Owned(_))));
+    assert_eq!(s.get("corrupt-node").await, Err(Error::NotFound));
+    assert_eq!(s.get("healthy").await.unwrap().assignment.node_id, "good");
 }

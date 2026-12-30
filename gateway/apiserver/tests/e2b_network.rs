@@ -1,4 +1,4 @@
-//! E2B network updates exercise the HTTP adapter, revision merge, and node RPC.
+//! Native and E2B network updates exercise the HTTP adapter, revision merge, and node RPC.
 #[path = "support/http.rs"]
 mod http;
 
@@ -363,6 +363,62 @@ fn owner(address: &str) -> pb::GetEnvironmentResponse {
         node_address: address.into(),
         relay_address: "127.0.0.1:9".into(),
     }
+}
+
+#[tokio::test]
+async fn native_network_put_requires_explicit_clear() {
+    let fixture = Fixture::new().await;
+    let put = async |id: &str, body: &str| {
+        let headers = [
+            ("Authorization", format!("Bearer {}", "k".repeat(32))),
+            ("X-ADX-Request-ID", format!("network-{id}")),
+            ("Content-Type", "application/json".into()),
+        ];
+        let path = "/api/environment/v1/environments/sandbox/network";
+        send_http_request(fixture.api.clone(), "PUT", path, &headers, body)
+            .await
+            .status()
+    };
+    let original = fixture.state.lock().unwrap().owner.record.clone();
+    for invalid in [
+        r#"{"network":{"blockNetwork":true}}"#,
+        r#"{"futureHint":1}"#,
+        r#"{"blockNetwork":"true"}"#,
+        "null",
+        "",
+        "[true]",
+    ] {
+        assert_eq!(put("invalid", invalid).await, 400, "{invalid:?}");
+    }
+    {
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(state.node_calls, 0);
+        assert_eq!(state.owner.record, original);
+    }
+
+    assert_eq!(
+        put("block", r#"{"blockNetwork":true,"futureHint":1}"#).await,
+        200
+    );
+    {
+        let state = fixture.state.lock().unwrap();
+        let request = state.last_request.as_ref().unwrap();
+        let policy = request.network.as_ref().unwrap();
+        let traffic = policy.traffic.as_ref().unwrap();
+        assert_eq!(
+            traffic.ingress_default_action,
+            pb::NetworkAction::Deny as i32
+        );
+        assert_eq!(
+            traffic.egress_default_action,
+            pb::NetworkAction::Deny as i32
+        );
+    }
+    assert_eq!(put("clear", "{}").await, 200);
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.node_calls, 2);
+    assert!(state.last_request.as_ref().unwrap().network.is_none());
+    assert_eq!(state.owner.record.as_ref().unwrap().revision, 11);
 }
 
 #[tokio::test]

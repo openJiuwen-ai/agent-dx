@@ -335,3 +335,29 @@ async fn check_https_workspace_affinity(mode: &str) {
     assert_eq!(resolver.node_id("alice").await.unwrap(), "node-1");
     server.await.unwrap();
 }
+
+#[test]
+fn generated_config_tolerates_optional_extensions_but_validates_known_settings() {
+    let mut input = base();
+    input["future_policy_file"] = json!("/etc/adx/future.json");
+    input["workspace_affinity"] = json!({"root":"/workspaces", "future_hint": 42});
+    let parsed: Config = adx_core::compat::from_value(input.clone()).unwrap();
+    assert!(parsed.oversubscription.is_none());
+    assert!(parsed.oversubscription_file.is_none());
+    assert_eq!(parsed.rpc_timeout_seconds, 30);
+    input["rpc_timeout_seconds"] = json!("bad");
+    assert!(adx_core::compat::from_value::<Config>(input).is_err());
+}
+
+#[test]
+fn e2b_settings_accept_hints_and_check_known_sources() {
+    let mut input = base();
+    input["e2b"] = json!({
+        "domain":"example.org", "envdVersion":"1", "futureHint":42,
+        "envdIngressSources":["192.0.2.1"]
+    });
+    let config: Config = adx_core::compat::from_value(input.clone()).unwrap();
+    assert_eq!(config.e2b.unwrap().envd_ingress_sources, ["192.0.2.1"]);
+    input["e2b"]["envdIngressSources"] = json!(true);
+    assert!(adx_core::compat::from_value::<Config>(input).is_err());
+}

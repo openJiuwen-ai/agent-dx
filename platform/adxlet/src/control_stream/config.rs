@@ -3,7 +3,6 @@ use adx_core::{Error, Result};
 /// Dedicated node-local endpoint: execution-scoped credentials are independent
 /// of the deployment's optional component mTLS certificates.
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StreamConfig {
     pub listen: std::net::SocketAddr,
     pub advertised_address: String,

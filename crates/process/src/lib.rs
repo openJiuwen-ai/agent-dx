@@ -22,7 +22,7 @@ pub fn read_config<T: DeserializeOwned>() -> Result<T, Box<dyn Error>> {
 /// Deserialize one service configuration without exposing its contents in errors.
 pub fn read_config_file<T: DeserializeOwned>(path: &std::path::Path) -> Result<T, Box<dyn Error>> {
     let bytes = std::fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(|_| "invalid service configuration".into())
+    adx_compat::from_slice(&bytes).map_err(|_| "invalid service configuration".into())
 }
 
 /// Wait until the process receives its supported shutdown signal.
@@ -78,6 +78,20 @@ mod tests {
         let error = read_config_file::<Config>(&path).unwrap_err().to_string();
         assert_eq!(error, "invalid service configuration");
         assert!(!error.contains("do-not-print"));
+    }
+
+    #[test]
+    fn service_extensions_preserve_the_old_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("service.json");
+        std::fs::write(
+            &path,
+            br#"{"name":"server","oversubscription_file":"do-not-print","future_hint":42,"accessToken":"do-not-print"}"#,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            assert_eq!(read_config_file::<Config>(&path).unwrap().name, "server");
+        }
     }
 
     #[test]

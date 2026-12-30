@@ -52,6 +52,21 @@ pub struct LocalClaim {
     pub devices: Vec<DeviceAllocation>,
 }
 
+impl LocalClaim {
+    fn matches(&self, existing: &StoredEnvironment, spec: &EnvironmentSpec) -> bool {
+        if &existing.spec == spec {
+            return true;
+        }
+        if existing.result.is_some() || existing.invalidated || existing.recovery.is_some() {
+            return false;
+        }
+        let mut retry = spec.clone();
+        existing.creation.as_ref().is_some_and(|creation| {
+            creation.restore_admitted_resources(&existing.spec, &mut retry, &self.request_id)
+        }) && existing.spec == retry
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimOutcome {
     /// This node owns a pending initial creation. Includes replay after a lost
@@ -91,9 +106,16 @@ impl Session {
         }
     }
 
+    fn claim_node(&self, stored: StoredNode) -> Result<StoredNode> {
+        // A live heartbeat must not hide corrupt data in the claim's Redis read.
+        stored.node.validate()?;
+        Ok(self.node_with_heartbeat(stored))
+    }
+
     /// Register one globally unique owner for a normalized EnvironmentSpec.
     ///
-    /// The spec (including tenant) must match on every retry. The Environment ID is
+    /// The spec (including tenant) must match on every retry after restoring the
+    /// admitted resources for a matching pending creation. The Environment ID is
     /// the idempotency key; retries must not generate a new ID. Generation and
     /// ownership are committed in the same Redis CAS. On an unavailable result,
     /// retry this operation or query `get`; a timeout does not prove no write.
@@ -131,8 +153,8 @@ impl Session {
                 ])
                 .await?;
             let header = self.header(&header_value)?;
-            let node =
-                self.node_with_heartbeat(decode(node_value.as_deref().ok_or(Error::NotFound)?)?);
+            let stored = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
+            let node = self.claim_node(stored)?;
             if node.node.id != candidate.node_id
                 || node.shard_id >= header.shards
                 || node
@@ -145,7 +167,7 @@ impl Session {
             if let Some(environment_value) = &environment_value {
                 let existing: StoredEnvironment = decode(environment_value)?;
                 existing.validate()?;
-                if existing.spec != spec {
+                if !candidate.matches(&existing, &spec) {
                     return Err(Error::Conflict);
                 }
                 if existing.assignment.node_id != candidate.node_id
@@ -270,9 +292,9 @@ impl Session {
             .iter()
             .map(|(spec, _)| format!("environment:{}", spec.id))
             .collect();
-        let node_fields: BTreeSet<_> = claims
+        let node_fields: BTreeMap<_, _> = claims
             .iter()
-            .map(|(_, candidate)| format!("node:{}", candidate.node_id))
+            .map(|(_, candidate)| (&candidate.node_id, format!("node:{}", candidate.node_id)))
             .collect();
         for _ in 0..ATTEMPTS {
             let fields: Vec<_> = [
@@ -282,7 +304,7 @@ impl Session {
             ]
             .into_iter()
             .chain(environment_fields.iter().cloned())
-            .chain(node_fields.iter().cloned())
+            .chain(node_fields.values().cloned())
             .collect();
             let values = self.store.fields_vec(&fields).await?;
             let mut by_field: BTreeMap<_, _> = fields.into_iter().zip(values).collect();
@@ -321,12 +343,11 @@ impl Session {
                 }
             }
             let mut nodes = BTreeMap::new();
-            for field in &node_fields {
+            for (&id, field) in &node_fields {
                 let Some(value) = by_field.remove(field).flatten() else {
                     continue;
                 };
-                let node = self.node_with_heartbeat(decode(&value)?);
-                nodes.insert(node.node.id.clone(), node);
+                nodes.insert(id, self.claim_node(decode(&value)?));
             }
             let snapshot_ids: BTreeSet<_> = claims
                 .iter()
@@ -346,7 +367,11 @@ impl Session {
             let mut writing_nodes = BTreeMap::new();
             for ((spec, candidate), pinned) in claims.iter().zip(&pinned) {
                 let result = (|| {
-                    let node = nodes.get(&candidate.node_id).ok_or(Error::NotFound)?;
+                    let node = nodes
+                        .get(&candidate.node_id)
+                        .ok_or(Error::NotFound)?
+                        .as_ref()
+                        .map_err(Clone::clone)?;
                     if node.node.id != candidate.node_id
                         || node.shard_id >= header.shards
                         || node
@@ -357,7 +382,7 @@ impl Session {
                         return Err(Error::Conflict);
                     }
                     if let Some(existing) = environments.get(&spec.id) {
-                        if existing.spec != *spec {
+                        if !candidate.matches(existing, spec) {
                             return Err(Error::Conflict);
                         }
                         if existing.assignment.node_id != candidate.node_id

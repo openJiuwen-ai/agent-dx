@@ -184,7 +184,7 @@ pub(crate) fn remaining_read_budget(
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ReadPipelineLimits {
     pub max_rpcs: usize,
     pub max_reply_bytes: usize,

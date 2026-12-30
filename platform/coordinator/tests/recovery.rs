@@ -206,3 +206,33 @@ fn metrics_preserve_missing_device_and_overcapacity_reservations_after_restart()
         .metrics()
         .contains("adx_coordinator_node_reserved_cpu_millis{shard_id=\"0\",node_id=\"n\"} 0\n"));
 }
+
+#[test]
+fn restore_rebuilds_image_affinity_only_from_held_placements() {
+    let saved = saved();
+    for enabled in [false, true] {
+        let mut m = Coordinator::restore_with_config(
+            &saved,
+            Placement::Spread,
+            adx_coordinator::SchedulerConfig {
+                image_affinity: enabled,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut node = saved.nodes["n"].node.clone();
+        node.capacity.cpu_millis = 1000;
+        node.capacity.memory_bytes = 1000;
+        m.register(node.clone()).unwrap();
+        node.id = "other".into();
+        m.register(node).unwrap();
+        let mut r = saved.environments["i"].spec.clone();
+        r.id = "new".into();
+        r.scheduling.devices.clear();
+        m.submit(r).unwrap();
+        assert_eq!(
+            m.schedule(0).unwrap().unwrap().node_id,
+            if enabled { "n" } else { "other" }
+        );
+    }
+}

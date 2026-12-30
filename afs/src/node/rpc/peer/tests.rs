@@ -2303,6 +2303,7 @@ async fn owner_grpc_write_rejects_bad_inline_checksum_before_handler() {
     ) -> Result<OwnerWriteReply, tonic::Status> {
         client
             .write(request_with_current_context(OwnerWriteRequest {
+                write_id: String::new(),
                 access: Some(root_access(grant)),
                 handle: Some(file_handle(file)),
                 offset: 0,

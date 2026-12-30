@@ -94,6 +94,7 @@ async fn maintenance_checkpoint_page_isolates_bad_task() {
     let task = |i: usize| {
         let id = format!("item-{i:02}");
         adx_core::CheckpointCleanup {
+            batch: 0,
             assignment: adx_core::Assignment {
                 environment_id: id.clone(),
                 node_id: "node".into(),

@@ -38,7 +38,6 @@ impl Default for ReverseProxyConfig {
 
 /// A deployment-owned route; request headers never choose an upstream address.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProxyRoute {
     pub name: String,
     pub path_prefix: String,
@@ -84,7 +83,7 @@ impl ProxyRoute {
 }
 
 pub fn parse_proxy_routes(input: &str) -> Result<Vec<ProxyRoute>, String> {
-    let mut routes: Vec<ProxyRoute> = serde_json::from_str(input)
+    let mut routes: Vec<ProxyRoute> = adx_core::compat::from_str(input)
         .map_err(|error| format!("invalid proxy routes JSON: {error}"))?;
     let mut names = HashSet::new();
     let mut matches = HashSet::new();
@@ -572,12 +571,17 @@ mod tests {
             r#"[{"name":"a","path_prefix":"/app?x=1","upstream":"http://app"}]"#,
             r#"[{"name":"a","path_prefix":"/app space","upstream":"http://app"}]"#,
             r#"[{"name":"a","path_prefix":"/app/../other","upstream":"http://app"}]"#,
-            r#"[{"name":"a","path_prefix":"/app","upstream":"http://app","strip_prefx":true}]"#,
+            r#"[{"name":"a","path_prefix":"/app","upstream":"http://app","strip_prefix":"true"}]"#,
             r#"[{"name":"a","path_prefix":"/app","upstream":"http://a"},{"name":"b","path_prefix":"/app/","upstream":"http://b"}]"#,
             r#"[{"name":"a","path_prefix":"/app","upstream":"http://a"},{"name":"a","path_prefix":"/other","upstream":"http://b"}]"#,
         ] {
             assert!(parse_proxy_routes(input).is_err(), "accepted {input}");
         }
+        let routes = parse_proxy_routes(
+            r#"[{"name":"a","path_prefix":"/app","upstream":"http://app","strip_prefx":true}]"#,
+        )
+        .unwrap();
+        assert!(!routes[0].strip_prefix);
         assert!(parse_proxy_routes("[]").unwrap().is_empty());
     }
 

@@ -29,7 +29,6 @@ mod observations;
 const DMI_HOST_UUID_PATH: &str = "/sys/class/dmi/id/product_uuid";
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Config {
     node_id: String,
     #[serde(default)]
@@ -105,6 +104,8 @@ struct Config {
     #[serde(default)]
     network_peer_aliases: BTreeMap<String, ipnet::Ipv4Net>,
     #[serde(default)]
+    access_peer_cidrs: BTreeMap<String, Vec<ipnet::Ipv4Net>>,
+    #[serde(default)]
     platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
     /// Egress data plane of this node; absent on nodes without one.
     #[serde(default)]
@@ -163,13 +164,12 @@ fn default_max_concurrent_checkpoints() -> usize {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Discovery {
     redis_url: String,
     namespace: String,
 }
 #[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct PressureConfig {
     sandbox_cgroup_root: Option<String>,
     memory_enabled: bool,
@@ -240,7 +240,7 @@ impl PressureConfig {
     }
 }
 #[derive(Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct PressurePauseConfig {
     enabled: bool,
     min_idle_seconds: u64,
@@ -353,6 +353,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         baseline.validate()?;
     }
     adxlet::network_baseline::validate_peer_aliases(&config.network_peer_aliases)?;
+    adxlet::network_baseline::validate_access_peer_cidrs(&config.access_peer_cidrs)?;
     if config
         .platform_ingress_sources
         .as_ref()
@@ -510,6 +511,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime_logs: Some(config.runtime_logs.clone()),
         network_baseline: config.network_baseline,
         network_peer_aliases: config.network_peer_aliases,
+        access_peer_cidrs: config.access_peer_cidrs,
         platform_ingress_sources: config.platform_ingress_sources,
     };
     let jiuwenbox = match config.jiuwenbox {
@@ -1250,6 +1252,28 @@ mod tests {
     }
 
     #[test]
+    fn nested_node_extensions_preserve_source_and_pressure_validation() {
+        let mut node: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../build/config/examples/node.json"))
+                .unwrap();
+        node["pressure"]["new_window"] = 12.into();
+        node["resource_source"]["future"] = true.into();
+        let _: Config = adx_core::compat::from_value(node.clone()).unwrap();
+        let mut positional = node.clone();
+        positional["resource_source"] = serde_json::json!(["file", "/tmp/path"]);
+        assert!(adx_core::compat::from_value::<Config>(positional).is_err());
+        for (section, key, value) in [
+            ("pressure", "memory_enabled", serde_json::json!(42)),
+            ("resource_source", "disk_path", serde_json::json!("/other")),
+            ("resource_source", "disk_path", serde_json::Value::Null),
+        ] {
+            let mut bad = node.clone();
+            bad[section][key] = value;
+            assert!(adx_core::compat::from_value::<Config>(bad).is_err());
+        }
+    }
+
+    #[test]
     fn execd_history_defaults_to_shared_runsc_storage() {
         let mut node: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1342,5 +1366,30 @@ mod tests {
     #[test]
     fn execd_readiness_poll_keeps_startup_jitter_below_twenty_milliseconds() {
         assert!(execd_ready_poll_interval() <= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn access_peer_cidrs_defaults_empty_and_deserializes_from_node_config() {
+        let mut node: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node.json"
+        )))
+        .unwrap();
+        let default: Config = serde_json::from_value(node.clone()).unwrap();
+        assert!(default.access_peer_cidrs.is_empty());
+
+        node["access_peer_cidrs"] = serde_json::json!({
+            "api.internal.example": ["192.0.2.10/32", "192.0.2.0/24"]
+        });
+        let configured: Config = serde_json::from_value(node).unwrap();
+        adxlet::network_baseline::validate_access_peer_cidrs(&configured.access_peer_cidrs)
+            .unwrap();
+        assert_eq!(
+            configured.access_peer_cidrs["api.internal.example"],
+            vec![
+                "192.0.2.10/32".parse::<ipnet::Ipv4Net>().unwrap(),
+                "192.0.2.0/24".parse::<ipnet::Ipv4Net>().unwrap(),
+            ]
+        );
     }
 }

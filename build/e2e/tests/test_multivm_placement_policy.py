@@ -9,7 +9,7 @@ from e2e.tests.test_multivm_local_first import inventory
 
 
 class PlacementPolicyTests(unittest.TestCase):
-    def exercise(self, policy, forced_owner=None, configured_policy=None):
+    def exercise(self, policy, forced_owner=None, configured_policy=None, affinity='false'):
         state = {'owners': {}, 'deleted': set()}
 
         class Environment:
@@ -41,7 +41,8 @@ class PlacementPolicyTests(unittest.TestCase):
                                 '/opt/adx/config/deployment.yaml', 'config', 'dump'):
                 return ('services:\n  - role: coordinator\n    config:\n      placement: '
                         + (configured_policy or policy) + '\n'
-                        '  - role: apiserver\n    config:\n      create_mode: central\n')
+                        + (f'      image_affinity: {affinity}\n' if affinity else '')
+                        + '  - role: apiserver\n    config:\n      create_mode: central\n')
             if command[:5] == ('/opt/adx/current/bin/adx-inspect', '-c',
                                 '/opt/adx/config/deployment.yaml', 'environment', 'get'):
                 identity = command[5]
@@ -100,3 +101,8 @@ class PlacementPolicyTests(unittest.TestCase):
 
     def test_configured_mode_must_match_selected_case(self):
         self.exercise('spread', configured_policy='pack')
+
+    def test_pure_placement_requires_image_affinity_off(self):
+        for affinity in ('', 'true'):
+            with self.subTest(affinity=affinity), self.assertRaisesRegex(AssertionError, 'image_affinity'):
+                self.exercise('spread', affinity=affinity)

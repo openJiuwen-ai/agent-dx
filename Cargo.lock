@@ -33,11 +33,13 @@ dependencies = [
  "percent-encoding",
  "prost 0.13.5",
  "reqwest 0.13.5",
+ "rustix 1.1.4",
  "rustls",
  "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -65,6 +67,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "adx-compat"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_ignored",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -114,10 +126,13 @@ dependencies = [
 name = "adx-core"
 version = "0.1.0"
 dependencies = [
+ "adx-compat",
  "serde",
+ "serde_ignored",
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
+ "uuid",
 ]
 
 [[package]]
@@ -257,6 +272,7 @@ dependencies = [
 name = "adx-process"
 version = "0.1.0"
 dependencies = [
+ "adx-compat",
  "clap",
  "libc",
  "serde",
@@ -360,6 +376,7 @@ dependencies = [
 name = "afs"
 version = "0.1.0"
 dependencies = [
+ "adx-compat",
  "afs-client",
  "afs-error",
  "afs-logging",
@@ -4113,6 +4130,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.3",
+]
+
+[[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

@@ -387,7 +387,7 @@ impl CheckpointAccess for LocalCheckpointStore {
 /// Credential values are supplied by the deployment environment (AWS_*), never
 /// embedded into portable artifact records. Other stores implement CheckpointAccess.
 #[derive(serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(remote = "Self", tag = "kind", rename_all = "snake_case")]
 pub enum StorageConfig {
     AfsOwnerfs {
         alias: String,
@@ -418,6 +418,69 @@ pub enum StorageConfig {
         cache_max_entries: usize,
     },
 }
+// Internally tagged enums buffer the input before choosing a variant. Inspect
+// the keys here so options for another target cannot disappear in that buffer.
+fn backend_config<'de, D: serde::Deserializer<'de>>(
+    input: D,
+    reclaimer: bool,
+) -> std::result::Result<serde_json::Value, D::Error> {
+    use serde::de::{Error as _, MapAccess, Visitor};
+    use serde_json::{Map, Value};
+    struct Backend;
+    impl<'de> Visitor<'de> for Backend {
+        type Value = Map<String, Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a checkpoint backend object")
+        }
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut fields = Map::new();
+            while let Some((key, value)) = map.next_entry()? {
+                if fields.insert(key, value).is_some() {
+                    return Err(A::Error::custom("duplicate checkpoint backend field"));
+                }
+            }
+            Ok(fields)
+        }
+    }
+    let fields = input.deserialize_map(Backend)?;
+    let kind = fields.get("kind").and_then(Value::as_str);
+    let s3 = kind == Some("s3");
+    let shared = s3 || kind == Some("distributed_fs");
+    let supported = |key: &str| match key {
+        "kind" => Some(true),
+        "alias" | "prefix" => Some(shared),
+        "mount_root" => Some(kind == Some("distributed_fs")),
+        "root" => Some(!reclaimer && (s3 || kind == Some("local"))),
+        "cache_budget_bytes" | "cache_max_entries" => Some(!reclaimer && s3),
+        "bucket" | "region" | "endpoint" | "allow_http" => Some(s3),
+        _ => None,
+    };
+    if let Some(key) = fields.keys().find(|k| supported(k) == Some(false)) {
+        return Err(D::Error::custom(format!(
+            "checkpoint backend does not accept {key}"
+        )));
+    }
+    adx_core::compat::warn_unknown(
+        if reclaimer {
+            "ReclaimerConfig"
+        } else {
+            "StorageConfig"
+        },
+        fields.keys().filter(|k| supported(k).is_none()),
+        &[],
+    );
+    Ok(Value::Object(fields))
+}
+
+impl<'de> serde::Deserialize<'de> for StorageConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        Self::deserialize(backend_config(input, false)?).map_err(serde::de::Error::custom)
+    }
+}
+
 impl StorageConfig {
     /// Returns a stable, non-secret identity for the exact remote target used by
     /// this process. An SDK-inherited endpoint is intentionally insufficient:

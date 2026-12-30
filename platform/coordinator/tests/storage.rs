@@ -47,6 +47,25 @@ use adx_core::{
 };
 use std::time::Duration;
 
+async fn with_redis_clock<T>(run: impl AsyncFnOnce(common::Redis) -> T) -> T {
+    // Redis startup polls for readiness on real time. Once ready, keep Tokio
+    // from auto-advancing to a command deadline while waiting for socket I/O.
+    // The blocking waiter also bounds a missing event on the wall clock.
+    let redis = common::Redis::new().await;
+    let (done, wait) = std::sync::mpsc::channel();
+    let mut watchdog =
+        tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(30)));
+    tokio::time::pause();
+    let result = tokio::select! {
+        _ = &mut watchdog => panic!("Redis test stalled with the clock paused"),
+        value = run(redis) => value,
+    };
+    tokio::time::resume();
+    done.send(()).unwrap();
+    watchdog.await.unwrap().unwrap();
+    result
+}
+
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
         access: None,
@@ -1545,7 +1564,7 @@ async fn recovery_assignment_is_durable_and_old_generation_cannot_publish() {
         recovery_profile: profile,
         id: "pause".into(),
         origin: None,
-        expires_at_unix_seconds: None,
+        expires_at_unix_seconds: Some(2),
         source_runtime_id: "held-1".into(),
         artifact: adx_core::CheckpointArtifact {
             storage: "shared".into(),
@@ -1583,6 +1602,12 @@ async fn recovery_assignment_is_durable_and_old_generation_cannot_publish() {
             .unwrap()
     );
     let restarted = db.begin(1).await.unwrap();
+    // The target started recovery before expiry, without an explicit wake.
+    assert!(saved.resume.is_none());
+    assert!(matches!(
+        restarted.request_resume("held", 2).await,
+        Err(Error::ResponseTimeout(_))
+    ));
     assert_eq!(restarted.get("held").await.unwrap(), saved);
     let scheduler =
         Coordinator::restore(&restarted.snapshot().await.unwrap(), Placement::Pack).unwrap();

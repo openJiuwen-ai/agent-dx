@@ -13,7 +13,6 @@ const fn default_timeout_seconds() -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HttpGetProbe {
     pub port: u16,
     #[serde(default = "default_path")]
@@ -21,13 +20,11 @@ pub struct HttpGetProbe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TcpSocketProbe {
     pub port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecProbe {
     pub command: Vec<String>,
 }
@@ -40,7 +37,6 @@ pub enum ProbeAction<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ReadinessProbe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_get: Option<HttpGetProbe>,
@@ -122,8 +118,7 @@ impl ReadinessProbe {
 }
 
 /// Periodic workload health check evaluated by Platform, never by Activator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Healthcheck {
     #[serde(flatten)]
     pub probe: ReadinessProbe,
@@ -133,6 +128,40 @@ pub struct Healthcheck {
 const fn default_failure_threshold() -> u32 {
     3
 }
+
+// Decode the object directly so public readers can observe probe extensions
+// without enabling path tracking on stored templates and private messages.
+impl<'de> Deserialize<'de> for Healthcheck {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            http_get: Option<HttpGetProbe>,
+            tcp_socket: Option<TcpSocketProbe>,
+            exec: Option<ExecProbe>,
+            #[serde(default)]
+            initial_delay_seconds: u64,
+            #[serde(default = "default_period_seconds")]
+            period_seconds: u64,
+            #[serde(default = "default_timeout_seconds")]
+            timeout_seconds: u64,
+            #[serde(default = "default_failure_threshold")]
+            failure_threshold: u32,
+        }
+        let fields: Fields = crate::compat::object(input)?;
+        Ok(Self {
+            probe: ReadinessProbe {
+                http_get: fields.http_get,
+                tcp_socket: fields.tcp_socket,
+                exec: fields.exec,
+                initial_delay_seconds: fields.initial_delay_seconds,
+                period_seconds: fields.period_seconds,
+                timeout_seconds: fields.timeout_seconds,
+            },
+            failure_threshold: fields.failure_threshold,
+        })
+    }
+}
+
 impl Healthcheck {
     pub fn validate(&self) -> ValidationResult {
         self.probe.validate()?;

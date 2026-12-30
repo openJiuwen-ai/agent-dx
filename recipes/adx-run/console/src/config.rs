@@ -3,26 +3,22 @@ use serde::Deserialize;
 use std::{collections::BTreeSet, path::Path};
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub base_url: String,
     pub timeout_ms: u64,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Ingress {
     pub base_url: String,
     pub connect_timeout_ms: u64,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Admin {
     pub admin_id: String,
     pub display_name: String,
     pub token_sha256: String,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Tenant {
     pub tenant_id: String,
     pub display_name: String,
@@ -30,13 +26,11 @@ pub struct Tenant {
     pub upstream_token_file: String,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SharedFiles {
     pub mappings_file: String,
     pub directory_entries_limit: usize,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ConsoleConfig {
     pub upstream_ca_file: Option<String>,
     pub listen: String,
@@ -81,8 +75,8 @@ fn digest(value: &str) -> bool {
 impl ConsoleConfig {
     pub fn from_path(path: &str) -> Result<Self, String> {
         let raw = std::fs::read(path).map_err(|_| "console configuration unreadable")?;
-        let config: Self =
-            serde_json::from_slice(&raw).map_err(|_| "invalid console configuration")?;
+        let config: Self = adx_agent_core::compat::from_slice(&raw)
+            .map_err(|_| "invalid console configuration")?;
         config.validate()?;
         Ok(config)
     }
@@ -157,4 +151,16 @@ impl ConsoleConfig {
         }
         Ok(())
     }
+}
+
+#[test]
+fn shared_file_hints_do_not_replace_the_mapping_or_limit() {
+    let mut input = serde_json::json!({
+        "mappings_file":"/data/mappings.json", "directory_entries_limit":100, "future_hint":1
+    });
+    let settings: SharedFiles = adx_agent_core::compat::from_value(input.clone()).unwrap();
+    assert_eq!(settings.directory_entries_limit, 100);
+    assert_eq!(settings.mappings_file, "/data/mappings.json");
+    input["directory_entries_limit"] = "bad".into();
+    assert!(adx_agent_core::compat::from_value::<SharedFiles>(input).is_err());
 }

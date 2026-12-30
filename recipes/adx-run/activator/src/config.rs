@@ -11,7 +11,6 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 const REDIS_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ActivatorConfig {
     pub redis_url: String,
     #[serde(default)]

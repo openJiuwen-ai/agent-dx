@@ -1,6 +1,43 @@
 use crate::session::{LoginInput, Role, SessionRegistry};
 use std::collections::BTreeMap;
 
+#[test]
+fn login_extensions_do_not_change_the_selected_principal() {
+    for (kind, field, id, other, secret, role) in [
+        (
+            "platform_admin",
+            "admin_id",
+            "operator",
+            "tenant_id",
+            "admin-secret",
+            Role::PlatformAdmin,
+        ),
+        (
+            "tenant_admin",
+            "tenant_id",
+            "tenant",
+            "admin_id",
+            "tenant-secret",
+            Role::TenantAdmin,
+        ),
+    ] {
+        let mut input =
+            serde_json::json!({"login_type":kind, (field):id, "token":secret, "hint":true});
+        let parsed: LoginInput = adx_core::compat::from_value(input.clone()).unwrap();
+        let (session, _) = registry().login(&parsed).unwrap();
+        assert_eq!(session.role, role);
+        assert_eq!(session.subject_id, id);
+        for invalid in [serde_json::json!("other"), serde_json::Value::Null] {
+            input[other] = invalid;
+            assert!(serde_json::from_value::<LoginInput>(input.clone()).is_err());
+        }
+        assert!(
+            serde_json::from_value::<LoginInput>(serde_json::json!([kind, id, null, secret]))
+                .is_err()
+        );
+    }
+}
+
 fn registry() -> SessionRegistry {
     use sha2::{Digest, Sha256};
     SessionRegistry::new(

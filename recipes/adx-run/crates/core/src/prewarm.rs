@@ -8,7 +8,6 @@ pub const GOLDEN_PHASE: &str = "GOLDEN_PHASE";
 pub const TEMPLATE_HANDOFF_VERSION: &str = "3";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PrewarmRecipe {
     pub snapshot_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,7 +110,7 @@ pub fn workspace_digest(hex: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum SnapshotPreparation {
     Pending,
     Ready,
@@ -120,7 +119,6 @@ pub enum SnapshotPreparation {
 
 /// Fixed and sanitized execution input, captured in the publication transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SeedExecution {
     pub execution: crate::environment::ExecutionSpec,
     pub volume: crate::volumes::VolumeSpec,
@@ -130,7 +128,7 @@ pub struct SeedExecution {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum SeedResult {
     Pending,
     Ready { snapshot_id: String },
@@ -138,7 +136,6 @@ pub enum SeedResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GoldenRetirement {
     pub tenant: String,
     pub snapshot_id: String,

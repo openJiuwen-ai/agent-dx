@@ -24,7 +24,6 @@ fn default_head_read_timeout_seconds() -> u64 {
 
 /// Configuration of one node's Egress data plane.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EgressServiceConfig {
     /// Local IPv4 address for transparent delivery, or 0.0.0.0 for all interfaces.
     pub endpoint: String,
@@ -246,11 +245,13 @@ mod tests {
     }
 
     #[test]
-    fn reject_obsolete_redirect_config_and_non_ipv4_listeners() {
-        assert!(serde_json::from_str::<EgressServiceConfig>(
-            r#"{"endpoint":"0.0.0.0:1234","sandbox_cidr":"10.0.0.0/8"}"#
+    fn extensions_do_not_change_the_listener_or_internal_exemptions() {
+        let config = serde_json::from_str::<EgressServiceConfig>(
+            r#"{"endpoint":"0.0.0.0:1234","sandbox_cidr":"10.0.0.0/8"}"#,
         )
-        .is_err());
+        .unwrap();
+        assert!(config.internal_endpoints.is_empty());
+        assert_eq!(config.endpoint, "0.0.0.0:1234");
         assert!(front_door("127.0.0.1:1234").is_err());
         assert!(front_door("[::]:1234").is_err());
     }

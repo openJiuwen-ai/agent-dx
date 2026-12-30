@@ -886,6 +886,20 @@ async fn inventory_cannot_clean_creation_that_completed_after_its_snapshot() {
 
 #[tokio::test]
 async fn periodic_native_cleanup_keeps_other_environment_lifecycle_available() {
+    // Bound missing events on real time. An active blocking task also stops
+    // Tokio from auto-advancing the paused clock while waiting for socket I/O.
+    let (done, wait) = std::sync::mpsc::channel();
+    let mut watchdog =
+        tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(30)));
+    tokio::select! {
+        _ = &mut watchdog => panic!("native cleanup blocked unrelated lifecycle work"),
+        () = check_periodic_native_cleanup() => {}
+    }
+    done.send(()).unwrap();
+    watchdog.await.unwrap().unwrap();
+}
+
+async fn check_periodic_native_cleanup() {
     for class in ["supervisor", "conch"] {
         let fixture = Fixture::new();
         fixture.host.process_alive.store(true, Ordering::SeqCst);
@@ -909,6 +923,7 @@ async fn periodic_native_cleanup_keeps_other_environment_lifecycle_available() {
             .map(|r| r.clone().try_into().unwrap())
             .collect();
         authority.cycle(&node).await.unwrap();
+        tokio::time::pause();
         let deleting = {
             let handle = node.environment(first.spec, first.assignment).unwrap();
             fixture.backend.block_delete.store(true, Ordering::SeqCst);
@@ -921,11 +936,27 @@ async fn periodic_native_cleanup_keeps_other_environment_lifecycle_available() {
             .await
             .unwrap()
             .forget();
+        let control = authority.authority.clone();
+        control.block_inspect.store(true, Ordering::SeqCst);
+        let inventories = node.reconciliation_stats().inventories;
         for _ in 0..3 {
-            tokio::time::timeout(Duration::from_millis(500), authority.cycle(&node))
+            // Live inventory precedes InspectNode and shares the 10 ms report
+            // interval. Real socket I/O must not consume that virtual budget.
+            let inspected = control.inspect_entered.notified();
+            let cycle = tokio::time::timeout(Duration::from_millis(500), authority.cycle(&node));
+            tokio::pin!(cycle);
+            tokio::select! {
+                result = &mut cycle => panic!("cycle ended before inspection: {result:?}"),
+                () = inspected => {}
+            }
+            // Comparison may need its timer while the deleting controller is busy.
+            tokio::time::resume();
+            control.inspect_release.notify_one();
+            cycle
                 .await
                 .expect("native cleanup stalled the whole node")
                 .unwrap();
+            tokio::time::pause();
             assert!(node.accepting_allocations());
             let peer = node
                 .environment(other.spec.clone(), other.assignment.clone())
@@ -948,6 +979,8 @@ async fn periodic_native_cleanup_keeps_other_environment_lifecycle_available() {
             new_handle.create().await.unwrap().record.state,
             EnvironmentState::Running
         );
+        assert!(node.reconciliation_stats().inventories > inventories);
+        assert!(!deleting.is_finished(), "delete finished before release");
         fixture.backend.block_delete.store(false, Ordering::SeqCst);
         fixture.backend.delete_release.add_permits(1);
         deleting.await.unwrap().unwrap();
@@ -958,6 +991,7 @@ async fn periodic_native_cleanup_keeps_other_environment_lifecycle_available() {
             .unwrap();
         new_handle.delete().await.unwrap();
         assert!(driver.inventory().await.unwrap().is_empty());
+        tokio::time::resume();
     }
 }
 

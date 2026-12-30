@@ -3,10 +3,10 @@
   "revision": "69e38e113025fd88722c758c70da8d9c6ab5015e",
   "client_protocol": {
     "repository": "https://github.com/inclusionAI/sandboxd.git",
-    "revision": "8e4938e76597acb455be37cd5620e4a697a13571",
+    "revision": "60d51bea62e5072e68d76129423b22afe9eff51f",
     "source": "api/runtime/v1/sandbox-api.proto",
     "vendored": "sandbox-api.proto",
-    "sha256": "c5c52c9ff4a7fb54fb8f2c613c4d1bdbc15222e12a2978958e564a285a813337"
+    "sha256": "7edc2b114b1b65b51571c3ceefdf4431e0529f878e90795d925d2a0adb9fb3dc"
   },
   "files": [
     {

@@ -44,6 +44,9 @@ fn snapshot() -> Snapshot {
 #[test]
 fn snapshot_wire_preserves_template_and_durable_references() {
     let mut record = snapshot();
+    record.deferred_reclamation = true;
+    record.artifact.scope = "fs:a6718340-43ac-421e-94a3-1753df70835f".into();
+    record.artifact.location = "59fe98f8-6244-478a-9a85-13fca7db06e8".into();
     record
         .acquire(
             "tenant",

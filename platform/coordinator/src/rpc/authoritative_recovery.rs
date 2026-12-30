@@ -5,8 +5,9 @@ use crate::{storage::StoredSnapshot, VolumePlacement};
 use tokio::sync::MutexGuard;
 
 struct Inputs {
+    scheduler_config: crate::SchedulerConfig,
     scheduler_only: bool,
-    specs: BTreeMap<String, EnvironmentSpec>,
+    specs: Specs,
     nodes: BTreeMap<String, StoredNode>,
     live: BTreeMap<String, LiveNode>,
     recovering: BTreeMap<String, RecoveryWatch>,
@@ -17,6 +18,7 @@ struct Inputs {
 impl Inputs {
     fn take(state: &mut State) -> Self {
         Self {
+            scheduler_config: state.scheduler.config.clone(),
             scheduler_only: state.scheduler_only,
             specs: std::mem::take(&mut state.specs),
             nodes: std::mem::take(&mut state.nodes),
@@ -39,7 +41,7 @@ impl Inputs {
 
 struct Prepared {
     scheduler: Coordinator,
-    specs: BTreeMap<String, EnvironmentSpec>,
+    specs: Specs,
     nodes: BTreeMap<String, StoredNode>,
     failed: BTreeSet<String>,
     environments: lifecycle::EnvironmentCatalog,
@@ -91,7 +93,8 @@ impl Prepared {
                     .insert(id.clone(), record.as_ref().clone());
             }
         }
-        let mut scheduler = Coordinator::restore(&saved, placement)?;
+        let mut scheduler =
+            Coordinator::restore_with_config(&saved, placement, inputs.scheduler_config.clone())?;
         scheduler.use_generation_source(session.clone());
         for (id, node) in &mut saved.nodes {
             // A maintenance receipt can predate a heartbeat that closed admission.
@@ -101,8 +104,8 @@ impl Prepared {
                 .is_some_and(|live| live.confirms_admission(node, heartbeat_timeout));
             scheduler.register(node.node.clone())?;
         }
-        let mut specs = BTreeMap::new();
-        for spec in inputs.specs.values().filter(|spec| {
+        let mut specs = Specs::default();
+        for (spec, queued) in inputs.specs.0.values().filter(|(spec, _)| {
             !saved.environments.contains_key(&spec.id)
                 && current
                     .get(&spec.id)
@@ -112,7 +115,12 @@ impl Prepared {
                 scheduler.set_volume_placement(&spec.id, placement.clone());
             }
             scheduler.submit(spec.clone())?;
-            specs.insert(spec.id.clone(), spec.clone());
+            let creation = current
+                .get(&spec.id)
+                .and_then(|record| record.creation.clone())
+                .map(Box::new)
+                .or_else(|| queued.clone());
+            specs.0.insert(spec.id.clone(), (spec.clone(), creation));
         }
         let mut waiters = inputs.waiters.clone();
         waiters.retain(|uid, waiting| {

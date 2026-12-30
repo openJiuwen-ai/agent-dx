@@ -24,6 +24,26 @@ pub mod scheduling;
 pub mod secret_storage;
 pub mod volumes;
 
+pub use adx_compat as compat;
+
+/// Retain the strict reader for earlier adx-run releases. Use native Serde
+/// for extensible records and messages. Reserve `compat` diagnostics for
+/// configuration and public input.
+pub fn reject_ignored_fields<'de, D, T>(input: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let mut unknown = None;
+    let value = serde_ignored::deserialize(input, |path| {
+        unknown.get_or_insert_with(|| path.to_string());
+    })?;
+    if let Some(path) = unknown {
+        return Err(serde::de::Error::custom(format!("unknown field `{path}`")));
+    }
+    Ok(value)
+}
+
 use scheduling::{DeviceAllocation, DeviceLedger, DeviceRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -286,6 +306,16 @@ impl EnvironmentSpec {
 
     pub fn custom_rootfs(&self) -> bool {
         self.execution.rootfs.is_some() || !self.image.is_empty()
+    }
+
+    /// Custom image passed to the runtime. Explicit rootfs sources take
+    /// precedence over the legacy top-level image, including Local and S3.
+    pub fn rootfs_image(&self) -> Option<&str> {
+        match self.execution.rootfs.as_ref().map(|root| &root.source) {
+            Some(execution::StorageSource::Image(image)) => Some(image),
+            None if !self.image.is_empty() => Some(&self.image),
+            _ => None,
+        }
     }
 
     pub fn execd_bind(&self) -> Option<&runtime_profile::Bootstrap> {

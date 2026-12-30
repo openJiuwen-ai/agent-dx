@@ -67,7 +67,7 @@ struct Create {
     access: Option<adx_core::inline_access::EnvironmentAccessConfig>,
 }
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct RawProbe {
     http_get: Option<HttpProbe>,
     tcp_socket: Option<TcpProbe>,
@@ -79,7 +79,6 @@ struct RawProbe {
     failure_threshold: Option<u32>,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct HttpProbe {
     port: u16,
     #[serde(default = "probe_path")]
@@ -89,12 +88,10 @@ fn probe_path() -> String {
     "/".into()
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TcpProbe {
     port: u16,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ExecProbe {
     command: Vec<String>,
 }
@@ -154,7 +151,7 @@ struct Restart {
     max_backoff_seconds: u64,
 }
 #[derive(Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 struct Pause {
     retention: Retention,
     timeout_seconds: u64,
@@ -171,14 +168,36 @@ impl Default for Pause {
     }
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Copy)]
 enum Retention {
-    Ttl {
-        #[serde(rename = "ttlSeconds")]
-        ttl_seconds: u64,
-    },
+    Ttl { ttl_seconds: u64 },
     Forever,
+}
+
+// Decode the fields before matching the tag. A buffered enum hides ignored
+// fields and would accept a contradictory TTL on a forever policy.
+impl<'de> Deserialize<'de> for Retention {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            kind: String,
+            #[serde(default, deserialize_with = "seconds")]
+            ttl_seconds: Option<u64>,
+        }
+        fn seconds<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u64>, D::Error> {
+            u64::deserialize(input).map(Some)
+        }
+        let fields: Fields = adx_core::compat::object(input)?;
+        match (fields.kind.as_str(), fields.ttl_seconds) {
+            ("ttl", Some(ttl_seconds)) => Ok(Self::Ttl { ttl_seconds }),
+            ("ttl", None) => Err(D::Error::missing_field("ttlSeconds")),
+            ("forever", None) => Ok(Self::Forever),
+            ("forever", Some(_)) => Err(D::Error::custom("forever cannot specify ttlSeconds")),
+            (kind, _) => Err(D::Error::unknown_variant(kind, &["ttl", "forever"])),
+        }
+    }
 }
 impl From<adx_core::lifecycle::RetentionPolicy> for Retention {
     fn from(value: adx_core::lifecycle::RetentionPolicy) -> Self {
@@ -197,7 +216,7 @@ impl From<Retention> for adx_core::lifecycle::RetentionPolicy {
     }
 }
 #[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 struct PauseRequest {
     retention: Option<Retention>,
     timeout_seconds: Option<u64>,
@@ -207,7 +226,7 @@ pub fn pause_retention(
     default: adx_core::lifecycle::RetentionPolicy,
 ) -> Result<adx_core::lifecycle::RetentionPolicy, Status> {
     let request: PauseRequest =
-        serde_json::from_value(body.clone()).map_err(|_| invalid("invalid pause request"))?;
+        adx_core::compat::from_value(body.clone()).map_err(|_| invalid("invalid pause request"))?;
     if request
         .timeout_seconds
         .is_some_and(|seconds| seconds == 0 || seconds > 3600)
@@ -400,11 +419,12 @@ pub fn delete_termination(
     let Some(object) = body.as_object() else {
         return Err(Status::invalid_argument("invalid termination body"));
     };
-    for key in object.keys() {
-        if !TERMINATION_FIELDS.contains(&key.as_str()) {
-            return Err(Status::invalid_argument(format!("unknown field {key}")));
-        }
+    if object.contains_key("timeoutSeconds") {
+        return Err(Status::invalid_argument(
+            "termination does not accept timeoutSeconds",
+        ));
     }
+    adx_core::compat::warn_unknown("QuotaTermination", object.keys(), &TERMINATION_FIELDS);
     let message = match body.get("message") {
         None | Some(Value::Null) => String::new(),
         Some(message) => {
@@ -425,11 +445,7 @@ pub fn delete_termination(
     let quota_object = quota
         .as_object()
         .ok_or_else(|| Status::invalid_argument("invalid quota evidence"))?;
-    for key in quota_object.keys() {
-        if !QUOTA_FIELDS.contains(&key.as_str()) {
-            return Err(Status::invalid_argument(format!("unknown field {key}")));
-        }
-    }
+    adx_core::compat::warn_unknown("QuotaEvidence", quota_object.keys(), &QUOTA_FIELDS);
     let host_path = quota_object
         .get("host_path")
         .and_then(Value::as_str)
@@ -586,29 +602,36 @@ fn validate_rootfs_object(
     Ok(())
 }
 
+pub(crate) fn embedded_rootfs(value: &str) -> Option<serde_json::Result<Value>> {
+    value
+        .trim_start()
+        .starts_with('{')
+        .then(|| crate::http::parse_json_body(value.as_bytes()))
+}
+
 fn rootfs(value: Value, top_level_image: &str) -> Result<Rootfs, Status> {
     let value = match value {
         Value::Null => return Ok(Rootfs::default()),
-        Value::String(value) if value.trim().starts_with('{') => {
-            serde_json::from_str(&value).map_err(|_| invalid("invalid rootfs"))?
-        }
-        Value::String(value) => {
-            if value.trim().is_empty() || !top_level_image.trim().is_empty() {
+        Value::String(value) => match embedded_rootfs(&value) {
+            Some(parsed) => parsed.map_err(|_| invalid("invalid rootfs"))?,
+            None if value.trim().is_empty() || !top_level_image.trim().is_empty() => {
                 return Err(invalid("invalid or conflicting rootfs image"));
             }
-            return Ok(Rootfs {
-                r#type: "image".into(),
-                imageurl: value,
-                ..Default::default()
-            });
-        }
+            None => {
+                return Ok(Rootfs {
+                    r#type: "image".into(),
+                    imageurl: value,
+                    ..Default::default()
+                })
+            }
+        },
         value => value,
     };
     let fields = value
         .as_object()
         .ok_or_else(|| invalid("rootfs overlay must be an object"))?;
     validate_rootfs_object(fields, top_level_image)?;
-    serde_json::from_value(value).map_err(|_| invalid("invalid rootfs"))
+    adx_core::compat::from_value(value).map_err(|_| invalid("invalid rootfs"))
 }
 
 fn storage_source(root: &Rootfs) -> Result<Option<adx_core::execution::StorageSource>, Status> {
@@ -626,7 +649,7 @@ fn storage_source(root: &Rootfs) -> Result<Option<adx_core::execution::StorageSo
 }
 fn mount(value: Value) -> Result<adx_core::execution::Mount, Status> {
     use adx_core::execution::{MountSource, StorageSource};
-    let value: Mount = serde_json::from_value(value).map_err(|_| invalid("invalid mount"))?;
+    let value: Mount = adx_core::compat::from_value(value).map_err(|_| invalid("invalid mount"))?;
     if value.volume_id.is_none() && value.volume_uid.is_some() {
         return Err(invalid("volume_uid requires volume_id"));
     }
@@ -702,8 +725,20 @@ pub(crate) fn network_policy(
     if !active(&value) {
         return Ok(None);
     }
+    // An extension on an empty policy must not activate schema v2.
+    let extension_only = value.as_object().is_some_and(|obj| {
+        !obj.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "blockNetwork" | "dnsBlacklist" | "schemaVersion" | "traffic" | "dns"
+            )
+        })
+    });
     let value: Network =
-        serde_json::from_value(value).map_err(|_| invalid("invalid network policy"))?;
+        adx_core::compat::from_value(value).map_err(|_| invalid("invalid network policy"))?;
+    if extension_only {
+        return Ok(None);
+    }
     if value.block_network && (!value.dns_blacklist.is_empty() || value.schema_version != 0) {
         return Err(invalid("legacy network policies cannot be combined"));
     }
@@ -798,6 +833,7 @@ fn security(value: &str) -> Result<adx_core::execution::DataPlaneSecurityMode, S
         _ => Err(invalid("invalid data-plane security mode")),
     }
 }
+
 pub fn create_spec(body: Value, caller: &pb::CallerContext) -> Result<pb::EnvironmentSpec, Status> {
     create_spec_with_environment(body, caller, None)
 }
@@ -829,7 +865,7 @@ pub fn create_spec_with_oversubscription(
         return Err(invalid("access must be an object when present"));
     }
     let mut r: Create =
-        serde_json::from_value(body).map_err(|_| invalid("invalid create request"))?;
+        adx_core::compat::from_value(body).map_err(|_| invalid("invalid create request"))?;
     if caller.tenant_id.is_empty() {
         return Err(Status::unauthenticated("verified identity required"));
     }
@@ -1043,7 +1079,7 @@ pub fn create_spec_with_oversubscription(
         .collect::<Result<Vec<_>, _>>()?;
     let network = network_policy(r.network)?;
     let data_plane: DataPlane = if active(&r.data_plane) {
-        serde_json::from_value(r.data_plane)
+        adx_core::compat::from_value(r.data_plane)
             .map_err(|_| invalid("invalid data-plane security policy"))?
     } else {
         DataPlane::default()
@@ -1439,6 +1475,7 @@ pub struct CreateTimeouts {
 }
 
 pub fn create_timeouts(body: &Value) -> Result<CreateTimeouts, Status> {
+    // The public spec conversion reports extensions. Budget checks only need the values.
     let r: Create =
         serde_json::from_value(body.clone()).map_err(|_| invalid("invalid create request"))?;
     let create_seconds =

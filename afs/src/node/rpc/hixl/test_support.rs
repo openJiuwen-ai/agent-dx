@@ -40,6 +40,7 @@ pub(crate) fn engine(engine_id: &str, generation: u64, window_bytes: usize) -> E
 /// A definite native failure: the READ is known not to be in flight.
 pub(crate) fn native_error(phase: HixlPhase, kind: HixlErrorKind, message: &str) -> HixlError {
     HixlError {
+        startup_fallback: None,
         phase,
         kind,
         native_status: None,

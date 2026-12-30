@@ -21,9 +21,14 @@ Commands/files use Ingress → Relay → EXECD. See
 [placement](../../../docs/testing/http-node-placement.md) and
 [node lifecycle](../../../docs/testing/node-lifecycle.md).
 
-Create requests accept and ignore unknown top-level fields for caller
-compatibility; those fields do not configure the runtime. Declared fields and
-nested objects retain their documented types and constraints.
+The API Server ignores optional extensions on ordinary request objects,
+including nested process, probe and pause settings. It logs rate-limited
+warnings with sanitized field paths and drops the extensions when building
+typed requests. Known types, mutually exclusive settings and required
+fields still apply. The server continues to check authorization, network rules,
+process identity, ownership and administrator termination evidence. Confirm
+support before relying on a new constraint. The server rejects unsupported
+operations, conflicting identities and known options in the wrong operation.
 
 `name` and `namespace` each accept at most 256 UTF-8 bytes and reject slash,
 backslash and control characters. Unicode, spaces and dots are accepted within
@@ -107,6 +112,13 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 | Reload latest recovery point | `POST /api/environment/v1/environments/{environmentID}/reload` | none | `{"success":true}` after a new backend execution reaches Running and is published |
 | Replace network policy | `PUT /api/environment/v1/environments/{environmentID}/network` | complete network policy, or `{}` to clear it | `{"success":true}` after sandboxd accepts the replacement and the operation is published |
 | Instance details | `GET /api/instances?instance_id=<environmentID>` | none | one-element array of the caller-visible instance view |
+
+For network replacement, send the policy directly, for example
+`{"blockNetwork":true}`. Only an explicit `{}` clears the policy. An empty
+body, `null`, or an object with no recognized policy fields (including
+the Create wrapper `{"network":{"blockNetwork":true}}`) returns HTTP 400
+without changing the policy or revision. A valid policy can include optional
+extensions.
 
 Instance queries by ID read published metadata. A missing or unsynchronized API
 directory triggers a read-only Coordinator lookup; both paths enforce tenant
@@ -262,6 +274,12 @@ For snapshot creation, the enabled oversubscription policy derives each new requ
 
 Public resume and authenticated Ingress demand call Coordinator EnsureRunning. It persists one intent and prefers original-node admission. After owner invalidation, a healthy compatible source remains preferred for a shared checkpoint under a fresh assignment generation. An unavailable source or a definitive rejection allows another compatible node to restore. An ambiguous RPC retains the assigned owner. Paused objects stay dormant on node loss. `failover=true` enables same-node recovery from the latest unexpired checkpoint after an unexpected backend exit; no checkpoint means Failed and no cold start. Reload explicitly replaces a Running backend from that same latest recovery point.
 
+If the Coordinator or the original worker rejects an admitted Resume as invalid and the Environment remains paused, the Coordinator clears the matching wake request before returning HTTP 400. Correcting the runtime deployment alone will not wake the Environment. A new Resume request or authorized traffic can wake it. If the caller times out or loses the response, check the Environment state and retry Resume on the same Environment if needed.
+
+When the worker's outcome is unknown, the Coordinator keeps the accepted wake for recovery. When the original worker has already rejected the request as invalid, the Coordinator can finish clearing that wake after the caller times out. A timeout alone does not guarantee an automatic retry.
+
+Background retries keep the wake even if the worker is temporarily incompatible. If a checkpoint expires while a restore may still be running, the caller receives a timeout. Configuration errors during failover return a temporary error while recovery is pending.
+
 ## Inline access
 
 On runtimes advertising selective delivery, `access` adds HTTP constraints to selected destinations without
@@ -302,8 +320,9 @@ may not set different headers. `setRequestHeaders` is a case-insensitively
 unique map of header names to non-empty, non-whitespace printable ASCII values
 of at most 8192 bytes without newlines. Control headers such as `Host`,
 `Content-Length`, `Transfer-Encoding`, `Connection` and `Upgrade` are rejected.
-Unknown fields inside `access`, `inlinePolicy`, `match` and rules are rejected;
-`access: null` is invalid, and duplicate JSON object keys are rejected.
+Optional fields inside `access`, `inlinePolicy`, `match` and rules are ignored.
+The server rejects `access: null`, duplicate JSON object keys and invalid known
+matchers. Only supported selectors restrict the match.
 
 Configuring `access` requires an administrator API key. Callers without that
 permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the
@@ -543,7 +562,7 @@ Pause requires a complete checkpoint, positive size, matching request/snapshot I
 
 Resume requires a matching Running record, completed EXECD readiness and Relay binding, followed by Coordinator/Redis submission. `functionProxyId` is a retained HTTP field populated with the node ID; it does not imply a FunctionProxy process. Current `portMappings` is empty. Coordinator route publication and Ingress receiving that update are asynchronous; a successful operation does not guarantee every Ingress already has the new route.
 
-Reusable snapshot creation briefly pauses the source, copies its artifact, publishes the catalog and resumes the source. Success requires both the snapshot and resumed source result to be committed. It does not promise uninterrupted source execution. Deleting a referenced snapshot marks it deleting and prevents new references; physical removal follows reference release and backend confirmation.
+Reusable snapshot creation briefly pauses the source, copies its artifact, publishes the catalog and resumes the source. Success requires both the snapshot and resumed source result to be committed. It does not promise uninterrupted source execution. Deleting a regular distributed filesystem snapshot with verified deferred reclamation support marks it deleting and closes admission to new owners. After the delete commits, public Get returns HTTP 404 and List omits the snapshot. A restore that has already reserved its input may finish or retry. Repeating Delete remains safe. Physical removal follows release of all snapshot and execution references and backend confirmation. Other in-use snapshots, including those with template bindings, return HTTP 409 `SNAPSHOT_IN_USE`.
 
 Reload requires a Running Environment with an unexpired checkpoint. Adxlet
 retires and deletes the current backend, restores the same logical Environment as

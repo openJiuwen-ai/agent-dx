@@ -455,6 +455,7 @@ fn capture_reservation_is_not_a_restorable_checkpoint() {
     };
     assert!(adx_core::CheckpointArtifact::try_from(artifact.clone()).is_ok());
     let cleanup = control::CheckpointCleanup {
+        batch: 1,
         assignment: Some(control::Assignment {
             environment_id: "environment".into(),
             node_id: "node".into(),
@@ -467,6 +468,7 @@ fn capture_reservation_is_not_a_restorable_checkpoint() {
     };
     let cleanup = adx_core::CheckpointCleanup::try_from(cleanup).unwrap();
     let restored = control::CheckpointCleanup::try_from(cleanup).unwrap();
+    assert_eq!(restored.batch, 1);
     assert_eq!(restored.artifacts, vec![artifact.clone()]);
     let point = control::RestorePoint {
         recovery_profile: Default::default(),
@@ -477,4 +479,27 @@ fn capture_reservation_is_not_a_restorable_checkpoint() {
         expires_at_unix_seconds: None,
     };
     assert!(adx_core::RestorePoint::try_from(point).is_err());
+}
+
+#[test]
+fn pending_capture_preserves_execution_operation_and_held_input() {
+    use adx_core::observation::{CaptureObservation, ExecutionObservation};
+    for stopping in [false, true] {
+        let observation = ExecutionObservation {
+            capture: Some(Box::new(CaptureObservation {
+                runtime_id: "environment-1".into(),
+                operation_id: "capture-op".into(),
+                stopping,
+                retained_input: (!stopping).then(|| adx_core::CheckpointArtifact {
+                    storage: "afs".into(),
+                    scope: "capture-scope".into(),
+                    location: "capture".into(),
+                    size_bytes: 42,
+                }),
+            })),
+            ..Default::default()
+        };
+        let wire = control::ExecutionObservation::from(observation.clone());
+        assert_eq!(ExecutionObservation::try_from(wire).unwrap(), observation);
+    }
 }

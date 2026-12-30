@@ -147,22 +147,53 @@ Omitting `oversubscription`, or setting it to `null`, preserves independent
 caller-supplied requests and limits, including the existing defaults and
 validation that a positive limit cannot be below its request.
 
-To enable cluster-derived requests, configure
-`"oversubscription": {"cpu": 4, "memory": 2, "disk": 8}` in every API Server's JSON config, or in `services[].config` for the `apiserver` role in an
-adxctl deployment. Use the same values on all API Server replicas in a cluster
-and restart them to apply changes. An explicit object enables the policy,
-including `{}` or an object with every ratio set to 1. Within that object,
-each omitted ratio defaults to 1; values must be finite and at least 1. This is deployment configuration, not a field a
-caller can override.
+Use inline `oversubscription` in the API Server JSON config for startup policy.
+An explicit object, including `{}`, enables limit-derived requests. Each omitted
+ratio defaults to 1. All ratios must be finite and at least 1.
+
+On Linux, set `oversubscription_file` to a JSON file containing
+`{"oversubscription":{"cpu":4,"memory":2,"disk":8}}` or `{"oversubscription":null}`.
+This file takes precedence over inline settings, must be valid at startup, and
+is reloaded on directory events. Use a directory mount for ConfigMaps so that
+kubelet projections reach the watch. Invalid updates retain the last valid
+policy. See the [Helm instructions](../../deploy/helm/README.md#cluster-resource-oversubscription).
+
+The private metrics listener exposes `adx_apiserver_oversubscription_enabled`,
+`adx_apiserver_oversubscription_ratio` and `adx_apiserver_oversubscription_reload_total`.
+A disabled policy reports ratios of 1.
 
 With the policy enabled, for fresh Environment creates the API Server selects each nonzero limit,
 falling back to the request when the limit is omitted or zero, and reserves
 `ceil(limit / ratio)`. CPU uses millicores and memory/disk use bytes after MiB
 conversion. Runtime limits remain unchanged. With neither supplied, CPU and
 memory limits default to 1000 millicores and 2048 MiB; disk defaults to zero.
-Native snapshot preparations use the same conversion. Existing Environments and
-resumes keep their persisted resources. New snapshot-based Environments resolve
-source defaults and apply the current creation policy before admission. See the
+Native snapshot preparations use the same conversion and reuse the first
+registered resources for the same tenant, preparation UUID and input.
+Retry a preparation with the same UUID and request body, including optional
+fields. The registration digest covers the complete parsed JSON, even fields
+this server ignores during execution. Adding, removing or changing a field
+under the same UUID returns HTTP 409 for a different valid input. The digest
+excludes `registration_deadline_unix_ms`, which limits first registration,
+and `environment.access`, which seeds never inherit.
+
+A `rootfs` object and a string encoding the same JSON object share one
+registration. Whitespace, member order and equivalent escapes do not
+affect retries. Both forms reject duplicate keys with HTTP 400. Plain
+image names remain strings.
+
+An older API Server that hashes the original embedded JSON string assigns a
+different registration name to the same request. A retry across that boundary
+can return HTTP 409 in either direction. Before upgrading or rolling back,
+stop submitting new preparations with embedded JSON strings and finish
+outstanding retries on replicas using the original registration rule.
+Use a JSON object or the top-level `image` for new preparations throughout
+the mixed-version and rollback window. Keep the original body on retries.
+
+A queued or Pending create with the same tenant, Environment ID and nonempty request ID
+keeps its first admitted requests and limits, including after a ratio change.
+Existing Environments and resumes keep their persisted resources. New
+snapshot-based Environments resolve source defaults and apply the current
+creation policy before admission. See the
 [create contract](../../platform/api/http/environment-create.md) for resource
 precedence and the [Helm configuration](../../deploy/helm/README.md).
 

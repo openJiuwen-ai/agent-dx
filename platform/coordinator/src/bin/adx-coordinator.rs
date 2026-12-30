@@ -24,14 +24,12 @@ use std::future::Future;
 use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf, time::Duration};
 use tokio::sync::{oneshot, watch};
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Bootstrap {
     key_file: PathBuf,
     #[serde(flatten)]
     credential: Credential,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default)]
     memory: memory_service::MemorySettings,
@@ -95,11 +93,16 @@ struct Config {
     namespace: String,
     scheduler_shards: usize,
     placement: String,
+    #[serde(default = "default_image_affinity")]
+    image_affinity: bool,
     rpc_timeout_seconds: u64,
     tls: TlsFiles,
     #[serde(default)]
     unauthenticated_tenant: Option<String>,
     bootstrap_credentials: Vec<Bootstrap>,
+}
+fn default_image_affinity() -> bool {
+    adx_coordinator::SchedulerConfig::default().image_affinity
 }
 fn default_node_retention() -> u64 {
     1800
@@ -463,16 +466,20 @@ async fn run_primary(
         session.bootstrap_credential(&key, &credential).await?;
     }
     let rpc_restore_started = std::time::Instant::now();
-    let rpc = CoordinatorRpc::with_node_recovery_limits(
+    let rpc = Box::pin(CoordinatorRpc::with_scheduler_config(
         session.clone(),
         placement,
+        adx_coordinator::SchedulerConfig {
+            image_affinity: config.image_affinity,
+            ..Default::default()
+        },
         peers.clone(),
         client_tls,
         timeout,
         Duration::from_secs(config.heartbeat_timeout_seconds),
         config.unconfirmed_probe_failures,
         Duration::from_secs(config.unconfirmed_retention_seconds),
-    )
+    ))
     .await?;
     adx_observability::info!(
         rpc_restore_us = rpc_restore_started.elapsed().as_micros() as u64,
@@ -678,7 +685,7 @@ async fn run_primary(
     let snapshot_collection_rpc = rpc.clone();
     let mut snapshot_collection_stop = stop_rx.clone();
     let mut snapshot_collection = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut tick = tokio::time::interval(snapshot_delay(0));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -688,9 +695,14 @@ async fn run_primary(
                 }
                 _ = tick.tick() => {}
             }
-            if let Err(error) = snapshot_collection_rpc.collect_snapshots().await {
-                adx_observability::warn!(%error, task = "snapshot_collection", "maintenance deferred");
-            }
+            let completed = match snapshot_collection_rpc.collect_snapshots().await {
+                Ok(count) => count,
+                Err(error) => {
+                    adx_observability::warn!(%error, task = "snapshot_collection", "maintenance deferred");
+                    0
+                }
+            };
+            tick.reset_after(snapshot_delay(completed));
         }
     });
     let dormant_collection_rpc = rpc.clone();
@@ -1043,6 +1055,16 @@ async fn drain_primary<const N: usize>(
     renewer.abort();
 }
 
+// A successful bounded page may have a backlog. Pace follow-up pages
+// and return to the normal interval when blocked, idle or unsuccessful.
+fn snapshot_delay(completed: usize) -> Duration {
+    if completed > 0 {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{resolve_advertised_address, supervise};
@@ -1058,16 +1080,33 @@ mod tests {
     use tokio::sync::{oneshot, Notify};
 
     #[test]
-    fn coordinator_inventory_settings_are_optional_and_strict() {
+    fn drain_snapshots_only_while_making_progress() {
+        assert_eq!(super::snapshot_delay(0), Duration::from_secs(5));
+        for count in [1, 16] {
+            assert_eq!(super::snapshot_delay(count), Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn coordinator_inventory_settings_accept_extensions_but_check_types() {
         let mut example: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../build/config/examples/coordinator.json"
         ))
         .unwrap();
         assert!(example.get("metrics").is_none());
         let config: super::Config = serde_json::from_value(example.clone()).unwrap();
+        assert!(config.image_affinity);
+        for enabled in [false, true] {
+            example["image_affinity"] = enabled.into();
+            let explicit: super::Config = serde_json::from_value(example.clone()).unwrap();
+            assert_eq!(explicit.image_affinity, enabled);
+        }
         assert!(!config.metrics.export_environment_labels);
         assert_eq!(config.metrics.environment_labels_max_bytes, 512);
-        example["metrics"] = serde_json::json!({"typo": true});
+        example["metrics"] = serde_json::json!({"future": true});
+        let extended: super::Config = adx_core::compat::from_value(example.clone()).unwrap();
+        assert!(!extended.metrics.export_environment_labels);
+        example["metrics"]["export_environment_labels"] = "true".into();
         assert!(serde_json::from_value::<super::Config>(example).is_err());
     }
 

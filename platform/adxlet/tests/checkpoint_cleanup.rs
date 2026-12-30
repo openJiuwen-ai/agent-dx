@@ -141,6 +141,7 @@ impl CheckpointAccess for RecordingStore {
 
 fn cleanup(node_id: &str, scope: &str) -> CheckpointCleanup {
     CheckpointCleanup {
+        batch: 0,
         assignment: Assignment {
             environment_id: "environment".into(),
             node_id: node_id.into(),

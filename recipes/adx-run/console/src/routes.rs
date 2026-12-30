@@ -3,6 +3,7 @@ use crate::{
     config::{ConsoleConfig, Tenant},
     session::{LoginInput, Role, SessionRecord, SessionRegistry},
 };
+use adx_core::compat::Input;
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -124,13 +125,13 @@ fn check_origin(app: &App, headers: &HeaderMap) -> Result<(), Failure> {
 async fn login(
     State(app): State<Shared>,
     headers: HeaderMap,
-    input: Result<Json<LoginInput>, axum::extract::rejection::JsonRejection>,
+    input: Result<Json<Input<LoginInput>>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, Failure> {
     check_origin(&app, &headers)?;
-    if let Err(seconds) = app
-        .sessions
-        .admit_login(input.as_ref().ok().map(|v| &v.0), std::time::Instant::now())
-    {
+    if let Err(seconds) = app.sessions.admit_login(
+        input.as_ref().ok().map(|Json(Input(login))| login),
+        std::time::Instant::now(),
+    ) {
         let mut response = Failure(
             StatusCode::TOO_MANY_REQUESTS,
             "login_rate_limited",
@@ -149,7 +150,7 @@ async fn login(
             "身份或管理凭据无效",
         )
     };
-    let Json(input) = input.map_err(|_| invalid())?;
+    let Json(Input(input)) = input.map_err(|_| invalid())?;
     let (session, cookie) = app.sessions.login(&input).map_err(|err| match err {
         crate::session::LoginError::InvalidCredentials => invalid(),
         crate::session::LoginError::Capacity => Failure(
@@ -630,12 +631,10 @@ async fn binding(
     Ok(Json(value))
 }
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DeleteInput {
     expected_generation: String,
 }
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct EnvironmentInput {
     expected_generation: String,
     environment_id: String,
@@ -658,7 +657,7 @@ async fn environment_action(
         String,
     )>,
     headers: HeaderMap,
-    Json(input): Json<EnvironmentInput>,
+    Json(Input(input)): Json<Input<EnvironmentInput>>,
 ) -> Result<Response, Failure> {
     let session = authenticated(&app, &headers)?;
     let name = match action {
@@ -956,7 +955,6 @@ pub(crate) fn valid_instance_receipt(wire: &Value, id: &str, pause_request: Opti
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PublishInput {
     template: Value,
     source_version: Option<String>,
@@ -965,7 +963,7 @@ async fn publish(
     State(app): State<Shared>,
     Path((id, name)): Path<(String, String)>,
     headers: HeaderMap,
-    Json(input): Json<PublishInput>,
+    Json(Input(input)): Json<Input<PublishInput>>,
 ) -> Result<Json<Value>, Failure> {
     let session = authenticated(&app, &headers)?;
     let (tenant, target) = authorized_target(&app, &session, &id)?;
@@ -1031,7 +1029,7 @@ async fn put_alias(
     State(app): State<Shared>,
     Path((id, name, alias)): Path<(String, String, String)>,
     headers: HeaderMap,
-    Json(input): Json<crate::agent_view::AliasInput>,
+    Json(Input(input)): Json<Input<crate::agent_view::AliasInput>>,
 ) -> Result<Json<Value>, Failure> {
     let session = authenticated(&app, &headers)?;
     let (tenant, target) = authorized_target(&app, &session, &id)?;
@@ -1067,7 +1065,6 @@ async fn put_alias(
     Ok(Json(value))
 }
 #[derive(Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct EnvironmentQuery {
     expected_generation: Option<String>,
     environment_id: Option<String>,
@@ -1157,7 +1154,7 @@ async fn delete_binding(
         String,
     )>,
     headers: HeaderMap,
-    Json(input): Json<DeleteInput>,
+    Json(Input(input)): Json<Input<DeleteInput>>,
 ) -> Result<Json<Value>, Failure> {
     let session = authenticated(&app, &headers)?;
     let (tenant, target) = authorized_target(&app, &session, &id)?;
@@ -1479,7 +1476,6 @@ async fn file_route(
     Ok(response)
 }
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TerminalQuery {
     expected_generation: String,
     environment_id: String,
@@ -1526,7 +1522,7 @@ async fn terminal(
             ));
         }
     }
-    let input: TerminalQuery = serde_json::from_value(Value::Object(query))
+    let input: TerminalQuery = adx_agent_core::compat::from_value(Value::Object(query))
         .map_err(|_| Failure(StatusCode::BAD_REQUEST, "invalid_context", "终端上下文无效"))?;
     operation.target.generation = Some(input.expected_generation.clone());
     operation.target.environment_id = Some(input.environment_id.clone());

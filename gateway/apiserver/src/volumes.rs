@@ -7,6 +7,21 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use tonic::Status;
 
+fn filter_source(input: &mut Value) {
+    const SOURCE_FIELDS: &[&str] = &["type", "storage_domain", "path"];
+    // Serde buffers the tagged variant, so the outer observer cannot see its ignored keys.
+    if let Some(source) = input.get_mut("source").and_then(Value::as_object_mut) {
+        adx_core::compat::warn_unknown("VolumeSource", source.keys(), SOURCE_FIELDS);
+        source.retain(|key, _| SOURCE_FIELDS.contains(&key.as_str()));
+    }
+}
+
+pub(crate) fn parse_volume_spec(mut input: Value) -> Result<VolumeSpec, Status> {
+    filter_source(&mut input);
+    adx_core::compat::from_value(input)
+        .map_err(|_| Status::invalid_argument("invalid Volume definition"))
+}
+
 fn encode(value: impl serde::Serialize) -> Result<Value, Status> {
     serde_json::to_value(value).map_err(|_| Status::internal("Volume response encoding failed"))
 }
@@ -74,8 +89,7 @@ impl EnvironmentService {
                     _ => return Err(Status::invalid_argument("invalid Volume owner ID")),
                 };
                 object.insert("tenant_id".into(), json!(caller.tenant_id));
-                let spec: VolumeSpec = serde_json::from_value(input)
-                    .map_err(|_| Status::invalid_argument("invalid Volume definition"))?;
+                let spec = parse_volume_spec(input)?;
                 spec.validate().map_err(adx_protocol::status)?;
                 let value = self
                     .clients
@@ -157,5 +171,29 @@ impl EnvironmentService {
             )
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_metadata_is_extensible_but_requests_must_bind_an_exact_source() {
+        let input = json!({"tenant_id":"t","id":"v",
+            "source":{"type":"directory","storage_domain":"s","path":"p"}});
+        let expected = parse_volume_spec(input.clone()).unwrap();
+        let mut invalid = input.clone();
+        invalid["source"]["type"] = "other".into();
+        assert!(parse_volume_spec(invalid).is_err());
+        for pointer in ["", "/source"] {
+            let mut wire = input.clone();
+            wire.pointer_mut(pointer).unwrap()["future"] = true.into();
+            assert_eq!(
+                serde_json::from_value::<VolumeSpec>(wire.clone()).unwrap(),
+                expected
+            );
+            assert_eq!(parse_volume_spec(wire).unwrap(), expected);
+        }
     }
 }

@@ -19,7 +19,7 @@ use std::{
 };
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Policy {
     pub enabled: bool,
     pub line_records: bool,

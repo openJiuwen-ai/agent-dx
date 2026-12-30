@@ -7,7 +7,6 @@ use std::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RuntimeProfile {
     pub rootfs: Rootfs,
     pub bootstrap: Bootstrap,
@@ -18,7 +17,6 @@ pub struct RuntimeProfile {
     pub env: BTreeMap<String, String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Rootfs {
     pub runtime_class: String,
     pub r#type: String,
@@ -30,7 +28,6 @@ pub struct Rootfs {
     pub readonly: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Bootstrap {
     pub r#type: String,
     #[serde(default)]

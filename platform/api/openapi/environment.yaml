@@ -674,7 +674,11 @@ paths:
       tags: [Environments]
       operationId: updateEnvironmentNetworkPolicy
       summary: Atomically replace the complete runtime network policy
-      description: An empty object clears the policy. The committed Environment specification changes only after sandboxd accepts the replacement Runtime.
+      description: |
+        Send the policy directly. Only an explicit {} clears it. An absent body, null,
+        or an object containing only unrecognized fields returns HTTP 400 without a
+        node update. Valid policies may include optional extensions.
+        The Environment specification changes only after sandboxd accepts the replacement.
       parameters:
         - $ref: "#/components/parameters/EnvironmentId"
         - $ref: "#/components/parameters/NetworkOperationId"
@@ -683,10 +687,16 @@ paths:
         content:
           application/json:
             schema:
-              oneOf:
-                - $ref: "#/components/schemas/NetworkPolicy"
-                - type: object
-                  maxProperties: 0
+              $ref: "#/components/schemas/NetworkPolicy"
+              anyOf:
+                - maxProperties: 0
+                - required: [blockNetwork]
+                  properties:
+                    blockNetwork: {const: true}
+                - required: [dnsBlacklist]
+                  properties:
+                    dnsBlacklist: {minItems: 1}
+                - required: [schemaVersion]
       responses:
         "200":
           description: Policy replacement is applied and committed.
@@ -742,56 +752,55 @@ paths:
             schema:
               oneOf:
                 - type: object
-                  additionalProperties: false
                   required: [operation, owner]
+                  not: {required: [revision]}
                   properties:
                     operation: {type: string, enum: [release]}
                     owner:
                       oneOf:
                         - type: object
-                          additionalProperties: false
                           required: [kind, name, version]
+                          not: {anyOf: [{required: [binding_id]}, {required: [environment_id]}]}
                           properties:
                             kind: {type: string, enum: [template]}
                             name: {type: string}
                             version: {type: string}
                         - type: object
-                          additionalProperties: false
                           required: [kind, binding_id, environment_id]
+                          not: {anyOf: [{required: [name]}, {required: [version]}]}
                           properties:
                             kind: {type: string, enum: [binding]}
                             binding_id: {type: string}
                             environment_id: {type: string}
                 - type: object
-                  additionalProperties: false
                   required: [operation, owner]
+                  not: {required: [revision]}
                   properties:
                     operation: {type: string, enum: [acquire]}
                     owner:
                       type: object
-                      additionalProperties: false
                       required: [kind, name, version]
+                      not: {anyOf: [{required: [binding_id]}, {required: [environment_id]}]}
                       properties:
                         kind: {type: string, enum: [template]}
                         name: {type: string}
                         version: {type: string}
                 - type: object
                   required: [operation, owner, revision]
-                  additionalProperties: false
                   properties:
                     operation: {type: string, enum: [acquire_binding, cancel_pending]}
                     revision: {type: integer, format: int64, minimum: 1}
                     owner:
                       type: object
                       required: [kind, binding_id, environment_id]
-                      additionalProperties: false
+                      not: {anyOf: [{required: [name]}, {required: [version]}]}
                       properties:
                         kind: {type: string, enum: [binding]}
                         binding_id: {type: string}
                         environment_id: {type: string}
                 - type: object
-                  additionalProperties: false
                   required: [operation]
+                  not: {anyOf: [{required: [owner]}, {required: [revision]}]}
                   properties:
                     operation: {type: string, enum: [retire]}
       responses:
@@ -803,7 +812,15 @@ paths:
       tags: [Snapshots]
       operationId: prepareSnapshot
       summary: Ensure a fixed asynchronous Golden preparation
-      description: Replay the same UUID and input after transport ambiguity. The caller supplies an anonymous seed.
+      description: |
+        Replay the same UUID and request body after transport ambiguity. The caller supplies an anonymous seed.
+        Registration uses the complete parsed JSON, including fields ignored during execution.
+        Only registration_deadline_unix_ms and environment.access are excluded.
+        A different valid input under the same UUID returns HTTP 409.
+        A rootfs object and a string encoding the same JSON object are equivalent for retries.
+        Both forms reject duplicate keys. Replicas that hash the original string use a
+        different registration name. Replaying a string across that boundary can return
+        HTTP 409 during upgrade or rollback. Use object form for new requests during a rollout.
       parameters:
         - name: preparationId
           in: path
@@ -815,7 +832,6 @@ paths:
           application/json:
             schema:
               type: object
-              additionalProperties: false
               required: [environment, volume]
               properties:
                 registration_deadline_unix_ms:
@@ -826,13 +842,12 @@ paths:
                 environment: {$ref: "#/components/schemas/CreateEnvironmentRequest"}
                 volume:
                   type: object
-                  additionalProperties: false
+                  not: {required: [tenant_id]}
                   required: [id, source, access_mode, create_if_missing]
                   properties:
                     id: {type: string, description: "Must be adx-agent-seed-{preparationId}."}
                     source:
                       type: object
-                      additionalProperties: false
                       required: [type, storage_domain, path]
                       properties:
                         type: {const: directory}
@@ -842,7 +857,6 @@ paths:
                     create_if_missing: {const: true}
                     create_options:
                       type: object
-                      additionalProperties: false
                       required: [uid, gid, mode]
                       properties:
                         uid: {type: integer, minimum: 0}
@@ -1351,7 +1365,6 @@ components:
         tunnel: {$ref: "#/components/schemas/TunnelRequest"}
     ProcessUser:
       type: object
-      additionalProperties: false
       required: [uid, gid]
       description: |
         Numeric UID/GID for sandboxd's initial OCI process. Omitted on fresh create
@@ -1366,7 +1379,6 @@ components:
         gid: {type: integer, format: int64, minimum: 0, maximum: 4294967294}
     WorkloadProcess:
       type: object
-      additionalProperties: false
       description: |
         Explicit workload process or inherited image workload overrides. Without
         inheritEntrypoint, commands is required. With inheritEntrypoint=true,
@@ -1396,20 +1408,17 @@ components:
       properties:
         httpGet:
           type: object
-          additionalProperties: false
           required: [port]
           properties:
             port: {type: integer, minimum: 1, maximum: 65535}
             path: {type: string, default: "/", pattern: "^/", maxLength: 2048}
         tcpSocket:
           type: object
-          additionalProperties: false
           required: [port]
           properties:
             port: {type: integer, minimum: 1, maximum: 65535}
         exec:
           type: object
-          additionalProperties: false
           required: [command]
           properties:
             command:
@@ -1429,8 +1438,8 @@ components:
             initialDelaySeconds: {type: integer, minimum: 0, maximum: 86400, default: 0}
             periodSeconds: {type: integer, minimum: 1, maximum: 86400, default: 2}
             timeoutSeconds: {type: integer, minimum: 1, maximum: 3600, default: 1}
-      unevaluatedProperties: false
-      description: One-time Execd startup gate, retried until initCallTimeoutSeconds. Requires an explicit workload process or inheritEntrypoint=true.
+          not: {required: [failureThreshold]}
+      description: One-time Execd startup gate, retried until initCallTimeoutSeconds. Only the periodic healthcheck accepts failureThreshold. Requires an explicit workload process or inheritEntrypoint=true.
     HealthcheckProbe:
       allOf:
         - {$ref: "#/components/schemas/ProbeActions"}
@@ -1440,7 +1449,6 @@ components:
             periodSeconds: {type: integer, minimum: 1, maximum: 86400, default: 10}
             timeoutSeconds: {type: integer, minimum: 1, maximum: 3600, default: 2}
             failureThreshold: {type: integer, minimum: 1, maximum: 4294967295, default: 3}
-      unevaluatedProperties: false
       description: Periodic check after readiness. Requires an explicit workload process or inheritEntrypoint=true. Consecutive failures trigger the existing Adxlet lifecycle policy.
     ProbeFailure:
       type: object
@@ -1453,7 +1461,6 @@ components:
         http_status: {type: integer, minimum: 100, maximum: 599}
     Rootfs:
       type: object
-      additionalProperties: false
       description: >-
         An explicit Local source requires an absolute node path and an effective
         runtime that supports Local rootfs. Conch and Supervisor require image bindings.
@@ -1479,7 +1486,6 @@ components:
         storageInfo: {$ref: "#/components/schemas/S3Source"}
     S3Source:
       type: object
-      additionalProperties: false
       required: [endpoint, bucket, object]
       properties:
         endpoint: {type: string, minLength: 1}
@@ -1489,7 +1495,6 @@ components:
         secretKey: {type: string}
     Mount:
       type: object
-      additionalProperties: false
       description: |
         Caller-supplied Local source paths are checked against the API Server's
         allowed_host_paths policy before creation. A denied source
@@ -1548,7 +1553,6 @@ components:
         create_options:
           type: object
           description: Ownership and permissions for a newly created leaf only.
-          additionalProperties: false
           required: [uid, gid, mode]
           properties:
             uid: {type: integer, minimum: 0, maximum: 4294967294}
@@ -1558,13 +1562,11 @@ components:
         s3_config: {$ref: "#/components/schemas/S3Source"}
     DataPlanePolicy:
       type: object
-      additionalProperties: false
       properties:
         tunnelSecurityMode: {type: string, enum: [tls, tls-token]}
         portForwardSecurityMode: {type: string, enum: [tls, tls-token]}
     NetworkPolicy:
       type: object
-      additionalProperties: false
       properties:
         blockNetwork: {type: boolean}
         dnsBlacklist: {type: array, items: {type: string, minLength: 1}}
@@ -1573,7 +1575,6 @@ components:
         dns: {$ref: "#/components/schemas/DnsPolicy"}
     TrafficPolicy:
       type: object
-      additionalProperties: false
       required: [ingressDefaultAction, egressDefaultAction, mode]
       properties:
         ingressDefaultAction: {type: string, enum: [allow, deny]}
@@ -1582,7 +1583,6 @@ components:
         rules: {type: array, items: {$ref: "#/components/schemas/NetworkRule"}}
     NetworkRule:
       type: object
-      additionalProperties: false
       required: [action, direction, protocol]
       properties:
         action: {type: string, enum: [allow, deny]}
@@ -1598,7 +1598,6 @@ components:
           description: UINT32_MAX is reserved for ADX control-plane rules.
     NetworkPeer:
       type: object
-      additionalProperties: false
       properties:
         address: {type: string}
         port: {type: integer, minimum: 0, maximum: 65535}
@@ -1607,28 +1606,24 @@ components:
         portRange: {$ref: "#/components/schemas/PortRange"}
     PortRange:
       type: object
-      additionalProperties: false
       required: [first, last]
       properties:
         first: {type: integer, minimum: 1, maximum: 65535}
         last: {type: integer, minimum: 1, maximum: 65535}
     DnsPolicy:
       type: object
-      additionalProperties: false
       required: [defaultAction]
       properties:
         defaultAction: {type: string, enum: [allow, deny]}
         rules: {type: array, items: {$ref: "#/components/schemas/DnsRule"}}
     DnsRule:
       type: object
-      additionalProperties: false
       required: [action, pattern]
       properties:
         action: {type: string, enum: [allow, deny]}
         pattern: {type: string, minLength: 1}
     RestartPolicy:
       type: object
-      additionalProperties: false
       description: |
         Omit restartPolicy to disable automatic restart through this policy.
         Explicit policies require positive attempts and initial backoff;
@@ -1644,7 +1639,6 @@ components:
           description: Must be at least initialBackoffSeconds.
     ScheduleAffinity:
       type: object
-      additionalProperties: false
       required: [labelOps]
       properties:
         kind:
@@ -1678,7 +1672,6 @@ components:
           maxItems: 64
           items:
             type: object
-            additionalProperties: false
             required: [labelKey]
             properties:
               type:
@@ -1702,7 +1695,6 @@ components:
                     labelValues: {minItems: 1}
     TunnelRequest:
       type: object
-      additionalProperties: false
       properties:
         enabled: {type: boolean, default: false}
         proxyPort: {type: integer, minimum: 1, maximum: 65535}
@@ -1821,7 +1813,6 @@ components:
           $ref: "#/components/schemas/WorkspaceQuotaEvidence"
     WorkspaceQuotaEvidence:
       type: object
-      additionalProperties: false
       required: [host_path, quota_bytes, usage_bytes, sampled_at_unix_millis]
       properties:
         host_path: {type: string, description: Canonical absolute workspace directory}
@@ -1832,19 +1823,17 @@ components:
       description: Finite retention starts after publication; forever retains the point until deletion or replacement.
       oneOf:
         - type: object
-          additionalProperties: false
           required: [kind, ttlSeconds]
           properties:
             kind: {type: string, const: ttl}
             ttlSeconds: {type: integer, format: int64, minimum: 1}
         - type: object
-          additionalProperties: false
           required: [kind]
           properties:
             kind: {type: string, const: forever}
+          not: {required: [ttlSeconds]}
     PausePolicy:
       type: object
-      additionalProperties: false
       properties:
         retention:
           allOf: [{$ref: "#/components/schemas/RetentionPolicy"}]
@@ -1863,7 +1852,6 @@ components:
           description: Anonymous checkpoint publication policy. Shared requires complete object-store publication and supports compatible cross-node resume.
     EnvironmentAccessConfig:
       type: object
-      additionalProperties: false
       required: [inlinePolicy]
       description: >-
         Selective HTTP rules for exact domains. Delivery follows IPv4 answers
@@ -1885,7 +1873,6 @@ components:
                   X-Report-Source: build-agent
     InlinePolicy:
       type: object
-      additionalProperties: false
       required: [rules]
       properties:
         rules:
@@ -1895,7 +1882,6 @@ components:
           items: {$ref: "#/components/schemas/EgressRule"}
     EgressRule:
       type: object
-      additionalProperties: false
       required: [match]
       properties:
         match: {$ref: "#/components/schemas/EgressMatch"}
@@ -1926,7 +1912,6 @@ components:
             X-Report-Source: build-agent
     EgressMatch:
       type: object
-      additionalProperties: false
       required: [host]
       properties:
         scheme:
@@ -1955,7 +1940,6 @@ components:
           description: Optional exact request path without query string; omitted means unrestricted.
     PauseRequest:
       type: object
-      additionalProperties: false
       properties:
         retention:
           allOf: [{$ref: "#/components/schemas/RetentionPolicy"}]
@@ -1984,7 +1968,7 @@ components:
         - {environmentId: env-a, generation: 7, requestId: stop-a, state: deleted, resourcesHeld: false}
     QuotaTerminationRequest:
       type: object
-      additionalProperties: false
+      not: {required: [timeoutSeconds]}
       required: [reason, quota]
       properties:
         reason: {type: string, const: WorkspaceQuotaExceeded}
@@ -2036,7 +2020,6 @@ components:
         success: {type: boolean, const: true}
     CreateSnapshotRequest:
       type: object
-      additionalProperties: false
       properties:
         name: {type: string}
         timeoutSeconds: {type: integer, format: int64, minimum: 1, maximum: 3600, default: 300}
@@ -2227,7 +2210,7 @@ components:
           description: Unix seconds; 0 means no expiry.
       required:
       - tenantId
-      additionalProperties: false
+      not: {required: [administrator]}
       examples:
       - tenantId: team-a
         expiresAtUnixSeconds: 0
@@ -2287,7 +2270,6 @@ components:
           $ref: '#/components/schemas/DenialDetail'
       required:
       - path
-      additionalProperties: false
     DenialDetail:
       type: object
       description: >-
@@ -2310,7 +2292,6 @@ components:
       required:
       - code
       - message
-      additionalProperties: false
     DeniedHostPath:
       type: object
       properties:

@@ -221,6 +221,84 @@ fn start_read(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_primary_connect_backs_off_without_pausing_the_healthy_lane() {
+    // Leave the last read's release parked: a probe must drain, not inherit it.
+    let (f, secondary) = dual_lane_fixture_with_park(Duration::from_secs(10)).await;
+    f.native.fail_connect.store(true, Ordering::SeqCst);
+    for _ in 0..10 {
+        let bytes = start_read(&f, 0).await.unwrap().unwrap();
+        assert_eq!(bytes, content()[..READ_BYTES]);
+    }
+    assert_eq!(f.grpc_reads(), 0);
+    assert_eq!(secondary.batches.load(Ordering::SeqCst), 10);
+    assert_eq!(f.connects(), 3);
+    let pool = f.reader.home_pool("node-a").unwrap();
+    assert!(!pool.health().blocked());
+
+    // A real probe on the secondary must not reset the primary's cooldown.
+    f.native.fail_connect.store(false, Ordering::SeqCst);
+    let client = f.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    f.reader
+        .probe(
+            "node-a",
+            &client,
+            &access,
+            false,
+            Instant::now() + f.reader.timeout,
+        )
+        .await
+        .unwrap();
+    let warm = || {
+        f.reader.warm_lanes(
+            "node-a",
+            &client,
+            &access,
+            Instant::now() + f.reader.timeout,
+        )
+    };
+    assert!(!warm().await.unwrap());
+    assert_eq!(f.connects(), 3);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(warm().await.unwrap());
+    assert_eq!(f.connects(), 4);
+    for _ in 0..2 {
+        let bytes = start_read(&f, 0).await.unwrap().unwrap();
+        assert_eq!(bytes, content()[..READ_BYTES]);
+    }
+    assert_eq!(f.native_read_batches(), 1);
+    assert_eq!(f.grpc_reads(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_lane_connect_failures_pause_home_until_data_probes_recover_reads() {
+    let (f, secondary) = dual_lane_fixture().await;
+    f.native.fail_connect.store(true, Ordering::SeqCst);
+    secondary.fail_connect.store(true, Ordering::SeqCst);
+    for _ in 0..5 {
+        let bytes = start_read(&f, 0).await.unwrap().unwrap();
+        assert_eq!(bytes, content()[..READ_BYTES]);
+    }
+    let pool = f.reader.home_pool("node-a").unwrap();
+    assert!(pool.health().paused(Scope::Read));
+    assert!(pool.health().paused(Scope::Write));
+    assert_eq!(f.grpc_reads(), 5);
+    secondary.fail_connect.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while pool.health().paused(Scope::Read) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(pool.health().paused(Scope::Write));
+    let bytes = start_read(&f, 0).await.unwrap().unwrap();
+    assert_eq!(bytes, content()[..READ_BYTES]);
+    assert_eq!(secondary.batches.load(Ordering::SeqCst), 3);
+    assert_eq!(f.grpc_reads(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frozen_window_leaves_another_window_on_its_lane_usable_without_renegotiation() {
     let fixture = fixture(lane_policy(), true).await;
     let pause = PauseFirstRead::new(&fixture.native);
@@ -719,11 +797,8 @@ async fn shared_reads_and_prewarm_cache_unsupported_negotiation_by_home_generati
     let client = fixture.client.cloned_client().unwrap();
 
     for offset in [0, SLOT] {
-        let error = start_read(&fixture, offset as u64)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
+        let data = start_read(&fixture, offset as u64).await.unwrap().unwrap();
+        assert_eq!(data, content()[offset..offset + READ_BYTES]);
         assert_eq!(fixture.negotiations(), 1);
     }
     assert!(
@@ -741,10 +816,14 @@ async fn shared_reads_and_prewarm_cache_unsupported_negotiation_by_home_generati
     assert_eq!(fixture.negotiations(), 1);
     assert_eq!(fixture.connects(), 0);
     assert_eq!(fixture.native_read_batches(), 0);
-    assert_eq!(fixture.grpc_reads(), 0);
+    assert_eq!(fixture.grpc_reads(), 2);
 
     route.home_session_id = "home-session-b".to_owned();
     let new_access = root_access(&route);
+    fixture
+        .reader
+        .observe_home("node-a", 2, &route.home_session_id)
+        .unwrap();
     assert!(
         fixture
             .reader
@@ -831,6 +910,40 @@ impl Drop for ResumeConnect<'_> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generation_change_during_prewarm_closes_the_unpublished_grant() {
+    let f = fixture(policy(DataMode::Hixl), true).await;
+    let reader = f.reader.clone();
+    let client = f.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    reader
+        .observe_home("node-a", 1, &access.home_session_id)
+        .unwrap();
+    f.native.hold_connect.store(true, Ordering::SeqCst);
+    let pause = ResumeConnect(&f.native.hold_connect);
+    let warm = tokio::spawn(async move {
+        reader
+            .warm_lanes("node-a", &client, &access, Instant::now() + reader.timeout)
+            .await
+    });
+    f.wait_until("old Home grant", |f| f.home.live_sessions_for_test() == 1)
+        .await;
+    f.reader.observe_home("node-a", 2, "new").unwrap();
+    drop(pause);
+    assert!(!warm.await.unwrap().unwrap());
+    f.wait_until("late warmup grant closed", |f| {
+        f.home.live_sessions_for_test() == 0
+    })
+    .await;
+    assert!(
+        f.reader
+            .home_pool("node-a")
+            .unwrap()
+            .health()
+            .current("new")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prewarm_makes_secondary_ready_for_foreground_while_primary_connect_is_blocked() {
     let (fixture, secondary) = dual_lane_fixture().await;
     let reader = fixture.reader.clone();
@@ -854,6 +967,7 @@ async fn prewarm_makes_secondary_ready_for_foreground_while_primary_connect_is_b
         })
         .await;
     let request = FetchRequest {
+        direct: false,
         home: "node-a".to_owned(),
         client: fixture.client.cloned_client().unwrap(),
         access: root_access(&grant()),
@@ -898,16 +1012,22 @@ async fn unsupported_prewarm_drains_the_other_inflight_grant() {
     let pool = fixture.reader.home_pool("node-a").unwrap();
     fixture
         .wait_until("unsupported recorded with the other grant in flight", |f| {
-            pool.unsupported(&grant().home_session_id) && f.negotiations() == 2
+            pool.health().blocked() && f.negotiations() == 2
         })
         .await;
     assert!(!warm.is_finished());
     drop(paused);
     assert!(!warm.await.unwrap().unwrap());
 
-    // Once the capability cache expires, reuse the grant that finished. Only
-    // the refused lane may negotiate again.
-    pool.set_unsupported(None);
+    // Simulate successful data probes. The completed grant remains usable.
+    let now = Instant::now() + Duration::from_secs(6);
+    for when in [now, now + Duration::from_secs(1)] {
+        let mut health = pool.health();
+        let token = health
+            .probe(&grant().home_session_id, Scope::Read, when)
+            .unwrap();
+        health.finish(token, Outcome::Success, when);
+    }
     let client = fixture.client.cloned_client().unwrap();
     assert!(
         fixture
@@ -998,6 +1118,7 @@ async fn stalled_foreground_release_leaves_time_for_secondary_read() {
     let started = Instant::now();
     let deadline = started + Duration::from_millis(250);
     let request = FetchRequest {
+        direct: false,
         home: "node-a".to_owned(),
         client,
         access,

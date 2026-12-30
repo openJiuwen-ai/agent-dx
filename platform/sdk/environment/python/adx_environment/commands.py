@@ -472,19 +472,23 @@ class CommandHandle:
                 if time.monotonic() >= retry_deadline:
                     raise
 
-    def _initial_wait_error(self, error: EnvironmentHTTPError, deadline: Optional[float]) -> CommandResult:
+    def _initial_wait_error(
+        self, error: EnvironmentHTTPError, deadline: Optional[float], *, raise_on_timeout: bool = False,
+    ) -> CommandResult:
         if deadline is None or time.monotonic() < deadline or not _forwarded_processing_timeout(error):
             raise error
-        # No snapshot was obtained in this wait. RUNNING is the existing
-        # WAIT_TIMEOUT convention, not an observation of the remote process.
         increment("command_wait_initial_504_total")
         logger.warning(
             "process.get HTTP 504 at wait deadline (command_id=%s request_id=%s code=%s)",
             self.command_id, error.request_id, error.code,
         )
+        if raise_on_timeout:
+            raise error
+        # No snapshot was obtained in this wait. RUNNING is the existing
+        # WAIT_TIMEOUT convention, not an observation of the remote process.
         return _wait_timeout_result({"error_message": "Command status query exceeded wait deadline"})
 
-    def wait(self, timeout: Optional[float] = None) -> CommandResult:
+    def wait(self, timeout: Optional[float] = None, *, _raise_on_read_timeout: bool = False) -> CommandResult:
         """Wait with periodic activity reads without killing the command.
 
         A forwarded processing timeout (HTTP 504) at the wait deadline
@@ -507,7 +511,7 @@ class CommandHandle:
             except EnvironmentHTTPError as error:
                 if deadline == started:
                     raise
-                return self._initial_wait_error(error, deadline)
+                return self._initial_wait_error(error, deadline, raise_on_timeout=_raise_on_read_timeout)
             if str(snapshot.get("status", "")).upper() in ("PENDING", "RUNNING"):
                 if connection is None:
                     try:
@@ -546,7 +550,7 @@ class CommandHandle:
                         try:
                             snapshot = self._wait_snapshot(deadline)
                         except (httpx.TransportError, EnvironmentError) as error:
-                            if not _wait_read_reached_deadline(error, deadline):
+                            if _raise_on_read_timeout or not _wait_read_reached_deadline(error, deadline):
                                 raise
                             return _wait_timeout_result(snapshot)
             return _result(snapshot)
@@ -777,7 +781,7 @@ class Commands:
         # and the failed read's request ID for diagnostics.
         deadline = time.monotonic() + _POLL_INTERVAL
         try:
-            result = handle.wait(_POLL_INTERVAL)
+            result = handle.wait(_POLL_INTERVAL, _raise_on_read_timeout=True)
         except (httpx.TransportError, EnvironmentError) as error:
             if not _wait_read_reached_deadline(error, deadline):
                 raise

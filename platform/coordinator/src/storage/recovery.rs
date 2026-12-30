@@ -8,7 +8,6 @@ use std::borrow::Cow;
 
 /// Operator-audited capture facts for one immutable shared artifact.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LegacyCheckpointProof {
     pub artifact: adx_core::CheckpointArtifact,
     pub runtime_class: String,

@@ -76,6 +76,7 @@ pub struct HixlMetrics {
     reader_native_batch_descriptors: Histogram,
     reader_native_batch_size_bytes: Histogram,
     ownerfs_reads: IntCounterVec,
+    route_events: IntCounterVec,
     allocated: IntGauge,
     relay_hbm_budget: IntGauge,
     quarantined: IntGauge,
@@ -167,6 +168,13 @@ impl HixlMetrics {
                     256.0 * 1024.0 * 1024.0,
                 ]),
             )?;
+            let route_events = IntCounterVec::new(
+                afs_metrics::Opts::new(
+                    "afs_ownerfs_hixl_route_events_total",
+                    "OwnerFs HIXL routing events; one request may emit multiple events.",
+                ),
+                &["op", "reason"],
+            )?;
             let ownerfs_reads = IntCounterVec::new(
                 afs_metrics::Opts::new(
                     "afs_ownerfs_hixl_reads_total",
@@ -209,6 +217,7 @@ impl HixlMetrics {
             register_collector(registry, &reader_native_batch_descriptors)?;
             register_collector(registry, &reader_native_batch_size_bytes)?;
             register_collector(registry, &ownerfs_reads)?;
+            register_collector(registry, &route_events)?;
             for gauge in [
                 &allocated,
                 &relay_hbm_budget,
@@ -234,6 +243,7 @@ impl HixlMetrics {
                 reader_native_batch_descriptors,
                 reader_native_batch_size_bytes,
                 ownerfs_reads,
+                route_events,
                 allocated,
                 relay_hbm_budget,
                 quarantined,
@@ -311,6 +321,27 @@ impl HixlMetrics {
         self.ownerfs_reads.with_label_values(&[outcome]).inc();
     }
 
+    /// Counts events, not current route state. Ignore unknown labels before creating a series.
+    pub(crate) fn route_event(&self, op: &'static str, reason: &'static str) {
+        if matches!(op, "open" | "read" | "write" | "link")
+            && matches!(
+                reason,
+                "unsupported"
+                    | "connect_failure"
+                    | "tripped"
+                    | "bypass"
+                    | "home_pool_full"
+                    | "partial_unavailable"
+                    | "fallback"
+                    | "probe_ok"
+                    | "probe_failed"
+                    | "recovered"
+            )
+        {
+            self.route_events.with_label_values(&[op, reason]).inc();
+        }
+    }
+
     pub fn snapshot(&self, status: &RuntimeStatus) {
         // Runtime limits are <=512 MiB and <=64 slots. Saturation also keeps this
         // diagnostic boundary safe if a future runtime broadens those budgets.
@@ -324,5 +355,40 @@ impl HixlMetrics {
             .set(i64::try_from(status.receive_slots_in_use).unwrap_or(i64::MAX));
         self.export_in_use
             .set(i64::try_from(status.export_slots_in_use).unwrap_or(i64::MAX));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HixlMetrics;
+    use afs_metrics::{Registry, encode_text};
+
+    #[test]
+    fn route_events_share_counts_and_reject_unbounded_labels() {
+        let registry = Registry::new();
+        let metrics = HixlMetrics::register(&registry).unwrap();
+        metrics.route_event("read", "fallback");
+        metrics.clone().route_event("read", "fallback");
+        metrics.route_event("write", "bypass");
+        metrics.route_event("open", "unsupported");
+        metrics.route_event("link", "connect_failure");
+        metrics.route_event("home-id", "fallback");
+        metrics.route_event("read", "native error details");
+
+        let text = encode_text(&registry).unwrap();
+        let samples: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("afs_ownerfs_hixl_route_events_total{"))
+            .collect();
+        assert_eq!(samples.len(), 4);
+        for (op, reason, count) in [
+            ("read", "fallback", 2),
+            ("write", "bypass", 1),
+            ("open", "unsupported", 1),
+            ("link", "connect_failure", 1),
+        ] {
+            let expected = format!(r#"{{op="{op}",reason="{reason}"}} {count}"#);
+            assert!(samples.iter().any(|line| line.ends_with(&expected)));
+        }
     }
 }

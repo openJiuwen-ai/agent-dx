@@ -1,12 +1,32 @@
 //! Bounded creation request telemetry on a private monitoring listener.
 use crate::environment_service::EnvironmentService;
+use crate::oversubscription_config::PolicyState;
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::Instant;
 use tonic::{Code, Status};
+
+pub(crate) fn render_oversubscription(output: &mut String, state: PolicyState) {
+    let enabled = u8::from(state.current.is_some());
+    let ratios = state.current.unwrap_or_default();
+    let _ = writeln!(
+        output,
+        "# TYPE adx_apiserver_oversubscription_enabled gauge\n\
+         adx_apiserver_oversubscription_enabled {enabled}\n\
+         # TYPE adx_apiserver_oversubscription_ratio gauge\n\
+         adx_apiserver_oversubscription_ratio{{resource=\"cpu\"}} {}\n\
+         adx_apiserver_oversubscription_ratio{{resource=\"memory\"}} {}\n\
+         adx_apiserver_oversubscription_ratio{{resource=\"disk\"}} {}\n\
+         # TYPE adx_apiserver_oversubscription_reload_total counter\n\
+         adx_apiserver_oversubscription_reload_total{{outcome=\"success\"}} {}\n\
+         adx_apiserver_oversubscription_reload_total{{outcome=\"error\"}} {}",
+        ratios.cpu, ratios.memory, ratios.disk, state.successful_reloads, state.failed_reloads,
+    );
+}
 
 // These are the bounded outputs of classify/rejection_reason, never raw errors.
 const CREATE_REASONS: &[&str] = &[

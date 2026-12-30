@@ -54,7 +54,7 @@ pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
 #[cfg(test)]
 mod checkpoint_contention_tests;
 mod resume;
-pub(crate) use resume::ResumeAdmission;
+pub(crate) use resume::{ResumeAdmission, ResumeRejection};
 mod process_maintenance;
 mod snapshot_preparation;
 mod snapshots;
@@ -135,7 +135,9 @@ local facts = cjson.decode(ARGV[7])
 if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
 if (redis.call('HGET',KEYS[3],facts[4]) or '') ~= facts[5] then return 0 end
 local cleanup_cursor=12 + 2 * tonumber(ARGV[11])
-if ARGV[cleanup_cursor] ~= '' and redis.call('HEXISTS',KEYS[6],ARGV[cleanup_cursor]) ~= 0 then return 2 end
+for i=cleanup_cursor,#ARGV,2 do
+  if redis.call('HEXISTS',KEYS[6],ARGV[i]) ~= 0 then return 2 end
+end
 business_apply(KEYS[3],facts)
 redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
 redis.call('HSET',KEYS[3],facts[4],facts[6])
@@ -151,8 +153,8 @@ for _=1,tonumber(ARGV[11]) do
   if value == '' then redis.call('HDEL',KEYS[4],key) else redis.call('HSET',KEYS[4],key,value) end
   cursor=cursor+2
 end
-if ARGV[cursor] ~= '' then
-  maintenance_put(KEYS[6],ARGV[cursor],ARGV[cursor+1])
+for i=cleanup_cursor,#ARGV,2 do
+  maintenance_put(KEYS[6],ARGV[i],ARGV[i+1])
 end
 return 1
 "#;
@@ -1274,7 +1276,7 @@ impl RedisStore {
         receipt: &DeletedReceipt,
         counters: &CounterUpdate,
         catalog: Option<&volumes::Catalog>,
-        cleanup: Option<&adx_core::CheckpointCleanup>,
+        cleanup: &[adx_core::CheckpointCleanup],
     ) -> Result<bool> {
         let (expected_header, expected_environment) = expected;
         let field = format!("environment:{}", receipt.environment_id);
@@ -1308,16 +1310,14 @@ impl RedisStore {
         } else {
             cmd.arg(expected_header).arg(encode(header)?).arg("").arg(0);
         }
-        if let Some(task) = cleanup {
+        for task in cleanup {
             cmd.arg(task.id()).arg(encode(task)?);
-        } else {
-            cmd.arg("").arg("");
         }
         let values = Self::publication_values([(field.as_str(), None)])?;
         let mut write = self
             .publication_prepare(header.epoch, vec![field.clone()])
             .await;
-        if catalog.is_some() || cleanup.is_some() {
+        if catalog.is_some() || !cleanup.is_empty() {
             write.begin_write();
         } else {
             // This script compares the exact header bytes and writes the same
@@ -1742,7 +1742,7 @@ impl Session {
             if redis.call('HGET', KEYS[1], 'header') ~= ARGV[1] then return 0 end
             if redis.call('HEXISTS', KEYS[3], ARGV[2]) == 1 then return 1 end
             local old=redis.call('HGET', KEYS[2], ARGV[2])
-            if old and old ~= ARGV[3] then return 0 end
+            if old and old ~= ARGV[3] then return 2 end
             redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
             return 1
         "#,
@@ -1752,15 +1752,23 @@ impl Session {
             .arg(format!("{}:credentials", self.store.key))
             .arg(format!("{}:revoked-credentials", self.store.key))
             .arg(expected_header)
-            .arg(digest)
+            .arg(&digest)
             .arg(encoded);
-        let accepted: u64 = self.store.query(command).await?;
-        if accepted != 1 {
-            return Err(Error::Conflict);
+        match self.store.query::<u64>(command).await? {
+            1 => Ok(()),
+            // Read-only replay. A different encoding may describe the same
+            // credential. Never overwrite a concurrent update or tombstone.
+            2 if self.credential(&digest).await? == *credential => Ok(()),
+            _ => Err(Error::Conflict),
         }
-        Ok(())
     }
     pub async fn credential(&self, digest: &str) -> Result<crate::auth::Credential> {
+        self.credential_record(digest)
+            .await
+            .map(|(credential, _)| credential)
+    }
+
+    async fn credential_record(&self, digest: &str) -> Result<(crate::auth::Credential, String)> {
         let [header_value] = self.store.fields([HEADER.into()]).await?;
         self.header(&header_value)?;
         let mut command = redis::cmd("HGET");
@@ -1768,9 +1776,10 @@ impl Session {
             .arg(format!("{}:credentials", self.store.key))
             .arg(digest);
         let value: Option<String> = self.store.query(command).await?;
-        let value: crate::auth::Credential = decode(value.as_deref().ok_or(Error::NotFound)?)?;
-        value.validate()?;
-        Ok(value)
+        let raw = value.ok_or(Error::NotFound)?;
+        let credential: crate::auth::Credential = decode(&raw)?;
+        credential.validate()?;
+        Ok((credential, raw))
     }
 
     pub async fn get(&self, id: &str) -> Result<StoredEnvironment> {
@@ -2529,6 +2538,16 @@ impl Session {
         assignment: Assignment,
         request_id: &str,
     ) -> Result<StoredEnvironment> {
+        self.reserve_observed(spec, assignment, CreationSummary::new(request_id)?)
+            .await
+    }
+
+    pub(crate) async fn reserve_observed(
+        &self,
+        spec: EnvironmentSpec,
+        assignment: Assignment,
+        creation: CreationSummary,
+    ) -> Result<StoredEnvironment> {
         self.pin_volumes(&spec).await?;
         if let Some(id) = &spec.snapshot_id {
             let snapshot = self.get_snapshot(id).await?;
@@ -2544,7 +2563,7 @@ impl Session {
         }
         let record = StoredEnvironment {
             creation_generation: assignment.generation,
-            creation: Some(CreationSummary::new(request_id)?),
+            creation: Some(creation),
             last_interruption: None,
             volume_execution: None,
             resume: None,
@@ -2785,12 +2804,11 @@ impl Session {
             return Err(Error::Invalid("cleanup artifacts require Deleted".into()));
         }
         if !cleanup_artifacts.is_empty() {
-            adx_core::CheckpointCleanup {
-                assignment: result.assignment.clone(),
-                revision: result.revision,
-                artifacts: checkpoint_cleanup::normalized_artifacts(cleanup_artifacts),
-            }
-            .validate()?;
+            adx_core::CheckpointCleanup::batches(
+                &result.assignment,
+                result.revision,
+                cleanup_artifacts,
+            )?;
         }
         if !stopped.is_empty()
             && (session.is_empty()
@@ -2953,15 +2971,14 @@ impl Session {
                 && result.snapshot_source.is_none();
             // Keep artifact exclusion through retirement, including Redis
             // cancellation: a stale cleanup scan must not race a new reference.
-            let prepared_cleanup =
+            let (cleanup, _cleanup_guards) =
                 if result.state == EnvironmentState::Deleted || quota_failed_retirement {
                     self.prepare_checkpoint_cleanup(&stored_environment, &result, cleanup_artifacts)
                         .await?
                 } else {
-                    None
+                    (Vec::new(), Vec::new())
                 };
-            let cleanup = prepared_cleanup.as_ref().map(|(task, _guards)| task);
-            if cleanup.is_some() && catalog.is_none() {
+            if !cleanup.is_empty() && catalog.is_none() {
                 header.advance()?;
             }
             if result.state != EnvironmentState::Paused {
@@ -2986,7 +3003,7 @@ impl Session {
                 // independently of the shared historical statistics bucket.
                 if !session.is_empty()
                     && catalog.is_none()
-                    && cleanup.is_none()
+                    && cleanup.is_empty()
                     && result.spec.snapshot_id.is_none()
                     && result.checkpoint.is_none()
                     && stopped.is_empty()
@@ -3005,7 +3022,7 @@ impl Session {
                         &DeletedReceipt::from_result(&result, cleanup_artifacts)?,
                         &counters,
                         catalog.as_ref(),
-                        cleanup,
+                        &cleanup,
                     )
                     .await
             } else {
@@ -3016,7 +3033,11 @@ impl Session {
                     catalog.as_ref(),
                     Some(&counters),
                     &[],
-                    cleanup,
+                    match cleanup.as_slice() {
+                        [] => None,
+                        [task] => Some(task),
+                        _ => return Err(Error::Conflict),
+                    },
                 )
                 .await
             };

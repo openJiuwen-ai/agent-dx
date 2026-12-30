@@ -4,6 +4,10 @@
 
 `adx-run` 是 Agent DX 的可选 Agent 能力。你可以用模板定义 Agent 的镜像、资源和服务端口，为用户分配稳定的绑定，并在首次访问时或通过显式激活启动运行环境。业务服务可以通过 HTTP、WebSocket 或 SSH 接入，调用方也可以读写运行环境内的文件、执行命令。
 
+## 混合版本运行
+
+Gateway 和 Activator 之间的内部消息、服务发现记录、Binding 及共享池策略允许附加字段。读取已发布模板的暂停保留策略和快照准备任务的资源配置时，也会忽略新增的可选字段。内部消息和持久化数据使用原生 Serde 读取，不追踪未知字段路径。旧读者重新写入时可以丢弃这些字段。发布模板、激活、暂停和创建 Environment 时忽略普通扩展字段，按类型和脱敏字段路径限频告警，不记录值。已知字段、访问控制、挂载边界、模板版本和预热归属仍有独立校验。需要新行为的请求应等所有接收方支持后再启用，例如等待就绪或指定共享池成员。
+
 ## 快速开始
 
 以下步骤使用无 TLS、单租户模式。需要多租户鉴权或 TLS 时，请先选择相应的部署方式。[选择部署方式](deploy/quickstart.md#选择部署方式)
@@ -29,7 +33,7 @@
 2. `adx-activator` 解析实际模板版本和服务端口，为该身份创建或复用绑定，并通过 Environment API 申请运行环境。
 3. 环境就绪后，入口把请求转发给镜像中的业务服务。再次访问时沿用同一模板目标和绑定 ID。
 
-共享服务模板可通过别名启用实例池。Run Ingress 在显式配置的 Session 存储中为 HTTP、SSE 和 WebSocket 转发预留并结算名额。Activator 从 Redis 恢复池状态，按池汇集新会话需求，隔离失效成员并补足可服务容量。Environment 生命周期由 Core 管理。共享会话由 `X-ADX-Session` 请求头指定。仅带业务查询参数 `sessionId` 的请求沿用普通 AgentBinding 路径。[共享别名的 Session 请求](reference.md#共享别名的-session-请求)
+共享服务模板可通过别名启用实例池。Run Ingress 在显式配置的亲和键存储中为 HTTP、SSE 和 WebSocket 转发预留并结算名额。Activator 从 Redis 恢复池状态，按池汇集新亲和需求，隔离失效成员并补足可服务容量。Environment 生命周期由 Core 管理。共享亲和键由 `X-ADX-Affinity` 请求头指定。仅带业务查询参数 `sessionId` 的请求沿用普通 AgentBinding 路径。[共享别名的亲和键请求](reference.md#共享别名的亲和键请求)
 
 需要先创建 Agent、再发送业务请求时，调用 `activate` 显式创建绑定并启动运行环境，用 `status` 查询运行情况，用 `pause` 和 `resume` 暂停或恢复。调用方还可以通过 `/agent/files` 和 `/agent/exec` 读写 Environment 内的文件、执行命令。接口见 [显式激活、状态、暂停与恢复](reference.md#显式激活状态暂停与恢复) 和 [文件与命令访问](reference.md#文件与命令访问)。
 

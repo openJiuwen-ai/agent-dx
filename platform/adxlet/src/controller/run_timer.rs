@@ -5,7 +5,6 @@ use std::time::Duration;
 use tokio::time::Instant as Deadline;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct TimerHandoff {
     pub(crate) version: u32,
     pub(crate) saved_at_unix_ms: u64,
@@ -13,7 +12,6 @@ pub(crate) struct TimerHandoff {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct TimerEntry {
     pub(crate) environment_id: String,
     pub(crate) generation: u64,
@@ -337,25 +335,9 @@ impl Controller {
                 if let (Some((operation, path)), Some(checkpoint)) =
                     (prepared, self.services.checkpoint.clone())
                 {
-                    let cleanup = async {
-                        checkpoint
-                            .cooperation
-                            .abort_unstarted(&self.record, &operation.id)
-                            .await?;
-                        let references = checkpoint.store.capture_references(&path)?;
-                        checkpoint.store.discard_staged(&path).await?;
-                        self.record.execution_artifacts.retain(|artifact| {
-                            !references
-                                .iter()
-                                .any(|reference| reference.aliases(artifact))
-                        });
-                        self.capture_preparation = None;
-                        self.record.revision =
-                            self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
-                        self.durability = None;
-                        self.sync().await.map(|_| ())
-                    }
-                    .await;
+                    let cleanup = self
+                        .abort_rejected_capture(&checkpoint, &operation.id, &path)
+                        .await;
                     self.trace_observation_error("run.timeout.abort", &cleanup);
                 }
             }
@@ -430,7 +412,15 @@ mod tests {
             entries: vec![entry()],
         })
         .unwrap();
+        json["unknown"] = true.into();
         json["entries"][0]["unknown"] = true.into();
+        let restored: TimerHandoff = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            restored.entries[0].remaining_at(restored.saved_at_unix_ms, 1499),
+            1
+        );
+        assert_eq!(restored.entries[0].next_run_timeout_seconds, Some(17));
+        json["entries"][0]["timer_sequence"] = "invalid".into();
         assert!(serde_json::from_value::<TimerHandoff>(json).is_err());
     }
 

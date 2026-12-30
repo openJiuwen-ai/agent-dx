@@ -79,6 +79,13 @@ pub(crate) fn validate_operation(id: &str, revision: u64) -> Result<()> {
     }
     Ok(())
 }
+// A sealed input can still belong to a workload waiting for its failure reply.
+pub(crate) fn retained_workload(record: &EnvironmentRecord) -> Option<&str> {
+    let capture = record.observation.as_ref()?.capture.as_ref()?;
+    capture.retained_input.as_ref()?;
+    Some(&capture.operation_id)
+}
+
 #[async_trait]
 pub trait CheckpointCooperation: Send + Sync {
     async fn workload_status(
@@ -111,7 +118,8 @@ pub trait CheckpointCooperation: Send + Sync {
     ) -> Result<()> {
         self.prepare(record, operation_id).await
     }
-    /// Caller guarantees backend checkpoint has not been invoked.
+    /// Caller guarantees the backend never started capture, either locally
+    /// or via an explicit rejection from the backend before dispatch.
     async fn abort_unstarted(&self, record: &EnvironmentRecord, operation_id: &str) -> Result<()>;
 }
 #[async_trait]
@@ -134,6 +142,12 @@ impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
         let status = if self.uses_stream() {
             match self.pending_checkpoint(record)? {
                 Some(status) => status,
+                // No observation after a disconnect is not an acknowledgement.
+                None if retained_workload(record).is_some() => {
+                    return Err(Error::Unavailable(
+                        "workload checkpoint status unknown".into(),
+                    ))
+                }
                 None => return Ok(None),
             }
         } else {

@@ -159,6 +159,7 @@ struct SharedAclState {
     std::mutex mutex;
     size_t process_leases = 0;
     bool owns_process_init = false;
+    bool visibility_confirmed = false;
     std::map<int32_t, size_t> device_leases;
 };
 
@@ -219,7 +220,7 @@ uint64_t elapsed_nanoseconds(std::chrono::steady_clock::time_point start,
     return elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0;
 }
 
-uint32_t acquire_acl_leases(Runtime *runtime, char *error, size_t error_len) {
+uint32_t acquire_acl_leases(Runtime *runtime, uint8_t &step, char *error, size_t error_len) {
     SharedAclState &state = shared_acl_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (!runtime->acl_process_lease) {
@@ -230,6 +231,7 @@ uint32_t acquire_acl_leases(Runtime *runtime, char *error, size_t error_len) {
             } else if (init_status == ACL_ERROR_REPEAT_INITIALIZE) {
                 state.owns_process_init = false;
             } else {
+                step = AFS_HIXL_STEP_ACL_INIT;
                 return acl_status(init_status, error, error_len, "aclInit");
             }
         }
@@ -239,6 +241,26 @@ uint32_t acquire_acl_leases(Runtime *runtime, char *error, size_t error_len) {
         }
         ++state.process_leases;
         runtime->acl_process_lease = true;
+        // Hold the process lease through rollback, including a failed visibility
+        // probe. Share one successful probe across lanes, never a device choice.
+        if (state.process_leases == 1) {
+            uint32_t count = 0;
+            const aclError status = aclrtGetDeviceCount(&count);
+            if (status != ACL_SUCCESS) {
+                step = AFS_HIXL_STEP_DEVICE_COUNT;
+                return acl_status(status, error, error_len, "aclrtGetDeviceCount");
+            }
+            if (count == 0) {
+                step = AFS_HIXL_STEP_NO_VISIBLE_DEVICE;
+                write_error(error, error_len, "aclrtGetDeviceCount reported no visible devices");
+                return kUnsupported;
+            }
+            state.visibility_confirmed = true;
+        } else if (!state.visibility_confirmed) {
+            // A failed first probe still owns a lease until cleanup completes.
+            write_error(error, error_len, "ACL visibility probe rollback incomplete");
+            return kFailed;
+        }
     }
     if (!runtime->acl_device_lease) {
         auto [device, inserted] = state.device_leases.try_emplace(runtime->device_id, 0);
@@ -254,6 +276,7 @@ uint32_t acquire_acl_leases(Runtime *runtime, char *error, size_t error_len) {
             if (inserted) {
                 state.device_leases.erase(device);
             }
+            step = AFS_HIXL_STEP_SET_DEVICE;
             return acl_status(status, error, error_len, "aclrtSetDevice");
         }
         ++device->second;
@@ -297,6 +320,7 @@ uint32_t release_acl_leases(Runtime *runtime, char *error, size_t error_len) {
         --state.process_leases;
         runtime->acl_process_lease = false;
         if (state.process_leases == 0) {
+            state.visibility_confirmed = false;
             state.owns_process_init = false;
         }
     }
@@ -441,17 +465,19 @@ void cleanup_failed_start(std::unique_ptr<Runtime> &holder, void **out_runtime) 
     }
 }
 
-uint32_t initialize_acl(Runtime *runtime, char *error, size_t error_len) {
-    uint32_t status = acquire_acl_leases(runtime, error, error_len);
+uint32_t initialize_acl(Runtime *runtime, uint8_t &step, char *error, size_t error_len) {
+    uint32_t status = acquire_acl_leases(runtime, step, error, error_len);
     if (status != kSuccess) {
         return status;
     }
     const aclError context_status = aclrtCreateContext(&runtime->context, runtime->device_id);
     if (context_status != ACL_SUCCESS) {
+        step = AFS_HIXL_STEP_CREATE_CONTEXT;
         return acl_status(context_status, error, error_len, "aclrtCreateContext");
     }
     runtime->context_created = true;
     const aclError current_status = aclrtSetCurrentContext(runtime->context);
+    if (current_status != ACL_SUCCESS) { step = AFS_HIXL_STEP_SET_CONTEXT; }
     return acl_status(current_status, error, error_len, "aclrtSetCurrentContext");
 }
 
@@ -761,6 +787,9 @@ static uint32_t start_hixl(bool reply_receives,
     if (out_runtime != nullptr) {
         *out_runtime = nullptr;
     }
+    if (out_capabilities != nullptr) {
+        *out_capabilities = {};
+    }
     if (out_hccs_domain_id != nullptr) {
         *out_hccs_domain_id = 0;
     }
@@ -844,17 +873,18 @@ static uint32_t start_hixl(bool reply_receives,
         runtime->window_bytes = window_bytes;
         runtime->receive.resize(receive_slots);
         runtime->exports.resize(export_slots);
-        uint32_t status = initialize_acl(runtime, error, error_len);
+        auto &caps = *out_capabilities;
+        auto &step = caps.reserved[0];
+        uint32_t status = initialize_acl(runtime, step, error, error_len);
         if (status != kSuccess) {
             cleanup_failed_start(holder, out_runtime);
             return status;
         }
-        *out_capabilities = {};
-        auto &caps = *out_capabilities;
         afs_hixl_capabilities::probe_versions(caps);
         const bool runtime_ok = meets_sdk_floor(device_id, "runtime", caps.cann_runtime);
         const bool hixl_ok = meets_sdk_floor(device_id, "hixl", caps.hixl);
         if (!runtime_ok || !hixl_ok) {
+            step = AFS_HIXL_STEP_VERSION_UNSUPPORTED;
             if (error && error_len) {
                 std::snprintf(error, error_len, "AFS requires %s >= 9.2.0; found %s",
                               runtime_ok ? "HIXL" : "CANN Runtime", runtime_ok ? caps.hixl : caps.cann_runtime);
@@ -867,6 +897,11 @@ static uint32_t start_hixl(bool reply_receives,
         if (soc && strnlen(soc, sizeof(caps.soc)) < sizeof(caps.soc)) {
             std::snprintf(caps.soc, sizeof(caps.soc), "%s", soc);
         }
+        if ((ub_ctp || hccs) && caps.soc[0] == '\0') {
+            write_error(error, error_len, "aclrtGetSocName did not return a valid device family");
+            cleanup_failed_start(holder, out_runtime);
+            return kFailed;
+        }
         if (ub_ctp) {
             std::fprintf(stderr, "AFS_HIXL_UB_CTP device=%d soc=%s\n", device_id,
                          soc != nullptr && *soc != '\0' ? soc : "unknown");
@@ -874,6 +909,7 @@ static uint32_t start_hixl(bool reply_receives,
             constexpr size_t length = sizeof(family) - 1;
             if (soc == nullptr || std::strncmp(soc, family, length) != 0 ||
                 (soc[length] >= '0' && soc[length] <= '9')) {
+                step = AFS_HIXL_STEP_UNSUPPORTED_SOC;
                 write_error(error, error_len, "UB CTP requires an Ascend950 series device");
                 cleanup_failed_start(holder, out_runtime);
                 return kUnsupported;
@@ -886,6 +922,7 @@ static uint32_t start_hixl(bool reply_receives,
                 "Ascend910_9391", "Ascend910_9381", "Ascend910_9392", "Ascend910_9382",
                 "Ascend910_9372", "Ascend910_9362"};
             if (soc == nullptr || a3_socs.find(soc) == a3_socs.end()) {
+                step = AFS_HIXL_STEP_UNSUPPORTED_SOC;
                 write_error(error, error_len, "HCCS requires a supported A3 device");
                 cleanup_failed_start(holder, out_runtime);
                 return kUnsupported;
@@ -894,9 +931,15 @@ static uint32_t start_hixl(bool reply_receives,
         if (hccs || ub_ctp) {
             int64_t domain = -1;
             const aclError domain_status = aclrtGetDeviceInfo(static_cast<uint32_t>(device_id), ACL_DEV_ATTR_SUPER_POD_ID, &domain);
+            if (domain_status != ACL_SUCCESS) {
+                step = AFS_HIXL_STEP_DOMAIN_LOOKUP;
+                status = acl_status(domain_status, error, error_len, "aclrtGetDeviceInfo");
+                cleanup_failed_start(holder, out_runtime);
+                return status;
+            }
             // HIXL builds UB CTP net_instance_id as superpod_<uint32 ID>.
-            if (domain_status != ACL_SUCCESS || domain < 0 ||
-                (ub_ctp && domain > std::numeric_limits<uint32_t>::max())) {
+            if (domain < 0 || (ub_ctp && domain > std::numeric_limits<uint32_t>::max())) {
+                step = AFS_HIXL_STEP_DOMAIN_LOOKUP;
                 write_error(error, error_len, ub_ctp ? "UB CTP cannot verify the device super-pod identity" :
                                                        "HCCS cannot verify the device super-pod identity");
                 cleanup_failed_start(holder, out_runtime);
@@ -920,11 +963,13 @@ static uint32_t start_hixl(bool reply_receives,
 #pragma GCC diagnostic pop
             register_entry = reinterpret_cast<const void *>(entry);
 #endif
+            step = AFS_HIXL_STEP_FABRIC_PROVIDER;
             status = runtime->fabric_provider.open(error, error_len, register_entry);
             if (status != kSuccess) {
                 cleanup_failed_start(holder, out_runtime);
                 return status;
             }
+            step = AFS_HIXL_STEP_UNKNOWN;
             caps.allocator = runtime->fabric_provider.uses_adxl() ? 1U : 2U;
             options.emplace(hixl::AscendString(hixl::OPTION_ENABLE_USE_FABRIC_MEM), hixl::AscendString("1"));
             if (fabric_options != nullptr) {
@@ -972,6 +1017,7 @@ static uint32_t start_hixl(bool reply_receives,
         const hixl::AscendString local_engine(engine_id);
         // For mapped windows, a throw from Initialize does not prove the engine is idle.
         runtime->poisoned = fabric || ub_ctp;
+        step = AFS_HIXL_STEP_ENGINE_INITIALIZE;
         status = runtime->engine.Initialize(local_engine, options);
         // A timed-out initialization of a mapped transport may still own device resources.
         runtime->poisoned = (fabric && status == kTimeout) || (ub_ctp && status != kSuccess);
@@ -983,6 +1029,7 @@ static uint32_t start_hixl(bool reply_receives,
             return status;
         }
         runtime->engine_initialized = true;
+        step = AFS_HIXL_STEP_ALLOCATION_REGISTRATION;
         if (fabric) {
             afs_hixl_numa::ScopedDeviceCpus cpus(runtime->fabric_provider.uses_adxl() ? device_id : -1);
             status = register_fabric_slab(runtime, runtime->fabric_receive, runtime->receive, error, error_len);
@@ -1010,6 +1057,7 @@ static uint32_t start_hixl(bool reply_receives,
             cleanup_failed_start(holder, out_runtime);
             return status;
         }
+        step = AFS_HIXL_STEP_UNKNOWN;
         *out_runtime = runtime;
         *out_hccs_domain_id = runtime->hccs_domain_id;
         holder.release();

@@ -69,11 +69,7 @@ pub fn is_oci_digest(value: &str) -> bool {
 /// Effective OCI image supplied to the runtime, if content-addressed.
 /// Explicit execution rootfs takes precedence over the top-level image.
 pub fn immutable_oci_rootfs(spec: &crate::EnvironmentSpec) -> Option<&str> {
-    let image = match spec.execution.rootfs.as_ref().map(|root| &root.source) {
-        Some(crate::execution::StorageSource::Image(image)) => image,
-        None => &spec.image,
-        Some(_) => return None,
-    };
+    let image = spec.rootfs_image()?;
     let (repository, digest) = image.split_once('@')?;
     (!repository.is_empty() && is_oci_digest(digest)).then_some(image)
 }
@@ -91,6 +87,9 @@ pub struct CheckpointArtifact {
 /// A task is acknowledged only after every artifact has been removed idempotently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointCleanup {
+    /// Zero retains the original task key and serialized bytes for pending ACKs.
+    #[serde(default, skip_serializing_if = "CheckpointCleanup::first_batch")]
+    pub batch: u32,
     pub assignment: crate::Assignment,
     pub revision: u64,
     pub artifacts: Vec<CheckpointArtifact>,
@@ -106,6 +105,35 @@ impl CheckpointArtifact {
 }
 
 impl CheckpointCleanup {
+    pub const MAX_ARTIFACTS: usize = 1024;
+
+    fn first_batch(batch: &u32) -> bool {
+        *batch == 0
+    }
+
+    /// Split a canonical retirement payload before putting any task in the outbox.
+    pub fn batches(
+        assignment: &crate::Assignment,
+        revision: u64,
+        artifacts: &[CheckpointArtifact],
+    ) -> crate::Result<Vec<Self>> {
+        artifacts
+            .chunks(Self::MAX_ARTIFACTS)
+            .enumerate()
+            .map(|(index, chunk)| {
+                let task = Self {
+                    assignment: assignment.clone(),
+                    revision,
+                    batch: u32::try_from(index)
+                        .map_err(|_| crate::Error::Invalid("too many cleanup batches".into()))?,
+                    artifacts: chunk.to_vec(),
+                };
+                task.validate()?;
+                Ok(task)
+            })
+            .collect()
+    }
+
     // An incomplete capture may have size zero; deletion still needs its identity.
     // RestorePoint validation separately rejects incomplete captures.
     pub fn validate(&self) -> crate::Result<()> {
@@ -114,7 +142,7 @@ impl CheckpointCleanup {
             || self.assignment.generation == 0
             || self.revision == 0
             || self.artifacts.is_empty()
-            || self.artifacts.len() > 1024
+            || self.artifacts.len() > Self::MAX_ARTIFACTS
             || self
                 .artifacts
                 .iter()
@@ -129,13 +157,18 @@ impl CheckpointCleanup {
 
     pub fn id(&self) -> String {
         // A byte-length prefix keeps arbitrary Environment IDs unambiguous.
-        format!(
+        let id = format!(
             "{}:{}:{}:{}",
             self.assignment.environment_id.len(),
             self.assignment.environment_id,
             self.assignment.generation,
             self.revision
-        )
+        );
+        if self.batch == 0 {
+            id
+        } else {
+            format!("{id}:{}", self.batch)
+        }
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

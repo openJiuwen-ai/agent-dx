@@ -14,6 +14,23 @@ For Worker and registry preparation, installation, and the first Environment, se
 | `embedded` | `embedded` | Omits `Deployment/ingress` and `ServiceAccount/adx-ingress`; merges logical `ingress` service (`adxctl` writes `ingress_control`) into `adx-apiserver` and routes `Service/ingress` to `app: apiserver`. |
 | `disabled` | `standalone` | Renders API Server management entrypoint only; omits Core data-plane Ingress `Deployment` and `Service` (for example when pairing with [recipes/adx-run/deploy/helm/](../../recipes/adx-run/deploy/helm/Chart.yaml)). |
 
+## Rootfs image affinity
+
+By default, Pack and Spread prefer nodes in the selected Shard with a same-tenant
+Environment using the same custom image URL. Spread may use fewer nodes for a
+burst of same-image requests. See [scheduling rules](../../platform/crates/scheduling/README.md#custom-rootfs-image-affinity).
+
+The chart omits the Coordinator field when enabled, including with
+`--set scheduling.image_affinity=true`. An older Coordinator can read the
+default configuration and keeps its previous placement behavior. The preference
+takes effect when an upgraded Coordinator becomes primary.
+
+To opt out, set `scheduling.image_affinity=false` after all Coordinators have
+been upgraded. Before rolling back the Coordinator image alone, remove the
+override and render the default configuration again. Older binaries reject the
+field even when it is false. A rollback to a chart revision predating the
+option restores its original configuration.
+
 ## Usage
 
 ```bash
@@ -189,7 +206,7 @@ sandbox_network:
 ## Cluster resource oversubscription
 
 The default `oversubscription: null` preserves caller requests and limits.
-Set a top-level object to enable the policy for all API Server replicas:
+Set a top-level object to enable the policy for all API Server replicas.
 
 ```yaml
 oversubscription:
@@ -199,11 +216,24 @@ oversubscription:
 ```
 
 An explicit object, including `{}` or all ratios set to 1, enables limit-based
-requests. Each omitted ratio in that object defaults to 1 and must be at least 1;
-fractional ratios are supported. Setting the value to `null` disables the policy.
-The chart passes these values to API Server in standalone, embedded and disabled
-Ingress modes. For fresh Environment requests, API Server preserves execution
+requests. Each omitted ratio in that object defaults to 1. Ratios can be fractional
+and must be at least 1. Setting the value to `null` disables the policy.
+
+Upgrade Coordinator before changing live ratios so that Pending retries can
+reuse their first admitted resources while API Server replicas converge.
+Upgrade the chart with an API Server image that supports
+`oversubscription_file`. The chart writes this key even when the policy is
+disabled, and older API Server images reject it at startup. To roll back to
+an older image, restore the corresponding chart configuration in the same
+rollback.
+
+Run `helm upgrade` with the updated values. Ratio-only changes update the
+`adx-oversubscription` ConfigMap without restarting API Server Pods. Each
+replica reloads the policy as kubelet projects the update, so replicas can
+apply the change at different times. An invalid update retains the last policy.
+
+For fresh Environment requests, API Server preserves execution
 limits and reserves `ceil(limit / ratio)` for scheduling. A supplied positive
-limit wins over the request; when only request is supplied it becomes the limit.
+limit wins over the request. When only a request is supplied, it becomes the limit.
 Existing Environments and snapshot restores keep their saved resource values.
 See the [API contract](../../platform/api/http/environment-create.md).

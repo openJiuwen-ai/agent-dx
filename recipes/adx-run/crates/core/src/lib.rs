@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod activator;
+pub mod affinity;
 pub mod cache;
 pub mod capabilities;
 pub mod environment;
@@ -15,8 +16,7 @@ pub mod parameters;
 pub mod prewarm;
 pub mod probes;
 pub mod service_pool;
-pub mod session;
-pub use adx_core::redis_url;
+pub use adx_core::{compat, redis_url, reject_ignored_fields};
 pub mod target;
 pub mod transport;
 pub mod volumes;
@@ -77,7 +77,6 @@ fn hex_key(bytes: Vec<u8>) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Scope {
     pub tenant: String,
     pub template: String,
@@ -168,14 +167,12 @@ pub enum Protocol {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Service {
     pub protocol: Protocol,
     pub port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Resources {
     pub cpu_millis: u64,
     pub memory_mib: u64,
@@ -211,12 +208,31 @@ const fn is_true(value: &bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TemplateDraft {
+    // Only the platform can attach a prewarm recipe or override these fields.
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "prewarm_recipe",
+        deserialize_with = "reject_prewarm"
+    )]
+    prewarm: (),
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "version",
+        alias = "golden_seed_profile",
+        alias = "execution_image",
+        alias = "entrypoint",
+        alias = "working_dir",
+        alias = "user",
+        alias = "affinity_idle_timeout_seconds"
+    )]
+    reserved: compat::Unsupported,
     pub name: String,
     pub image: String,
     pub isolation_runtime: String,
-    /// Opt in to serving isolated Sessions from a shared Harness.
+    /// Opt in to serving isolated affinity keys from a shared Harness.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_service: bool,
     /// Default admission wait for this published version, in milliseconds.
@@ -252,13 +268,12 @@ pub struct TemplateDraft {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TemplateVersion {
     pub name: String,
     pub version: String,
     pub image: String,
     pub isolation_runtime: String,
-    /// Opt in to serving isolated Sessions from a shared Harness.
+    /// Opt in to serving isolated affinity keys from a shared Harness.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_service: bool,
     /// Default admission wait for this published version, in milliseconds.
@@ -295,6 +310,12 @@ pub struct TemplateVersion {
     pub readiness_probe: Option<probes::ReadinessProbe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healthcheck: Option<probes::Healthcheck>,
+}
+
+fn reject_prewarm<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "reserved template field `prewarm_recipe`",
+    ))
 }
 
 impl TemplateDraft {
@@ -343,6 +364,8 @@ impl TemplateDraft {
 impl From<&TemplateVersion> for TemplateDraft {
     fn from(template: &TemplateVersion) -> Self {
         Self {
+            prewarm: (),
+            reserved: compat::Unsupported,
             name: template.name.clone(),
             image: template.image.clone(),
             isolation_runtime: template.isolation_runtime.clone(),
@@ -506,7 +529,6 @@ pub enum BindingPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AgentBinding {
     pub scope: Scope,
     pub generation: String,
@@ -525,7 +547,6 @@ pub struct AgentBinding {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CreationAttempt {
     pub number: u64,
     pub retry_after_unix_ms: u64,
@@ -533,7 +554,6 @@ pub struct CreationAttempt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EnvironmentRef {
     pub version: String,
     pub environment_id: String,
@@ -563,7 +583,6 @@ pub enum SecondaryIntent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SecondaryEnv {
     pub environment: EnvironmentRef,
     pub intent: SecondaryIntent,

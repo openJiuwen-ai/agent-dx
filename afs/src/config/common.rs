@@ -7,7 +7,8 @@ use std::path::Path;
 /// The TOML layer (`--config`), or defaults when no file is given.
 pub(super) fn read_file(path: Option<&Path>) -> Result<FileConfig> {
     let file: FileConfig = match path {
-        Some(path) => toml::from_str(&std::fs::read_to_string(path)?)
+        Some(path) => toml::Deserializer::parse(&std::fs::read_to_string(path)?)
+            .and_then(adx_compat::deserialize)
             .map_err(|error| invalid(error.to_string()))?,
         None => FileConfig::default(),
     };
@@ -162,4 +163,50 @@ pub(super) fn validate_process(cfg: &Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn root_and_read_tuning_extensions_preserve_known_settings() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let parse = |text: &str| {
+        std::fs::write(file.path(), text).unwrap();
+        read_file(Some(file.path()))
+    };
+    for text in [
+        "[dfs_read_pipeline]\nmax_rpcs = 7",
+        "unknown_node_switch = true\n[dfs_read_pipeline]\nmax_rpcs = 7\nfuture_window = 64",
+    ] {
+        assert_eq!(parse(text).unwrap().dfs_read_pipeline.unwrap().max_rpcs, 7);
+    }
+    assert!(parse("[dfs_read_pipeline]\nmax_rpcs = 'bad'").is_err());
+    assert!(parse("[connectors.future]\nenabled = false").is_ok());
+    assert!(parse("[connectors.future]\nenabled = true").is_err());
+    #[cfg(not(feature = "overlaybd-connector"))]
+    assert!(parse("[connectors.overlaybd]\nenabled = true").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn backend_and_connector_options_accept_tuning_hints() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let text = r#"
+[dfs_external_backend]
+store_id = "store"
+generation = "g"
+endpoint = "https://example.org"
+bucket = "bucket"
+region = "region"
+future_batch = 2
+
+[connectors.nydus]
+future_window = 4
+max_requests = 8
+"#;
+    std::fs::write(file.path(), text).unwrap();
+    let cfg = read_file(Some(file.path())).unwrap();
+    assert_eq!(cfg.dfs_external_backend.unwrap().bucket, "bucket");
+    assert_eq!(cfg.connectors.unwrap().nydus.max_requests, 8);
+    std::fs::write(file.path(), text.replace("= 8", "= 'bad'")).unwrap();
+    assert!(read_file(Some(file.path())).is_err());
 }

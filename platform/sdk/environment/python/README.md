@@ -301,7 +301,7 @@ The Coordinator inherits the source image/runtime and resolves resource override
 
 For S3, AFS and JuiceFS snapshots, omitting placement constraints automatically adds a soft preference for the snapshot's source node, including selection of its scheduling shard. This can reuse a node-local cache, but does not guarantee a cache hit. If the source is unavailable, lacks resources or fails a hard constraint, another eligible node can restore from shared storage without waiting for the source. Explicit placement policies take precedence over this default. Snapshot-based creates use Coordinator scheduling even when the API Server enables `local_first`; no extra SDK argument is required. Concurrent creates retain independent identities and reservations, while retries of one identity reuse its assignment.
 
-The source briefly pauses during snapshot creation and resumes before success. A reusable snapshot is not consumed by cloning; deletion returns `SNAPSHOT_IN_USE` while references remain. See [storage and cloning](../../../../docs/testing/snapshot-storage.md).
+The source briefly pauses during snapshot creation and resumes before success. Cloning leaves the snapshot reusable. Deletion of a regular distributed filesystem snapshot with verified deferred reclamation support closes admission and defers physical cleanup until existing readers release their inputs. After deletion, Get returns HTTP 404 and List omits the snapshot. An admitted restore can still complete or retry. Other in-use snapshots return `SNAPSHOT_IN_USE`. See [storage and cloning](../../../../docs/testing/snapshot-storage.md).
 
 Later dual-clone FC runs exposed a network failure, tracked in the [investigation](https://gitcode.com/openJiuwen/agent-dx/blob/refactor/docs/testing/2026-09-16-fc-clone-network.md); successful earlier batches do not close that issue.
 
@@ -457,6 +457,96 @@ Expired or unavailable checkpoints return HTTP 409 `ENV_UNAVAILABLE`, `retry: ne
 
 A timeout may leave the durable operation pending. If every node rejects admission,
 rejected nodes are excluded for a 30-second capacity round before reevaluation.
+
+### Pausing while an inference request waits
+
+With `inference_wait_pause` the SDK pauses the environment on its own while a
+streaming inference request is waiting for its response, and resumes it when the
+response arrives:
+
+```python
+from adx_environment import Environment
+from adx_environment.inference_trigger import InferenceWaitPolicy
+
+environment = Environment(
+    image="python:3.12-slim",
+    upstream="127.0.0.1:8000",
+    tunnel_http_timeout_seconds=3600,
+    inference_wait_pause=InferenceWaitPolicy(threshold_seconds=300),
+)
+```
+
+The environment is paused once the oldest streaming inference request has waited
+`threshold_seconds`, only streaming inference requests are in flight and no
+application WebSocket is open. Omit the policy, or pass
+`inference_wait_pause=None`, to keep the tunnel as it is without this feature:
+nothing pauses or resumes on its own.
+
+The feature needs an Execd that speaks tunnel protocol version 3; the version is
+negotiated on every tunnel connection. With an older Execd the policy has no
+effect: nothing pauses, the SDK keeps no copy of a response and requests are
+served as without the policy. The SDK logs a warning when the negotiated version
+is lower.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `threshold_seconds` | 1800 | How long the oldest streaming inference request must have waited before the environment is paused |
+| `max_concurrent_pauses` | 2 | How many environments may be paused this way at once. Environments that share one `InferenceWaitPolicy` instance share this cap |
+| `rescue_window_seconds` | 30 | How long a response the SDK collected but could not finish delivering is kept while the tunnel is reachable |
+
+The policy applies to POST requests to the OpenAI- and Anthropic-style inference
+paths (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
+`/v1/embeddings`, `/v1/messages` and `/v1/messages/count_tokens`) whose JSON body
+sets `"stream": true`. Pass `inference_detector` to use a different rule.
+
+A request pauses its environment only while it is still open. The wait the
+environment allows a request, `tunnel_http_timeout_seconds`, is 600 seconds by
+default, and the HTTP client inside the environment may give up sooner. Both
+must be longer than `threshold_seconds` plus the time the response needs, or the
+request ends before a pause can help.
+
+#### Retries and charges
+
+Every request is independent: the SDK never merges two requests and never
+answers one with another's response, not even when their bytes are identical.
+Two situations are therefore different.
+
+- **The same request reconnects.** The tunnel drops and returns while a request's
+  response is still being delivered. The SDK keeps that response and continues
+  from the byte offset the environment has acknowledged. The inference runs
+  once, so the upstream receives one request. This also holds when the tunnel
+  returns only after the request's own wait has passed: Execd gives a request
+  that waited across a checkpoint a fresh wait, and the SDK keeps the response
+  for it.
+- **The caller retries.** The caller disconnects or times out and sends the same
+  request again. This is a new inference: the upstream is called again, the
+  answer may differ and the provider may charge again. That holds for a
+  byte-identical request sent within `rescue_window_seconds` too. The setting is
+  a retention time, not a window in which retries are deduplicated.
+
+To avoid a second charge, keep the original request open rather than sending it
+again, and make its waits long enough for a pause, as described above. Where a
+retry cannot be avoided, treat it as a separate inference, for example by sending
+an idempotency key if the provider offers one.
+
+A response that could not be delivered is released once `rescue_window_seconds`
+has passed without delivery progress. While the tunnel is unreachable it is kept
+instead for one HTTP timeout, counted from the moment the response became
+undeliverable: it is complete and the tunnel is down. The SDK takes the timeout
+from its own HTTP timeout, `http_timeout_seconds` (600 seconds by default). It is
+not counted from the request, because a restore may arrive after the request's
+own wait has passed and the caller may still be waiting.
+
+Once the timeout has passed, the SDK drops the response, stops waiting for the
+tunnel and logs that it did. The request's ID stays on record: if Execd still
+waits for the request when the tunnel returns, the SDK answers with an error
+instead of running the inference again. A request whose response had not started
+then receives `502` with the SDK's message, and a response that was partly
+delivered ends with an error. The caller may send the request again, which is a
+new inference as described above.
+
+When Execd reports that the caller's connection is gone, a response collected
+for it is released at once.
 
 ## Recovery methods
 
@@ -1093,7 +1183,7 @@ eviction wakes pending waits and releases their output budget for other commands
 Output written after the capture deadline is discarded from the command result.
 To retain output beyond that budget, redirect it to a file and download it.
 The capture deadline does not terminate a background child that outlives the
-tracked process. The `run()` and `wait()` call signatures are unchanged. Use SDK
+tracked process. Existing `run()` and `wait()` calls need no changes. Use SDK
 0.1.0rc18 or later for foreground runs: after the local execution deadline it
 allows one normal observation interval to retrieve a result still being
 published. This does not renew the execution or output-capture budget.

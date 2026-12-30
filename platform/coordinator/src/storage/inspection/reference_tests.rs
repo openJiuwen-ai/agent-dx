@@ -412,6 +412,7 @@ async fn maintenance_reference_checks_do_not_rebuild_100k_snapshots_and_holds() 
     let start = std::time::Instant::now();
     for id in 0..16 {
         let cleanup = adx_core::CheckpointCleanup {
+            batch: 0,
             assignment: Assignment {
                 environment_id: format!("retired-{id}"),
                 node_id: "node".into(),

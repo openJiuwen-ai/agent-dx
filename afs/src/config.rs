@@ -151,20 +151,17 @@ impl From<DfsReplicaFailurePolicy> for crate::dfs::ReplicaFailurePolicy {
 /// Administrator-enabled OwnerFs workspace bind mount entry.
 /// The name is a single first-level OwnerFs workspace under the mount root.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkspaceBindConfig {
     pub workspace: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkspaceApiConfig {
     pub listen: SocketAddr,
 }
 
 /// Optional private checkpoint import service on AFS Node only.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CheckpointStoreConfig {
     pub socket_path: PathBuf,
     pub data_root: PathBuf,
@@ -173,10 +170,18 @@ pub struct CheckpointStoreConfig {
     pub export_host: Ipv4Addr,
 }
 
+pub(crate) const JIUWENSWARM_HOME: &str = "/root/.jiuwenswarm";
+
+/// Initialize new OwnerFs workspaces from the local JiuwenSwarm installation.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceInitConfig {
+    pub enabled: bool,
+}
+
 /// External object storage durability. Deployment of the S3 service is external
 /// to AFS. Credentials remain in the process environment or an administrator file.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct DfsExternalBackendConfig {
     pub store_id: String,
     pub generation: String,
@@ -217,7 +222,6 @@ pub(crate) const MAX_DFS_EXTERNAL_CACHE_CAPACITY_BYTES: u64 = 1 << 40;
 
 /// Bounded asynchronous cache. Neither pending nor disk data is a durable replica.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct DfsExternalCacheConfig {
     pub directory: PathBuf,
     pub capacity_bytes: u64,
@@ -230,7 +234,6 @@ pub struct DfsExternalCacheConfig {
 /// Optional native Peer read disk cache. It carries no durability or authority.
 /// Payload memory is temporary; there is no resident RAM cache configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct DfsPeerCacheConfig {
     pub directory: PathBuf,
     pub capacity_bytes: u64,
@@ -692,8 +695,7 @@ impl Cli {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-/// TOML 输入层。拒绝未知字段，让拼错开关在启动时失败，而不是静默使用默认行为。
+/// TOML inputs accept optional extensions. Known values and explicit plugin selections are validated.
 struct FileConfig {
     #[serde(default)]
     management: crate::management::ManagementConfig,
@@ -756,6 +758,7 @@ struct FileConfig {
     ownerfs_workspace_bind: Option<WorkspaceBindConfig>,
     ownerfs_workspace_api: Option<WorkspaceApiConfig>,
     checkpoint_store: Option<CheckpointStoreConfig>,
+    ownerfs_workspace_init: Option<WorkspaceInitConfig>,
     ownerfs_workspace_default_user: Option<String>,
     ownerfs_workspace_default_uid: Option<u32>,
     ownerfs_workspace_default_gid: Option<u32>,
@@ -928,6 +931,7 @@ pub struct Config {
     pub ownerfs_workspace_bind: Option<WorkspaceBindConfig>,
     pub ownerfs_workspace_api: Option<WorkspaceApiConfig>,
     pub checkpoint_store: Option<CheckpointStoreConfig>,
+    pub ownerfs_workspace_init: WorkspaceInitConfig,
     pub ownerfs_workspace_default_user: String,
     pub ownerfs_workspace_default_uid: Option<u32>,
     pub ownerfs_workspace_default_gid: Option<u32>,
@@ -1219,6 +1223,7 @@ impl Config {
             ownerfs_workspace_bind: file.ownerfs_workspace_bind,
             ownerfs_workspace_api: file.ownerfs_workspace_api,
             checkpoint_store: file.checkpoint_store,
+            ownerfs_workspace_init: file.ownerfs_workspace_init.unwrap_or_default(),
             ownerfs_workspace_default_user: file
                 .ownerfs_workspace_default_user
                 .unwrap_or_else(|| "agentos".into()),
@@ -1974,5 +1979,48 @@ mod read_concurrency_config_tests {
         let cli =
             Cli::try_parse_from(["afs-node", "--fs", BACKEND, "--fuse-max-tasks", "0"]).unwrap();
         assert!(Config::resolve(Role::Node, cli).is_err());
+    }
+}
+
+#[cfg(test)]
+mod workspace_init_tests {
+    use super::*;
+
+    fn resolve(config: &str) -> Result<Config> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), format!("auth_mode='plain'\n{config}")).unwrap();
+        Config::resolve(
+            Role::Node,
+            Cli::parse_from([
+                "afs-node",
+                "--fs",
+                "ownerfs",
+                "--config",
+                file.path().to_str().unwrap(),
+            ]),
+        )
+    }
+
+    #[test]
+    fn workspace_init_defaults_off_and_defers_source_lookup() {
+        assert!(!resolve("").unwrap().ownerfs_workspace_init.enabled);
+        let disabled = resolve("[ownerfs_workspace_init]").unwrap();
+        assert!(!disabled.ownerfs_workspace_init.enabled);
+        let enabled = resolve("[ownerfs_workspace_init]\nenabled=true").unwrap();
+        assert!(enabled.ownerfs_workspace_init.enabled);
+    }
+
+    #[test]
+    fn workspace_init_rejects_extra_keys_and_overlapping_storage() {
+        for field in ["source='/tmp/template'", "destination='seed'", "tasks=[]"] {
+            assert!(resolve(&format!("[ownerfs_workspace_init]\nenabled=true\n{field}")).is_err());
+        }
+        for field in [
+            "ownerfs_data_dir='/root'",
+            "ownerfs_data_dir='/root/.jiuwenswarm/agent/workspace'",
+            "ownerfs_mount='/root/.jiuwenswarm'",
+        ] {
+            assert!(resolve(&format!("{field}\n[ownerfs_workspace_init]\nenabled=true")).is_err());
+        }
     }
 }

@@ -54,6 +54,19 @@ impl RedisStore {
             .collect()
     }
 
+    // A retired Environment is already absent from durable storage.
+    // Unlike new admissions, its completion cannot fail on a transient
+    // collision with the collector's exclusive reference-status probe.
+    pub(super) async fn lock_restore_release(
+        &self,
+        artifact: &CheckpointArtifact,
+    ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+        Ok(self
+            .artifact_lock(artifact_key(artifact))?
+            .read_owned()
+            .await)
+    }
+
     pub(super) fn lock_artifacts(
         &self,
         artifacts: &[CheckpointArtifact],

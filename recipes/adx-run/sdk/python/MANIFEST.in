@@ -1,0 +1,3 @@
+# The sdist carries the test suite with its mock ingress, so a source
+# distribution can run the same tests the recipe's ``sdk-test`` runs.
+recursive-include tests *.py

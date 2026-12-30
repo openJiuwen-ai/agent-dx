@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location('ci_summary', ROOT / '.buildkite/summary.py')
@@ -30,13 +31,26 @@ class BuildSummaryTests(unittest.TestCase):
             write(root, 'build-manifest.json', {'commit': COMMIT})
             (root / 'adx-release.tar.gz').write_bytes(b'archive')
             (root / 'adx-execd.tar.gz').write_bytes(b'execd')
-            result = summary.collect(root, 'release', 0, COMMIT, artifact_transport='obs', build_id='build-123')
-            rendered = summary.render(result)
-            self.assertEqual(result['release']['obs_staging']['build_id'], 'build-123')
-            self.assertIn('(artifact://out/buildkite/index.html)', rendered)
-            self.assertNotIn('/adx/ci/', rendered)
-            self.assertNotIn('(artifact://out/buildkite/adx-release.tar.gz)', rendered)
-            self.assertNotIn('(artifact://out/buildkite/adx-execd.tar.gz)', rendered)
+            for upload, enabled in ((None, True), ('1', True), ('0', False)):
+                with self.subTest(upload=upload), patch.dict(os.environ):
+                    if upload is None:
+                        os.environ.pop('ADX_OBS_UPLOAD', None)
+                    else:
+                        os.environ['ADX_OBS_UPLOAD'] = upload
+                    result = summary.collect(root, 'release', 0, COMMIT, artifact_transport='obs', build_id='build-123')
+                    staging = result['release']['obs_staging']
+                    self.assertEqual(staging['build_id'], 'build-123')
+                    self.assertIs(staging['publication_enabled'], enabled)
+                    rendered = summary.render(result)
+                    if enabled:
+                        self.assertIn('(artifact://out/buildkite/index.html)', rendered)
+                        self.assertNotIn('未启用正式发布', rendered)
+                    else:
+                        self.assertNotIn('(artifact://out/buildkite/index.html)', rendered)
+                        self.assertIn('未启用正式发布', rendered)
+                    self.assertNotIn('/adx/ci/', rendered)
+                    self.assertNotIn('(artifact://out/buildkite/adx-release.tar.gz)', rendered)
+                    self.assertNotIn('(artifact://out/buildkite/adx-execd.tar.gz)', rendered)
 
     def test_full_summary_keeps_harness_and_product_commits_distinct(self):
         with tempfile.TemporaryDirectory() as temp:

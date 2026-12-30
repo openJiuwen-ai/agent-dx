@@ -171,13 +171,11 @@ pub fn preview(file: File, limit: usize) -> Result<String, &'static str> {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StorageMappings {
     pub revision: String,
     pub domains: Vec<StorageDomain>,
 }
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StorageDomain {
     pub storage_domain: String,
     pub backend_id: String,

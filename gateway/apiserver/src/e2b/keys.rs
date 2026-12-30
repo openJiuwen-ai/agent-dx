@@ -76,7 +76,6 @@ pub(super) async fn handle(
     match (request.method().as_str(), path.strip_prefix("/api-keys/")) {
         ("POST", None) => {
             #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
             struct Input {
                 name: String,
             }

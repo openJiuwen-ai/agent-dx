@@ -62,6 +62,7 @@ pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(15);
 pub struct HixlStartup {
     capabilities: Vec<afs_transport::hixl::HixlCapabilities>,
     fallback_phase: Option<afs_transport::hixl::HixlPhase>,
+    fallback_reason: Option<afs_transport::hixl::StartupFallback>,
     native_status: Option<u32>,
 }
 
@@ -71,6 +72,7 @@ impl HixlStartup {
     pub fn fallback(error: &afs_transport::hixl::HixlError) -> Self {
         Self {
             fallback_phase: Some(error.phase),
+            fallback_reason: error.startup_fallback,
             native_status: error.native_status,
             ..Self::default()
         }
@@ -109,6 +111,8 @@ pub struct Node {
     /// Shared HIXL runtimes; `None` when HIXL is unconfigured or unavailable in auto mode.
     #[cfg(feature = "ownerfs")]
     pub hixl_runtime: Option<Arc<afs_transport::hixl::HixlRuntimeGroup>>,
+    #[cfg(feature = "ownerfs")]
+    pub hixl_reader: Option<std::sync::Weak<rpc::peer::owner_hixl::OwnerHixlReader>>,
     #[cfg(feature = "ownerfs")]
     pub hixl_startup: HixlStartup,
     #[cfg(feature = "ownerfs")]

@@ -419,14 +419,19 @@ async fn begin_validates_persists_replays_and_fences_disconnect_policy() {
         .0,
         400
     );
+    let mut invalid = begin(Some(3600));
+    invalid["nodes"][0]["node_id"] = json!(true);
+    assert_eq!(
+        http(address, "POST", "/v1/node-upgrades/tasks", invalid)
+            .await
+            .0,
+        400
+    );
     assert!(session.upgrade_task().await.unwrap().is_none());
-    let (status, task) = http(
-        address,
-        "POST",
-        "/v1/node-upgrades/tasks",
-        begin(Some(3600)),
-    )
-    .await;
+    let mut extended = begin(Some(3600));
+    extended["nodes"][0]["migration_targte"] = json!(true);
+    let (status, task) = http(address, "POST", "/v1/node-upgrades/tasks", extended).await;
+    assert!(!task.to_string().contains("migration_targte"));
     assert_eq!(status, 200, "{task}");
     assert_eq!(task["disconnect_streams_after_seconds"], 3600);
     assert_eq!(

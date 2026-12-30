@@ -149,6 +149,15 @@ def commands_for(suite, output, jobs):
                 python,
                 "platform/runtime/execd/tests/tunnel_interop.py",
             ],
+            [
+                "env",
+                "ADX_TUNNEL_PROTOCOL_VERSION=3",
+                "ADX_TUNNEL_FAST_PATH_BODY_BYTES=65536",
+                f"EXECD_RUNTIME={target / 'debug/adx-execd'}",
+                f"PYTHONPATH={ROOT / 'platform/sdk/environment/python'}",
+                python,
+                "platform/runtime/execd/tests/tunnel_interop.py",
+            ],
             [python, "build/ci/rpc_certificates.py", str(output / "tls")],
             [
                 "env",

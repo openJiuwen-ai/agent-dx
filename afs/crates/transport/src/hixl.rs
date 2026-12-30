@@ -446,11 +446,60 @@ impl fmt::Display for HixlErrorKind {
     }
 }
 
+/// A classified startup refusal. A raw SDK status alone never grants fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFallback {
+    FeatureMissing,
+    ModuleMissing,
+    DependencyMissing,
+    NoVisibleDevice,
+    VersionUnsupported,
+    TransportUnsupported,
+    EngineUnsupported,
+}
+
+impl StartupFallback {
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::FeatureMissing => "feature_missing",
+            Self::ModuleMissing => "module_missing",
+            Self::DependencyMissing => "dependency_missing",
+            Self::NoVisibleDevice => "no_visible_device",
+            Self::VersionUnsupported => "version_unsupported",
+            Self::TransportUnsupported => "transport_unsupported",
+            Self::EngineUnsupported => "engine_unsupported",
+        }
+    }
+
+    #[must_use]
+    pub fn step(self) -> &'static str {
+        match self {
+            Self::FeatureMissing => "build",
+            Self::ModuleMissing | Self::DependencyMissing => "module_load",
+            Self::NoVisibleDevice => "device_count",
+            Self::VersionUnsupported => "version_check",
+            Self::TransportUnsupported => "soc_check",
+            Self::EngineUnsupported => "engine_initialize",
+        }
+    }
+
+    /// Published only after a null failed-start handle and successful group rollback.
+    #[must_use]
+    pub fn cleanup(self) -> &'static str {
+        match self {
+            Self::FeatureMissing | Self::ModuleMissing | Self::DependencyMissing => "not_needed",
+            _ => "complete",
+        }
+    }
+}
+
 /// Structured caller-visible HIXL failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HixlError {
     pub phase: HixlPhase,
     pub native_status: Option<u32>,
+    pub startup_fallback: Option<StartupFallback>,
     pub kind: HixlErrorKind,
     pub message: String,
     /// For batch transfer errors, true means the native operation may still
@@ -468,14 +517,24 @@ impl HixlError {
         Self {
             phase,
             native_status,
+            startup_fallback: None,
             kind,
             message: message.into(),
             read_may_be_in_flight: false,
         }
     }
 
+    fn unavailable(phase: HixlPhase, reason: StartupFallback, message: impl Into<String>) -> Self {
+        let mut error = Self::new(phase, HixlErrorKind::Unsupported, None, message);
+        error.startup_fallback = Some(reason);
+        error
+    }
+
     #[cfg(not(feature = "hixl"))]
     fn unsupported(phase: HixlPhase, message: impl Into<String>) -> Self {
+        if phase == HixlPhase::Start {
+            return Self::unavailable(phase, StartupFallback::FeatureMissing, message);
+        }
         Self::new(
             phase,
             HixlErrorKind::Unsupported,
@@ -670,7 +729,7 @@ impl ReadPlan {
 #[cfg(any(feature = "hixl", test))]
 trait NativeBackend: Send + 'static {
     #[cfg(feature = "hixl")]
-    fn start(options: &RuntimeOptions) -> Result<Self, NativeCallError>
+    fn start(options: &RuntimeOptions) -> Result<Self, HixlError>
     where
         Self: Sized;
     fn hccs_domain_id(&self) -> Option<u64>;
@@ -1842,15 +1901,7 @@ impl HixlRuntime {
                 .name("afs-hixl-acl-owner".to_owned())
                 .spawn(move || {
                     let result = RuntimeCore::new_with_generation(
-                        |options| {
-                            RealNative::start(options).map_err(|error| {
-                                map_native_error(
-                                    HixlPhase::Initialize,
-                                    error,
-                                    HixlErrorKind::NativeFailure,
-                                )
-                            })
-                        },
+                        RealNative::start,
                         owner_options,
                         generation,
                     );
@@ -2604,6 +2655,57 @@ fn failed_start_error(
     }
 }
 
+/// The bridge marks the failing call in byte 0 of the ABI v1 reserved area.
+/// ACL, HIXL and bridge refusals can have the same numeric status. Only a
+/// known step/status pair is safe; untagged modules fail closed on errors.
+#[cfg(feature = "hixl")]
+fn classify_start_failure(step: u8, error: NativeCallError) -> HixlError {
+    let phase = HixlPhase::Initialize;
+    let label = match step {
+        1 => "acl/init",
+        2 | 3 => "acl/device_count",
+        4 => "acl/set_device",
+        5 => "acl/create_context",
+        6 => "acl/set_context",
+        7 => "bridge/version_check",
+        8 => "bridge/soc_check",
+        9 => "acl/super_pod_id",
+        10 => "hixl/engine_initialize",
+        11 => "bridge/window_registration",
+        12 => "bridge/fabric_provider",
+        _ => "bridge/unknown",
+    };
+    let message = format!("{label}: {}", error.message);
+    let status = if matches!(step, 3 | 7 | 8) && error.status == Some(HIXL_UNSUPPORTED) {
+        None // synthetic refusal, not an SDK error
+    } else {
+        error.status
+    };
+    if error.accepted {
+        return HixlError::new(phase, HixlErrorKind::ShutdownIncomplete, status, message);
+    }
+    if error.status == Some(HIXL_UNSUPPORTED) {
+        let refusal = match step {
+            3 => Some(StartupFallback::NoVisibleDevice),
+            7 => Some(StartupFallback::VersionUnsupported),
+            8 => Some(StartupFallback::TransportUnsupported),
+            10 => Some(StartupFallback::EngineUnsupported),
+            _ => None,
+        };
+        if let Some(reason) = refusal {
+            let mut failure = HixlError::unavailable(phase, reason, message);
+            failure.native_status = status;
+            return failure;
+        }
+    }
+    let kind = match (step, status) {
+        (10, Some(HIXL_TIMEOUT)) => HixlErrorKind::DeadlineExceeded,
+        (10 | 11, Some(HIXL_RESOURCE_EXHAUSTED)) => HixlErrorKind::ResourceExhausted,
+        _ => HixlErrorKind::NativeFailure,
+    };
+    HixlError::new(phase, kind, status, message)
+}
+
 #[cfg(feature = "hixl")]
 // SAFETY: RealNative is only moved into and accessed by the dedicated owner
 // thread. Native HIXL and ACL handles are never shared across Rust threads.
@@ -2611,31 +2713,32 @@ unsafe impl Send for RealNative {}
 
 #[cfg(feature = "hixl")]
 impl NativeBackend for RealNative {
-    fn start(options: &RuntimeOptions) -> Result<Self, NativeCallError> {
+    fn start(options: &RuntimeOptions) -> Result<Self, HixlError> {
+        let startup_error = |message| {
+            HixlError::new(
+                HixlPhase::Initialize,
+                HixlErrorKind::NativeFailure,
+                None,
+                message,
+            )
+        };
         let engine_id = std::ffi::CString::new(options.engine_id.as_str()).map_err(|error| {
-            NativeCallError {
-                status: None,
-                message: format!("engine id contains an interior NUL: {error}"),
-                accepted: false,
-            }
+            startup_error(format!("engine id contains an interior NUL: {error}"))
         })?;
         let api = ffi::api()?;
         if options.reader_async_depth != 0 && !api.supports_async_read() {
-            return Err(NativeCallError {
-                status: None,
-                accepted: false,
-                message:
-                    "reader_async_depth requires a module with async READ submission and polling"
-                        .into(),
-            });
+            return Err(startup_error(
+                "reader_async_depth requires a module with async READ submission and polling"
+                    .into(),
+            ));
         }
         let start = if options.reader_shared_slots {
             api.reply_receives
                 .as_ref()
-                .ok_or_else(|| NativeCallError {
-                    status: Some(HIXL_UNSUPPORTED),
-                    accepted: false,
-                    message: "reader_shared_slots requires afs_hixl_start_reply_receives_v1".into(),
+                .ok_or_else(|| {
+                    startup_error(
+                        "reader_shared_slots requires afs_hixl_start_reply_receives_v1".into(),
+                    )
                 })?
                 .afs_hixl_start_reply_receives_v1
         } else {
@@ -2686,13 +2789,13 @@ impl NativeBackend for RealNative {
             // handle when cleanup is incomplete. It is recorded below and
             // never destroyed or reused, and preferred mode must not treat it
             // as a safe capability refusal.
-            return Err(failed_start_error(handle, status, error.message()));
+            return Err(classify_start_failure(
+                capabilities.reserved[0],
+                failed_start_error(handle, status, error.message()),
+            ));
         }
-        let handle = std::ptr::NonNull::new(handle).ok_or_else(|| NativeCallError {
-            status: None,
-            message: "native HIXL returned a null runtime handle".to_owned(),
-            accepted: false,
-        })?;
+        let handle = std::ptr::NonNull::new(handle)
+            .ok_or_else(|| startup_error("native HIXL returned a null runtime handle".into()))?;
         Ok(Self {
             capabilities: HixlCapabilities::from(&capabilities),
             api,

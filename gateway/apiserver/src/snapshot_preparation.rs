@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use tonic::{Code, Status};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum SnapshotOwner {
     Template {
         name: String,
@@ -21,7 +21,7 @@ pub(crate) enum SnapshotOwner {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "operation", rename_all = "snake_case")]
 pub(crate) enum SnapshotChange {
     Acquire { owner: SnapshotOwner },
     AcquireBinding { owner: SnapshotOwner, revision: u64 },
@@ -30,8 +30,46 @@ pub(crate) enum SnapshotChange {
     Retire,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+// Internally tagged enums buffer fields before choosing a variant. Keep
+// known preconditions and identities from being lost across variants.
+pub(crate) fn parse_change(input: Value) -> Result<SnapshotChange, Status> {
+    let invalid = || Status::invalid_argument("invalid snapshot reference change");
+    let fields = input.as_object().ok_or_else(invalid)?;
+    let conditional = matches!(
+        input["operation"].as_str(),
+        Some("acquire_binding" | "cancel_pending")
+    );
+    if conditional != fields.contains_key("revision")
+        || (input["operation"] == "retire" && fields.contains_key("owner"))
+    {
+        return Err(invalid());
+    }
+    adx_core::compat::warn_unknown(
+        "SnapshotChange",
+        fields.keys(),
+        &["operation", "owner", "revision"],
+    );
+    if let Some(owner) = input["owner"].as_object() {
+        let template = owner.get("kind").and_then(Value::as_str) == Some("template");
+        let conflicting = if template {
+            ["binding_id", "environment_id"]
+        } else {
+            ["name", "version"]
+        };
+        if conflicting.iter().any(|key| owner.contains_key(*key)) {
+            return Err(invalid());
+        }
+        adx_core::compat::warn_unknown(
+            "SnapshotOwner",
+            owner.keys(),
+            &["kind", "binding_id", "environment_id", "name", "version"],
+        );
+    }
+    serde_json::from_value(input).map_err(|_| invalid())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum SeedResult {
     Pending,
     Ready { snapshot_id: String },
@@ -39,10 +77,27 @@ pub(crate) enum SeedResult {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Input {
     environment: Value,
     volume: Value,
+}
+
+impl Input {
+    fn parse(input: Value) -> Result<Self, Status> {
+        let invalid = || Status::invalid_argument("invalid snapshot preparation input");
+        let Value::Object(mut fields) = input else {
+            // Preserve Serde's positional decoding for non-object inputs.
+            return adx_core::compat::from_value(input).map_err(|_| invalid());
+        };
+        // Move the parsed subtrees instead of deserializing them back into Values.
+        let environment = fields.remove("environment");
+        let volume = fields.remove("volume");
+        adx_core::compat::warn_unknown(std::any::type_name::<Self>(), fields.keys(), &[]);
+        Ok(Self {
+            environment: environment.ok_or_else(invalid)?,
+            volume: volume.ok_or_else(invalid)?,
+        })
+    }
 }
 
 pub(crate) fn snapshot_admission_stale(status: &Status) -> bool {
@@ -163,12 +218,21 @@ impl EnvironmentService {
         // values, and the registration name must not derive from them.
         if let Some(environment) = input.get_mut("environment").and_then(Value::as_object_mut) {
             environment.remove("access");
+            if let Some(parsed) = environment
+                .get("rootfs")
+                .and_then(Value::as_str)
+                .and_then(crate::contract::embedded_rootfs)
+            {
+                let rootfs = parsed.map_err(|_| Status::invalid_argument("invalid rootfs"))?;
+                environment.insert("rootfs".into(), rootfs);
+            }
         }
+        // Hash the complete request before typed decoding. Replicas can recognize
+        // different fields and apply different runtime defaults to the same input.
         let bytes = serde_json::to_vec(&input)
             .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
         let registration = format!("adx-agent-{id}-{:x}", Sha256::digest(bytes));
-        let mut input: Input = serde_json::from_value(input)
-            .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
+        let mut input = Input::parse(input)?;
         let volume_id = format!("adx-agent-seed-{id}");
         let volume_obj = input
             .volume
@@ -178,7 +242,7 @@ impl EnvironmentService {
             return Err(Status::invalid_argument("invalid seed Volume definition"));
         }
         volume_obj.insert("tenant_id".into(), Value::String(caller.tenant_id.clone()));
-        let seed_volume: adx_core::volumes::VolumeSpec = serde_json::from_value(input.volume)
+        let seed_volume = crate::volumes::parse_volume_spec(input.volume)
             .map_err(|_| Status::invalid_argument("invalid seed Volume definition"))?;
         if seed_volume.id != volume_id
             || seed_volume.access_mode != adx_core::volumes::AccessMode::Exclusive
@@ -200,11 +264,12 @@ impl EnvironmentService {
         {
             return Err(Status::invalid_argument("invalid seed launch geometry"));
         }
+        let oversubscription = self.clients.oversubscription();
         let mut spec = crate::contract::create_spec_with_oversubscription(
             input.environment,
             caller,
             self.clients.config.runtime_profile.as_ref(),
-            self.clients.config.oversubscription.as_ref(),
+            oversubscription.as_ref(),
         )?;
         // Preparation seed metadata is reusable and must never carry inline
         // access rules or header values toward snapshot templates.
@@ -217,6 +282,9 @@ impl EnvironmentService {
             template_id: id.into(),
             preparation_id: id.into(),
             caller: Some(caller.clone()),
+        };
+        let same_preparation = |view: &pb::SnapshotPreparationView| {
+            view.template_id == id && view.preparation_id == id && view.name == registration
         };
         let view = match self
             .clients
@@ -250,6 +318,23 @@ impl EnvironmentService {
                             && registration_deadline_unix_ms.is_some() =>
                     {
                         return Ok(SeedResult::Failed)
+                    }
+                    Err(conflict) if conflict.code() == Code::FailedPrecondition => {
+                        // Another replica can register the same input after our lookup
+                        // using a different ratio. Start uses the stored reservation.
+                        match self
+                            .clients
+                            .rpc(
+                                "apiserver.snapshot_preparation.get",
+                                client.get_snapshot_preparation(trace::inject(lookup())),
+                            )
+                            .await
+                        {
+                            Ok(view) if same_preparation(&view) => view,
+                            Ok(_) => return Err(conflict),
+                            Err(e) if e.code() == Code::NotFound => return Err(conflict),
+                            Err(e) => return Err(e),
+                        }
                     }
                     Err(e) => return Err(e),
                 }
@@ -326,6 +411,50 @@ impl EnvironmentService {
             pb::SnapshotPreparationPhase::Unspecified => {
                 Err(Status::data_loss("invalid preparation phase"))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn seed_string_preserves_all_members_including_nested_extensions() {
+        for raw in [
+            r#" { "type":"s3", "storageInfo": { "object":"a,b\u002fc", "bucket":"b" } } "#,
+            r#"{"hint":[1,{"k":"}, "}],"storageInfo":{"bucket":"b","extra":null,"object":"a,b/c"},"type":"s3","flag":true}"#,
+        ] {
+            let parsed = crate::contract::embedded_rootfs(raw).unwrap().unwrap();
+            assert_eq!(parsed, serde_json::from_str::<Value>(raw).unwrap());
+        }
+    }
+
+    #[test]
+    fn seed_string_distinguishes_image_names_from_invalid_objects() {
+        assert!(crate::contract::embedded_rootfs("repo/app:1").is_none());
+        assert!(crate::contract::embedded_rootfs("{broken")
+            .unwrap()
+            .is_err());
+    }
+
+    #[test]
+    fn reference_extensions_do_not_change_the_operation_or_drop_a_condition() {
+        let owner = json!({"kind":"template","name":"app","version":"1"});
+        let mut request = json!({"operation":"release","owner":owner});
+        let expected = parse_change(request.clone()).unwrap();
+        request["hint"] = true.into();
+        request["owner"]["hint"] = true.into();
+        assert_eq!(parse_change(request.clone()).unwrap(), expected);
+        request["owner"]["binding_id"] = "other".into();
+        for invalid in [
+            request,
+            json!({"operation":"release","owner":owner,"revision":1}),
+            json!({"operation":"retire","owner":owner}),
+            json!({"operation":"acquire_binding","owner":{"kind":"binding","binding_id":"id","environment_id":"e"}}),
+        ] {
+            assert!(parse_change(invalid).is_err());
         }
     }
 }

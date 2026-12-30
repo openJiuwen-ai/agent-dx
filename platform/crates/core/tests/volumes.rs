@@ -72,6 +72,9 @@ fn mount_reference_excludes_inline_source_and_initialization() {
         create_options: None,
     };
     mount.validate().unwrap();
+    let mut extended = serde_json::to_value(&mount).unwrap();
+    extended["source"]["futureHint"] = 1.into();
+    assert_eq!(serde_json::from_value::<Mount>(extended).unwrap(), mount);
     mount.create_if_missing = true;
     assert!(mount.validate().is_err());
     let mut value = serde_json::to_value(&mount).unwrap();
@@ -98,7 +101,40 @@ fn inline_sources_and_rootfs_still_use_existing_storage_types() {
             serde_json::from_value::<Mount>(serde_json::to_value(&mount).unwrap()).unwrap(),
             mount
         );
+        let mut extended = serde_json::to_value(&mount).unwrap();
+        extended["source"]["futureHint"] = 1.into();
+        let parsed: Mount = serde_json::from_value(extended.clone()).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed, mount);
+        assert_eq!(
+            serde_json::from_value::<StorageSource>(extended["source"].clone()).unwrap(),
+            *mount.source.inline().unwrap()
+        );
     }
+}
+
+#[test]
+fn source_extensions_do_not_hide_multiple_or_invalid_sources() {
+    let s3 = json!({"bucket":"b","object":"o","endpoint":"https://objects","future":true});
+    let source: MountSource = serde_json::from_value(json!({"S3":s3,"hint":1})).unwrap();
+    assert!(matches!(source, MountSource::Inline(StorageSource::S3(_))));
+    for input in [
+        json!({"Local":"/data","volume_id":"v"}),
+        json!({"Image":"i","Local":"/data"}),
+        json!({"Local":"/data","volume_uid":null}),
+        json!({"S3":s3,"volume_id":"v"}),
+        json!({"Local":null,"volume_id":"v"}),
+        json!({"Local":false,"volume_id":"v"}),
+        json!({"volume_uid":"x","future":1}),
+        json!({"future":1}),
+        json!(["/data"]),
+    ] {
+        assert!(
+            serde_json::from_value::<MountSource>(input.clone()).is_err(),
+            "{input}"
+        );
+    }
+    assert!(serde_json::from_str::<MountSource>(r#"{"Local":"a","Local":"b"}"#).is_err());
 }
 
 #[test]

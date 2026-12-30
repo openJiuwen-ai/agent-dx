@@ -26,10 +26,19 @@ async fn upgrade_authority_fences_scope_revision_session_and_accepted_work() {
         assignment_generation: 2,
         actions: vec!["pause".into(), "resume".into()],
     });
+    // Optional annotations cannot add an action or change the grant identity.
+    let mut wire = serde_json::to_value(&granted).unwrap();
+    wire["future"] = true.into();
+    wire["grants"][0]["hint"] = true.into();
+    let decoded = serde_json::from_value::<NodeControl>(wire.clone()).unwrap();
+    assert_eq!(decoded, granted);
+    wire["grants"][0]["actions"][0] = "unknown_action".into();
+    let invalid = serde_json::from_value::<NodeControl>(wire).unwrap();
+    assert!(gate.apply(invalid).await.is_err());
     let mut unversioned = granted.clone();
     unversioned.grants[0].assignment_generation = 0;
     assert!(gate.apply(unversioned).await.is_err());
-    gate.apply(granted.clone()).await.unwrap();
+    gate.apply(decoded).await.unwrap();
     for (id, generation, action) in [
         ("business", 2, "create"),
         ("business", 2, "resume"),
@@ -46,6 +55,11 @@ async fn upgrade_authority_fences_scope_revision_session_and_accepted_work() {
     assert!(gate.check("business", 2, "pause").is_err());
     drop(accepted);
     closing.await.unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["future"] = true.into();
+    saved["control"]["future"] = true.into();
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
     let restarted = UpgradeGate::open(path, "second".into()).unwrap();
     assert!(restarted.may_have_executed().unwrap());
     assert_eq!(restarted.control().unwrap().unwrap().phase, "isolated");

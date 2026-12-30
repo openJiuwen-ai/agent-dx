@@ -72,8 +72,9 @@ def _apiserver_configs(docs):
 
 
 class CoreHelmChartTests(unittest.TestCase):
-    def test_environment_label_export_reaches_coordinator(self):
+    def test_environment_label_export_and_image_affinity_reach_coordinator(self):
         docs = _render_core(extra=[
+            "scheduling.image_affinity=false",
             "coordinator.metrics.export_environment_labels=true",
             "coordinator.metrics.environment_labels_max_bytes=320",
         ])
@@ -81,6 +82,7 @@ class CoreHelmChartTests(unittest.TestCase):
             d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
         )
         service = json.loads(config_map["data"]["deployment.yaml"])["services"][0]
+        self.assertIs(service["config"]["image_affinity"], False)
         self.assertEqual(service["config"]["metrics"], {
             "export_environment_labels": True,
             "environment_labels_max_bytes": 320,
@@ -103,18 +105,38 @@ class CoreHelmChartTests(unittest.TestCase):
         defaults = yaml.safe_load(result.stdout)
         self.assertEqual(defaults["components"]["apiserver"]["replicas"], 1)
         self.assertIn("cpu", defaults["components"]["apiserver"]["resources"]["requests"])
+        self.assertIs(defaults["scheduling"]["image_affinity"], True)
         self.assertNotIn("tenant", defaults)
         self.assertEqual(defaults["managed_dependencies"]["redis"]["image"], "redis:7.2.5-alpine")
 
     def test_cluster_oversubscription_reaches_each_apiserver_mode(self):
+        # Fresh renders otherwise generate different bootstrap credentials.
+        extra = ["bootstrap.enabled=false", "components.apiserver.replicas=2"]
         for mode in ["standalone", "embedded", "disabled"]:
-            docs = _render_core(mode=mode, extra=[
-                "components.apiserver.replicas=2",
-            ], extra_json=['oversubscription={"cpu":4,"memory":2.5,"disk":8}'])
-            apis = _apiserver_configs(docs)
-            self.assertEqual(len(apis), 1)
-            self.assertEqual(apis[0]["oversubscription"],
-                             {"cpu": 4, "memory": 2.5, "disk": 8})
+            with self.subTest(mode=mode):
+                docs = _render_core(mode=mode, extra=extra)
+                updated_docs = _render_core(
+                    mode=mode,
+                    extra=extra,
+                    extra_json=['oversubscription={"cpu":4,"memory":2.5,"disk":8}'],
+                )
+                apis = _apiserver_configs(updated_docs)
+                self.assertEqual(len(apis), 1)
+                self.assertEqual(apis[0]["oversubscription_file"],
+                                 "/etc/adx-oversubscription/oversubscription.json")
+                updated = _by_kind_name(updated_docs)
+                config_map = updated[("ConfigMap", "adx-oversubscription")]
+                self.assertFalse(config_map.get("immutable", False))
+                self.assertEqual(json.loads(config_map["data"]["oversubscription.json"]),
+                                 {"oversubscription": {"cpu": 4, "memory": 2.5, "disk": 8}})
+                deployment = updated[("Deployment", "apiserver")]
+                self.assertEqual(deployment, _by_kind_name(docs)[("Deployment", "apiserver")])
+                pod = deployment["spec"]["template"]["spec"]
+                volumes = {volume["name"]: volume for volume in pod["volumes"]}
+                self.assertEqual(volumes["oversubscription"]["configMap"]["name"], "adx-oversubscription")
+                self.assertTrue(volumes["configuration"]["configMap"]["name"].startswith("adx-iac-apiserver-"))
+                self.assertIn({"name": "oversubscription", "mountPath": "/etc/adx-oversubscription", "readOnly": True},
+                              pod["containers"][0]["volumeMounts"])
         for field in ["cpu", "memory", "disk"]:
             with self.assertRaisesRegex(AssertionError, "oversubscription"):
                 _render_core(extra_json=[f"oversubscription.{field}=0.5"])
@@ -128,13 +150,9 @@ class CoreHelmChartTests(unittest.TestCase):
                 with self.subTest(mode=mode, override=override):
                     docs = _render_core(mode=mode, extra_json=(
                         [] if override is None else [f"oversubscription={override}"]))
-                    apis = _apiserver_configs(docs)
-                    self.assertEqual(len(apis), 1)
-                    api = apis[0]
-                    if expected is None:
-                        self.assertNotIn("oversubscription", api)
-                    else:
-                        self.assertEqual(api["oversubscription"], expected)
+                    config_map = _by_kind_name(docs)[("ConfigMap", "adx-oversubscription")]
+                    self.assertEqual(json.loads(config_map["data"]["oversubscription.json"]),
+                                     {"oversubscription": expected})
 
     def test_partial_values_override_preserves_component_defaults(self):
         core = _by_kind_name(_render_core(extra=["components.apiserver.replicas=2"]))
@@ -466,6 +484,7 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertEqual(coord_cfg["advertised_address"], "auto")
         self.assertEqual(coord_cfg["readiness_listen"], "0.0.0.0:17091")
         self.assertEqual(coord_cfg["autoscaling_listen"], "127.0.0.1:19092")
+        self.assertNotIn("image_affinity", coord_cfg)
         self.assertNotIn("metrics", coord_cfg)
 
         ingress_deploy = index[("Deployment", "ingress")]

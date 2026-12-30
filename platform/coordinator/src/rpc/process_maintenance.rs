@@ -4,7 +4,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Prepare {
     owner: String,
     node_id: String,
@@ -786,7 +785,6 @@ mod tests {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Finish {
     owner: String,
     node_id: String,

@@ -280,7 +280,7 @@ impl Controller {
     }
     pub(super) async fn capture_directory(
         &mut self,
-        store: &dyn crate::checkpoint::CheckpointAccess,
+        services: &crate::checkpoint::CheckpointServices,
         id: &str,
         revision: u64,
         kind: LifecycleKind,
@@ -291,7 +291,13 @@ impl Controller {
             }
             return Err(Error::Conflict);
         }
-        let path = store.begin_capture().await?;
+        if self.has_reservation() {
+            return Err(Error::Unavailable(
+                "prior capture outcome unconfirmed".into(),
+            ));
+        }
+        self.check_capture_turn(services, id).await?;
+        let path = services.store.begin_capture().await?;
         self.capture_preparation = Some((
             CompletedOperation {
                 id: id.into(),
@@ -368,6 +374,11 @@ impl Controller {
                 "pause",
                 &request.operation_id,
             )?;
+        }
+        // A retried RPC still carries the pre-capture revision. A revision
+        // conflict here would turn an unknown result into "not started".
+        if self.record.state == EnvironmentState::Failed && self.has_pause_reservation() {
+            return Err(Error::Unavailable("pause outcome unconfirmed".into()));
         }
         if self.replay_operation(
             &request.operation_id,
@@ -604,12 +615,19 @@ impl Controller {
             .ok_or_else(|| Error::Invalid("checkpoint storage is not configured".into()))?;
         let staged = self
             .capture_directory(
-                services.store.as_ref(),
+                &services,
                 &request.operation_id,
                 request.expected_revision,
                 LifecycleKind::Pause,
             )
             .await?;
+        if self.has_pause_reservation() {
+            // capture_directory only reopens this exact pre-backend attempt.
+            // A previous abort reply was lost. Never prepare the guest again.
+            self.abort_rejected_capture(&services, &request.operation_id, &staged)
+                .await?;
+            return Err(Error::Unavailable("prior pause was aborted".into()));
+        }
         // Preparation errors can be ambiguous: abort is valid only before the backend call.
         let idle_revision =
             idle_revision.or_else(|| self.auto_pause_guard.as_ref().map(|guard| guard.stamp.2));
@@ -698,15 +716,21 @@ impl Controller {
                 self.record.execution_artifacts.push(reference);
             }
         }
+        self.record_capture()?;
         self.operation_intent(self.pause_intent());
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
         match self.sync().await {
             Ok(result) if result.durability == Durability::Published => {}
             _ => {
+                // No backend call was issued. Only an acknowledged guest
+                // abort permits a different attempt to claim a fresh slot.
                 services
                     .cooperation
                     .abort_unstarted(&self.record, &request.operation_id)
                     .await?;
+                self.discard_unstarted_capture(services.store.as_ref(), &staged)
+                    .await?;
+                // pause_with_admission publishes removal with the cleared intent.
                 return Err(Error::Unavailable(
                     "capture input reservation publication pending".into(),
                 ));
@@ -733,19 +757,19 @@ impl Controller {
             }
         });
         if let Err(error) = detached {
-            let abort = services
+            if let Err(abort) = services
                 .cooperation
                 .abort_unstarted(&self.record, &request.operation_id)
-                .await;
-            services.store.discard_staged(&staged).await?;
-            self.capture_preparation = None;
-            if let Err(abort) = abort {
+                .await
+            {
                 self.transition(Event::Fail)?;
                 self.sync().await?;
                 return Err(Error::Unavailable(format!(
                     "route retirement failed: {error}; abort failed: {abort}"
                 )));
             }
+            self.discard_unstarted_capture(services.store.as_ref(), &staged)
+                .await?;
             self.transition(Event::Rollback)?;
             if let Err(activate) = self.services.activate_route(&self.record).await {
                 self.transition(Event::Fail)?;
@@ -766,14 +790,12 @@ impl Controller {
             )
             .await
         {
-            // The backend may have started checkpointing. Never tell EXECD to cancel an
-            // "unstarted" checkpoint here, and never advertise the execution as ready.
+            // A lost reply can follow both publication and source exit. Removing
+            // the writer does not authorize discarding its only recovery image.
             let cleanup = self.cleanup(EgressTeardown::Terminal).await;
             self.transition(Event::Fail)?;
             self.sync().await?;
             cleanup?;
-            services.store.discard_staged(&staged).await?;
-            self.capture_preparation = None;
             return Err(error);
         }
         // Checkpoint success confirms the artifact, not completion of the backend's
@@ -798,6 +820,7 @@ impl Controller {
         self.recovery_files = None;
         self.execution_files.clear();
         self.record.execution_artifacts.clear();
+        self.clear_capture();
         self.release_capacity()?;
         self.record.runtime.ip = None;
         let artifact = match services.store.publish_with_policy(&staged, storage).await {

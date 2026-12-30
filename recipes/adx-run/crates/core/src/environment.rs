@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecutionSpec {
     pub image: String,
     pub isolation_runtime: String,
@@ -132,7 +131,6 @@ impl ExecutionSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CreateEnvironment {
     pub id: String,
     pub tenant: String,
@@ -204,7 +202,7 @@ pub struct EnvironmentInfo {
 }
 /// The Agent service owns template recipes and the Environment identities reserved by Bindings.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SnapshotOwner {
     Template {
         name: String,
@@ -216,7 +214,7 @@ pub enum SnapshotOwner {
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "operation", rename_all = "snake_case")]
 pub enum SnapshotChange {
     Acquire { owner: SnapshotOwner },
     AcquireBinding { owner: SnapshotOwner, revision: u64 },
