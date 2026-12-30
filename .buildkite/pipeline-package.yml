@@ -208,7 +208,6 @@ steps:
   artifact_paths:
   - out/buildkite/arm64/logs/**/*
   env:
-    JOBS: '4'
     BUILDKITE_AGENT_NAME: agent-stack-k8s-arm64
     ADX_BUILD_ARCH: arm64
     ADX_CARGO_HOME: /mnt/paas/build-cache/adx/cargo-home

@@ -18,6 +18,8 @@ ifneq ($(strip $(SCCACHE)),)
 RUSTC_WRAPPER ?= $(SCCACHE)
 export RUSTC_WRAPPER
 endif
+# Capture explicit JOBS before applying the workspace default.
+AFS_BUILD_JOBS := $(or $(JOBS),1)
 JOBS ?= 2
 OUT ?= $(CURDIR)/out
 PYTEST_ARGS ?=
@@ -83,26 +85,26 @@ generate:
 build: generate
 	$(CARGO) build --locked --workspace $(AFS_EXCLUDES) --all-features -j $(JOBS)
 	@if [ "$(ADX_WITH_AFS)" = "1" ]; then \
-		$(MAKE) afs-build JOBS=$(JOBS) PYTHON='$(PYTHON)' CARGO='$(CARGO)'; \
+		$(MAKE) afs-build PYTHON='$(PYTHON)' CARGO='$(CARGO)'; \
 	fi
 rust-check:
 	$(CARGO) fmt --all -- --check
 	$(CARGO) clippy --locked --workspace $(AFS_EXCLUDES) --all-features --all-targets -j $(JOBS) -- -D warnings
 	$(CARGO) clippy --locked --no-deps --all-features --lib --bins -j $(JOBS) $(RUST_POLICY_PACKAGES) -- -D clippy::unwrap_used
 	@if [ "$(ADX_WITH_AFS)" = "1" ]; then \
-		$(MAKE) afs-lint JOBS=$(JOBS) PYTHON='$(PYTHON)' CARGO='$(CARGO)'; \
+		$(MAKE) afs-lint PYTHON='$(PYTHON)' CARGO='$(CARGO)'; \
 	fi
 rust-test:
 	$(CARGO) test --locked --workspace $(AFS_EXCLUDES) --all-features -j $(JOBS) -- --test-threads=$(JOBS)
 	@if [ "$(ADX_WITH_AFS)" = "1" ]; then \
-		$(MAKE) afs-test JOBS=$(JOBS) PYTHON='$(PYTHON)' CARGO='$(CARGO)'; \
+		$(MAKE) afs-test PYTHON='$(PYTHON)' CARGO='$(CARGO)'; \
 	fi
 afs-check: afs-build afs-lint afs-build-identity afs-test
 ifeq ($(AFS_WITH_HIXL),1)
 afs-build afs-test: afs-hixl-module
 endif
 afs-build:
-	$(CARGO) build --locked -p afs --bins $(AFS_NATIVE_FEATURES) -j $(JOBS)
+	$(CARGO) build --locked -p afs --bins $(AFS_NATIVE_FEATURES) -j $(AFS_BUILD_JOBS)
 .PHONY: afs-hixl-module
 afs-hixl-module:
 	bash afs/crates/transport/native/build-hixl-module.sh "$(AFS_HIXL_MODULE)"
@@ -134,19 +136,19 @@ afs-archive:
 	git archive --format=tar HEAD | tar -x -C $(AFS_ARCHIVE_DIR)
 	cd $(AFS_ARCHIVE_DIR) && CARGO_TARGET_DIR=$(abspath $(AFS_ARCHIVE_TARGET)) \
 		AFS_BUILD_ID=$(AFS_BUILD_ID) \
-		$(CARGO) build --locked -p afs --bins -j $(JOBS)
+		$(CARGO) build --locked -p afs --bins -j $(AFS_BUILD_JOBS)
 	@echo "afs-archive: built $(AFS_BUILD_ID) in $(abspath $(AFS_ARCHIVE_TARGET))"
 afs-lint:
-	$(CARGO) check --locked $(AFS_PACKAGES) --all-targets $(AFS_NATIVE_FEATURES) -j $(JOBS)
-	$(CARGO) clippy --locked $(AFS_PACKAGES) --all-targets $(AFS_NATIVE_FEATURES) -j $(JOBS) -- -D warnings
+	$(CARGO) check --locked $(AFS_PACKAGES) --all-targets $(AFS_NATIVE_FEATURES) -j $(AFS_BUILD_JOBS)
+	$(CARGO) clippy --locked $(AFS_PACKAGES) --all-targets $(AFS_NATIVE_FEATURES) -j $(AFS_BUILD_JOBS) -- -D warnings
 	@if [ "$(ADX_AFS_ALL_FEATURES)" = "1" ]; then \
-		$(MAKE) afs-all-features-lint JOBS=$(JOBS) PYTHON='$(PYTHON)' CARGO='$(CARGO)'; \
+		$(MAKE) afs-all-features-lint PYTHON='$(PYTHON)' CARGO='$(CARGO)'; \
 	else \
 		echo 'Skipping AFS all-features lint; set ADX_AFS_ALL_FEATURES=1 after libibverbs development files are prepared.'; \
 	fi
 afs-all-features-lint:
 	@command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libibverbs || { echo 'ADX_AFS_ALL_FEATURES=1 requires libibverbs development files' >&2; exit 2; }
-	$(CARGO) clippy --locked $(AFS_PACKAGES) --all-features --all-targets -j $(JOBS) -- -D warnings
+	$(CARGO) clippy --locked $(AFS_PACKAGES) --all-features --all-targets -j $(AFS_BUILD_JOBS) -- -D warnings
 	$(MAKE) afs-native-rdma-test
 .PHONY: afs-native-rdma-test
 afs-native-rdma-test:
@@ -154,10 +156,10 @@ afs-native-rdma-test:
 	$(CC) -Wall -Wextra -Werror afs/crates/transport/native/tests/retirement.c $$(pkg-config --cflags --libs libibverbs) -o "$(OUT)/afs-check/rdma-retirement"
 	"$(OUT)/afs-check/rdma-retirement"
 afs-test:
-	$(CARGO) test --locked $(AFS_PACKAGES) --all-targets $(AFS_NATIVE_FEATURES) -j $(JOBS) -- --test-threads=$(JOBS)
+	$(CARGO) test --locked $(AFS_PACKAGES) --all-targets $(AFS_NATIVE_FEATURES) -j $(AFS_BUILD_JOBS) -- --test-threads=$(JOBS)
 ifeq ($(AFS_WITH_HIXL),1)
-	$(CARGO) test --locked -p afs-transport --features hixl --test hixl_native_bridge --test hixl_fabric_allocator -j $(JOBS) -- --ignored
-	AFS_HIXL_MODULE="$(abspath $(AFS_HIXL_MODULE))" $(CARGO) test --locked -p afs --features hixl --test hixl_shutdown -j $(JOBS) -- --ignored --test-threads=1
+	$(CARGO) test --locked -p afs-transport --features hixl --test hixl_native_bridge --test hixl_fabric_allocator -j $(AFS_BUILD_JOBS) -- --ignored
+	AFS_HIXL_MODULE="$(abspath $(AFS_HIXL_MODULE))" $(CARGO) test --locked -p afs --features hixl --test hixl_shutdown -j $(AFS_BUILD_JOBS) -- --ignored --test-threads=1
 endif
 scheduler-bench:
 	$(CARGO) test --locked --release -p adx-coordinator --test benchmark -j $(JOBS) -- --ignored --nocapture
@@ -174,7 +176,7 @@ environment-sdk-test:
 admin-test:
 	PYTHONPATH=tools/admin/src $(PYTHON) -m unittest discover -s tools/admin/tests -p 'test_*.py'
 ci:
-	$(PYTHON) build/ci/run.py $(SUITE) --jobs $(JOBS)
+	$(PYTHON) build/ci/run.py $(SUITE)
 test: docs-check rust-check rust-test python-test
 package:
 	PYTHON='$(PYTHON)' bash platform/sdk/environment/python/build.sh '$(OUT)/wheels'
@@ -192,7 +194,7 @@ platform-release:
 		echo 'platform-release requires an isolated CARGO_TARGET_DIR; use cargo-cache-isolated-env or set an explicit release cache' >&2; \
 		exit 2; \
 	fi
-	JOBS=$(JOBS) PYTHON=$(PYTHON) ADX_WITH_AFS=$(ADX_WITH_AFS) AFS_WITH_HIXL=$(AFS_WITH_HIXL) bash build/release/build.sh
+	PYTHON=$(PYTHON) ADX_WITH_AFS=$(ADX_WITH_AFS) AFS_WITH_HIXL=$(AFS_WITH_HIXL) bash build/release/build.sh
 process-smoke:
 	$(PYTHON) build/ci/process_smoke.py --package "$(PACKAGE_DIR)" --output "$(EVIDENCE_DIR)"
 

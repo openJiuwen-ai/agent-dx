@@ -17,6 +17,7 @@ fi
 : "${ADX_REDIS_CLI:?provide matching Redis 7.2.5 CLI binary}"
 : "${ADX_RELEASE_TARGET:?set artifact target triple}"
 : "${ADX_RELEASE_OUTPUT:?set new output package directory}"
+afs_jobs=${JOBS:-1}
 JOBS=${JOBS:-2}
 PYTHON=${PYTHON:-python3}
 ADX_WITH_AFS=${ADX_WITH_AFS:-0}
@@ -68,7 +69,7 @@ if [[ "$ADX_WITH_AFS" == "1" ]]; then
     afs_features=(--features hixl)
   fi
   # Bash 3.2 rejects an empty array expansion under `set -u`.
-  cargo build --locked --release -j "$JOBS" -p afs --bins ${afs_features[@]+"${afs_features[@]}"}
+  cargo build --locked --release -j "$afs_jobs" -p afs --bins ${afs_features[@]+"${afs_features[@]}"}
   for name in afs-meta afs-node; do
     cp "$CARGO_TARGET_DIR/release/$name" "$stage/$name"
   done

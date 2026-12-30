@@ -286,7 +286,10 @@ class ComponentTestSwitch(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue((root / "compile-args").read_text().startswith("build --locked --release"))
+                compile_args = (root / "compile-args").read_text()
+                self.assertTrue(compile_args.startswith("build --locked --release"))
+                jobs = os.environ.get("JOBS") or ("1" if part == "afs" else "4")
+                self.assertIn(f" -j {jobs} ", compile_args)
                 self.assertEqual((root / "tests-ran").exists(), flag == "1")
                 self.assertTrue((root / f"out/buildkite/components/{part}.tar.gz").is_file())
 

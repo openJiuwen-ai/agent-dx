@@ -63,7 +63,12 @@ def configure_local_cargo_cache():
 
 def commands_for(suite, output, jobs):
     python = sys.executable
-    make = ["make", f"JOBS={jobs}", f"PYTHON={python}"]
+    make = ["make", f"PYTHON={python}"]
+    if jobs is not None:
+        make.append(f"JOBS={jobs}")
+    else:
+        # Leave Make to select its own per-component defaults.
+        jobs = 2
     if suite == "harness":
         return [[python, "-m", "unittest", "discover", "-s", "build/ci/tests", "-v"]]
     if suite == "rust":
@@ -245,12 +250,12 @@ def main():
     OUTPUT.addHandler(logging.StreamHandler(sys.stdout))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=SUITES)
-    parser.add_argument("--jobs", type=int, default=int(os.environ.get("JOBS", "2")))
+    parser.add_argument("--jobs", type=int, default=os.environ.get("JOBS"))
     parser.add_argument("--timeout", type=float, default=1800, help="seconds per command")
     parser.add_argument("--output", type=Path, help="new evidence directory for this run")
     parser.add_argument("--list", action="store_true", help="print commands without running")
     args = parser.parse_args()
-    if args.jobs < 1 or args.timeout <= 0:
+    if (args.jobs is not None and args.jobs < 1) or args.timeout <= 0:
         parser.error("jobs and timeout must be positive")
     for legacy in ("ADX_WITH_DFS", "ADX_DFS_ALL_FEATURES"):
         if legacy in os.environ:
@@ -284,7 +289,7 @@ def main():
         "python": sys.version,
         "build_url": os.environ.get("BUILDKITE_BUILD_URL"),
         "image": os.environ.get("ADX_CI_IMAGE"),
-        "jobs": args.jobs,
+        "jobs": args.jobs or (1 if args.suite == "afs" else 2),
         "caches": {key: os.environ.get(key) for key in cache_variables},
     }
     if args.suite in ("storage", "control-rpc", "api-control"):
