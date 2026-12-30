@@ -54,6 +54,94 @@ behavior. New or modified production paths must not add an unexplained `unwrap`.
 - Integer conversions at external boundaries use checked conversion when the
   source value can exceed the destination range.
 
+## Component compatibility
+
+Design changes so that either side of an ADX interface can upgrade or roll back
+first. Existing operations must keep working throughout the supported version
+range. State that range in the change and identify the readers and writers
+affected, including intermediaries that decode and re-encode messages.
+
+| Boundary | What to check |
+| --- | --- |
+| SDK to API Server, SDK to Execd | HTTP and SSE fields, errors, retry and outcome semantics, Tunnel frames and reconnects |
+| API Server or Ingress to Coordinator | Lifecycle RPCs, directory and route snapshots, watch deltas and resubscription |
+| API Server to adxlet | Local-first creation and direct owner calls must honor the same requirements as central scheduling |
+| Coordinator to adxlet | Registration, heartbeats, assignment, state commits, reconciliation and takeover |
+| Ingress to Relay, Relay to Execd | HTTP/2 CONNECT headers and status, transparent TCP forwarding and existing streams |
+| adxlet to Relay | Binding synchronization, activity and admission in embedded and standalone modes |
+| Execd to adxlet | Control stream hello, status, commands and replies, including nested JSON and older guests after restore |
+| `adx-run` to Core | Run each independently built recipe against the other platform version over the Environment HTTP API. Report source checks for shared `adx-core` types and `IngressExtension` separately. |
+
+- Extend messages additively. Keep field numbers, meanings and defaults stable.
+  Reserve retired protobuf numbers and names. Test absent fields and unknown
+  enum values. An optional field must remain optional through validation,
+  persistence and recovery. Apply the [unknown field rules](#unknown-field-handling)
+  to public requests, operator input and generated configuration.
+- Validate known settings before rendering. Test both binaries with generated
+  configuration, including defaults, explicit opt-outs and a binary-only
+  rollback. Pair a tolerated nested extension with an invalid value for a
+  known setting that both versions must reject. If a previous binary rejects
+  a new key even when set to false, omit it when omission is equivalent.
+  Otherwise gate the setting until every target can honor it.
+- Let optional optimizations fall back silently to the existing behavior.
+  When a change depends on peer support, prefer existing registration, hello or
+  capability exchanges. Confirm support for the actual peer after replacement,
+  failover or reconnect. One replica cannot speak for an entire pool.
+- Honor explicit requests, authorization, isolation and data integrity on every
+  path. Route to a capable peer or reject an unsupported requirement before
+  side effects. Preserve operation identity and retry semantics on fallback.
+  A timeout or disconnect alone does not prove that a write never ran.
+- Preserve running environments, stream semantics and recoverable checkpoints.
+  Exercise Redis and other shared records across restart and rollback. Read an
+  old record with new code, then have the old writer read and rewrite a new
+  record and read it back with new code. If dropping an unknown field would
+  break correctness, defer writing it until all required readers and writers
+  can preserve its meaning.
+
+For each affected boundary, test the old caller with the new service and the reverse.
+Include the disabled path and verify the enhancement with two supporting peers.
+Record revisions, environment, commands, results and gaps. Distinguish fixture
+coverage from runs with mixed binaries.
+
+### Control-plane capabilities
+
+A capability (Cap) declares which protocol semantics a component version
+understands and implements. Give each capability a stable, versioned name.
+Use the same static set for discovery and admission throughout the process
+lifetime. For example, keep `inline-access-v1` advertised across Relay restarts.
+Use the dynamic `ADX_INLINE_ACCESS` label to select a ready runtime class and
+verify egress support and policy installation before exposing the environment.
+
+- Reuse `GET /api/environment/v1/capabilities`, `Coordinator.GetCapabilities`,
+  `RegisterNode` heartbeats and `WatchNodes`. Bind reports to the live node
+  session. Discard stale reports on replacement. Check both protocol support
+  and runtime eligibility for central and local-first placement. Use the owner
+  lookup for existing environments. Discovery alone cannot guarantee admission.
+- For operations that require these semantics, use the
+  `x-adx-required-capabilities` HTTP header from SDK to API Server and the same
+  key in gRPC metadata between control-plane services. Treat repeated values
+  and comma-separated names as one set. Reject empty entries. Omit the key
+  when there are no requirements. Keep that path free of extra network calls,
+  allocations and global locks.
+  Keep data-plane traffic and Tunnel frames outside this mechanism.
+- Derive each hop's requirements from the operation or its persisted spec.
+  Rebuild them for retries, forwarding, queued dispatch and recovery. Never
+  copy incoming requirements to another hop. Use shared parsing, injection
+  and interception. Avoid per-feature RPCs and per-request protobuf fields.
+- Check every required name at the receiver before dispatch. Keep authorization
+  and ownership checks in place. Reject malformed lists with HTTP 400 or gRPC
+  `InvalidArgument`, and unsupported requirements with HTTP 501 or gRPC
+  `Unimplemented`. A rejection cannot settle an earlier attempt with an
+  unknown outcome. Reconcile it using the original operation identity.
+- Upgrade all participating receivers to enforce requirements before enabling
+  dependent features. Older versions may ignore the declaration. Before
+  rolling back below that baseline, disable dependent features and resolve
+  in-flight requests, pending retries and environments awaiting recovery.
+- Test omitted, multiple, malformed and unsupported requirements. Verify that
+  rejections cause no side effects on that hop, that replacement sessions
+  cannot inherit support, and that readiness loss and recovery change placement
+  without changing the advertised Cap. Exercise retry and recovery explicitly.
+
 ## Unsafe code
 
 Every unsafe block documents the concrete pointer, lifetime, initialization or
