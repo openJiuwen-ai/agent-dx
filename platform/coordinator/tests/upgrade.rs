@@ -285,6 +285,12 @@ impl pb::node_service_server::NodeService for SourceNode {
     ) -> Result<Response<pb::CollectCheckpointCleanupResponse>, Status> {
         Err(Status::unimplemented("unused upgrade fixture RPC"))
     }
+    async fn reclaim_owner_checkpoint(
+        &self,
+        _: Request<pb::ReclaimOwnerCheckpointRequest>,
+    ) -> Result<Response<pb::ReclaimOwnerCheckpointResponse>, Status> {
+        Err(Status::unimplemented("unused upgrade fixture RPC"))
+    }
 }
 fn node_request<T>(id: &str, value: T) -> Request<T> {
     let mut request = Request::new(value);

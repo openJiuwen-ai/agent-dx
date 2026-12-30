@@ -24,18 +24,19 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Read},
     net::Ipv4Addr,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path as FsPath, PathBuf},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
     net::UnixListener,
-    process::Command,
-    sync::{Mutex, Semaphore},
+    process::{Child, Command},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot},
     time::timeout,
 };
 use tonic::transport::{Channel, Endpoint};
@@ -90,10 +91,138 @@ struct Control {
     node_id: String,
     session_id: String,
     channel: Channel,
-    // A cancelled request can leave a mount in its unique private directory;
-    // do not recycle that directory or infer readiness from its existence.
+    // Only verified, published paths enter this map. A new attempt always
+    // owns a fresh directory and cannot reclaim paths already given to clients.
     imports: Mutex<HashMap<(String, String), PathBuf>>,
     io: Arc<Semaphore>,
+}
+
+struct PendingImport {
+    path: PathBuf,
+    cleanup: bool,
+}
+
+impl PendingImport {
+    fn create(root: &FsPath) -> io::Result<Self> {
+        let path = root.join(generation()?);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self {
+            path,
+            cleanup: true,
+        })
+    }
+
+    fn publish(
+        mut self,
+        imports: &mut HashMap<(String, String), PathBuf>,
+        key: (String, String),
+    ) -> PathBuf {
+        // No await between publishing and giving up rollback ownership.
+        imports.insert(key, self.path.clone());
+        self.cleanup = false;
+        std::mem::take(&mut self.path)
+    }
+}
+
+impl Drop for PendingImport {
+    fn drop(&mut self) {
+        if self.cleanup
+            && let Err(error) = cleanup_import(&self.path)
+        {
+            afs_logging::warn!("checkpoint.import_cleanup_failed";
+                "path" => self.path.display().to_string(), "error" => error.to_string());
+        }
+    }
+}
+
+fn cleanup_import(path: &FsPath) -> io::Result<()> {
+    let mountinfo = fs::read("/proc/self/mountinfo")?;
+    if cleanup_mount_present(&mountinfo, path)? {
+        let target = CString::new(path.as_os_str().as_encoded_bytes())?;
+        // SAFETY: target is a live NUL-terminated path in the private import
+        // root. Do not follow a symlink at the target. Lazy detach does not
+        // wait for a blocked hard-NFS marker probe to release its reference.
+        if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // Never recurse (including if anything unexpected is under the target).
+    match fs::remove_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn cleanup_mount_present(info: &[u8], path: &FsPath) -> io::Result<bool> {
+    let target = path.as_os_str().as_encoded_bytes();
+    let mut found = false;
+    for mount in crate::node::outlet::topology::parse(info) {
+        if mount.mount_point == target {
+            // RW and other admission failures still need rollback. The only
+            // expected mount here is the helper's single NFS mount.
+            if found || !matches!(mount.fs_type.as_str(), "nfs" | "nfs4") {
+                return Err(io::Error::other(
+                    "unexpected mount at checkpoint import generation",
+                ));
+            }
+            found = true;
+        } else if mount
+            .mount_point
+            .strip_prefix(target)
+            .is_some_and(|rest| rest.starts_with(b"/"))
+        {
+            return Err(io::Error::other(
+                "nested mount at checkpoint import generation",
+            ));
+        }
+    }
+    Ok(found)
+}
+
+async fn finish_mount(
+    mut child: Child,
+    mut pending: PendingImport,
+    permit: OwnedSemaphorePermit,
+    mut reply: oneshot::Sender<ApiResult<PendingImport>>,
+) {
+    // Runtime shutdown can drop even this worker. Do not roll back while the
+    // helper may still be inside mount(2).
+    pending.cleanup = false;
+    let status = tokio::select! {
+        status = child.wait() => status,
+        () = reply.closed() => {
+            // SIGKILL alone is not enough: the helper could still be inside
+            // mount(2). Wait for exit before examining or removing its target.
+            if let Err(error) = child.start_kill() {
+                afs_logging::warn!("checkpoint.import_mount_kill_failed";
+                    "error" => error.to_string());
+            }
+            child.wait().await
+        }
+    };
+    pending.cleanup = status.is_ok();
+    let result = match status {
+        Ok(status) if status.success() => Ok(pending),
+        Ok(_) => {
+            drop(pending);
+            Err(unavailable(
+                "read-only NFS checkpoint import did not verify",
+            ))
+        }
+        Err(error) => {
+            // If we cannot confirm the helper exited, leave the private path
+            // untouched rather than racing a potentially still-active mount.
+            afs_logging::warn!("checkpoint.import_mount_wait_failed";
+                "path" => pending.path.display().to_string(), "error" => error.to_string());
+            Err(unavailable(error))
+        }
+    };
+    // Do not race the handler's acquisition of a marker probe permit.
+    drop(permit);
+    // On cancellation (including a timeout), sending fails and the returned
+    // guard is dropped here. On success, the handler owns it through admission.
+    let _ = reply.send(result);
 }
 
 struct SocketGuard {
@@ -448,28 +577,35 @@ async fn import(
     }
     let source = remote_source(&location)?;
     private_dir(&state.config.import_root).map_err(unavailable)?;
-    let path = state
-        .config
-        .import_root
-        .join(generation().map_err(unavailable)?);
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&path)
-        .map_err(unavailable)?;
+    // Bound even helpers stuck in the kernel after cancellation. The detached
+    // worker owns the permit until the helper exits and cleanup can proceed.
+    let permit = state.io.clone().try_acquire_owned().map_err(unavailable)?;
+    let pending = PendingImport::create(&state.config.import_root).map_err(unavailable)?;
     let mut mount = Command::new("mount.nfs");
     mount
         .kill_on_drop(true)
-        .args(["-o", "ro,nosuid,nodev,noexec,hard", &source])
-        .arg(&path);
-    let status = timeout(IO_BUDGET, mount.status())
+        .args(["-o", "ro,nosuid,nodev,noexec,hard,fg", &source])
+        .arg(&pending.path);
+    let (reply, mounted) = oneshot::channel();
+    tokio::spawn(async move {
+        if reply.is_closed() {
+            return;
+        }
+        match mount.spawn() {
+            Ok(child) => finish_mount(child, pending, permit, reply).await,
+            Err(error) => {
+                drop(pending);
+                let _ = reply.send(Err(unavailable(error)));
+            }
+        }
+    });
+    let pending = timeout(IO_BUDGET, mounted)
         .await
         .map_err(unavailable)?
-        .map_err(unavailable)?;
-    if !status.success()
-        || !state
-            .probe(path.clone(), identity.clone(), Some(source))
-            .await?
+        .map_err(unavailable)??;
+    if !state
+        .probe(pending.path.clone(), identity.clone(), Some(source))
+        .await?
     {
         return Err(unavailable(
             "read-only NFS checkpoint import did not verify",
@@ -479,7 +615,7 @@ async fn import(
     if state.resolve(&identity).await? != location {
         return Err(unavailable("checkpoint location changed during import"));
     }
-    imports.insert(key, path.clone());
+    let path = pending.publish(&mut imports, key);
     Ok(Json(StoreReply {
         identity,
         path: Some(path),
@@ -575,6 +711,98 @@ mod tests {
             None
         );
         assert_eq!(verify_mountinfo(info, &path.join("nested"), src), None);
+    }
+
+    #[test]
+    fn cleanup_only_targets_the_owned_exact_nfs_mount() {
+        let path = FsPath::new("/checkpoint-imports/generation");
+        let nfs = b"12 2 0:3 / /checkpoint-imports/generation rw - nfs4 192.0.2.2:/checkpoint rw";
+        let sibling =
+            b"13 2 0:3 / /checkpoint-imports/generation-old ro - nfs4 192.0.2.2:/checkpoint rw";
+        let nested = b"14 2 0:3 / /checkpoint-imports/generation/other ro - ext4 /dev/root rw";
+        let wrong = b"15 2 0:3 / /checkpoint-imports/generation ro - ext4 /dev/root rw";
+        assert!(cleanup_mount_present(nfs, path).unwrap());
+        assert!(!cleanup_mount_present(sibling, path).unwrap());
+        assert!(cleanup_mount_present(wrong, path).is_err());
+        for extra in [&nfs[..], &nested[..], &wrong[..]] {
+            let info = [&nfs[..], b"\n", extra].concat();
+            assert!(cleanup_mount_present(&info, path).is_err());
+        }
+    }
+
+    #[test]
+    fn dropping_unpublished_generation_preserves_published_generations() {
+        let root = tempfile::tempdir().unwrap();
+        let mut imports = HashMap::new();
+        let key = ("store".into(), "incarnation".into());
+        let old = PendingImport::create(root.path()).unwrap();
+        let old = old.publish(&mut imports, key.clone());
+        let failed = PendingImport::create(root.path()).unwrap();
+        let failed_path = failed.path.clone();
+        drop(failed); // e.g. marker mismatch, probe timeout, or Meta changed
+        assert!(!failed_path.exists());
+        let new = PendingImport::create(root.path()).unwrap();
+        let new = new.publish(&mut imports, key.clone());
+        assert_eq!(imports.get(&key), Some(&new));
+        assert!(old.is_dir());
+        assert!(new.is_dir());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_mount_helper_is_reaped_before_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let pending = PendingImport::create(root.path()).unwrap();
+        let path = pending.path.clone();
+        // Block the helper on a pipe we own so it cannot exit normally.
+        let mut child = Command::new("sh")
+            .args(["-c", "read ignored"])
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let pid = child.id().unwrap();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let worker = tokio::spawn(finish_mount(child, pending, permit, send));
+        assert!(timeout(IO_BUDGET, receive).await.is_err());
+        tokio::time::resume();
+        timeout(IO_BUDGET, worker).await.unwrap().unwrap();
+        assert!(!path.exists());
+        assert!(!FsPath::new("/proc").join(pid.to_string()).exists());
+        drop(stdin);
+    }
+
+    #[tokio::test]
+    async fn cancelled_mount_and_failed_helper_remove_unpublished_generations() {
+        let root = tempfile::tempdir().unwrap();
+        for cancelled in [true, false] {
+            let pending = PendingImport::create(root.path()).unwrap();
+            let path = pending.path.clone();
+            let command = if cancelled { "read ignored" } else { "exit 32" };
+            let mut child = Command::new("sh")
+                .args(["-c", command])
+                .stdin(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take().unwrap();
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            let worker = tokio::spawn(finish_mount(child, pending, permit, send));
+            if cancelled {
+                drop(receive);
+            } else {
+                let result = timeout(IO_BUDGET, receive).await.unwrap().unwrap();
+                assert!(matches!(
+                    result,
+                    Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, _))
+                ));
+            }
+            timeout(IO_BUDGET, worker).await.unwrap().unwrap();
+            assert!(!path.exists());
+            drop(stdin);
+        }
     }
 
     #[test]

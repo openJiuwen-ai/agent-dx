@@ -398,13 +398,69 @@ impl Session {
         Ok(())
     }
 }
-pub(crate) fn artifact_key(a: &CheckpointArtifact) -> String {
-    if adx_checkpoint_storage::parse_afs_scope(&a.scope).is_ok() {
-        // This new backend has no legacy keys. Its canonical scope is the
-        // physical store identity, independent of a configurable alias.
-        return format!("\0{}:{}", a.scope, a.location);
+/// Physical identity is independent of artifact metadata, including the
+/// configurable storage alias for OwnerFS.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Identity {
+    Legacy { storage: String, location: String },
+    OwnerFs { scope: String, location: String },
+}
+
+impl Identity {
+    pub(crate) fn redis_key(&self) -> String {
+        match self {
+            Self::Legacy { storage, location } => format!("{storage}:{location}"),
+            Self::OwnerFs { scope, location } => format!("\0{scope}:{location}"),
+        }
     }
-    format!("{}:{}", a.storage, a.location)
+
+    pub(super) fn from_redis_key(key: &str) -> Option<Self> {
+        if let Some(ownerfs) = key.strip_prefix('\0') {
+            // The canonical scope contains three colons; locations can contain
+            // colons in persisted metadata, so split after the complete scope.
+            let end = ownerfs.match_indices(':').nth(3)?.0;
+            let (scope, location) = ownerfs.split_at(end);
+            adx_checkpoint_storage::parse_afs_scope(scope).ok()?;
+            return Some(Self::OwnerFs {
+                scope: scope.into(),
+                location: location[1..].into(),
+            });
+        }
+        let (storage, location) = key.split_once(':')?;
+        Some(Self::Legacy {
+            storage: storage.into(),
+            location: location.into(),
+        })
+    }
+
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self, Self::Legacy { storage, .. } if storage == "local")
+    }
+
+    pub(crate) fn text(&self) -> (&String, &String) {
+        match self {
+            Self::Legacy { storage, location } => (storage, location),
+            Self::OwnerFs { scope, location } => (scope, location),
+        }
+    }
+}
+
+pub(crate) fn identity(a: &CheckpointArtifact) -> Identity {
+    if adx_checkpoint_storage::parse_afs_scope(&a.scope).is_ok() {
+        Identity::OwnerFs {
+            scope: a.scope.clone(),
+            location: a.location.clone(),
+        }
+    } else {
+        Identity::Legacy {
+            storage: a.storage.clone(),
+            location: a.location.clone(),
+        }
+    }
+}
+
+pub(crate) fn artifact_key(a: &CheckpointArtifact) -> String {
+    identity(a).redis_key()
 }
 pub(crate) fn record_artifacts(r: &EnvironmentRecord) -> Vec<CheckpointArtifact> {
     record_references(r)
@@ -427,22 +483,19 @@ pub(super) fn hold_key(a: &Assignment) -> String {
     format!("{}:{}:{}", a.node_id, a.environment_id, a.generation)
 }
 
-pub(crate) fn same_artifact(a: &CheckpointArtifact, b: &CheckpointArtifact) -> bool {
-    ownerfs_artifacts_match(a, b)
-        .unwrap_or_else(|| a.storage == b.storage && a.location == b.location)
+pub(super) fn record_references_from_stored(r: &StoredEnvironment) -> Vec<CheckpointArtifact> {
+    r.result.as_ref().map(record_references).unwrap_or_default()
 }
 
-fn ownerfs_artifacts_match(a: &CheckpointArtifact, b: &CheckpointArtifact) -> Option<bool> {
-    if adx_checkpoint_storage::parse_afs_scope(&a.scope).is_ok()
-        && adx_checkpoint_storage::parse_afs_scope(&b.scope).is_ok()
-    {
-        return Some(a.scope == b.scope && a.location == b.location);
-    }
-    None
+pub(crate) fn same_artifact(a: &CheckpointArtifact, b: &CheckpointArtifact) -> bool {
+    identity(a) == identity(b)
 }
 
 pub(crate) fn scoped_artifacts_alias(a: &CheckpointArtifact, b: &CheckpointArtifact) -> bool {
-    ownerfs_artifacts_match(a, b).unwrap_or_else(|| a.aliases(b))
+    match (identity(a), identity(b)) {
+        (Identity::Legacy { .. }, Identity::Legacy { .. }) => a.aliases(b),
+        (a, b) => a == b,
+    }
 }
 
 #[cfg(test)]
@@ -473,10 +526,25 @@ mod ownerfs_tests {
             artifact_key(&legacy),
             format!("afs-checkpoints:{}", first.location)
         );
-        assert!(same_artifact(&first, &legacy));
-    }
-}
+        assert!(!same_artifact(&first, &legacy));
+        assert!(!scoped_artifacts_alias(&first, &legacy));
 
-pub(super) fn record_references_from_stored(r: &StoredEnvironment) -> Vec<CheckpointArtifact> {
-    r.result.as_ref().map(record_references).unwrap_or_default()
+        // A legacy alias is not a scope, even if an imported record uses
+        // the same string for it. Valid configured legacy aliases cannot
+        // use the NUL prefix reserved for versioned OwnerFS keys.
+        let mut colliding_legacy = legacy.clone();
+        colliding_legacy.storage.clone_from(&first.scope);
+        assert_ne!(identity(&first), identity(&colliding_legacy));
+        assert_ne!(artifact_key(&first), artifact_key(&colliding_legacy));
+
+        let mut legacy_with_separators = legacy;
+        legacy_with_separators.location = "checkpoints:subdir:archive".into();
+        for artifact in [first, second, renamed, legacy_with_separators] {
+            assert_eq!(
+                Identity::from_redis_key(&artifact_key(&artifact)),
+                Some(identity(&artifact))
+            );
+        }
+        assert!(Identity::from_redis_key("\0afs-ownerfs:invalid").is_none());
+    }
 }

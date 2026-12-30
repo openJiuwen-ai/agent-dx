@@ -1,5 +1,6 @@
 use super::{parse_afs_scope, AfsOwnerfsStore, AfsStoreIdentity};
-use crate::CheckpointAccess;
+use crate::{CheckpointAccess, RestoreFailure};
+use adx_core::Error;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -133,11 +134,236 @@ async fn registration_rejects_a_different_canonical_root() {
     worker.join().unwrap();
 }
 
+fn serve_import_requests(
+    listener: std::os::unix::net::UnixListener,
+    identity: AfsStoreIdentity,
+    replies: Vec<(bool, &'static str, String)>,
+) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::time::Duration;
+
+    std::thread::spawn(move || {
+        for (post, status, reply) in replies {
+            let expected_line = if post {
+                format!("POST /v1/checkpoint-stores/{}/imports ", identity.store_id)
+            } else {
+                format!(
+                    "GET /v1/checkpoint-stores/{}?incarnation={} ",
+                    identity.store_id, identity.incarnation
+                )
+            };
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request_line = String::new();
+            let mut reader = BufReader::new(&mut stream);
+            reader.read_line(&mut request_line).unwrap();
+            assert!(request_line.starts_with(&expected_line), "{request_line}");
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            if post {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({"incarnation": identity.incarnation})
+                );
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+        }
+    })
+}
+
+fn store_reply(identity: AfsStoreIdentity, path: Option<&Path>) -> String {
+    serde_json::json!({
+        "store_id": identity.store_id,
+        "incarnation": identity.incarnation,
+        "path": path,
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn first_remote_import_retries_a_legacy_503_and_restores_the_same_artifact() {
+    use std::os::unix::net::UnixListener;
+
+    let remote = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let source = store(remote.path());
+    let staged = source.begin_capture().await.unwrap();
+    std::fs::write(staged.join("memory"), b"checkpoint").unwrap();
+    let artifact = source.seal(&staged).await.unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let socket = root.join("afs.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let node = AfsOwnerfsStore::new("afs-test".into(), root, socket).unwrap();
+    let lookup = store_reply(source.identity, None);
+    let worker = serve_import_requests(
+        listener,
+        source.identity,
+        vec![
+            (false, "200 OK", lookup.clone()),
+            (
+                true,
+                "503 Service Unavailable",
+                r#"{"error":"checkpoint store is not usable"}"#.into(),
+            ),
+            (false, "200 OK", lookup),
+            (
+                true,
+                "200 OK",
+                store_reply(source.identity, Some(&source.root)),
+            ),
+        ],
+    );
+    assert!(matches!(
+        node.prepare_restore_classified(&artifact).await,
+        Err(RestoreFailure::TemporaryOwnerfsImport(Error::Unavailable(
+            _
+        )))
+    ));
+    let restored = node.prepare_restore_classified(&artifact).await.unwrap();
+    assert_eq!(&*restored, staged.as_path());
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn import_response_and_artifact_errors_are_not_temporary() {
+    use std::os::unix::net::UnixListener;
+
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let source = store(remote.path());
+    let staged = source.begin_capture().await.unwrap();
+    std::fs::write(staged.join("memory"), b"checkpoint").unwrap();
+    let artifact = source.seal(&staged).await.unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let socket = root.join("afs.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let node = AfsOwnerfsStore::new("afs-test".into(), root, socket).unwrap();
+    // Keep the UUID valid but point to an artifact absent on the verified export.
+    let mut missing = artifact.clone();
+    missing.location = Uuid::new_v4().to_string();
+    // Corrupt metadata; don't replace the bytes with another valid checkpoint.
+    std::fs::write(
+        source
+            .root
+            .join("manifests")
+            .join(format!("{}.json", artifact.location)),
+        b"not a manifest",
+    )
+    .unwrap();
+    let wrong = AfsStoreIdentity {
+        store_id: source.identity.store_id,
+        incarnation: Uuid::new_v4(),
+    };
+    let lookup = store_reply(source.identity, None);
+    let import = store_reply(source.identity, Some(&source.root));
+    let cases = [
+        (&artifact, "404 Not Found", String::new()),
+        (&artifact, "409 Conflict", String::new()),
+        (&artifact, "403 Forbidden", String::new()),
+        (&artifact, "200 OK", "not JSON".into()),
+        (&artifact, "200 OK", "x".repeat(super::RESPONSE_LIMIT + 1)),
+        (&artifact, "200 OK", lookup.clone()),
+        (
+            &artifact,
+            "200 OK",
+            store_reply(source.identity, Some(Path::new("relative"))),
+        ),
+        (&artifact, "200 OK", store_reply(wrong, Some(&source.root))),
+        (&artifact, "200 OK", import.clone()),
+        (&missing, "200 OK", import),
+    ];
+    let replies = cases
+        .iter()
+        .flat_map(|(_, status, body)| {
+            [
+                (false, "200 OK", lookup.clone()),
+                (true, *status, body.clone()),
+            ]
+        })
+        .collect();
+    let worker = serve_import_requests(listener, source.identity, replies);
+    for (artifact, status, _) in cases {
+        assert!(
+            matches!(
+                node.prepare_restore_classified(artifact).await,
+                Err(RestoreFailure::Other(_))
+            ),
+            "unexpected classification after {status}"
+        );
+    }
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn only_a_valid_remote_reference_uses_import_retry_when_socket_is_absent() {
+    let home = tempfile::tempdir().unwrap();
+    let node = store(home.path());
+    let staged = node.begin_capture().await.unwrap();
+    std::fs::write(staged.join("memory"), b"checkpoint").unwrap();
+    let local = node.seal(&staged).await.unwrap();
+    std::fs::remove_file(node.root.join(super::MARKER)).unwrap();
+    assert!(matches!(
+        node.prepare_restore_classified(&local).await,
+        Err(RestoreFailure::Other(Error::Unavailable(_)))
+    ));
+    let mut remote = local;
+    remote.scope = AfsStoreIdentity {
+        store_id: node.identity.store_id,
+        incarnation: Uuid::new_v4(),
+    }
+    .scope();
+    let mut wrong_alias = remote.clone();
+    wrong_alias.storage = "another-store".into();
+    assert!(matches!(
+        node.prepare_restore_classified(&wrong_alias).await,
+        Err(RestoreFailure::Other(Error::Invalid(_)))
+    ));
+    assert!(matches!(
+        node.prepare_restore_classified(&remote).await,
+        Err(RestoreFailure::TemporaryOwnerfsImport(Error::Unavailable(
+            _
+        )))
+    ));
+}
+
+#[test]
+fn imported_io_keeps_ambiguous_nfs_errors_retryable() {
+    for errno in [libc::EIO, libc::ESTALE, libc::ETIMEDOUT] {
+        let error = std::io::Error::from_raw_os_error(errno);
+        assert!(matches!(
+            super::classify_import_read(error.into()),
+            RestoreFailure::TemporaryOwnerfsImport(Error::Unavailable(_))
+        ));
+    }
+    for errno in [libc::ENOENT, libc::ENOTDIR, libc::EACCES, libc::ELOOP] {
+        let error = std::io::Error::from_raw_os_error(errno);
+        assert!(matches!(
+            super::classify_import_read(error.into()),
+            RestoreFailure::Other(_)
+        ));
+    }
+}
+
 #[tokio::test]
 async fn remote_restore_rejects_old_instance_even_when_afs_json_claims_the_new_one() {
-    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
-    use std::time::Duration;
 
     let home = tempfile::tempdir().unwrap();
     let old = tempfile::tempdir().unwrap();
@@ -154,45 +380,17 @@ async fn remote_restore_rejects_old_instance_even_when_afs_json_claims_the_new_o
     let socket = root.join("afs.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let node = AfsOwnerfsStore::new("afs-test".into(), root, socket).unwrap();
-    let reply = serde_json::json!({
-        "store_id": expected.store_id,
-        "incarnation": expected.incarnation,
-        "path": old.path().canonicalize().unwrap(),
-    })
-    .to_string();
-    let worker = std::thread::spawn(move || {
-        for expected_line in [
-            format!(
-                "GET /v1/checkpoint-stores/{}?incarnation={} ",
-                expected.store_id, expected.incarnation
-            ),
-            format!("POST /v1/checkpoint-stores/{}/imports ", expected.store_id),
-        ] {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut request_line = String::new();
-            let mut reader = BufReader::new(&mut stream);
-            reader.read_line(&mut request_line).unwrap();
-            assert!(request_line.starts_with(&expected_line));
-            loop {
-                let mut header = String::new();
-                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
-                    break;
-                }
-            }
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-        }
-    });
+    let worker = serve_import_requests(
+        listener,
+        expected,
+        vec![
+            (false, "200 OK", store_reply(expected, None)),
+            (true, "200 OK", store_reply(expected, Some(&source.root))),
+        ],
+    );
     assert!(matches!(
-        node.prepare_restore(&artifact).await,
-        Err(adx_core::Error::Conflict)
+        node.prepare_restore_classified(&artifact).await,
+        Err(RestoreFailure::Other(Error::Conflict))
     ));
     worker.join().unwrap();
 }

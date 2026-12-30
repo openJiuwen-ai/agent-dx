@@ -6,15 +6,17 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) type Identity = (String, String);
-pub(crate) fn identity(a: &CheckpointArtifact) -> Identity {
-    if adx_checkpoint_storage::parse_afs_scope(&a.scope).is_ok() {
-        (a.scope.clone(), a.location.clone())
-    } else {
-        (a.storage.clone(), a.location.clone())
-    }
-}
+pub(crate) use crate::storage::artifacts::{identity, Identity};
 const HISTORY_CHANGES: usize = 4096;
+
+// Legacy identity already holds the alias. For OwnerFS, retain the configured
+// alias as metadata, not as part of the physical identity.
+type Metadata = (u64, String, Option<String>);
+
+fn metadata(key: &Identity, a: &CheckpointArtifact) -> Metadata {
+    let storage = matches!(key, Identity::OwnerFs { .. }).then(|| a.storage.clone());
+    (a.size_bytes, a.scope.clone(), storage)
+}
 
 #[derive(Default)]
 pub(crate) struct ReferenceView {
@@ -22,8 +24,8 @@ pub(crate) struct ReferenceView {
     pub(crate) artifacts: im::OrdMap<Identity, Arc<CheckpointArtifact>>,
 }
 pub(crate) struct References {
-    // Multiplicity of each currently referenced (size, scope) for an identity.
-    counts: BTreeMap<Identity, BTreeMap<(u64, String), usize>>,
+    // Multiplicity of each currently referenced metadata variant for an identity.
+    counts: BTreeMap<Identity, BTreeMap<Metadata, usize>>,
     view: Arc<ReferenceView>,
     history: VecDeque<(u64, Identity)>,
     floor: u64,
@@ -117,7 +119,7 @@ impl References {
         self.releases
             .lock()
             .expect("artifact releases poisoned")
-            .enqueue(format!("{}:{}", key.0, key.1).into());
+            .enqueue(key.redis_key().into());
     }
 
     fn update(
@@ -126,19 +128,21 @@ impl References {
         next: impl IntoIterator<Item = CheckpointArtifact>,
         notify: bool,
     ) {
-        let mut changes = BTreeMap::<Identity, BTreeMap<(u64, String), isize>>::new();
+        let mut changes = BTreeMap::<Identity, BTreeMap<Metadata, isize>>::new();
         for a in old {
+            let key = identity(&a);
             *changes
-                .entry(identity(&a))
+                .entry(key.clone())
                 .or_default()
-                .entry((a.size_bytes, a.scope))
+                .entry(metadata(&key, &a))
                 .or_default() -= 1;
         }
         for a in next {
+            let key = identity(&a);
             *changes
-                .entry(identity(&a))
+                .entry(key.clone())
                 .or_default()
-                .entry((a.size_bytes, a.scope))
+                .entry(metadata(&key, &a))
                 .or_default() += 1;
         }
         let mut artifacts = self.view.artifacts.clone();
@@ -162,25 +166,22 @@ impl References {
                     variants.insert(metadata, count);
                 }
             }
-            if key.0 == "local" {
+            if key.is_local() {
                 if variants.is_empty() {
                     self.counts.remove(&key);
                 }
                 continue;
             }
             let previous = artifacts.get(&key);
-            let next = variants.last_key_value().map(|((size, scope), _)| {
+            let next = variants.last_key_value().map(|((size, scope, alias), _)| {
                 // Keep an equally sized representative only while it is still referenced.
                 previous
-                    .filter(|a| {
-                        a.size_bytes == *size
-                            && variants.contains_key(&(a.size_bytes, a.scope.clone()))
-                    })
+                    .filter(|a| a.size_bytes == *size && variants.contains_key(&metadata(&key, a)))
                     .cloned()
                     .unwrap_or_else(|| {
                         Arc::new(CheckpointArtifact {
-                            storage: key.0.clone(),
-                            location: key.1.clone(),
+                            storage: alias.as_ref().unwrap_or(key.text().0).clone(),
+                            location: key.text().1.clone(),
                             size_bytes: *size,
                             scope: scope.clone(),
                         })
@@ -210,12 +211,12 @@ impl References {
         let version = next_version();
         self.view = Arc::new(ReferenceView { version, artifacts });
         for key in changed {
-            self.history_bytes += key.0.len() + key.1.len();
+            self.history_bytes += key.text().0.len() + key.text().1.len();
             self.history.push_back((version, key));
         }
         while self.history.len() > HISTORY_CHANGES || self.history_bytes > 4 * 1024 * 1024 {
             if let Some((version, key)) = self.history.pop_front() {
-                self.history_bytes -= key.0.len() + key.1.len();
+                self.history_bytes -= key.text().0.len() + key.text().1.len();
                 self.floor = version;
             }
         }

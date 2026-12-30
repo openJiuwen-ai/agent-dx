@@ -1,6 +1,6 @@
 //! Direct filesystem access: capture and restore keep the same pathname.
 mod mount;
-use super::{io_error, scan, CheckpointAccess, RestoreAccess};
+use super::{io_error, scan, CheckpointAccess, CheckpointReadFailure, RestoreAccess};
 use adx_core::{CheckpointArtifact, Error, Result};
 use async_trait::async_trait;
 use mount::MountGuard;
@@ -360,6 +360,7 @@ impl CheckpointAccess for FilesystemCheckpointStore {
         tokio::task::spawn_blocking(move || open_sealed_artifact(&root, &artifact, path))
             .await
             .map_err(io_error)?
+            .map_err(CheckpointReadFailure::into_error)
     }
     async fn validate_artifact(&self, artifact: &CheckpointArtifact) -> Result<()> {
         self.prepare_restore(artifact).await.map(|_| ())
@@ -372,42 +373,37 @@ pub(crate) fn open_sealed_artifact(
     root: &Path,
     artifact: &CheckpointArtifact,
     path: PathBuf,
-) -> Result<RestoreAccess> {
+) -> std::result::Result<RestoreAccess, CheckpointReadFailure> {
     if artifact.size_bytes == 0 {
-        return Err(Error::Invalid(
-            "incomplete capture cannot be restored".into(),
-        ));
+        return Err(Error::Invalid("incomplete capture cannot be restored".into()).into());
     }
     use std::io::Read;
     let manifest_path = root
         .join("manifests")
         .join(format!("{}.json", artifact.location));
-    if std::fs::canonicalize(&manifest_path).map_err(io_error)? != manifest_path
-        || !std::fs::symlink_metadata(&manifest_path)
-            .map_err(io_error)?
-            .is_file()
+    if std::fs::canonicalize(&manifest_path)? != manifest_path
+        || !std::fs::symlink_metadata(&manifest_path)?.is_file()
     {
-        return Err(Error::Invalid(
-            "checkpoint manifest must be a regular, contained file".into(),
-        ));
+        return Err(
+            Error::Invalid("checkpoint manifest must be a regular, contained file".into()).into(),
+        );
     }
-    let manifest_file = std::fs::File::open(manifest_path).map_err(io_error)?;
+    let manifest_file = std::fs::File::open(manifest_path)?;
     let mut bytes = Vec::new();
     manifest_file
         .take(4 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io_error)?;
+        .read_to_end(&mut bytes)?;
     if bytes.len() > 4 * 1024 * 1024 {
-        return Err(Error::Invalid("manifest too large".into()));
+        return Err(Error::Invalid("manifest too large".into()).into());
     }
     let manifest: Manifest = serde_json::from_slice(&bytes)
         .map_err(|_| Error::Invalid("malformed checkpoint manifest".into()))?;
     if manifest.version != 1 || manifest.size_bytes != artifact.size_bytes {
-        return Err(Error::Conflict);
+        return Err(Error::Conflict.into());
     }
-    let canonical = std::fs::canonicalize(&path).map_err(io_error)?;
+    let canonical = std::fs::canonicalize(&path)?;
     if canonical != path {
-        return Err(Error::Invalid("artifact directory is a symlink".into()));
+        return Err(Error::Invalid("artifact directory is a symlink".into()).into());
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut total = 0u64;
@@ -416,23 +412,23 @@ pub(crate) fn open_sealed_artifact(
         if file.as_os_str().is_empty()
             || !file.components().all(|c| matches!(c, Component::Normal(_)))
         {
-            return Err(Error::Invalid("invalid manifest path".into()));
+            return Err(Error::Invalid("invalid manifest path".into()).into());
         }
         if !seen.insert(file) {
-            return Err(Error::Invalid("duplicate manifest file".into()));
+            return Err(Error::Invalid("duplicate manifest file".into()).into());
         }
-        let resolved = std::fs::canonicalize(path.join(file)).map_err(io_error)?;
+        let resolved = std::fs::canonicalize(path.join(file))?;
         if resolved != path.join(file) {
-            return Err(Error::Invalid("symlink in artifact path".into()));
+            return Err(Error::Invalid("symlink in artifact path".into()).into());
         }
         total = total.checked_add(*size).ok_or(Error::Conflict)?;
-        let m = std::fs::symlink_metadata(path.join(file)).map_err(io_error)?;
+        let m = std::fs::symlink_metadata(path.join(file))?;
         if !m.is_file() || m.len() != *size {
-            return Err(Error::Conflict);
+            return Err(Error::Conflict.into());
         }
     }
     if total != artifact.size_bytes {
-        return Err(Error::Conflict);
+        return Err(Error::Conflict.into());
     }
     Ok(RestoreAccess::local(path))
 }

@@ -302,6 +302,13 @@ async fn owner_reclaim_requires_coordinator_session_epoch_and_exact_backend() {
             .expect_err("reclaim must fail closed");
         assert_eq!(status.code(), expected);
     }
+    manager.begin_shutdown().unwrap();
+    let status = service
+        .reclaim_owner_checkpoint(request("session", 4, true))
+        .await
+        .expect_err("stopping node must not accept owner reclaim");
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(status.message(), "node is exiting");
     assert!(store.remove_calls.lock().unwrap().is_empty());
 }
 

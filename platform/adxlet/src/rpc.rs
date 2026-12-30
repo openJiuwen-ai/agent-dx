@@ -798,8 +798,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 {
                     return Err(Status::permission_denied("Coordinator identity required"));
                 }
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
                 let gate = self.manager.lifecycle_ready.read().await;
-                if !*gate {
+                if !*gate || self.manager.is_stopping() {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let request = request.into_inner();

@@ -31,6 +31,32 @@ pub fn now() -> Result<u64> {
         .map(|t| t.as_secs())
         .map_err(|_| Error::Unavailable("system clock before epoch".into()))
 }
+/// What failed while preparing a checkpoint for restore, before runtime admission.
+#[derive(Debug)]
+pub enum RestoreFailure {
+    /// A backend that permits retry on missing restore input.
+    Missing,
+    /// A validated remote OwnerFS reference whose import is currently unusable.
+    TemporaryOwnerfsImport(Error),
+    /// All other preparation failures, even if reported as `Error::Unavailable`.
+    Other(Error),
+}
+
+impl From<Error> for RestoreFailure {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl RestoreFailure {
+    pub fn into_error(self) -> Error {
+        match self {
+            RestoreFailure::Missing => Error::NotFound,
+            RestoreFailure::TemporaryOwnerfsImport(error) | RestoreFailure::Other(error) => error,
+        }
+    }
+}
+
 #[async_trait]
 pub trait CheckpointAccess: Send + Sync {
     /// Separate namespace and retention from checkpoint UUIDs.
@@ -108,6 +134,19 @@ pub trait CheckpointAccess: Send + Sync {
     /// The caller must still commit authoritative metadata before acknowledging.
     async fn seal(&self, staged: &Path) -> Result<CheckpointArtifact>;
     async fn prepare_restore(&self, artifact: &CheckpointArtifact) -> Result<RestoreAccess>;
+    /// Prepare a restore while preserving the backend's automatic recovery retry policy.
+    async fn prepare_restore_classified(
+        &self,
+        artifact: &CheckpointArtifact,
+    ) -> std::result::Result<RestoreAccess, RestoreFailure> {
+        self.prepare_restore(artifact).await.map_err(|error| {
+            if error == Error::NotFound {
+                RestoreFailure::Missing
+            } else {
+                RestoreFailure::Other(error)
+            }
+        })
+    }
     /// Protect an execution's reference without reading or materializing its files.
     /// Backends without a reusable cache rely on the authoritative retention catalog.
     async fn protect_execution(
@@ -194,6 +233,34 @@ impl LocalCheckpointStore {
 fn io_error(e: impl std::fmt::Display) -> Error {
     Error::Unavailable(format!("checkpoint storage: {e}"))
 }
+// Keep errno through filesystem validation so only remote OwnerFS reads can
+// distinguish network loss from missing or structurally invalid inputs.
+pub(crate) enum CheckpointReadFailure {
+    Io(std::io::Error),
+    Invalid(Error),
+}
+
+impl From<std::io::Error> for CheckpointReadFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<Error> for CheckpointReadFailure {
+    fn from(error: Error) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl CheckpointReadFailure {
+    fn into_error(self) -> Error {
+        match self {
+            CheckpointReadFailure::Io(error) => io_error(error),
+            CheckpointReadFailure::Invalid(error) => error,
+        }
+    }
+}
+
 fn scan(path: &Path) -> Result<u64> {
     let meta = std::fs::symlink_metadata(path).map_err(io_error)?;
     if meta.is_symlink() {

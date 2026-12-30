@@ -95,8 +95,8 @@ impl Session {
             let shared: Vec<_> = artifacts.iter().filter(|a| a.storage != "local").collect();
             let mut command = redis::cmd("HMGET");
             command.arg(format!("{}:artifacts", self.store.key));
-            // aliases requires identical storage/location; scope can only
-            // narrow that match, so every alias has this same registry key.
+            // OwnerFS aliases share the physical registry key. Legacy aliases
+            // share a key when storage and location match, regardless of scope.
             for artifact in &shared {
                 command.arg(artifacts::artifact_key(artifact));
             }

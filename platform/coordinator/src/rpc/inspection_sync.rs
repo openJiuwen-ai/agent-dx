@@ -86,8 +86,14 @@ pub(super) fn encode_references(
                 .collect()
         });
     let mut delta = pb::ArtifactReferenceDelta::default();
-    for (storage, location) in keys {
-        let key = (storage.clone(), location.clone());
+    for key in keys {
+        // OwnerFS objects are physically reclaimed only by the Coordinator's
+        // guarded owner RPC. Ordinary node checkpoint release is a no-op for
+        // OwnerFS and the node's legacy (alias, location) map cannot represent
+        // distinct OwnerFS incarnations with the same alias and location.
+        let Identity::Legacy { storage, location } = &key else {
+            continue;
+        };
         let artifact = [env.artifacts.get(&key), inventory.artifacts.get(&key)]
             .into_iter()
             .flatten()
@@ -95,9 +101,10 @@ pub(super) fn encode_references(
         if let Some(artifact) = artifact {
             delta.upsert.push(artifact.as_ref().clone().into());
         } else {
-            delta
-                .removed
-                .push(pb::ArtifactIdentity { storage, location });
+            delta.removed.push(pb::ArtifactIdentity {
+                storage: storage.clone(),
+                location: location.clone(),
+            });
         }
     }
     delta.encode_to_vec()
@@ -252,6 +259,45 @@ mod tests {
         );
         assert_eq!(delta.upsert, vec![small.into()]);
     }
+    #[test]
+    fn ownerfs_does_not_enter_the_legacy_release_inventory() {
+        let mut env = References::default();
+        let inventory = References::default();
+        let legacy = artifact(1);
+        let mut ownerfs = legacy.clone();
+        ownerfs.scope = "afs-ownerfs:v1:aaaaaaaa-2222-4222-8222-aaaaaaaaaaaa:aaaaaaaa-3333-4333-8333-aaaaaaaaaaaa".into();
+        env.replace([], [legacy.clone(), ownerfs.clone()]);
+        let before = env.view();
+        let full = encode_references(&before, &inventory.view(), None);
+        let full = pb::ArtifactReferenceDelta::decode(full.as_slice()).unwrap();
+        assert_eq!(full.upsert, vec![legacy.clone().into()]);
+        assert!(full.removed.is_empty());
+
+        env.replace([ownerfs], []);
+        let change = encode_references(
+            &env.view(),
+            &inventory.view(),
+            env.changes_since(before.version),
+        );
+        assert!(change.is_empty());
+        let before = env.view();
+        env.replace([legacy.clone()], []);
+        let change = encode_references(
+            &env.view(),
+            &inventory.view(),
+            env.changes_since(before.version),
+        );
+        let change = pb::ArtifactReferenceDelta::decode(change.as_slice()).unwrap();
+        assert!(change.upsert.is_empty());
+        assert_eq!(
+            change.removed,
+            vec![pb::ArtifactIdentity {
+                storage: legacy.storage,
+                location: legacy.location,
+            }]
+        );
+    }
+
     #[test]
     fn encoded_view_is_shared_and_delta_preserves_other_reference_owners() {
         let mut env = References::default();

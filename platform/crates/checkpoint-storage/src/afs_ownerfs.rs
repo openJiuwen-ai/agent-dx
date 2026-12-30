@@ -1,12 +1,15 @@
 //! Local capture with AFS-managed read-only NFS imports for remote restores.
-use super::{filesystem::open_sealed_artifact, io_error, CheckpointAccess, RestoreAccess};
+use super::{
+    filesystem::open_sealed_artifact, io_error, CheckpointAccess, CheckpointReadFailure,
+    RestoreAccess, RestoreFailure,
+};
 use crate::FilesystemCheckpointStore;
 use adx_core::{lifecycle::CheckpointStorage, CheckpointArtifact, Error, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -57,27 +60,28 @@ pub fn afs_ownerfs_capability(alias: &str) -> String {
 }
 
 pub(crate) fn read_identity(root: &Path) -> Result<AfsStoreIdentity> {
+    read_identity_marker(root).map_err(CheckpointReadFailure::into_error)
+}
+
+fn read_identity_marker(
+    root: &Path,
+) -> std::result::Result<AfsStoreIdentity, CheckpointReadFailure> {
     let path = root.join(MARKER);
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(io_error)?;
-    if !file.metadata().map_err(io_error)?.is_file() {
-        return Err(Error::Invalid(
-            "invalid AFS checkpoint identity marker".into(),
-        ));
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::Invalid("invalid AFS checkpoint identity marker".into()).into());
     }
     let mut bytes = Vec::new();
-    file.take(1025).read_to_end(&mut bytes).map_err(io_error)?;
+    file.take(1025).read_to_end(&mut bytes)?;
     if bytes.len() > 1024 {
-        return Err(Error::Invalid(
-            "oversized AFS checkpoint identity marker".into(),
-        ));
+        return Err(Error::Invalid("oversized AFS checkpoint identity marker".into()).into());
     }
     let identity: AfsStoreIdentity = serde_json::from_slice(&bytes)
         .map_err(|_| Error::Invalid("malformed AFS checkpoint identity marker".into()))?;
-    parse_afs_scope(&identity.scope())
+    parse_afs_scope(&identity.scope()).map_err(Into::into)
 }
 
 fn initialize_identity(root: &Path) -> Result<AfsStoreIdentity> {
@@ -182,29 +186,45 @@ impl AfsOwnerfsStore {
         })
     }
 
-    async fn request(&self, request: reqwest::RequestBuilder) -> Result<StoreResponse> {
-        let request_error = |_| Error::Unavailable("AFS checkpoint request failed".into());
+    async fn request(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> std::result::Result<StoreResponse, RestoreFailure> {
+        let request_error = |error: reqwest::Error| {
+            if error.is_builder() {
+                Error::Invalid("invalid AFS checkpoint request".into()).into()
+            } else {
+                // A disconnected or truncated exchange does not prove that the
+                // checkpoint or its import is invalid.
+                temporary_import("AFS checkpoint request failed")
+            }
+        };
         let mut response = request.send().await.map_err(request_error)?;
-        match response.status().as_u16() {
+        let status = response.status().as_u16();
+        match status {
             200..=299 => {}
-            404 => return Err(Error::NotFound),
-            409 => return Err(Error::Conflict),
-            status => {
-                return Err(Error::Unavailable(format!(
+            404 => return Err(Error::NotFound.into()),
+            409 => return Err(Error::Conflict.into()),
+            // Older AFS nodes return the same 503 for first mount failure, a
+            // stale/lost home session and other ambiguous availability failures.
+            408 | 429 | 500 | 502..=504 => {
+                return Err(temporary_import(format!(
                     "AFS checkpoint API returned {status}"
                 )));
+            }
+            status => {
+                return Err(Error::Invalid(format!("AFS checkpoint API returned {status}")).into());
             }
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(request_error)? {
             if chunk.len() > RESPONSE_LIMIT - bytes.len() {
-                return Err(Error::Unavailable(
-                    "AFS checkpoint response too large".into(),
-                ));
+                return Err(Error::Invalid("AFS checkpoint response too large".into()).into());
             }
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(io_error)
+        serde_json::from_slice(&bytes)
+            .map_err(|_| Error::Invalid("malformed AFS checkpoint response".into()).into())
     }
 
     fn reference_identity(&self, artifact: &CheckpointArtifact) -> Result<AfsStoreIdentity> {
@@ -217,7 +237,10 @@ impl AfsOwnerfsStore {
         parse_afs_scope(&artifact.scope)
     }
 
-    async fn import(&self, identity: AfsStoreIdentity) -> Result<PathBuf> {
+    async fn import(
+        &self,
+        identity: AfsStoreIdentity,
+    ) -> std::result::Result<PathBuf, RestoreFailure> {
         let url = format!("{BASE}/{}", identity.store_id);
         self.request(
             self.client
@@ -236,7 +259,39 @@ impl AfsOwnerfsStore {
         .await?
         .verify(identity)?
         .path
-        .ok_or_else(|| Error::Unavailable("AFS did not return a checkpoint import path".into()))
+        .ok_or_else(|| Error::Invalid("AFS did not return a checkpoint import path".into()).into())
+    }
+}
+
+fn temporary_import(message: impl Into<String>) -> RestoreFailure {
+    RestoreFailure::TemporaryOwnerfsImport(Error::Unavailable(message.into()))
+}
+
+fn classify_import_read(failure: CheckpointReadFailure) -> RestoreFailure {
+    match failure {
+        CheckpointReadFailure::Invalid(error) => error.into(),
+        CheckpointReadFailure::Io(error) => {
+            // The service returned a verified import; missing paths, bad path
+            // components and access errors are not a first-mount outage. Keep
+            // ambiguous errors (e.g. NFS EIO/ESTALE) retryable.
+            let permanent =
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::IsADirectory
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::InvalidInput
+                        | io::ErrorKind::InvalidData
+                        | io::ErrorKind::Unsupported
+                ) || matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENAMETOOLONG));
+            let error = io_error(error);
+            if permanent {
+                error.into()
+            } else {
+                RestoreFailure::TemporaryOwnerfsImport(error)
+            }
+        }
     }
 }
 
@@ -260,7 +315,8 @@ impl CheckpointAccess for AfsOwnerfsStore {
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(body),
             )
-            .await?
+            .await
+            .map_err(RestoreFailure::into_error)?
             .verify(self.identity)?;
         if registered.path.as_deref() != Some(self.root.as_path()) {
             return Err(Error::Invalid(
@@ -297,39 +353,56 @@ impl CheckpointAccess for AfsOwnerfsStore {
         self.local.seal(staged).await
     }
     async fn prepare_restore(&self, artifact: &CheckpointArtifact) -> Result<RestoreAccess> {
+        self.prepare_restore_classified(artifact)
+            .await
+            .map_err(RestoreFailure::into_error)
+    }
+
+    async fn prepare_restore_classified(
+        &self,
+        artifact: &CheckpointArtifact,
+    ) -> std::result::Result<RestoreAccess, RestoreFailure> {
         let identity = self.reference_identity(artifact)?;
         if artifact.size_bytes == 0 {
-            return Err(Error::Invalid(
-                "incomplete capture cannot be restored".into(),
-            ));
+            return Err(Error::Invalid("incomplete capture cannot be restored".into()).into());
         }
         if identity == self.identity {
-            return self.local.prepare_restore(artifact).await;
+            return self
+                .local
+                .prepare_restore(artifact)
+                .await
+                .map_err(Into::into);
         }
         let root = self.import(identity).await?;
+        if !root.is_absolute()
+            || !root
+                .components()
+                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        {
+            return Err(Error::Invalid("invalid AFS checkpoint import path".into()).into());
+        }
         let permit = self.import_probe.clone().try_acquire_owned().map_err(|_| {
-            Error::Unavailable(
-                "another AFS checkpoint filesystem probe is still in progress".into(),
-            )
+            temporary_import("another AFS checkpoint filesystem probe is still in progress")
         })?;
         let artifact = artifact.clone();
         let check = tokio::task::spawn_blocking(move || {
             // A hard NFS syscall is not cancelable; retain the lane even after
             // the caller's deadline so repeated restores cannot pile up probes.
             let _permit = permit;
-            if !root.is_absolute() || std::fs::canonicalize(&root).map_err(io_error)? != root {
-                return Err(Error::Invalid("invalid AFS checkpoint import path".into()));
+            if std::fs::canonicalize(&root)?.as_os_str() != root.as_os_str() {
+                return Err(Error::Invalid("invalid AFS checkpoint import path".into()).into());
             }
-            if read_identity(&root)? != identity {
-                return Err(Error::Conflict);
+            if read_identity_marker(&root)? != identity {
+                return Err(Error::Conflict.into());
             }
             let path = root.join("artifacts").join(&artifact.location);
             open_sealed_artifact(&root, &artifact, path)
         });
         tokio::time::timeout(Duration::from_secs(15), check)
             .await
-            .map_err(|_| Error::Unavailable("AFS checkpoint filesystem probe timed out".into()))?
+            .map_err(|_| temporary_import("AFS checkpoint filesystem probe timed out"))?
             .map_err(io_error)?
+            .map_err(classify_import_read)
     }
     async fn release(&self, _: &CheckpointArtifact) -> Result<()> {
         // Read-only consumers never delete a source checkpoint.

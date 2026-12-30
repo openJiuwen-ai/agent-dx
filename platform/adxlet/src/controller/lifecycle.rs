@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    checkpoint::{now, validate_operation},
+    checkpoint::{now, validate_operation, RestoreFailure},
     upgrade::ExecutionLease,
 };
 use adx_core::{CompletedOperation, LifecycleKind, RestorePoint};
@@ -12,14 +12,18 @@ use std::{path::Path, time::Duration};
 struct ResumeFailure {
     error: Error,
     retry_admission: bool,
+    failed_input: bool,
 }
 
 impl ResumeFailure {
-    fn restore_input(error: Error, ownerfs: bool) -> Self {
+    fn restore_input(failure: RestoreFailure) -> Self {
         Self {
-            retry_admission: error == Error::NotFound
-                || (ownerfs && matches!(error, Error::Unavailable(_))),
-            error,
+            retry_admission: matches!(
+                failure,
+                RestoreFailure::Missing | RestoreFailure::TemporaryOwnerfsImport(_)
+            ),
+            error: failure.into_error(),
+            failed_input: true,
         }
     }
 
@@ -30,6 +34,7 @@ impl ResumeFailure {
                 Error::Unavailable(_) | Error::VolumeBusy(_) | Error::NoCapacity
             ),
             error,
+            failed_input: false,
         }
     }
 }
@@ -39,25 +44,8 @@ impl From<Error> for ResumeFailure {
         Self {
             error,
             retry_admission: false,
+            failed_input: false,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ownerfs_transport_failure_can_retry_before_runtime_restore() {
-        let outage = Error::Unavailable("export unavailable".into());
-        assert!(ResumeFailure::restore_input(outage.clone(), true).retry_admission);
-        assert!(!ResumeFailure::restore_input(outage.clone(), false).retry_admission);
-        assert!(!ResumeFailure::from(outage).retry_admission);
-        assert!(!ResumeFailure::restore_input(Error::Conflict, true).retry_admission);
-        assert!(
-            !ResumeFailure::restore_input(Error::Invalid("bad manifest".into()), true)
-                .retry_admission
-        );
     }
 }
 
@@ -1084,15 +1072,45 @@ impl Controller {
             }
             request.expected_revision = operation.expected_revision;
         }
+        let operation_id = request.operation_id.clone();
         let attempt = self.resume_attempt(request).await;
         let retry_admission = attempt
             .as_ref()
             .is_err_and(|failure| failure.retry_admission);
+        let abandon_input = !self.submissions.deleting()
+            && self.record.state == EnvironmentState::Paused
+            && !self.held
+            && !self.record.resources_held
+            && attempt
+                .as_ref()
+                .is_err_and(|f| f.failed_input && !f.retry_admission)
+            && self
+                .capture_preparation
+                .as_ref()
+                .is_some_and(|(operation, _)| {
+                    operation.kind == LifecycleKind::Resume && operation.id == operation_id
+                });
+        if abandon_input {
+            // A previous attempt staged a hold, but never started execution.
+            // Release that hold in the Failed publication rather than retrying
+            // a known-bad input just because its Paused publication was pending.
+            self.capture_preparation = None;
+            if let Some(point) = self
+                .record
+                .checkpoint
+                .as_ref()
+                .or(self.record.snapshot_source.as_ref())
+            {
+                self.record
+                    .execution_artifacts
+                    .retain(|artifact| artifact != &point.artifact);
+            }
+        }
         let result = attempt.map_err(|failure| failure.error);
         if self.submissions.deleting() || self.capture_preparation.is_some() || retry_admission {
-            // Retry only local capacity refusal or a temporary execution-admission
-            // error before restore_from was called. Input/Running publication and
-            // uncertain cleanup retain their existing state/hold protections.
+            // Retry eligible input or admission failures before restore_from was
+            // called. Input/Running publication and uncertain cleanup retain
+            // their existing state/hold protections.
             return result;
         }
         if let Err(error) = &result {
@@ -1192,14 +1210,9 @@ impl Controller {
             let prepare_started = Instant::now();
             let path = services
                 .store
-                .prepare_restore(&cp.artifact)
+                .prepare_restore_classified(&cp.artifact)
                 .await
-                .map_err(|error| {
-                    ResumeFailure::restore_input(
-                        error,
-                        services.store.afs_ownerfs_capability().is_some(),
-                    )
-                })?;
+                .map_err(ResumeFailure::restore_input)?;
             Ok::<_, ResumeFailure>((path, verify_restore_ms, prepare_started))
         };
         let (path, verify_restore_ms, prepare_started) = tokio::select! {
@@ -1295,5 +1308,27 @@ impl Controller {
             "environment resume stages completed"
         );
         result.map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_classified_restore_input_failures_retry_before_runtime_restore() {
+        let outage = Error::Unavailable("export unavailable".into());
+        for (failure, retry) in [
+            (RestoreFailure::TemporaryOwnerfsImport(outage.clone()), true),
+            (RestoreFailure::Other(outage.clone()), false),
+            (RestoreFailure::Other(Error::NotFound), false),
+            (RestoreFailure::Other(Error::Conflict), false),
+            (RestoreFailure::Missing, true),
+        ] {
+            let classified = ResumeFailure::restore_input(failure);
+            assert!(classified.failed_input);
+            assert_eq!(classified.retry_admission, retry);
+        }
+        assert!(!ResumeFailure::from(outage).retry_admission);
     }
 }
