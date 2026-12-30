@@ -208,6 +208,10 @@ impl RuntimeDriver for Backend {
     async fn is_running(&self, id: &str) -> Result<bool> {
         Ok(self.running.lock().unwrap().contains(id))
     }
+    async fn apply_network(&self, _: &str, _: &EnvironmentSpec) -> Result<()> {
+        self.event("apply-network");
+        Ok(())
+    }
     async fn observe(&self, id: &str) -> Result<adxlet::RuntimeStatus> {
         Ok(adxlet::RuntimeStatus {
             running: self.running.lock().unwrap().contains(id),
@@ -1847,8 +1851,7 @@ impl adxlet::checkpoint::SnapshotCatalog for Backend {
         if *self.fail_snapshot_publish.lock().unwrap() {
             return Err(Error::Unavailable("catalog unavailable".into()));
         }
-        // Match Coordinator's real publication precondition: a source must
-        // commit its temporary artifact hold before the catalog accepts it.
+        // The Coordinator checks the source template as well as the runtime and hold.
         if !self
             .committed_records
             .lock()
@@ -1856,6 +1859,7 @@ impl adxlet::checkpoint::SnapshotCatalog for Backend {
             .get(&snapshot.template.id)
             .is_some_and(|record| {
                 record.runtime.id == snapshot.source_runtime_id
+                    && snapshot.matches_template(&record.spec)
                     && record.execution_artifacts.contains(&snapshot.artifact)
             })
         {

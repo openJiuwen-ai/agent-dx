@@ -855,12 +855,10 @@ async fn lost_snapshot_reply_is_not_a_version_conflict_or_a_second_capture() {
         h.pause(pause(reserved.revision)).await,
         Err(Error::Unavailable(_))
     ));
-    // Reach the independent driver's normal network capability check.
-    assert!(matches!(
-        h.update_network_policy(None, "network".into(), reserved.revision)
-            .await,
-        Err(Error::Invalid(_))
-    ));
+    // Reapplying the same policy does not change the captured template.
+    h.update_network_policy(None, "network".into(), reserved.revision)
+        .await
+        .unwrap();
     assert_eq!(
         h.sync().await.unwrap().record.execution_artifacts,
         reserved.execution_artifacts
@@ -874,6 +872,63 @@ async fn lost_snapshot_reply_is_not_a_version_conflict_or_a_second_capture() {
         .iter()
         .any(|e| e == "remove" || e == "abort"));
     h.delete().await.unwrap();
+}
+
+fn network_policy() -> adx_core::execution::NetworkPolicy {
+    use adx_core::execution::{NetworkAction, NetworkPolicy, TrafficMode, TrafficPolicy};
+    NetworkPolicy {
+        traffic: Some(TrafficPolicy {
+            ingress_default_action: NetworkAction::Deny,
+            egress_default_action: NetworkAction::Allow,
+            rules: vec![],
+            mode: TrafficMode::Stateful,
+        }),
+        dns: None,
+    }
+}
+
+async fn assert_network_change_blocked(
+    h: &adxlet::EnvironmentHandle,
+    backend: &Backend,
+    reserved: &EnvironmentRecord,
+) {
+    let result = h
+        .update_network_policy(
+            Some(network_policy()),
+            "network-update".into(),
+            reserved.revision,
+        )
+        .await;
+    assert_eq!(result.unwrap_err(), Error::Conflict);
+    assert!(!backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e == "apply-network"));
+    assert_eq!(h.sync().await.unwrap().record, *reserved);
+}
+
+async fn check_network_change_after_publication(h: &adxlet::EnvironmentHandle) {
+    let revision = h.sync().await.unwrap().record.revision;
+    let updated = h
+        .update_network_policy(Some(network_policy()), "network-update".into(), revision)
+        .await
+        .unwrap();
+    let next = h
+        .snapshot(SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "next".into(),
+            expected_revision: updated.record.revision,
+            names: vec![],
+            timeout_seconds: 60,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next.snapshot.template.execution.network,
+        Some(network_policy())
+    );
 }
 
 #[tokio::test]
@@ -909,6 +964,7 @@ async fn shared_snapshot_retries_the_missing_handoff_without_recapturing() {
     assert!(backend.snapshots.lock().unwrap().is_empty());
     let reserved = h.sync().await.unwrap().record;
     assert!(matches!(reserved.execution_artifacts.as_slice(), [a] if a.size_bytes == 0));
+    assert_network_change_blocked(&h, &backend, &reserved).await;
     *backend.missing_resume_notification.lock().unwrap() = None;
     let saved = h.snapshot(request.clone()).await.unwrap();
     assert_eq!(
@@ -928,6 +984,7 @@ async fn shared_snapshot_retries_the_missing_handoff_without_recapturing() {
             .count(),
         1
     );
+    check_network_change_after_publication(&h).await;
     h.delete().await.unwrap();
 }
 
@@ -959,6 +1016,7 @@ async fn a_late_reply_must_match_the_original_reservation() {
         assert!(matches!(&timeout, Error::Unavailable(s) if s.contains("runtime-capture")));
         assert_eq!(h.snapshot(request.clone()).await.unwrap_err(), timeout);
         let reserved = h.sync().await.unwrap().record;
+        assert_network_change_blocked(&h, &backend, &reserved).await;
         let slot = &reserved.execution_artifacts[0];
         let staged = temp.path().join(&slot.location);
         let reply = |result| Some((reserved.runtime.id.clone(), staged.clone(), result));
@@ -1010,6 +1068,11 @@ async fn a_late_reply_must_match_the_original_reservation() {
                 .count(),
             1
         );
+        *backend.running_checkpoint_delay.lock().unwrap() = Duration::ZERO;
+        backend
+            .declare_running_inputs
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        check_network_change_after_publication(&h).await;
         h.delete().await.unwrap();
     }
 }
