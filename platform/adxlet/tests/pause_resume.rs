@@ -1494,8 +1494,8 @@ impl adxlet::checkpoint::CheckpointAccess for FixtureStore {
     fn shared_scope(&self) -> Option<&str> {
         self.local.shared_scope()
     }
-    fn capture_references(&self, staged: &Path) -> Result<Vec<adx_core::CheckpointArtifact>> {
-        self.local.capture_references(staged)
+    async fn capture_references(&self, staged: &Path) -> Result<Vec<adx_core::CheckpointArtifact>> {
+        self.local.capture_references(staged).await
     }
     async fn begin_capture(&self) -> Result<std::path::PathBuf> {
         self.local.begin_capture().await

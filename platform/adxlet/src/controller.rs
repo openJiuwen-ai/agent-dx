@@ -1485,7 +1485,7 @@ impl Controller {
     ) -> Result<std::collections::BTreeMap<String, String>> {
         let checkpoint = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
         let store = &checkpoint.store;
-        store.validate_policy(policy)?;
+        store.validate_capture_policy(policy).await?;
         let Some((history, bind)) = self
             .execd_history()
             .filter(|_| policy != CheckpointStorage::Local && store.storage_alias() != "local")

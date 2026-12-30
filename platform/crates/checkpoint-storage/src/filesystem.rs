@@ -14,11 +14,14 @@ struct Manifest {
     files: Vec<(PathBuf, u64)>,
 }
 
+#[derive(Clone)]
 pub struct FilesystemCheckpointStore {
     alias: String,
     scope: String,
     root: PathBuf,
     mount_guard: Option<MountGuard>,
+    #[cfg(test)]
+    before_verify: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 impl FilesystemCheckpointStore {
     pub fn new(alias: String, mount: PathBuf, prefix: PathBuf) -> Result<Self> {
@@ -75,9 +78,27 @@ impl FilesystemCheckpointStore {
             scope,
             root,
             mount_guard,
+            #[cfg(test)]
+            before_verify: None,
         })
     }
+    // A mount or namespace probe can block behind the same metadata queue
+    // as a large save. Keep it off the executor that reports node liveness.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || op(store))
+            .await
+            .map_err(io_error)?
+    }
+
     fn ready(&self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(check) = &self.before_verify {
+            check();
+        }
         if let Some(guard) = &self.mount_guard {
             guard.verify()?;
         }
@@ -115,12 +136,13 @@ impl FilesystemCheckpointStore {
     }
     /// Called only by Coordinator after closing new references and checking all owners.
     pub async fn reclaim(&self, artifact: &CheckpointArtifact) -> Result<()> {
-        let path = self.artifact_path(artifact)?;
-        let manifest = self
-            .root
-            .join("manifests")
-            .join(format!("{}.json", artifact.location));
-        tokio::task::spawn_blocking(move || {
+        let artifact = artifact.clone();
+        self.blocking(move |store| {
+            let path = store.artifact_path(&artifact)?;
+            let manifest = store
+                .root
+                .join("manifests")
+                .join(format!("{}.json", artifact.location));
             for p in [manifest] {
                 match std::fs::remove_file(p) {
                     Ok(()) => {}
@@ -138,7 +160,6 @@ impl FilesystemCheckpointStore {
             }
         })
         .await
-        .map_err(io_error)?
     }
 }
 
@@ -247,49 +268,80 @@ impl CheckpointAccess for FilesystemCheckpointStore {
         }
         Ok(())
     }
-    fn capture_references(&self, staged: &Path) -> Result<Vec<CheckpointArtifact>> {
-        Ok(vec![CheckpointArtifact {
-            storage: self.alias.clone(),
-            scope: self.scope.clone(),
-            location: self.staged_id(staged)?,
-            size_bytes: 0,
-        }])
+    async fn validate_capture_policy(
+        &self,
+        policy: adx_core::lifecycle::CheckpointStorage,
+    ) -> Result<()> {
+        self.blocking(move |store| store.validate_policy(policy))
+            .await
+    }
+    async fn capture_references(&self, staged: &Path) -> Result<Vec<CheckpointArtifact>> {
+        let staged = staged.to_owned();
+        self.blocking(move |store| {
+            let location = store.staged_id(&staged)?;
+            Ok(vec![CheckpointArtifact {
+                storage: store.alias,
+                scope: store.scope,
+                location,
+                size_bytes: 0,
+            }])
+        })
+        .await
     }
     async fn begin_capture(&self) -> Result<PathBuf> {
-        self.ready()?;
-        let path = self
-            .root
-            .join("artifacts")
-            .join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir(&path).map_err(io_error)?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-            .map_err(io_error)?;
-        Ok(path)
+        // A checkpoint deadline may expire while mkdir is blocked. Only
+        // an empty directory not yet handed to the caller is ours to undo.
+        struct Unclaimed(PathBuf);
+        impl Drop for Unclaimed {
+            fn drop(&mut self) {
+                if !self.0.as_os_str().is_empty() {
+                    let _ = std::fs::remove_dir(&self.0);
+                }
+            }
+        }
+        let mut pending = self
+            .blocking(|store| {
+                store.ready()?;
+                let path = store
+                    .root
+                    .join("artifacts")
+                    .join(uuid::Uuid::new_v4().to_string());
+                std::fs::create_dir(&path).map_err(io_error)?;
+                let dir = Unclaimed(path);
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))
+                    .map_err(io_error)?;
+                Ok(dir)
+            })
+            .await?;
+        Ok(std::mem::take(&mut pending.0))
     }
     async fn discard_staged(&self, staged: &Path) -> Result<()> {
-        let id = self.staged_id(staged)?;
-        if self
-            .root
-            .join("manifests")
-            .join(format!("{id}.json"))
-            .exists()
-        {
-            return Ok(());
-        }
-        // This private, unpublished capture has no global consumer; caller has stopped its writer.
-        std::fs::remove_dir_all(staged).map_err(io_error)
+        let staged = staged.to_owned();
+        self.blocking(move |store| {
+            let id = store.staged_id(&staged)?;
+            if store
+                .root
+                .join("manifests")
+                .join(format!("{id}.json"))
+                .try_exists()
+                .map_err(io_error)?
+            {
+                return Ok(());
+            }
+            // Only the owner of a stopped, unpublished capture may discard it.
+            std::fs::remove_dir_all(staged).map_err(io_error)
+        })
+        .await
     }
     async fn retain_staged(&self, staged: &Path) -> Result<CheckpointArtifact> {
         self.seal(staged).await
     }
     async fn seal(&self, staged: &Path) -> Result<CheckpointArtifact> {
-        let id = self.staged_id(staged)?;
         let staged = staged.to_owned();
-        let root = self.root.clone();
-        let alias = self.alias.clone();
-        let scope = self.scope.clone();
-        tokio::task::spawn_blocking(move || {
+        self.blocking(move |store| {
+            let id = store.staged_id(&staged)?;
+            let root = store.root;
             let size = scan(&staged)?;
             if size == 0 {
                 return Err(Error::Invalid("empty checkpoint".into()));
@@ -323,17 +375,19 @@ impl CheckpointAccess for FilesystemCheckpointStore {
                 std::fs::rename(&tmp, &target).map_err(io_error)?;
             }
             Ok(CheckpointArtifact {
-                storage: alias,
-                scope,
+                storage: store.alias,
+                scope: store.scope,
                 location: id,
                 size_bytes: size,
             })
         })
         .await
-        .map_err(io_error)?
     }
     async fn prepare_restore(&self, artifact: &CheckpointArtifact) -> Result<RestoreAccess> {
-        let path = self.artifact_path(artifact)?;
+        let identity = artifact.clone();
+        let path = self
+            .blocking(move |store| store.artifact_path(&identity))
+            .await?;
         if artifact.size_bytes == 0 {
             return Err(Error::Invalid(
                 "incomplete capture cannot be restored".into(),
@@ -405,6 +459,82 @@ impl CheckpointAccess for FilesystemCheckpointStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_allocation_leaves_no_unclaimed_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = FilesystemCheckpointStore::open(
+            "shared".into(),
+            tmp.path().into(),
+            "snapshots".into(),
+            false,
+        )
+        .unwrap();
+        let (entered, mut blocked) = tokio::sync::mpsc::unbounded_channel();
+        store.before_verify = Some(std::sync::Arc::new(move || {
+            let (resume, wait) = std::sync::mpsc::channel();
+            entered.send(resume).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        }));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut allocation = store.begin_capture();
+            assert!(futures_util::poll!(&mut allocation).is_pending());
+            let resume = tokio::time::timeout(std::time::Duration::from_secs(5), blocked.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(allocation);
+            resume.send(()).unwrap();
+        });
+        // Dropping the runtime joins the outstanding blocking task.
+        drop(runtime);
+        assert_eq!(store.root.join("artifacts").read_dir().unwrap().count(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_storage_does_not_block_node_reporting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = FilesystemCheckpointStore::open(
+            "shared".into(),
+            tmp.path().into(),
+            "snapshots".into(),
+            false,
+        )
+        .unwrap();
+        // Model a slow namespace lookup. Only a peer task on the same executor
+        // can release it, as the report timer must run while storage is busy.
+        let (entered, mut lookups) = tokio::sync::mpsc::unbounded_channel();
+        store.before_verify = Some(std::sync::Arc::new(move || {
+            let (release, wait) = std::sync::mpsc::channel();
+            entered.send(release).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("storage stalled the reporting executor");
+        }));
+        let reporter = tokio::spawn(async move {
+            while let Some(release) = lookups.recv().await {
+                release.send(()).unwrap();
+            }
+        });
+        let policy = adx_core::lifecycle::CheckpointStorage::Shared;
+        store.validate_capture_policy(policy).await.unwrap();
+        let path = store.begin_capture().await.unwrap();
+        let reserved = store.capture_references(&path).await.unwrap();
+        std::fs::write(path.join("memory"), b"memory").unwrap();
+        let artifact = store.publish_with_policy(&path, policy).await.unwrap();
+        assert_eq!(reserved[0].location, artifact.location);
+        store.prepare_restore(&artifact).await.unwrap();
+        store.discard_staged(&path).await.unwrap();
+        assert!(path.is_dir());
+        store.reclaim(&artifact).await.unwrap();
+        assert!(!path.exists());
+        drop(store);
+        reporter.await.unwrap();
+    }
     #[test]
     fn storage_backend_selection_rejects_foreign_targets_and_caches() {
         use crate::{reclaim::ReclaimerConfig, StorageConfig};
@@ -541,7 +671,7 @@ mod tests {
         )
         .unwrap();
         let path = store.begin_capture().await.unwrap();
-        let reserved = store.capture_references(&path).unwrap().remove(0);
+        let reserved = store.capture_references(&path).await.unwrap().remove(0);
         std::fs::write(path.join("partial-memory"), b"incomplete").unwrap();
         assert!(store.prepare_restore(&reserved).await.is_err());
         store.reclaim(&reserved).await.unwrap();
@@ -559,7 +689,7 @@ mod tests {
         )
         .unwrap();
         let path = store.begin_capture().await.unwrap();
-        let reserved = store.capture_references(&path).unwrap().remove(0);
+        let reserved = store.capture_references(&path).await.unwrap().remove(0);
         assert!(store.prepare_restore(&reserved).await.is_err());
         std::fs::create_dir(path.join("nested")).unwrap();
         std::fs::write(path.join("nested/memory"), b"memory").unwrap();

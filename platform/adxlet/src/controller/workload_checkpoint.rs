@@ -163,7 +163,7 @@ impl Controller {
             return Ok(false);
         };
         let _execution = self.services.execution(&self.record, "pause").await?;
-        if let Err(error) = services.store.validate_policy(storage) {
+        if let Err(error) = services.store.validate_capture_policy(storage).await {
             services
                 .cooperation
                 .finish_workload(&self.record, &id, Some(error.to_string()))
