@@ -15,7 +15,13 @@ impl CheckpointHooks for Hooks {
     }
 }
 
-async fn request(method: &str, path: &str, parent: Option<&str>, body: &str) -> String {
+async fn request(
+    method: &str,
+    path: &str,
+    parent: Option<&str>,
+    headers: &str,
+    body: &str,
+) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = async {
@@ -28,7 +34,7 @@ async fn request(method: &str, path: &str, parent: Option<&str>, body: &str) -> 
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let parent = parent.map_or(String::new(), |value| format!("traceparent: {value}\r\n"));
         stream
-            .write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{parent}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+            .write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{parent}{headers}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
             .await
             .unwrap();
         let mut response = Vec::new();
@@ -76,7 +82,7 @@ async fn passive_polls_do_not_export_but_requests_keep_context() {
     opentelemetry::global::set_tracer_provider(provider.clone());
     for _ in 0..3 {
         for path in ["/healthz", "/metrics", "/control/v1/status?probe=1"] {
-            let response = request("GET", path, None, "").await;
+            let response = request("GET", path, None, "", "").await;
             assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         }
     }
@@ -84,17 +90,23 @@ async fn passive_polls_do_not_export_but_requests_keep_context() {
     assert!(exporter.get_finished_spans().unwrap().is_empty());
 
     let parent = "00-11111111111111111111111111111111-2222222222222222-01";
-    assert!(request("GET", "/control/v1/status", Some(parent), "")
+    assert!(request("GET", "/control/v1/status", Some(parent), "", "")
         .await
         .starts_with("HTTP/1.1 200"));
     assert!(
-        request("POST", "/control/v1/checkpoint/prepare", None, "{}")
+        request("POST", "/control/v1/checkpoint/prepare", None, "", "{}")
             .await
             .starts_with("HTTP/1.1 400")
     );
-    assert!(request("POST", "/invoke", None, r#"{"action":"ping"}"#)
-        .await
-        .starts_with("HTTP/1.1 200"));
+    assert!(request(
+        "POST",
+        "/invoke",
+        None,
+        "x-agentos-parent-request-id: gw-parent-1\r\nx-agentos-session-id: session-1\r\n",
+        r#"{"action":"ping"}"#
+    )
+    .await
+    .starts_with("HTTP/1.1 200"));
     provider.force_flush().unwrap();
     let spans = exporter.get_finished_spans().unwrap();
     assert_eq!(spans.len(), 3);
@@ -107,6 +119,12 @@ async fn passive_polls_do_not_export_but_requests_keep_context() {
         .attributes
         .iter()
         .any(|a| a.key.as_str() == "http.response.status_code" && a.value.to_string() == "200"));
+    assert!(spans[2].attributes.iter().any(|a| {
+        a.key.as_str() == "adx.parent_request_id" && a.value.to_string() == "gw-parent-1"
+    }));
+    assert!(spans[2].attributes.iter().any(|a| {
+        a.key.as_str() == "gen_ai.conversation.id" && a.value.to_string() == "session-1"
+    }));
     assert!(!spans[2]
         .attributes
         .iter()
@@ -115,7 +133,7 @@ async fn passive_polls_do_not_export_but_requests_keep_context() {
     let body = r#"{"action":"process.get","requestId":"trace-read","args":{"command_id":"missing-test-command"}}"#;
     exporter.reset();
     for cached in [false, true] {
-        let response = request("POST", "/invoke", Some(parent), body).await;
+        let response = request("POST", "/invoke", Some(parent), "", body).await;
         assert!(response.starts_with("HTTP/1.1 404"), "{response}");
         provider.force_flush().unwrap();
         let spans = exporter.get_finished_spans().unwrap();
@@ -150,6 +168,7 @@ async fn passive_polls_do_not_export_but_requests_keep_context() {
         "POST",
         "/invoke",
         Some(unsampled),
+        "",
         r#"{"action":"process.get","args":{"command_id":"missing-test-command"}}"#,
     )
     .await;
@@ -173,6 +192,7 @@ async fn passive_polls_do_not_export_but_requests_keep_context() {
         "POST",
         "/invoke",
         None,
+        "",
         r#"{"action":"process.get","args":{"command_id":"blocked-stdout"}}"#,
     )
     .await;
