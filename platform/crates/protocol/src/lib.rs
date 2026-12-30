@@ -79,6 +79,7 @@ impl TryFrom<control::EnvironmentSpec> for adx_core::EnvironmentSpec {
             run_policy: value.run_policy.map(TryInto::try_into).transpose()?,
             envd: value.envd.map(Into::into),
             access: value.access.map(TryInto::try_into).transpose()?,
+            policy_access: value.policy_access.map(TryInto::try_into).transpose()?,
             compatibility: value.compatibility.map(Into::into),
             runtime_profile: value.runtime_profile.map(TryInto::try_into).transpose()?,
             snapshot_id: value.snapshot_id,
@@ -121,6 +122,7 @@ impl From<adx_core::EnvironmentSpec> for control::EnvironmentSpec {
             run_policy: value.run_policy.map(Into::into),
             envd: value.envd.map(Into::into),
             access: value.access.map(Into::into),
+            policy_access: value.policy_access.map(Into::into),
             compatibility: value.compatibility.map(Into::into),
             runtime_profile: value.runtime_profile.map(Into::into),
             snapshot_id: value.snapshot_id,
@@ -220,6 +222,7 @@ mod tests {
                     }],
                 }),
             }),
+            policy_access: None,
             compatibility: Some(adx_core::environment_control::EnvironmentCompatibility {
                 template_id: "template-id".into(),
                 envd_access_token: "a".repeat(32),
@@ -823,6 +826,11 @@ pub mod runtime_stream;
 /// server is the Egress data plane hosted by Relay.
 pub mod egress_control {
     tonic::include_proto!("adx.egress.control.v1");
+
+    /// Policy configuration protocol implemented by this node data-plane
+    /// contract. Relay reports it in `GetDiversionStateResponse`; a Relay
+    /// that does not report it is a legacy data plane without policy support.
+    pub const ACCESS_CONTROL_PROTOCOL_V1: &str = "v1";
 }
 
 impl TryFrom<control::RetentionPolicy> for adx_core::lifecycle::RetentionPolicy {

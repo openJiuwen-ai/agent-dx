@@ -171,6 +171,40 @@ async fn install_and_teardown_are_idempotent_best_effort_operations() {
 }
 
 #[tokio::test]
+async fn invalid_install_and_stage_requests_keep_their_error_category() {
+    let mut running = run().await;
+    let invalid_stage = running
+        .client
+        .stage_access(pb::StageAccessRequest {
+            environment_id: "env-good".into(),
+            config: Some(control::AccessConfigEnvironment {
+                environment_id: "env-good".into(),
+                access_revision: 0,
+                policies: Vec::new(),
+                bindings: Vec::new(),
+                creation_generation: 1,
+                creation_request_id: "create-1".into(),
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_stage.code(), Code::InvalidArgument);
+    let missing = running
+        .client
+        .install_egress(pb::InstallEgressRequest {
+            environment_id: "env-good".into(),
+            runtime_id: "env-good-1-r1".into(),
+            ownership_generation: 1,
+            sandbox_ip: Some("10.233.16.10".into()),
+            config: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Code::InvalidArgument);
+    stop(running).await;
+}
+
+#[tokio::test]
 async fn errors_keep_their_contract_category() {
     let mut running = run().await;
     let invalid = running

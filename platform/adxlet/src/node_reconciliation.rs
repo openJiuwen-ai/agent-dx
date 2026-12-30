@@ -3,6 +3,7 @@ use crate::{journal::JournalSink, reconciliation::ReconciliationOutcome, Adxlet}
 use adx_protocol::{control as pb, status};
 use adx_transport::rpc::RpcChannel;
 use std::{future::Future, sync::atomic::Ordering, time::Duration};
+pub(crate) mod access;
 pub(crate) mod references;
 mod reporting;
 pub use reporting::{NodeReporter, NodeReporting, ReportState};
@@ -199,6 +200,7 @@ async fn run_cycle(
         };
         let catalog = inspect(manager, coordinator, &registration, timeout).await?;
         catalog_received = true;
+        let access = catalog.access.clone();
         reporting.begin_recovery(generation, true).await?;
         let recovery = async {
             if let Some(basis) = basis {
@@ -261,6 +263,10 @@ async fn run_cycle(
                     catalog_retry = true;
                     status(error)
                 })?;
+                super::node_reconciliation::access::stage_recovery_access(
+                    manager, &records, &access, timeout,
+                )
+                .await?;
                 let result = manager
                     .reconcile_recovery(records, snapshots, retained.artifacts.clone(), journal)
                     .await
@@ -272,6 +278,13 @@ async fn run_cycle(
             }
         };
         recovery.await?;
+        match super::node_reconciliation::access::reconcile_access(manager, &access).await {
+            Ok(()) => {}
+            Err(error) if periodic => {
+                adx_observability::warn!(%error, "periodic access reconciliation deferred");
+            }
+            Err(error) => return Err(error),
+        }
         registration.reconciling = false;
         // Coordinator may dispatch while processing this report, before replying.
         // Authority is already validated, so accept those confirmed assignments.

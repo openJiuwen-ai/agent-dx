@@ -77,12 +77,14 @@ impl NodeRpc {
             .as_ref()
             .and_then(|c| c.spec.as_ref())
             .ok_or_else(|| Status::invalid_argument("spec required"))?;
+        let raw_id = raw.id.clone();
+        let raw_tenant_id = raw.tenant_id.clone();
         let caller = request
             .create
             .as_ref()
             .and_then(|c| c.caller.as_ref())
             .cloned();
-        tenant(caller.as_ref(), &raw.tenant_id)?;
+        tenant(caller.as_ref(), &raw_tenant_id)?;
         let sink = self
             .coordinator
             .as_ref()
@@ -103,11 +105,39 @@ impl NodeRpc {
         if !*gate || self.manager.is_draining() || self.manager.is_stopping() {
             return Err(Status::unavailable("node is reconciling or draining"));
         }
-        if raw.snapshot_id.is_some() {
+        // The Coordinator normalizes the create task and applies cluster-wide
+        // defaults before the node reserves or claims anything. Every later
+        // step (reservation, claim, start staging and forwarding) uses this
+        // normalized specification, never the raw caller spec.
+        let mut client = sink
+            .client
+            .read()
+            .expect("shared state lock poisoned")
+            .clone();
+        let prepare_timeout = remaining(deadline, sink.timeout).ok_or_else(|| {
+            Status::deadline_exceeded("create deadline exceeded before preparation")
+        })?;
+        let prepared = tokio::time::timeout(
+            prepare_timeout,
+            client.prepare_create(adx_observability::trace::inject(request.clone())),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("create preparation timed out"))??
+        .into_inner()
+        .spec
+        .ok_or_else(|| Status::data_loss("prepared spec missing"))?;
+        let spec: adx_core::EnvironmentSpec = prepared.try_into().map_err(status)?;
+        spec.validate().map_err(status)?;
+        if spec.id != raw_id || spec.tenant_id != raw_tenant_id {
+            return Err(Status::data_loss("prepared spec identity changed"));
+        }
+        if let Some(create) = request.create.as_mut() {
+            create.spec = Some(spec.clone().into());
+        }
+        if spec.snapshot_id.is_some() {
             drop(gate);
             return self.forward_local(sink, request, deadline).await;
         }
-        let spec: adx_core::EnvironmentSpec = raw.clone().try_into().map_err(status)?;
         let reservation = match self.manager.reserve_local(&spec) {
             Ok(held) => held,
             Err(Error::NoCapacity | Error::Conflict) => {
@@ -235,6 +265,17 @@ impl NodeRpc {
                 self.manager
                     .observe_coordinator_epoch(owned.coordinator_epoch);
                 let first_generation = owner.generation;
+                // The durable claim's start request carries the resolved
+                // policy access configuration; stage it before the local
+                // start consumes it.
+                self.manager
+                    .stage_directive_access(
+                        &spec.id,
+                        spec.policy_access.is_some(),
+                        owned.access_config,
+                    )
+                    .await
+                    .map_err(status)?;
                 let handle = self.manager.environment(spec, owner).map_err(status)?;
                 let result = match owned.snapshot {
                     Some(snapshot) => {

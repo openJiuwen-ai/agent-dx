@@ -167,6 +167,7 @@ service_impl!(pb::node_service_server::NodeService, {
     pause_environment(PauseEnvironmentRequest) -> EnvironmentResult,
     resume_environment(ResumeEnvironmentRequest) -> EnvironmentResult,
     ensure_environment_running(EnsureEnvironmentRunningRequest) -> EnvironmentResult,
+    apply_access_config(ApplyAccessConfigRequest) -> ApplyAccessConfigResponse,
     update_network_policy(UpdateNetworkPolicyRequest) -> EnvironmentResult,
     create_snapshot(CreateSnapshotRequest) -> CreateSnapshotResponse,
     collect_snapshot(CollectSnapshotRequest) -> CollectSnapshotResponse,

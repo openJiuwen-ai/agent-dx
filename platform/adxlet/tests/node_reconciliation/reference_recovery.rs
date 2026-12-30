@@ -156,6 +156,7 @@ fn pages(
 ) -> Vec<pb::InspectNodeResponse> {
     let references = delta.encode_to_vec();
     let catalog = pb::NodeInspectionRecords {
+        access: vec![],
         records: vec![],
         snapshots: vec![snapshot.clone().try_into().unwrap()],
     }

@@ -3,16 +3,29 @@ syntax = "proto3";
 package adx.egress.control.v1;
 
 import "environment_types.proto";
+import "access_control.proto";
 
 // Node-local control contract of the Egress data plane. The node control
 // plane (adxlet) is the only client; the server is the Egress data plane,
 // hosted by Relay over a node-local Unix-domain socket with 0600
 // permissions.
 service EgressControlService {
-  // Install or replace the static access configuration for one runtime
-  // before the runtime may become ready. Unmanaged environments never call
-  // it.
+  // Register the access configuration carried by a start-class directive
+  // as the environment's policy truth on this node. The configuration is
+  // required. The response reports the truth revision adopted by the data
+  // plane; a stale request never replaces a newer revision.
+  rpc StageAccess(StageAccessRequest) returns (StageAccessResponse);
+
+  // Start gate of an access-managed runtime: install the effective access
+  // snapshot before the runtime may become ready. The inline configuration
+  // field installs the static inline model directly; without it the
+  // runtime installs from staged policy truth.
   rpc InstallEgress(InstallEgressRequest) returns (InstallEgressResponse);
+
+  // Apply one resolved access configuration to the currently bound runtime.
+  // The response reports the revision actually installed; a stale request
+  // leaves the newer snapshot in place.
+  rpc ApplyAccess(ApplyAccessRequest) returns (ApplyAccessResponse);
 
   // Terminal teardown (pause, destroy, reassignment): release the whole
   // entry and forget the runtime's source mapping. Best effort.
@@ -25,7 +38,19 @@ service EgressControlService {
   // Orphan recovery: release every entry still bound to the runtime.
   rpc DropRuntime(DropRuntimeRequest) returns (DropRuntimeResponse);
 
+  // Node recovery: register an execution still running on this node as a
+  // binding-only entry; a later application completes it.
+  rpc NoteEgressAdopted(NoteEgressAdoptedRequest) returns (NoteEgressAdoptedResponse);
+
+  // Current policy data-plane state of one environment, used by node
+  // reconciliation to detect missing or stale state after a Relay restart
+  // and to report the installed revision.
+  rpc GetAccessState(GetAccessStateRequest) returns (GetAccessStateResponse);
+
   // Listener identity lets adxlet replay bindings only after Relay restarts.
+  // `access_control_protocol` reports the policy configuration protocol the
+  // Relay data plane implements; absent/empty means a legacy Relay without
+  // policy application support.
   rpc GetDiversionState(GetDiversionStateRequest)
       returns (GetDiversionStateResponse);
 }
@@ -36,6 +61,7 @@ message GetDiversionStateResponse {
   reserved 1, 3;
   uint32 port = 2;
   uint64 instance = 4;
+  string access_control_protocol = 5;
 }
 
 message InstallEgressRequest {
@@ -46,7 +72,62 @@ message InstallEgressRequest {
   adx.control.v1.EnvironmentAccessConfig config = 5;
 }
 
-message InstallEgressResponse {}
+message StageAccessRequest {
+  string environment_id = 1;
+  adx.control.v1.AccessConfigEnvironment config = 2;
+}
+
+message StageAccessResponse {
+  // Truth revision currently adopted on this node; equal to the requested
+  // revision when accepted, or the newer revision already staged when the
+  // request was stale.
+  uint64 adopted_revision = 1;
+}
+
+message InstallEgressResponse {
+  // Installed revision of the start gate: 1 for inline configuration, the
+  // effective policy snapshot revision for policy configuration.
+  uint64 applied_revision = 1;
+}
+
+message ApplyAccessRequest {
+  string environment_id = 1;
+  string runtime_id = 2;
+  uint64 ownership_generation = 3;
+  adx.control.v1.AccessConfigEnvironment config = 4;
+}
+
+message ApplyAccessResponse {
+  uint64 applied_revision = 1;
+}
+
+message NoteEgressAdoptedRequest {
+  string environment_id = 1;
+  string runtime_id = 2;
+  uint64 ownership_generation = 3;
+  optional string sandbox_ip = 4;
+}
+
+message NoteEgressAdoptedResponse {}
+
+message GetAccessStateRequest {
+  string environment_id = 1;
+}
+
+message AccessState {
+  string environment_id = 1;
+  uint64 access_revision = 2;
+  uint64 applied_revision = 3;
+  uint64 creation_generation = 4;
+  string creation_request_id = 5;
+  optional string runtime_id = 6;
+  uint64 ownership_generation = 7;
+  bool active = 8;
+}
+
+message GetAccessStateResponse {
+  optional AccessState state = 1;
+}
 
 message DropEnvironmentRequest {
   string environment_id = 1;

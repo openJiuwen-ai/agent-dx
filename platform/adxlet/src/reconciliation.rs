@@ -382,6 +382,15 @@ impl Adxlet {
                     && r.spec.tenant_id == runtime.tenant_id
             }) {
                 self.restore_execution(record, &runtime.runtime_id)?;
+                // Executions that survived the node process register again:
+                // policy-managed configurations are staged by startup recovery
+                // before the controller start gate installs them fail-closed;
+                // inline bindings re-install from their immutable spec there.
+                if record.runtime.id == runtime.runtime_id {
+                    if let Err(error) = self.adopt_egress_execution(record).await {
+                        deferred(&mut failure, &record.spec.id, error);
+                    }
+                }
             }
         }
         let protected = stream::iter(controllers.clone())

@@ -147,6 +147,8 @@ impl EgressHost {
         })
     }
 
+    /// Host an already assembled service. Test helper for callers that
+    /// bind their own listener before starting the relay.
     pub fn from_service(service: EgressService) -> Self {
         Self { service }
     }

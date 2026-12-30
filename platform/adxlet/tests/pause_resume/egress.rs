@@ -1,6 +1,6 @@
 use super::*;
 use adx_egress::{
-    egress_control::{bind_control, serve_control, EgressControlService},
+    egress_control::{bind_control, serve_control_until, EgressControlService},
     egress_manager::EgressManager,
     egress_source::{SourceRegistry, SourceResolver},
 };
@@ -9,9 +9,13 @@ use adxlet::egress_control::EgressControl;
 async fn serve(socket: &Path) -> (Arc<EgressManager>, Arc<SourceRegistry>) {
     let manager = Arc::new(EgressManager::new());
     let sources = Arc::new(SourceRegistry::new());
-    let service = EgressControlService::new(manager.clone(), sources.clone(), 19004);
+    let service = EgressControlService::assemble(manager.clone(), sources.clone(), 19004);
     let listener = bind_control(socket.to_str().unwrap()).await.unwrap();
-    tokio::spawn(serve_control(service, listener));
+    tokio::spawn(serve_control_until(
+        service,
+        listener,
+        std::future::pending(),
+    ));
     (manager, sources)
 }
 

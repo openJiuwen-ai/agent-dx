@@ -1,5 +1,9 @@
-//! Relay accepts selected connections on a transparent socket.
-//! Only sandboxd owns TC, TPROXY and policy routing.
+//! Assembly and service loop of the Egress data plane.
+//!
+//! Relay accepts selected connections on a transparent socket. Only
+//! sandboxd owns TC, TPROXY and policy routing. The data plane validates
+//! its configuration before serving; an unusable setting fails the
+//! hosting process at startup instead of degrading it in flight.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -106,6 +110,13 @@ pub struct EgressService {
 
 impl EgressService {
     pub async fn bind(config: EgressServiceConfig) -> Result<Self> {
+        let endpoint = front_door(&config.endpoint)?;
+        let listener = listener(endpoint).map_err(|e| unavailable("IP_TRANSPARENT listener", e))?;
+        Self::from_listener(config, listener).await
+    }
+
+    /// Assemble the control plane around a pre-bound listener.
+    pub async fn from_listener(config: EgressServiceConfig, listener: TcpListener) -> Result<Self> {
         if config.head_read_timeout_seconds == 0 {
             return Err(Error::Invalid(
                 "egress head_read_timeout_seconds must be positive".into(),
@@ -114,13 +125,6 @@ impl EgressService {
         if config.control_socket.trim().is_empty() {
             return Err(Error::Invalid("egress control_socket is required".into()));
         }
-        let endpoint = front_door(&config.endpoint)?;
-        let listener = listener(endpoint).map_err(|e| unavailable("IP_TRANSPARENT listener", e))?;
-        Self::from_listener(config, listener).await
-    }
-
-    /// Assemble the control plane around a pre-bound listener.
-    pub async fn from_listener(config: EgressServiceConfig, listener: TcpListener) -> Result<Self> {
         let internal = internal_endpoints(&config.internal_endpoints)?;
         let port = listener
             .local_addr()
@@ -128,13 +132,15 @@ impl EgressService {
             .port();
         let execution = Arc::new(EgressManager::new());
         let sources = Arc::new(SourceRegistry::new());
-        let control_service = EgressControlService::new(execution.clone(), sources.clone(), port);
+        let control_service =
+            EgressControlService::assemble(execution.clone(), sources.clone(), port);
         let control = bind_control(&config.control_socket)
             .await
             .map_err(|error| unavailable("control socket", error))?;
         let resolver: Arc<dyn SourceResolver> = sources;
         let original_dst: Arc<dyn OriginalDst> = Arc::new(SocketOriginalDst);
-        let proxy = EgressProxy::new(execution, resolver, original_dst)
+        let execution_for_proxy = execution.clone();
+        let proxy = EgressProxy::new(execution_for_proxy, resolver, original_dst)
             .with_internal_endpoints(internal)
             .with_head_read_timeout(Duration::from_secs(config.head_read_timeout_seconds));
         Ok(Self {
@@ -142,7 +148,6 @@ impl EgressService {
             listener,
             control,
             control_service,
-
             proxy,
         })
     }
@@ -166,7 +171,6 @@ impl EgressService {
             listener,
             control,
             control_service,
-
             proxy,
         } = self;
         let (stop, stopped) = watch::channel(false);

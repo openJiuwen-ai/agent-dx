@@ -788,7 +788,7 @@ impl Controller {
         // asynchronous exit notification. Idempotent remove is the stop barrier.
         // Withdraw the old IP before sandboxd can reuse it. Resume installs
         // the policy from the retained spec for its new execution.
-        if self.record.spec.access.is_some() {
+        if self.record.spec.access_managed() {
             let _ = self.services.drop_egress(&self.record.spec.id).await;
         }
         // Source deletion must be confirmed before releasing local resources.
@@ -978,7 +978,12 @@ impl Controller {
             // or transferred recovery) carried the configuration and staged
             // it as the entry's truth before dispatch; the prior install
             // was released with the paused runtime.
-            self.services.ensure_egress_ready(&self.record).await?;
+            let access_revision = self.services.ensure_egress_ready(&self.record).await?;
+            self.apply_access_network().await?;
+            if self.record.spec.policy_access.is_some() {
+                self.services
+                    .mark_access_applied(&self.record, access_revision);
+            }
             let ready_started = Instant::now();
             self.services.readiness.wait_ready(&self.record).await?;
             let readiness_ms = ready_started.elapsed().as_secs_f64() * 1_000.0;

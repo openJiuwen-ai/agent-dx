@@ -1,4 +1,6 @@
-use adx_core::scheduling::{NODE_HOST_UUID_LABEL, NODE_INLINE_ACCESS_LABEL};
+use adx_core::scheduling::{
+    NODE_EGRESS_ACCESS_LABEL, NODE_HOST_UUID_LABEL, NODE_INLINE_ACCESS_LABEL,
+};
 use adx_process::{read_config, shutdown};
 use adx_protocol::control as pb;
 use adx_transport::rpc::{RpcChannel, RpcClient};
@@ -518,11 +520,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(backend) => Some(Jiuwenbox::connect(backend, runtime_config.clone()).await?),
         None => None,
     };
+    let access_targets = Arc::new(adxlet::egress_targets::AccessTargets::new());
     let sandboxd = match config.sandboxd_socket {
         Some(socket) => Some(tokio::select! {
             result = connect_when_ready(socket, runtime_config,
                 Duration::from_secs(config.runtime_ready_timeout_seconds),
-                period) => result?,
+                period) => result?.with_access_targets(access_targets.clone()),
             _ = shutdown() => return Ok(()),
         }),
         None => None,
@@ -575,6 +578,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?
     .with_max_concurrent_checkpoints(config.max_concurrent_checkpoints)?
     .with_health_check(config.execd_health_failure_threshold)?;
+    manager = manager.with_access_targets(access_targets)?;
     if let Some(control) = &egress_control {
         manager = manager.with_egress(control.clone())?;
     }
@@ -649,6 +653,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     labels.remove(NODE_HOST_UUID_LABEL);
     labels.remove(NODE_INLINE_ACCESS_LABEL);
+    labels.remove(NODE_EGRESS_ACCESS_LABEL);
     match read_host_uuid(Path::new(DMI_HOST_UUID_PATH)) {
         Ok(host_uuid) => {
             labels.insert(NODE_HOST_UUID_LABEL.into(), host_uuid.to_string());
@@ -697,9 +702,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder = builder.tls_config(tls)?;
     }
     let server = builder
-        .add_service(pb::node_service_server::NodeServiceServer::new(
-            node_rpc.clone(),
-        ))
+        .add_service(
+            pb::node_service_server::NodeServiceServer::new(node_rpc.clone())
+                .max_decoding_message_size(64 * 1024 * 1024)
+                .max_encoding_message_size(64 * 1024 * 1024),
+        )
         .serve_with_incoming(adx_transport::rpc::server_tcp_incoming(listener)?);
     tokio::pin!(server);
     let admin = async {
@@ -780,8 +787,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // sandboxd periodically probes Relay, so readiness may arrive after
             // the first node report. Only advertise Access after both agree.
             let classes = runtime.selective_egress_classes().await;
+            let mut protocol = String::new();
             let ready = match control.listener().await {
                 Ok(state) if !classes.is_empty() => {
+                    protocol = state.access_control_protocol;
                     if previous == Some(state.instance) {
                         true
                     } else if let Err(error) = manager.replay_egress_adoption().await {
@@ -794,8 +803,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => false,
             };
+            let (inline_access, policy_access) =
+                observations::egress_capabilities(ready, &protocol, classes);
             observed.send_modify(|snapshot| {
-                snapshot.selective_egress = if ready { classes } else { vec![] }
+                snapshot.inline_access = inline_access;
+                snapshot.policy_access = policy_access;
             });
             tokio::time::sleep(period).await;
         }

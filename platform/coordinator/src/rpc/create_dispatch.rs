@@ -108,6 +108,7 @@ impl CoordinatorRpc {
             spec: Some(spec.clone().into()),
             assignment: Some(stored.assignment.clone().try_into().map_err(status)?),
             coordinator_epoch,
+            access_config: None,
         };
         let mut request = adx_observability::trace::inject(request);
         let response_timeout =

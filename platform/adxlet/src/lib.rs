@@ -10,6 +10,7 @@ pub mod control_stream;
 mod controller;
 pub mod egress_config;
 pub mod egress_control;
+pub mod egress_targets;
 pub mod execd_history;
 mod local;
 pub use local::LocalReservation;
@@ -398,7 +399,7 @@ pub trait RuntimeDriver: Send + Sync {
     }
     /// Use the same effective network as create/restore when replacing an ACL.
     async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
-        if spec.access.is_some() {
+        if spec.access_managed() {
             return Err(Error::Invalid(
                 "runtime does not support selective egress".into(),
             ));
@@ -559,8 +560,47 @@ pub trait Routes: Send + Sync {
     async fn retire(&self, record: &EnvironmentRecord) -> Result<()>;
 }
 
+/// One environment access configuration read requested during node
+/// reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessConfigQuery {
+    pub environment_id: String,
+    pub creation_generation: u64,
+    pub creation_request_id: String,
+    pub access_revision: u64,
+}
+
+/// One effective applied access result reported to the Coordinator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessAppliedReport {
+    pub environment_id: String,
+    pub creation_generation: u64,
+    pub creation_request_id: String,
+    pub runtime_id: String,
+    pub ownership_generation: u64,
+    pub access_revision: u64,
+}
+
 #[async_trait]
 pub trait StateSink: Send + Sync {
+    /// Batch-read resolved access configurations for reconciliation. Custom
+    /// or offline sinks cannot supply cluster access state.
+    async fn batch_get_access_config(
+        &self,
+        _requests: Vec<AccessConfigQuery>,
+    ) -> Result<Vec<adx_core::access_control::AccessConfigEnvironment>> {
+        Err(Error::Unavailable(
+            "authoritative access configuration lookup unavailable".into(),
+        ))
+    }
+
+    /// Report effective applied access results from reconciliation.
+    async fn report_access_applied(&self, _reports: Vec<AccessAppliedReport>) -> Result<()> {
+        Err(Error::Unavailable(
+            "authoritative access applied reporting unavailable".into(),
+        ))
+    }
+
     /// Check a fresh authoritative catalog before discarding a result whose
     /// bounded receipt is gone. Offline/custom sinks cannot revoke ownership.
     async fn has_current_assignment(&self, _record: &EnvironmentRecord) -> Result<bool> {
@@ -762,6 +802,28 @@ pub(crate) struct Services {
     /// Only map lookup holds the node lock. Each controller serializes its
     /// own installs and releases with Relay replay through a separate slot.
     egress_bindings: Mutex<BTreeMap<String, EgressSlot>>,
+    /// Exact proxy-marked endpoints of policy-managed environments; shared
+    /// with the sandboxd runtime driver.
+    access_targets: Arc<egress_targets::AccessTargets>,
+    /// Creation lifetime anchors observed for policy-managed environments.
+    access_anchors: Mutex<BTreeMap<String, AccessAnchor>>,
+    /// Last applied access result confirmed on this node.
+    access_applied: Mutex<BTreeMap<String, AccessAppliedMarker>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AccessAnchor {
+    pub generation: u64,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AccessAppliedMarker {
+    pub generation: u64,
+    pub request_id: String,
+    pub runtime_id: String,
+    pub ownership_generation: u64,
+    pub access_revision: u64,
 }
 
 // A queued replay can outlive removal from the map. Clearing the slot
@@ -771,7 +833,26 @@ type EgressSlot = Arc<tokio::sync::Mutex<Option<EgressBinding>>>;
 struct EgressBinding {
     identity: adx_core::runtime::RuntimeIdentity,
     sandbox_ip: Option<std::net::IpAddr>,
-    config: adx_core::inline_access::EnvironmentAccessConfig,
+    mode: EgressMode,
+}
+
+enum EgressMode {
+    Inline(adx_core::inline_access::EnvironmentAccessConfig),
+    Policy,
+}
+
+impl EgressBinding {
+    fn of(record: &EnvironmentRecord) -> Self {
+        let mode = match &record.spec.access {
+            Some(config) => EgressMode::Inline(config.clone()),
+            None => EgressMode::Policy,
+        };
+        Self {
+            identity: execution_identity(record),
+            sandbox_ip: record.runtime.ip,
+            mode,
+        }
+    }
 }
 
 impl Services {
@@ -798,10 +879,10 @@ impl Services {
     /// Ordinary sandboxes stay DIRECT. Keep the desired binding on a
     /// transient failure so both Relay replay and controller recovery can
     /// retry it. Failed starts withdraw it through normal cleanup.
-    async fn ensure_egress_ready(&self, record: &EnvironmentRecord) -> Result<()> {
-        let Some(config) = &record.spec.access else {
-            return Ok(());
-        };
+    async fn ensure_egress_ready(&self, record: &EnvironmentRecord) -> Result<u64> {
+        if !record.spec.access_managed() {
+            return Ok(0);
+        }
         let control = self.egress.as_ref().ok_or_else(|| {
             Error::Invalid(
                 "access-managed environment requires the egress data plane; configure egress"
@@ -816,12 +897,98 @@ impl Services {
             .or_default()
             .clone();
         let mut current = slot.lock().await;
-        let binding = current.insert(EgressBinding {
-            identity: execution_identity(record),
-            sandbox_ip: record.runtime.ip,
-            config: config.clone(),
-        });
+        let binding = current.insert(EgressBinding::of(record));
         Box::pin(binding.install(control)).await
+    }
+
+    pub(crate) fn mark_access_applied(&self, record: &EnvironmentRecord, revision: u64) {
+        if revision == 0 {
+            return;
+        }
+        let anchor = self
+            .access_anchors
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(&record.spec.id)
+            .cloned();
+        let Some(anchor) = anchor else {
+            return;
+        };
+        self.access_applied
+            .lock()
+            .expect("shared state lock poisoned")
+            .insert(
+                record.spec.id.clone(),
+                AccessAppliedMarker {
+                    generation: anchor.generation,
+                    request_id: anchor.request_id,
+                    runtime_id: record.runtime.id.clone(),
+                    ownership_generation: record.assignment.generation,
+                    access_revision: revision,
+                },
+            );
+    }
+
+    pub(crate) fn set_access_anchor(
+        &self,
+        config: &adx_core::access_control::AccessConfigEnvironment,
+    ) -> Result<()> {
+        let mut anchors = self
+            .access_anchors
+            .lock()
+            .expect("shared state lock poisoned");
+        if let Some(existing) = anchors.get(&config.environment_id) {
+            if existing.generation > config.creation_generation
+                || (existing.generation == config.creation_generation
+                    && existing.request_id != config.creation_request_id)
+            {
+                return Err(Error::Conflict);
+            }
+            if existing.generation == config.creation_generation {
+                return Ok(());
+            }
+        }
+        anchors.insert(
+            config.environment_id.clone(),
+            AccessAnchor {
+                generation: config.creation_generation,
+                request_id: config.creation_request_id.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn check_access_anchor(
+        &self,
+        config: &adx_core::access_control::AccessConfigEnvironment,
+    ) -> Result<()> {
+        let anchors = self
+            .access_anchors
+            .lock()
+            .expect("shared state lock poisoned");
+        if let Some(existing) = anchors.get(&config.environment_id) {
+            if existing.generation != config.creation_generation
+                || existing.request_id != config.creation_request_id
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn access_applied(&self, environment_id: &str) -> Option<AccessAppliedMarker> {
+        self.access_applied
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(environment_id)
+            .cloned()
+    }
+
+    pub(crate) fn clear_access_applied(&self, environment_id: &str) {
+        self.access_applied
+            .lock()
+            .expect("shared state lock poisoned")
+            .remove(environment_id);
     }
 
     async fn forget_egress(&self, environment_id: &str, runtime_id: Option<&str>) {
@@ -854,10 +1021,14 @@ impl Services {
             .as_ref()
             .ok_or_else(|| Error::Unavailable("egress control is not configured".into()))?;
         self.forget_egress(environment_id, None).await;
-        control.drop_environment(environment_id).await
+        self.clear_access_applied(environment_id);
+        let result = control.drop_environment(environment_id).await;
+        self.access_targets.remove(environment_id);
+        result
     }
 
     async fn drop_egress_binding(&self, environment_id: &str) {
+        self.clear_access_applied(environment_id);
         if let Some(control) = &self.egress {
             self.forget_egress(environment_id, None).await;
             control.drop_binding_for_restart(environment_id).await;
@@ -865,19 +1036,77 @@ impl Services {
     }
 
     async fn drop_egress_runtime(&self, runtime: &RuntimeObservation) {
+        self.clear_access_applied(&runtime.environment_id);
         if let Some(control) = &self.egress {
             self.forget_egress(&runtime.environment_id, Some(&runtime.runtime_id))
                 .await;
             control.drop_runtime(&runtime.runtime_id).await;
         }
     }
+
+    async fn hold_egress_binding(&self, binding: EgressBinding) {
+        let slot = self
+            .egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .entry(binding.identity.environment_id.clone())
+            .or_default()
+            .clone();
+        *slot.lock().await = Some(binding);
+    }
+
+    /// Register a recovered policy-managed execution for re-install from
+    /// the watch stream. Inline bindings re-install from their immutable
+    /// spec at the controller recovery gate.
+    async fn note_egress_adoption(&self, record: &EnvironmentRecord) -> Result<()> {
+        if record.spec.policy_access.is_none() {
+            return Ok(());
+        }
+        let control = self.egress.as_ref().ok_or_else(|| {
+            Error::Invalid(
+                "access-managed environment requires the egress data plane; configure egress"
+                    .into(),
+            )
+        })?;
+        let binding = EgressBinding::of(record);
+        control
+            .note_adopted(&binding.identity, binding.sandbox_ip)
+            .await?;
+        self.hold_egress_binding(binding).await;
+        Ok(())
+    }
 }
 
 impl EgressBinding {
-    async fn install(&self, control: &egress_control::EgressControl) -> Result<()> {
-        control
-            .install(&self.identity, self.sandbox_ip, self.config.clone())
-            .await
+    async fn install(&self, control: &egress_control::EgressControl) -> Result<u64> {
+        match &self.mode {
+            EgressMode::Inline(config) => {
+                control
+                    .install_inline(&self.identity, self.sandbox_ip, config.clone())
+                    .await
+            }
+            EgressMode::Policy => {
+                control
+                    .install_policy(&self.identity, self.sandbox_ip)
+                    .await
+            }
+        }
+    }
+
+    async fn replay(&self, control: &egress_control::EgressControl) -> Result<u64> {
+        match &self.mode {
+            EgressMode::Inline(config) => {
+                control
+                    .install_inline(&self.identity, self.sandbox_ip, config.clone())
+                    .await
+            }
+            EgressMode::Policy => {
+                control
+                    .note_adopted(&self.identity, self.sandbox_ip)
+                    .await?;
+                Ok(0)
+            }
+        }
     }
 }
 
@@ -1009,6 +1238,9 @@ impl Adxlet {
                 upgrade: Arc::new(upgrade::UpgradeGate::unmanaged()),
                 egress: None,
                 egress_bindings: Mutex::new(BTreeMap::new()),
+                access_targets: Arc::new(egress_targets::AccessTargets::new()),
+                access_anchors: Mutex::new(BTreeMap::new()),
+                access_applied: Mutex::new(BTreeMap::new()),
             }),
             environments: Arc::default(),
             reconciliation_overflow: Arc::default(),
@@ -1074,6 +1306,18 @@ impl Adxlet {
         Ok(self)
     }
 
+    /// Share the node's policy access target registry with the runtime
+    /// driver (sandboxd translates those targets into PROXY-marked ACL rules).
+    pub fn with_access_targets(
+        mut self,
+        targets: Arc<egress_targets::AccessTargets>,
+    ) -> Result<Self> {
+        Arc::get_mut(&mut self.services)
+            .ok_or(Error::Conflict)?
+            .access_targets = targets;
+        Ok(self)
+    }
+
     /// Replay every live binding after Relay restarts. Bound concurrent
     /// connections and finish other environments even if one is refused.
     pub async fn replay_egress_adoption(&self) -> Result<()> {
@@ -1094,7 +1338,7 @@ impl Adxlet {
             .map(|slot| async move {
                 let current = slot.lock().await;
                 match current.as_ref() {
-                    Some(binding) => binding.install(control).await,
+                    Some(binding) => binding.replay(control).await.map(|_| ()),
                     None => Ok(()),
                 }
             })
@@ -1104,6 +1348,91 @@ impl Adxlet {
             result = result.and(outcome);
         }
         result
+    }
+
+    /// Convert and stage the resolved access configuration of one start
+    /// directive. Every RPC path that starts a prepared environment carries
+    /// the same wire shape, so the conversion and identity checks live here
+    /// once.
+    pub async fn stage_directive_access(
+        &self,
+        environment_id: &str,
+        policy_managed: bool,
+        access: Option<adx_protocol::control::AccessConfigEnvironment>,
+    ) -> Result<()> {
+        let access = access.map(TryInto::try_into).transpose()?;
+        self.stage_access(environment_id, policy_managed, access)
+            .await
+    }
+
+    /// Stage the resolved policy access configuration a start-class
+    /// directive carries for a policy-managed environment. Inline and
+    /// unmanaged environments stage nothing: the selective data plane
+    /// installs inline rules directly from the spec.
+    pub async fn stage_access(
+        &self,
+        environment_id: &str,
+        managed: bool,
+        access: Option<adx_core::access_control::AccessConfigEnvironment>,
+    ) -> Result<()> {
+        if !managed {
+            return Ok(());
+        }
+        let Some(access) = access else {
+            return Err(Error::Invalid(
+                "access-managed environment carries no resolved access configuration".into(),
+            ));
+        };
+        if access.environment_id != environment_id {
+            return Err(Error::Invalid(
+                "access configuration identity mismatch".into(),
+            ));
+        }
+        self.services.set_access_anchor(&access)?;
+        match &self.services.egress {
+            Some(control) => {
+                let adopted = control.stage_access(access.clone()).await?;
+                if adopted == access.access_revision
+                    && self.services.access_targets.set_config(&access)
+                {
+                    self.refresh_policy_network(environment_id);
+                }
+                Ok(())
+            }
+            None => Err(Error::Invalid(
+                "access-managed environment requires the egress data plane; configure egress"
+                    .into(),
+            )),
+        }
+    }
+
+    fn refresh_policy_network(&self, environment_id: &str) {
+        let environment_id = environment_id.to_string();
+        let handle = self
+            .environments
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(&environment_id)
+            .map(|(_, _, handle)| handle.clone());
+        let Some(handle) = handle else {
+            return;
+        };
+        tokio::spawn(async move {
+            if let Err(error) = handle.refresh_access_network().await {
+                adx_observability::warn!(
+                    environment_id=%environment_id,
+                    %error,
+                    "policy access network refresh deferred"
+                );
+            }
+        });
+    }
+
+    /// Re-register a recovered policy-managed binding with the data plane.
+    /// Directed reconciliation completes its configuration and applied
+    /// result after recovery adopts the controller.
+    pub(crate) async fn adopt_egress_execution(&self, record: &EnvironmentRecord) -> Result<()> {
+        self.services.note_egress_adoption(record).await
     }
 
     pub fn with_runtime_control(
@@ -1873,5 +2202,234 @@ mod coordinator_epoch_fence_tests {
             7,
             "an absent epoch must neither raise nor lower the record"
         );
+    }
+}
+
+#[cfg(test)]
+mod access_refresh_tests {
+    use super::*;
+    use crate::egress_config::EgressSection;
+    use crate::egress_control::EgressControl;
+    use adx_protocol::control as pb;
+    use data_plane_gateway::egress_host::{EgressHost, EgressService};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Runtime {
+        started: AtomicUsize,
+        applied: AtomicUsize,
+        fail_apply: AtomicBool,
+    }
+
+    #[async_trait]
+    impl RuntimeDriver for Runtime {
+        async fn start(
+            &self,
+            _: RuntimeLaunch<'_>,
+            _: &str,
+            _: u64,
+            _: &[adx_core::scheduling::DeviceAllocation],
+        ) -> Result<std::net::IpAddr> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            Ok("10.233.16.10".parse().unwrap())
+        }
+        async fn is_running(&self, _: &str) -> Result<bool> {
+            Ok(self.started.load(Ordering::SeqCst) > 0)
+        }
+        async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
+            assert!(id.starts_with(&spec.id));
+            assert!(spec.policy_access.is_some());
+            if self.fail_apply.swap(false, Ordering::SeqCst) {
+                return Err(Error::Unavailable(
+                    "injected network refresh failure".into(),
+                ));
+            }
+            self.applied.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn remove(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct Hooks;
+    #[async_trait]
+    impl Readiness for Hooks {
+        async fn wait_ready(&self, _: &EnvironmentRecord) -> Result<()> {
+            Ok(())
+        }
+    }
+    #[async_trait]
+    impl Routes for Hooks {
+        async fn activate(&self, _: &EnvironmentRecord) -> Result<()> {
+            Ok(())
+        }
+        async fn retire(&self, _: &EnvironmentRecord) -> Result<()> {
+            Ok(())
+        }
+        async fn retire_orphan(&self, _: &RuntimeObservation) -> Result<()> {
+            Ok(())
+        }
+    }
+    #[async_trait]
+    impl StateSink for Hooks {
+        async fn commit(&self, _: &EnvironmentRecord) -> Result<Durability> {
+            Ok(Durability::Published)
+        }
+    }
+
+    async fn egress() -> (Arc<EgressControl>, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let section: EgressSection =
+            serde_json::from_value(serde_json::json!({ "endpoint": "0.0.0.0:0" })).unwrap();
+        let node = section
+            .embedded(&directory.path().join("route.sock"), Vec::new())
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = EgressHost::from_service(
+            EgressService::from_listener(node.data_plane().cloned().unwrap(), listener)
+                .await
+                .unwrap(),
+        );
+        let socket = node.control_socket().to_path_buf();
+        tokio::spawn(async move {
+            let _ = host.run(std::future::pending::<()>()).await;
+        });
+        let control = Arc::new(EgressControl::new(socket, Duration::from_secs(2)).unwrap());
+        for _ in 0..100 {
+            if control.listener().await.is_ok() {
+                return (control, directory);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("egress host did not start");
+    }
+
+    fn spec() -> EnvironmentSpec {
+        serde_json::from_value(serde_json::json!({
+            "id": "env-r",
+            "tenant_id": "tenant",
+            "image": "image",
+            "runtime_class": "runc",
+            "priority": 0,
+            "resources": {"cpu_millis": 100, "memory_bytes": 1048576, "disk_bytes": 0},
+            "policy_access": {}
+        }))
+        .unwrap()
+    }
+
+    fn assignment() -> adx_core::Assignment {
+        adx_core::Assignment {
+            environment_id: "env-r".into(),
+            node_id: "n".into(),
+            shard_id: 0,
+            generation: 1,
+            devices: Vec::new(),
+        }
+    }
+
+    fn stage() -> adx_protocol::control::AccessConfigEnvironment {
+        pb::AccessConfigEnvironment {
+            environment_id: "env-r".into(),
+            access_revision: 1,
+            policies: Vec::new(),
+            bindings: Vec::new(),
+            creation_generation: 1,
+            creation_request_id: "create-r".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_access_rejects_pending_fenced_state_and_rebuilds_after_unfence() {
+        let runtime = Arc::new(Runtime::default());
+        let (control, _guard) = egress().await;
+        let hooks = Arc::new(Hooks);
+        let node = Adxlet::new(
+            "n".into(),
+            runtime.clone(),
+            hooks.clone(),
+            hooks.clone(),
+            hooks,
+        )
+        .with_egress(control)
+        .unwrap();
+        node.update_capacity(
+            Resources {
+                cpu_millis: 10000,
+                memory_bytes: 1 << 30,
+                disk_bytes: 0,
+            },
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let handle = node.environment(spec(), assignment()).unwrap();
+        // Pending (not Running): refresh refuses without touching the runtime.
+        assert!(matches!(
+            handle.refresh_access_network().await,
+            Err(Error::Unavailable(_))
+        ));
+        assert_eq!(runtime.applied.load(Ordering::SeqCst), 0);
+
+        node.stage_directive_access("env-r", true, Some(stage()))
+            .await
+            .unwrap();
+        handle.create().await.unwrap();
+        let after_create = runtime.applied.load(Ordering::SeqCst);
+        assert!(after_create >= 1);
+        handle.refresh_access_network().await.unwrap();
+        assert_eq!(runtime.applied.load(Ordering::SeqCst), after_create + 1);
+
+        // Fenced controllers refuse refresh until authority reconciliation.
+        let record = handle.sync().await.unwrap().record;
+        handle.fence().await.unwrap();
+        assert!(matches!(
+            handle.refresh_access_network().await,
+            Err(Error::Unavailable(_))
+        ));
+        assert_eq!(runtime.applied.load(Ordering::SeqCst), after_create + 1);
+        handle
+            .check_authority(controller::AuthorityCheck {
+                record: Some(record.clone()),
+                references: None,
+                recover: false,
+            })
+            .await
+            .unwrap();
+        // Unfencing rebuilds the policy network with the current targets.
+        let after_unfence = runtime.applied.load(Ordering::SeqCst);
+        assert!(after_unfence > after_create + 1);
+        handle.refresh_access_network().await.unwrap();
+        assert_eq!(runtime.applied.load(Ordering::SeqCst), after_unfence + 1);
+
+        // A failed rebuild keeps the controller fenced and returns the error;
+        // the next authority reconciliation retries and succeeds.
+        handle.fence().await.unwrap();
+        runtime.fail_apply.store(true, Ordering::SeqCst);
+        let error = handle
+            .check_authority(controller::AuthorityCheck {
+                record: Some(record.clone()),
+                references: None,
+                recover: false,
+            })
+            .await
+            .err()
+            .expect("failed rebuild returns an error");
+        assert!(matches!(error, Error::Unavailable(_)));
+        assert!(matches!(
+            handle.refresh_access_network().await,
+            Err(Error::Unavailable(_))
+        ));
+        assert_eq!(runtime.applied.load(Ordering::SeqCst), after_unfence + 1);
+        handle
+            .check_authority(controller::AuthorityCheck {
+                record: Some(record),
+                references: None,
+                recover: false,
+            })
+            .await
+            .unwrap();
+        assert!(runtime.applied.load(Ordering::SeqCst) > after_unfence + 1);
     }
 }

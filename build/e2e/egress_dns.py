@@ -20,11 +20,33 @@ FIRST, SECOND = "192.0.2.2", "192.0.2.3"
 REPORT = "reports.example.test"
 
 
-def serve(directory, reports=False):
+def policy_handler(directory, log_name):
+    class PolicyHandler(BaseHTTPRequestHandler):
+        def handle_policy(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            row = dict(
+                method=self.command, target=self.path, host=self.headers.get("Host"),
+                authorization=self.headers.get("Authorization"), x_test=self.headers.get("X-ADX-Test"),
+                length=len(body), sha="sha256:" + hashlib.sha256(body).hexdigest(),
+            )
+            with (directory / log_name).open("a", encoding="utf-8") as log:
+                log.write(json.dumps(row) + "\n")
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = do_PUT = do_DELETE = handle_policy
+
+    return PolicyHandler
+
+
+def serve(directory, reports=False, policy=False):
     """Serve authoritative A records and echo actual HTTP arrivals inside the upstream namespace."""
     from dnslib import A, QTYPE, RR, DNSRecord
 
-    known_hosts = (MODEL, DOCS, REPORT) if reports else (MODEL, DOCS)
+    if reports and policy:
+        raise ValueError("reports and policy sinks are mutually exclusive")
+    known_hosts = (MODEL, DOCS, REPORT) if reports or policy else (MODEL, DOCS)
 
     class DNS(BaseRequestHandler):
         def handle(self):
@@ -36,6 +58,8 @@ def serve(directory, reports=False):
                 ttl, addresses = 60, [FIRST]
                 if host == MODEL:
                     ttl, *addresses = (directory / "answers").read_text(encoding="ascii").split()
+                elif host == DOCS and policy:
+                    addresses = [SECOND]
                 for address in addresses:
                     reply.add_answer(RR(query.q.qname, QTYPE.A, ttl=int(ttl), rdata=A(address)))
             logging.info("%s: %s", self.client_address[0], reply.rr)
@@ -80,6 +104,9 @@ def serve(directory, reports=False):
     if reports:
         sink = ThreadingHTTPServer((FIRST, 80), Reports)
         Thread(target=sink.serve_forever, daemon=True).start()
+    if policy:
+        http = ThreadingHTTPServer(("0.0.0.0", 80), policy_handler(directory, "policy-http.jsonl"))
+        Thread(target=http.serve_forever, daemon=True).start()
     for port in (18080, 18081):
         http = ThreadingHTTPServer(("0.0.0.0", port), Echo)
         Thread(target=http.serve_forever, daemon=True).start()
@@ -219,6 +246,7 @@ def main():
     upstream = modes.add_parser("serve")
     upstream.add_argument("directory", type=Path)
     upstream.add_argument("--reports", action="store_true", help="Also serve the Access SDK example on port 80")
+    upstream.add_argument("--policy", action="store_true", help="Serve selective policy HTTP targets")
     check = modes.add_parser("verify")
     check.add_argument("directory", type=Path)
     check.add_argument("--endpoint", required=True)
@@ -230,7 +258,7 @@ def main():
     check.add_argument("--control-port", type=int, default=19003)
     args = parser.parse_args()
     if args.mode == "serve":
-        serve(args.directory, args.reports)
+        serve(args.directory, args.reports, policy=args.policy)
     else:
         verify(args)
 

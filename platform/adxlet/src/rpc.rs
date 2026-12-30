@@ -2,7 +2,10 @@
 use adx_transport::rpc::{authenticated_channel, RpcChannel};
 mod local_create;
 mod volumes;
-use crate::{Adxlet, Durability, EpochFence, RetiredDeleteFence, StateSink};
+use crate::{
+    AccessAppliedReport, AccessConfigQuery, Adxlet, Durability, EpochFence, RetiredDeleteFence,
+    StateSink,
+};
 use adx_core::{EnvironmentRecord, Error, Result};
 use adx_protocol::{
     auth::{tenant, Peers, Principal},
@@ -222,6 +225,87 @@ fn response(result: crate::OperationResult) -> Result<Response<pb::EnvironmentRe
 }
 #[tonic::async_trait]
 impl pb::node_service_server::NodeService for NodeRpc {
+    async fn apply_access_config(
+        &self,
+        request: Request<pb::ApplyAccessConfigRequest>,
+    ) -> std::result::Result<Response<pb::ApplyAccessConfigResponse>, Status> {
+        let trace = adx_observability::trace::Trace::rpc("node.apply_access_config", &request);
+        trace
+            .run_result(async {
+                if !self
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::Coordinator)
+                {
+                    return Err(Status::permission_denied("Coordinator identity required"));
+                }
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
+                let r = request.into_inner();
+                if self.session_id.is_empty() || r.node_session_id != self.session_id {
+                    return Err(Status::failed_precondition("node process session changed"));
+                }
+                self.fence_coordinator_epoch(r.coordinator_epoch)?;
+                let assignment: adx_core::Assignment = r
+                    .assignment
+                    .ok_or_else(|| Status::invalid_argument("assignment required"))?
+                    .try_into()
+                    .map_err(status)?;
+                let config: adx_core::access_control::AccessConfigEnvironment = r
+                    .config
+                    .ok_or_else(|| Status::invalid_argument("access configuration required"))?
+                    .try_into()
+                    .map_err(status)?;
+                if config.environment_id != assignment.environment_id
+                    || config.creation_generation != r.creation_generation
+                    || config.creation_request_id != r.creation_request_id
+                    || r.ownership_generation != assignment.generation
+                    || r.runtime_id.trim().is_empty()
+                {
+                    return Err(status(Error::Invalid(
+                        "access configuration identity mismatch".into(),
+                    )));
+                }
+                let controller = self
+                    .manager
+                    .environments
+                    .lock()
+                    .map_err(|_| Status::internal("environment registry unavailable"))?
+                    .get(&assignment.environment_id)
+                    .cloned();
+                let (_, owner, handle) = controller.ok_or_else(|| {
+                    self.manager.reconciliation_requested.notify_one();
+                    Status::unavailable("environment controller awaiting reconciliation")
+                })?;
+                if owner != assignment {
+                    return Err(status(Error::Conflict));
+                }
+                let gate = self.manager.lifecycle_ready.read().await;
+                if !*gate || self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is reconciling"));
+                }
+                drop(gate);
+                let result = handle
+                    .apply_access_config(crate::controller::AccessApplyRequest {
+                        assignment,
+                        creation_generation: r.creation_generation,
+                        creation_request_id: r.creation_request_id,
+                        runtime_id: r.runtime_id,
+                        ownership_generation: r.ownership_generation,
+                        config,
+                    })
+                    .await
+                    .map_err(status)?;
+                Ok(Response::new(pb::ApplyAccessConfigResponse {
+                    applied_revision: result.applied_revision,
+                    runtime_id: result.runtime_id,
+                    ownership_generation: result.ownership_generation,
+                }))
+            })
+            .await
+    }
+
     async fn get_environment_control(
         &self,
         request: Request<pb::NodeGetEnvironmentControlRequest>,
@@ -480,7 +564,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
             .map_err(|_| Status::internal("environment registry unavailable"))?
             .get(&assignment.environment_id)
             .cloned();
-        let (_, owner, handle) = controller.ok_or_else(|| {
+        let (spec, owner, handle) = controller.ok_or_else(|| {
             // The Coordinator owns existence and assignment. A restarted
             // adxlet may not have adopted that assignment into its local catalog.
             self.manager.reconciliation_requested.notify_one();
@@ -498,6 +582,17 @@ impl pb::node_service_server::NodeService for NodeRpc {
         if !*gate || self.manager.is_draining() || self.manager.is_stopping() {
             return Err(Status::unavailable("node is reconciling or draining"));
         }
+        // The resolved policy access configuration travels with every
+        // start-class directive and is staged before the start chain consumes
+        // it. Inline access travels in the spec and installs at the start gate.
+        self.manager
+            .stage_directive_access(
+                &assignment.environment_id,
+                spec.policy_access.is_some(),
+                r.access_config,
+            )
+            .await
+            .map_err(status)?;
         let controller_started = Instant::now();
         let result = if let Some(expected_revision) = r.expected_revision {
             handle
@@ -608,6 +703,14 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     .record
                     .ok_or_else(|| Status::invalid_argument("recovery record required"))?
                     .try_into()
+                    .map_err(status)?;
+                self.manager
+                    .stage_directive_access(
+                        &record.spec.id,
+                        record.spec.policy_access.is_some(),
+                        r.access_config,
+                    )
+                    .await
                     .map_err(status)?;
                 response(
                     self.manager
@@ -834,6 +937,10 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     .assignment
                     .ok_or_else(|| Status::invalid_argument("assignment required"))?
                     .try_into()
+                    .map_err(status)?;
+                self.manager
+                    .stage_directive_access(&spec.id, spec.policy_access.is_some(), r.access_config)
+                    .await
                     .map_err(status)?;
                 let handle = self.manager.environment(spec, assignment).map_err(status)?;
                 let result = match r.snapshot {
@@ -1207,10 +1314,27 @@ pub struct CoordinatorStateSink {
     client: Arc<
         std::sync::RwLock<pb::coordinator_service_client::CoordinatorServiceClient<RpcChannel>>,
     >,
+    access: Arc<
+        std::sync::RwLock<
+            pb::access_control_service_client::AccessControlServiceClient<RpcChannel>,
+        >,
+    >,
     inspection_version: Arc<std::sync::Mutex<String>>,
     session_id: String,
     timeout: Duration,
 }
+/// Largest encoded access-control message: one resolved configuration can
+/// carry the complete policy and credential-binding definitions.
+const ACCESS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+fn access_client(
+    channel: RpcChannel,
+) -> pb::access_control_service_client::AccessControlServiceClient<RpcChannel> {
+    pb::access_control_service_client::AccessControlServiceClient::new(channel)
+        .max_decoding_message_size(ACCESS_MESSAGE_BYTES)
+        .max_encoding_message_size(ACCESS_MESSAGE_BYTES)
+}
+
 impl CoordinatorStateSink {
     /// Channel carries the node's deployment-provided client certificate.
     pub fn new(channel: Channel, principal: Principal, timeout: Duration) -> Result<Self> {
@@ -1232,6 +1356,7 @@ impl CoordinatorStateSink {
             client: Arc::new(std::sync::RwLock::new(
                 pb::coordinator_service_client::CoordinatorServiceClient::new(channel.clone()),
             )),
+            access: Arc::new(std::sync::RwLock::new(access_client(channel))),
             inspection_version: Arc::default(),
             session_id: String::new(),
             timeout,
@@ -1257,12 +1382,100 @@ impl CoordinatorStateSink {
             .write()
             .map_err(|_| Error::Unavailable("Coordinator RPC client unavailable".into()))? =
             pb::coordinator_service_client::CoordinatorServiceClient::new(channel.clone());
+        *self
+            .access
+            .write()
+            .map_err(|_| Error::Unavailable("Access RPC client unavailable".into()))? =
+            access_client(channel);
+        Ok(())
+    }
+}
+
+impl CoordinatorStateSink {
+    async fn batch_get_access_config_inner(
+        &self,
+        requests: Vec<AccessConfigQuery>,
+    ) -> Result<Vec<adx_core::access_control::AccessConfigEnvironment>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut client = self
+            .access
+            .read()
+            .expect("shared state lock poisoned")
+            .clone();
+        let mut request = Request::new(pb::BatchGetAccessConfigRequest {
+            node_session_id: self.session_id.clone(),
+            requests: requests
+                .into_iter()
+                .map(|request| pb::AccessConfigRequest {
+                    environment_id: request.environment_id,
+                    creation_generation: request.creation_generation,
+                    creation_request_id: request.creation_request_id,
+                    access_revision: request.access_revision,
+                })
+                .collect(),
+        });
+        adx_observability::trace::inject_metadata(request.metadata_mut());
+        request.set_timeout(self.timeout);
+        let response = tokio::time::timeout(self.timeout, client.batch_get_access_config(request))
+            .await
+            .map_err(|_| Error::Unavailable("access configuration lookup timed out".into()))?
+            .map_err(dependency_status)?
+            .into_inner();
+        response
+            .environments
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect()
+    }
+
+    async fn report_access_applied_inner(&self, reports: Vec<AccessAppliedReport>) -> Result<()> {
+        if reports.is_empty() {
+            return Ok(());
+        }
+        let mut client = self
+            .access
+            .read()
+            .expect("shared state lock poisoned")
+            .clone();
+        let mut request = Request::new(pb::ReportAccessAppliedRequest {
+            node_session_id: self.session_id.clone(),
+            reports: reports
+                .into_iter()
+                .map(|report| pb::AccessAppliedReport {
+                    environment_id: report.environment_id,
+                    creation_generation: report.creation_generation,
+                    creation_request_id: report.creation_request_id,
+                    runtime_id: report.runtime_id,
+                    ownership_generation: report.ownership_generation,
+                    access_revision: report.access_revision,
+                })
+                .collect(),
+        });
+        adx_observability::trace::inject_metadata(request.metadata_mut());
+        request.set_timeout(self.timeout);
+        tokio::time::timeout(self.timeout, client.report_access_applied(request))
+            .await
+            .map_err(|_| Error::Unavailable("access applied report timed out".into()))?
+            .map_err(dependency_status)?;
         Ok(())
     }
 }
 
 #[async_trait::async_trait]
 impl StateSink for CoordinatorStateSink {
+    async fn batch_get_access_config(
+        &self,
+        requests: Vec<AccessConfigQuery>,
+    ) -> Result<Vec<adx_core::access_control::AccessConfigEnvironment>> {
+        self.batch_get_access_config_inner(requests).await
+    }
+
+    async fn report_access_applied(&self, reports: Vec<AccessAppliedReport>) -> Result<()> {
+        self.report_access_applied_inner(reports).await
+    }
+
     async fn has_current_assignment(&self, record: &EnvironmentRecord) -> Result<bool> {
         let mut client = self
             .client

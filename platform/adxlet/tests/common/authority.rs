@@ -15,8 +15,24 @@ use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClaimMode {
+    #[default]
+    Owned,
+    Existing,
+    Fallback,
+}
+
 #[derive(Clone, Default)]
 pub struct Authority {
+    pub prepare_requests: Arc<Mutex<Vec<pb::LocalEnvironmentCreateRequest>>>,
+    pub claim_requests: Arc<Mutex<Vec<pb::ClaimEnvironmentRequest>>>,
+    pub reserve_requests: Arc<Mutex<Vec<pb::ClaimEnvironmentRequest>>>,
+    pub forward_requests: Arc<Mutex<Vec<pb::LocalEnvironmentCreateRequest>>>,
+    pub prepare_add_default_policy: Arc<AtomicBool>,
+    pub prepare_fail: Arc<AtomicBool>,
+    pub claim_mode: Arc<Mutex<ClaimMode>>,
     pub departures: Arc<Mutex<Vec<pb::UnregisterNodeRequest>>>,
     pub stall_unregister: Arc<AtomicBool>,
     pub reports: Arc<Mutex<Vec<pb::RegisterNodeRequest>>>,
@@ -138,6 +154,7 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
             use std::hash::{Hash, Hasher};
             // Test authority publishes a new monotonic version only when records change.
             let bytes = pb::NodeInspectionRecords {
+                access: vec![],
                 records: self.records.lock().unwrap().clone(),
                 snapshots: vec![],
             }
@@ -234,27 +251,55 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
     }
     async fn prepare_create(
         &self,
-        _: Request<pb::LocalEnvironmentCreateRequest>,
+        request: Request<pb::LocalEnvironmentCreateRequest>,
     ) -> Result<Response<pb::PreparedEnvironment>, Status> {
-        Err(Status::unimplemented("unused test RPC"))
+        let request = request.into_inner();
+        self.prepare_requests.lock().unwrap().push(request.clone());
+        if self.prepare_fail.load(Ordering::SeqCst) {
+            return Err(Status::unavailable("prepare failed"));
+        }
+        let mut spec = request
+            .create
+            .and_then(|create| create.spec)
+            .ok_or_else(|| Status::invalid_argument("spec required"))?;
+        if self.prepare_add_default_policy.load(Ordering::SeqCst) && spec.policy_access.is_none() {
+            spec.policy_access = Some(pb::EnvironmentAccessRequest {
+                policy_refs: Vec::new(),
+            });
+        }
+        Ok(Response::new(pb::PreparedEnvironment {
+            spec: Some(spec),
+            snapshot: None,
+        }))
     }
     async fn reserve_local_environment(
         &self,
-        _: Request<pb::ClaimEnvironmentRequest>,
+        request: Request<pb::ClaimEnvironmentRequest>,
     ) -> Result<Response<pb::ClaimEnvironmentResponse>, Status> {
-        Err(Status::unimplemented("unused test RPC"))
+        let request = request.into_inner();
+        self.reserve_requests.lock().unwrap().push(request.clone());
+        self.claim_response(request)
     }
     async fn claim_environment(
         &self,
-        _: Request<pb::ClaimEnvironmentRequest>,
+        request: Request<pb::ClaimEnvironmentRequest>,
     ) -> Result<Response<pb::ClaimEnvironmentResponse>, Status> {
-        Err(Status::unimplemented("unused test RPC"))
+        let request = request.into_inner();
+        self.claim_requests.lock().unwrap().push(request.clone());
+        self.claim_response(request)
     }
     async fn forward_create(
         &self,
-        _: Request<pb::LocalEnvironmentCreateRequest>,
+        request: Request<pb::LocalEnvironmentCreateRequest>,
     ) -> Result<Response<pb::EnvironmentResult>, Status> {
-        Err(Status::unimplemented("unused test RPC"))
+        self.forward_requests
+            .lock()
+            .unwrap()
+            .push(request.into_inner());
+        Ok(Response::new(pb::EnvironmentResult {
+            durability: pb::Durability::Published as i32,
+            ..Default::default()
+        }))
     }
     async fn create_environment(
         &self,
@@ -303,6 +348,84 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
         _: Request<pb::CommitEnvironmentRequest>,
     ) -> Result<Response<pb::CommitEnvironmentResponse>, Status> {
         Err(Status::unimplemented("unused test RPC"))
+    }
+}
+
+impl Authority {
+    #[allow(clippy::result_large_err)]
+    fn claim_response(
+        &self,
+        claim: pb::ClaimEnvironmentRequest,
+    ) -> Result<Response<pb::ClaimEnvironmentResponse>, Status> {
+        use pb::claim_environment_response::Outcome;
+        let spec = claim
+            .spec
+            .clone()
+            .ok_or_else(|| Status::invalid_argument("spec required"))?;
+        let mode = *self.claim_mode.lock().unwrap();
+        let outcome = match mode {
+            ClaimMode::Owned => {
+                let environment_id = spec.id.clone();
+                let access_config =
+                    spec.policy_access
+                        .as_ref()
+                        .map(|_| pb::AccessConfigEnvironment {
+                            environment_id,
+                            access_revision: 1,
+                            policies: Vec::new(),
+                            bindings: Vec::new(),
+                            creation_generation: 1,
+                            creation_request_id: "create-1".into(),
+                        });
+                Outcome::Owned(Box::new(pb::StartAssignedEnvironmentRequest {
+                    creation_request_id: "create-1".into(),
+                    create_deadline_unix_millis: claim.create_deadline_unix_millis,
+                    snapshot: None,
+                    spec: Some(spec.clone()),
+                    assignment: Some(pb::Assignment {
+                        environment_id: spec.id.clone(),
+                        node_id: "n".into(),
+                        shard_id: 0,
+                        generation: 1,
+                        devices: claim.devices.clone(),
+                    }),
+                    node_session_id: claim.node_session_id.clone(),
+                    coordinator_epoch: 0,
+                    access_config,
+                }))
+            }
+            ClaimMode::Existing => {
+                let assignment = pb::Assignment {
+                    environment_id: spec.id.clone(),
+                    node_id: "n".into(),
+                    shard_id: 0,
+                    generation: 1,
+                    devices: claim.devices.clone(),
+                };
+                Outcome::Existing(Box::new(pb::GetEnvironmentResponse {
+                    record: Some(pb::EnvironmentRecord {
+                        creation_request_id: "create-1".into(),
+                        creation_generation: 1,
+                        spec: Some(spec.clone()),
+                        assignment: Some(assignment),
+                        state: pb::EnvironmentState::Running as i32,
+                        revision: 1,
+                        runtime: Some(pb::Runtime {
+                            id: format!("{}-1-r1", spec.id),
+                            ip: "10.233.16.10".into(),
+                            control_token_hash: Vec::new(),
+                        }),
+                        resources_held: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+            }
+            ClaimMode::Fallback => Outcome::Fallback(true),
+        };
+        Ok(Response::new(pb::ClaimEnvironmentResponse {
+            outcome: Some(outcome),
+        }))
     }
 }
 

@@ -13,6 +13,7 @@ pub(crate) struct Catalog {
     pub(crate) version: crate::reconciliation::Version,
     pub(crate) records: Vec<pb::EnvironmentRecord>,
     pub(crate) snapshots: Vec<pb::ReusableSnapshot>,
+    pub(crate) access: Vec<pb::NodeAccessInspection>,
     pub(crate) retained: std::sync::Arc<Published>,
 }
 
@@ -120,6 +121,7 @@ async fn stage(
         };
         let records = complete.records;
         let snapshots = complete.snapshots;
+        let access = complete.access;
         let unchanged = complete.references_version == base.version && !complete.references_reset;
         let retained = if unchanged {
             base.clone()
@@ -135,6 +137,7 @@ async fn stage(
             version,
             records,
             snapshots,
+            access,
             retained,
         })
     })

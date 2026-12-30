@@ -276,6 +276,17 @@ impl JournalSink {
 
 #[async_trait]
 impl StateSink for JournalSink {
+    async fn batch_get_access_config(
+        &self,
+        requests: Vec<crate::AccessConfigQuery>,
+    ) -> Result<Vec<adx_core::access_control::AccessConfigEnvironment>> {
+        self.upstream.batch_get_access_config(requests).await
+    }
+
+    async fn report_access_applied(&self, reports: Vec<crate::AccessAppliedReport>) -> Result<()> {
+        self.upstream.report_access_applied(reports).await
+    }
+
     async fn commit(&self, record: &EnvironmentRecord) -> Result<Durability> {
         self.commit_releasing(record, &[]).await
     }
