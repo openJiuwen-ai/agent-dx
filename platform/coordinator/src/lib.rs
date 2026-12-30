@@ -556,13 +556,11 @@ impl Coordinator {
     }
 
     pub fn set_volume_placement(&mut self, id: &str, placement: VolumePlacement) {
-        self.scaling.queue_changed(
-            self.requests
-                .get(id)
-                .map_or("", |(_, s)| s.runtime_class.as_str()),
-        );
         self.volume_placement.insert(id.to_owned(), placement);
-        if let Some((shard, _)) = self.requests.get(id) {
+        let request = self.requests.get(id);
+        self.scaling
+            .queue_changed(request.map_or("", |(_, spec)| spec.runtime_class.as_str()));
+        if let Some((shard, _)) = request {
             self.wake(*shard);
         }
     }

@@ -825,3 +825,43 @@ fn delivery_probe_reads_only_its_bound_nodes_across_shards() {
         .sum();
     assert_eq!(reads, 1);
 }
+
+#[test]
+fn ordered_scan_preserves_sparse_gates_after_skipping_labels() {
+    let scaling = Scaling::new(vec![mock_pool()], Duration::from_secs(30)).unwrap();
+    let pool = &scaling.pools["p"];
+    let mut c = crate::Coordinator::new(1, Placement::Pack).unwrap();
+    c.scaling.runtimes = Some(Arc::new(scaling.managed_runtimes()));
+    for i in 0..6 {
+        let mut node = pool.config.node(format!("n{i}"));
+        if i > 0 {
+            node.labels.insert("zone".into(), "east".into());
+        }
+        c.register(node).unwrap();
+    }
+    let closed = pool.gate(None, None, None, NOW, None);
+    for id in ["n0", "n1", "n3", "n5"] {
+        c.set_scale_gate(id, Some(closed.clone()));
+    }
+    let mut spec = request(0).spec;
+    spec.scheduling
+        .required_node
+        .push(adx_core::scheduling::LabelSelector {
+            match_labels: [("zone".into(), "east".into())].into(),
+            ..Default::default()
+        });
+    let mut excluded = BTreeSet::new();
+    for id in ["n2", "n4"] {
+        assert_eq!(
+            c.best_candidate(&spec, &excluded, None).unwrap(),
+            Some((id.into(), 0))
+        );
+        excluded.insert(id.into());
+    }
+    assert_eq!(c.best_candidate(&spec, &excluded, None).unwrap(), None);
+    c.set_scale_gate("n3", None);
+    assert_eq!(
+        c.best_candidate(&spec, &excluded, None).unwrap(),
+        Some(("n3".into(), 0))
+    );
+}

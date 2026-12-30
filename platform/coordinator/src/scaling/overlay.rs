@@ -35,6 +35,7 @@ impl Overlay {
             .or_insert_with(|| tokio::sync::watch::channel(()).0)
             .subscribe()
     }
+    #[inline]
     pub(crate) fn queue_changed(&mut self, runtime: &str) {
         if self.runtimes.is_some() {
             self.queue_revision += 1;
