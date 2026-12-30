@@ -61,6 +61,7 @@ struct ReservedStore {
     local: LocalCheckpointStore,
     root: PathBuf,
     fail_retention: bool,
+    backend: Arc<Backend>,
 }
 
 impl ReservedStore {
@@ -93,6 +94,9 @@ impl CheckpointAccess for ReservedStore {
         }])
     }
     async fn discard_staged(&self, path: &Path) -> Result<()> {
+        if *self.backend.fail_discard.lock().unwrap() {
+            return Err(Error::Unavailable("manifest lookup failed".into()));
+        }
         self.local.discard_staged(path).await
     }
     async fn retain_staged(&self, path: &Path) -> Result<CheckpointArtifact> {
@@ -130,6 +134,7 @@ fn shared_node(
         local: LocalCheckpointStore::new(temp.path().into()).unwrap(),
         root: temp.path().into(),
         fail_retention,
+        backend: backend.clone(),
     };
     let node = Adxlet::new(
         "node".into(),
@@ -300,7 +305,7 @@ async fn shared_declaration_failure_retries_publication_in_reserved_slot() {
 
 #[tokio::test]
 async fn pause_rollback_releases_only_the_confirmed_unstarted_reservation() {
-    for lose_abort in [false, true] {
+    for (lose_abort, fail_discard) in [(false, false), (true, false), (false, true)] {
         let (temp, backend, _, spec, assignment) = fixture();
         backend
             .declare_running_inputs
@@ -314,6 +319,7 @@ async fn pause_rollback_releases_only_the_confirmed_unstarted_reservation() {
         *backend.runtime_unavailable.lock().unwrap() = true;
         *backend.lost_detach_reply.lock().unwrap() = true;
         *backend.fail_abort.lock().unwrap() = lose_abort;
+        *backend.fail_discard.lock().unwrap() = fail_discard;
         assert!(matches!(
             h.pause(pause(previous.revision)).await,
             Err(Error::Unavailable(_))
@@ -325,7 +331,7 @@ async fn pause_rollback_releases_only_the_confirmed_unstarted_reservation() {
             .starts_with(&previous.execution_artifacts));
         assert_eq!(
             current.execution_artifacts.len(),
-            previous.execution_artifacts.len() + usize::from(lose_abort)
+            previous.execution_artifacts.len() + usize::from(lose_abort || fail_discard)
         );
         for input in &current.execution_artifacts {
             assert!(temp.path().join(&input.location).is_dir());
@@ -334,7 +340,91 @@ async fn pause_rollback_releases_only_the_confirmed_unstarted_reservation() {
             assert_eq!(current.state, EnvironmentState::Failed);
         } else {
             assert_eq!(current.state, EnvironmentState::Running);
+            assert!(!backend.proxy_activity.lock().unwrap().2);
             *backend.runtime_unavailable.lock().unwrap() = false;
+            if fail_discard {
+                *backend.fail_discard.lock().unwrap() = false;
+                *backend.unavailable_commit.lock().unwrap() = true;
+                assert!(h.tick().await.is_err());
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    backend.commit_unavailable.notified(),
+                )
+                .await
+                .unwrap();
+                // A failed publication retries only the commit, not the deletion.
+                *backend.unavailable_commit.lock().unwrap() = false;
+                *backend.fail_discard.lock().unwrap() = true;
+                h.tick().await.unwrap();
+                let cleaned = backend.committed_records.lock().unwrap()["environment"].clone();
+                assert_eq!(cleaned.execution_artifacts, previous.execution_artifacts);
+                assert_eq!(cleaned.checkpoint, previous.checkpoint);
+            }
+            *backend.workload_request.lock().unwrap() = Some("next".into());
+            h.tick().await.unwrap();
+            assert_eq!(
+                h.sync().await.unwrap().record.checkpoint.unwrap().id,
+                "next"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn workload_prepare_failure_retries_discard_after_ack_without_recapture() {
+    for lose_abort in [false, true] {
+        let (temp, backend, _, spec, assignment) = fixture();
+        backend
+            .declare_running_inputs
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let node = shared_node(&temp, &backend, &spec, false);
+        let h = node.environment(spec, assignment).unwrap();
+        h.create().await.unwrap();
+        *backend.workload_request.lock().unwrap() = Some("prepare-failure".into());
+        *backend.fail_prepare.lock().unwrap() = true;
+        *backend.fail_abort.lock().unwrap() = lose_abort;
+        *backend.fail_discard.lock().unwrap() = true;
+        *backend.strict_revision.lock().unwrap() = true;
+        assert!(h.tick().await.is_err());
+        assert!(backend.workload_request.lock().unwrap().is_none());
+        let current = backend.committed_records.lock().unwrap()["environment"].clone();
+        assert!(current
+            .observation
+            .as_ref()
+            .and_then(|o| o.capture.as_ref())
+            .is_none());
+        if lose_abort {
+            assert_eq!(current.state, EnvironmentState::Failed);
+            assert!(backend.events.lock().unwrap().iter().any(|e| e == "remove"));
+        } else {
+            assert_eq!(current.state, EnvironmentState::Running);
+            assert_eq!(current.execution_artifacts.len(), 1);
+            assert_eq!(current.execution_artifacts[0].size_bytes, 0);
+        }
+        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+        *backend.fail_discard.lock().unwrap() = false;
+        *backend.fail_prepare.lock().unwrap() = false;
+        // The lifecycle deadline must finish cleanup without a poll or request.
+        let cleaned = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                backend.committed.notified().await;
+                let record = backend.committed_records.lock().unwrap()["environment"].clone();
+                if record.revision > current.revision {
+                    return record;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(cleaned.execution_artifacts.is_empty());
+        assert_eq!(temp.path().read_dir().unwrap().count(), 0);
+        assert!(!backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == "checkpoint-running"));
+        if !lose_abort {
             *backend.workload_request.lock().unwrap() = Some("next".into());
             h.tick().await.unwrap();
             assert_eq!(

@@ -146,6 +146,13 @@ impl Declaration {
     }
 }
 
+// Only one capture can own the staging slot. Once removed, the path may
+// no longer be resolvable, even if publishing the released hold fails.
+pub(super) enum DiscardRetry {
+    Remove(std::path::PathBuf),
+    Publish,
+}
+
 impl Controller {
     pub(super) async fn abort_rejected_capture(
         &mut self,
@@ -163,11 +170,41 @@ impl Controller {
                 crate::checkpoint::abort_deadline(self.services.operation_timeout),
             )
             .await?;
-        self.discard_unstarted_capture(services.store.as_ref(), staged)
-            .await?;
+        self.discard_or_defer(services.store.as_ref(), staged).await;
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
         self.durability = None;
         self.sync().await?;
+        Ok(())
+    }
+
+    // Only after a confirmed abort or stop. The operation is over even if
+    // storage is unavailable. Keep the hold until the directory is settled.
+    pub(super) async fn discard_or_defer(&mut self, store: &dyn CheckpointAccess, staged: &Path) {
+        if let Err(error) = self.discard_unstarted_capture(store, staged).await {
+            self.capture_preparation = None;
+            self.clear_capture();
+            self.pending_discard = Some(DiscardRetry::Remove(staged.to_owned()));
+            self.retry_lifecycle();
+            adx_observability::warn!(%error, "unstarted checkpoint cleanup deferred");
+        }
+    }
+
+    pub(super) async fn retry_discard(&mut self) -> Result<()> {
+        if let Some(DiscardRetry::Remove(path)) = &self.pending_discard {
+            let path = path.clone();
+            let services = self.services.checkpoint.clone().ok_or(Error::Conflict)?;
+            self.discard_unstarted_capture(services.store.as_ref(), &path)
+                .await?;
+            self.pending_discard = Some(DiscardRetry::Publish);
+            self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+            self.durability = None;
+        }
+        if self.replay_or_sync().await?.durability != crate::Durability::Published {
+            return Err(Error::Unavailable(
+                "checkpoint release publication pending".into(),
+            ));
+        }
+        self.pending_discard = None;
         Ok(())
     }
 

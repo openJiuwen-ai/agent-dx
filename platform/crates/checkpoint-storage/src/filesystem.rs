@@ -292,13 +292,20 @@ impl CheckpointAccess for FilesystemCheckpointStore {
         // Only remove an empty directory that was never handed to a writer.
         // Keeping the cleanup in Drop also covers a queued task discarded
         // during runtime shutdown.
-        struct RemoveEmpty(PathBuf);
+        struct RemoveEmpty(PathBuf, FilesystemCheckpointStore);
         impl Drop for RemoveEmpty {
             fn drop(&mut self) {
-                let _ = std::fs::remove_dir(&self.0);
+                // The mount or namespace may have changed while cleanup waited.
+                if let Err(error) = self.1.ready() {
+                    adx_observability::warn!(%error, "skipping unclaimed checkpoint cleanup");
+                    return;
+                }
+                if let Err(error) = std::fs::remove_dir(&self.0) {
+                    adx_observability::warn!(%error, "unclaimed checkpoint cleanup failed");
+                }
             }
         }
-        struct Unclaimed(PathBuf);
+        struct Unclaimed(PathBuf, FilesystemCheckpointStore);
         impl Drop for Unclaimed {
             fn drop(&mut self) {
                 if self.0.as_os_str().is_empty() {
@@ -306,7 +313,7 @@ impl CheckpointAccess for FilesystemCheckpointStore {
                 }
                 // Cancelling after mkdir completes can drop the join handle's
                 // result on the reporting executor. Queue rmdir off-thread.
-                let cleanup = RemoveEmpty(std::mem::take(&mut self.0));
+                let cleanup = RemoveEmpty(std::mem::take(&mut self.0), self.1.clone());
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                     runtime.spawn_blocking(move || drop(cleanup));
                 }
@@ -320,7 +327,7 @@ impl CheckpointAccess for FilesystemCheckpointStore {
                     .join("artifacts")
                     .join(uuid::Uuid::new_v4().to_string());
                 std::fs::create_dir(&path).map_err(io_error)?;
-                let dir = Unclaimed(path);
+                let dir = Unclaimed(path, store);
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))
                     .map_err(io_error)?;
@@ -475,6 +482,15 @@ mod tests {
 
     #[test]
     fn cancelling_a_completed_allocation_keeps_cleanup_off_the_executor() {
+        check_cancelled_allocation(false);
+    }
+
+    #[test]
+    fn cancelled_allocation_preserves_same_path_in_replacement_namespace() {
+        check_cancelled_allocation(true);
+    }
+
+    fn check_cancelled_allocation(replace_namespace: bool) {
         async fn occupy_worker() -> std::sync::mpsc::Sender<()> {
             let (entered, running) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
@@ -515,11 +531,25 @@ mod tests {
             assert_eq!(directories(), 1);
             drop(allocation);
             let pending = directories();
+            if replace_namespace {
+                let artifacts = store.root.join("artifacts");
+                let leaf = artifacts
+                    .read_dir()
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .file_name();
+                std::fs::rename(&store.root, tmp.path().join("old-store")).unwrap();
+                std::fs::create_dir_all(artifacts.join(leaf)).unwrap();
+                namespace_scope(&store.root).unwrap();
+                assert!(store.ready().is_err());
+            }
             release.send(()).unwrap();
             assert_eq!(pending, 1, "cancellation ran rmdir on the executor");
         });
         drop(runtime);
-        assert_eq!(directories(), 0);
+        assert_eq!(directories(), usize::from(replace_namespace));
     }
 
     #[test]
@@ -533,11 +563,14 @@ mod tests {
         )
         .unwrap();
         let (entered, mut blocked) = tokio::sync::mpsc::unbounded_channel();
+        let allocation = std::sync::Once::new();
         store.before_verify = Some(std::sync::Arc::new(move || {
-            let (resume, wait) = std::sync::mpsc::channel();
-            entered.send(resume).unwrap();
-            wait.recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
+            allocation.call_once(|| {
+                let (resume, wait) = std::sync::mpsc::channel();
+                entered.send(resume).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            });
         }));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()

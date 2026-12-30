@@ -347,18 +347,19 @@ impl Controller {
                 .cooperation
                 .finish_workload(&self.record, &id, Some(error.to_string()))
                 .await;
-            services.store.discard_staged(&staged).await?;
-            self.capture_preparation = None;
+            if ack.is_ok() {
+                self.workload_finished();
+            }
             if abort.is_err() {
                 self.cleanup(EgressTeardown::Terminal).await?;
                 self.transition(Event::Fail)?;
-                self.sync().await?;
+            } else {
+                self.record.revision =
+                    self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+                self.durability = None;
             }
-            self.clear_capture();
-            self.record
-                .execution_artifacts
-                .retain(|a| a.size_bytes != 0);
-            self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+            self.discard_or_defer(services.store.as_ref(), &staged)
+                .await;
             self.sync().await?;
             ack?;
             return Err(error);

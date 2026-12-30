@@ -161,6 +161,10 @@ impl Controller {
             return runtime_check
                 .map(|check| self.events.retry.map_or(check, |retry| check.max(retry)));
         }
+        if self.pending_discard.is_some() {
+            let retry = self.events.retry.unwrap_or_else(Deadline::now);
+            return Some(runtime_check.map_or(retry, |check| check.min(retry)));
+        }
         let reopen_idle = self.record.state == EnvironmentState::Running && self.events.reopen_idle;
         if self.services.runtime_control.is_none() && !reopen_idle {
             return runtime_check
@@ -570,6 +574,9 @@ impl Controller {
         }
         if self.record.state == EnvironmentState::Running && self.events.reopen_idle {
             self.recover_idle_admission().await?;
+        }
+        if self.pending_discard.is_some() && self.record.state != EnvironmentState::Failed {
+            self.retry_discard().await?;
         }
         if let Ok(now) = crate::checkpoint::now() {
             self.expire_checkpoint(now).await?;
