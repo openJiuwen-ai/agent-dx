@@ -17,6 +17,10 @@ RPC retains its configured transport security.
 The same isolated listener supports [node-upgrade management](../../platform/api/http/node-upgrades.md).
 Scheduling pause remains separate from execution fencing and strict empty evidence.
 
+The optional [ScalingService](scaling-coordinator.md) is served on the internal
+Coordinator gRPC endpoint. The HTTP administrative pause and controller-owned
+holds are independent. An administrative unpause cannot clear a controller hold.
+
 ## Requests
 
 | Method | Path | Purpose |

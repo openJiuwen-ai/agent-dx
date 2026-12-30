@@ -1078,6 +1078,10 @@ impl Session {
         ))
     }
 
+    pub(crate) fn publication_revision(&self) -> Result<u64> {
+        Ok(self.ready_publication()?.revision)
+    }
+
     pub(crate) fn publication_snapshot(
         &self,
     ) -> Result<(PublicationSnapshot, broadcast::Receiver<ControlChange>)> {

@@ -15,6 +15,7 @@ fn node_heartbeat_preserves_admission_blockers_and_accepts_legacy_reports() {
     assert!(decoded.admission_blockers.is_empty());
 
     let report = wire::RegisterNodeRequest {
+        resource_usage: None,
         admission_blockers: vec![
             wire::NodeAdmissionBlocker::MemoryPressure.into(),
             wire::NodeAdmissionBlocker::DiskOvercommit.into(),
@@ -198,6 +199,7 @@ fn unknown_enums_missing_selectors_and_duplicate_cards_are_rejected() {
 #[test]
 fn registration_preserves_inventory_and_labels() {
     let node = Node::try_from(wire::RegisterNodeRequest {
+        resource_usage: None,
         checkpoint_scopes: vec![],
         pressure: None,
         admission_blockers: vec![],

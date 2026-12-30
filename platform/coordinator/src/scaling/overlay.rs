@@ -1,0 +1,120 @@
+//! Only the scheduler bridge knows the shard index and wake mechanism.
+use super::*;
+
+/// None in legacy mode. Shadow observes queue changes, but never redirects a request.
+#[derive(Default)]
+pub(crate) struct Overlay {
+    pub(crate) runtimes: Option<Arc<BTreeSet<String>>>,
+    pub(crate) queue_revision: u64,
+    pub(crate) retry_at: Option<tokio::time::Instant>,
+}
+
+impl Scaling {
+    pub(crate) fn managed_runtimes(&self) -> BTreeSet<String> {
+        self.pools
+            .values()
+            .filter(|p| p.config.mode == Mode::Coordinator)
+            .map(|p| p.config.runtime_class.clone())
+            .collect()
+    }
+}
+
+impl Overlay {
+    pub(crate) fn managed(&self) -> bool {
+        self.runtimes.as_ref().is_some_and(|r| !r.is_empty())
+    }
+    pub(crate) fn manages(&self, runtime: &str) -> bool {
+        self.runtimes.as_ref().is_some_and(|r| r.contains(runtime))
+    }
+    pub(crate) fn queue_changed(&mut self) {
+        if self.runtimes.is_some() {
+            self.queue_revision += 1;
+        }
+    }
+}
+
+impl crate::Coordinator {
+    // Preserve the ordinary and batched entry points for legacy and shadow.
+    pub(crate) fn schedule_pending_round(
+        &mut self,
+        shard: usize,
+        admissible: Option<&dyn Fn(&str) -> bool>,
+        deadlines: &BTreeMap<String, QueueDeadline>,
+    ) -> Result<crate::RoundOutcome> {
+        if self.scaling.managed() {
+            return self.run_round(shard, usize::MAX, admissible, Some(deadlines));
+        }
+        match admissible {
+            Some(check) => self.schedule_batched_round(shard, check),
+            None => self.schedule_round(shard),
+        }
+    }
+
+    pub(crate) fn retry_hot_nodes(&mut self) {
+        if self
+            .scaling
+            .retry_at
+            .is_some_and(|t| t <= tokio::time::Instant::now())
+        {
+            self.scaling.retry_at = None;
+            self.wake_pending(None);
+        }
+    }
+
+    pub(crate) fn wait_or_transfer(
+        &mut self,
+        shard: usize,
+        entry: crate::queue::Entry,
+        at: tokio::time::Instant,
+    ) -> adx_core::Result<()> {
+        // Never ping-pong between two hot shards. Reservation is rechecked
+        // by the receiving shard and transfer preserves the original ticket.
+        if at > tokio::time::Instant::now() {
+            let excluded = self.shards[shard].exclusions(&entry.spec.id);
+            match self.best_candidate(&entry.spec, &excluded, Some(shard)) {
+                Ok(Some((node, target)))
+                    if self
+                        .scale_gate(&node)
+                        .is_none_or(|g| !g.hot(entry.recovery)) =>
+                {
+                    return self.transfer(shard, target, entry, excluded);
+                }
+                Err(error) => {
+                    self.shards[shard].defer(entry);
+                    return Err(error);
+                }
+                _ => (),
+            }
+            self.scaling.retry_at = Some(self.scaling.retry_at.map_or(at, |prior| prior.min(at)));
+        }
+        self.shards[shard].defer(entry);
+        Ok(())
+    }
+
+    pub(crate) fn scale_gate(&self, id: &str) -> Option<&Gate> {
+        if !self.scaling.managed() {
+            return None;
+        }
+        self.shards.get(*self.node_shards.get(id)?)?.gates.get(id)
+    }
+    pub(crate) fn set_scale_gate(&mut self, id: &str, gate: Option<Gate>) {
+        let Some(&shard) = self.node_shards.get(id) else {
+            return;
+        };
+        let prior = self.scale_gate(id);
+        let was_open = prior.is_some_and(Gate::open);
+        let cooled =
+            prior.is_some_and(|g| g.hot(false)) && gate.as_ref().is_some_and(|g| !g.hot(false));
+        match gate {
+            Some(gate) => {
+                self.shards[shard].gates.insert(id.into(), gate);
+            }
+            None => {
+                self.shards[shard].gates.remove(id);
+            }
+        }
+        if (!was_open || cooled) && self.scale_gate(id).is_some_and(Gate::open) {
+            self.reconsider_node(id);
+        }
+    }
+}

@@ -40,7 +40,7 @@ fn build(
                     capacity: Some(capacity.into()),
                     allocatable: Some(allocatable.into()),
                     labels: node.node.labels.clone().into_iter().collect(),
-                    accepting_allocations: node.node.available,
+                    accepting_allocations: node.node.available && state.scale_open(&node.node.id),
                     capacity_devices: capacity_devices.into_iter().map(Into::into).collect(),
                     allocatable_devices: allocatable_devices.into_iter().map(Into::into).collect(),
                 })

@@ -44,7 +44,7 @@ Agent DX（**Agent Distributed eXecutor**）是 openJiuwen Agent Runtime 的分�
 | 步骤 | 发生的事情 | 所在模块 |
 |---|---|---|
 | 1 · 接入 | 调用方认证后，通过统一公开契约创建或操作 Environment。 | `gateway/apiserver/`、`platform/sdk/environment/python/` |
-| 2 · 放置 | API Server 使用本地优先准入或提交 Coordinator。Coordinator 在 Shard 间轮转，Shard 负责排队、过滤、评分和节点预留。 | `platform/coordinator/`、`platform/crates/scheduling/` |
+| 2 · 放置 | API Server 使用本地优先准入或提交 Coordinator。Shard 负责排队、过滤、评分和节点预留。可选的[中央扩缩容模块](docs/deployment/scaling-coordinator.md)根据节点观测按池给出建议。 | `platform/coordinator/`、`platform/crates/scheduling/` |
 | 3 · 运行 | adxlet 完成本机最终准入、串行管理 Environment 生命周期，并调用 sandboxd 创建带 Execd 的 Runtime。 | `platform/adxlet/`、`third_party/sandboxd/`、`platform/runtime/execd/` |
 | 4 · 操作与恢复 | Ingress 把数据请求路由到归属 Relay。版本化归属隔离旧 Runtime；暂停、恢复、快照、重启策略和对账在故障后收敛状态。 | `gateway/`、`platform/adxlet/`、Redis、Checkpoint 存储 |
 

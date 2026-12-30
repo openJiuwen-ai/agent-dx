@@ -1222,3 +1222,30 @@ fn ordinary_extensions_do_not_relax_policy_or_retention_checks() {
         assert!(create_spec(body, &caller()).is_err());
     }
 }
+
+#[test]
+fn schedule_source_is_optional_but_cannot_override_an_explicit_budget() {
+    use adx_apiserver::contract::create_timeouts;
+    for (source, seconds, valid) in [
+        ("default", 30, true),
+        ("explicit", 30, true),
+        ("default", 4, false),
+        ("guessed", 30, false),
+        ("explicit", 0, false),
+        ("unknown", 30, true),
+    ] {
+        let input = json!({"image":"image","scheduleTimeoutSource":source,"scheduleTimeoutSeconds":seconds});
+        assert_eq!(create_timeouts(&input).is_ok(), valid, "{input}");
+        assert_eq!(
+            create_spec(input.clone(), &caller()).is_ok(),
+            valid,
+            "{input}"
+        );
+    }
+    assert_eq!(
+        create_timeouts(&json!({"scheduleTimeoutSeconds":30}))
+            .unwrap()
+            .source,
+        "unknown"
+    );
+}

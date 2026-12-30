@@ -6,7 +6,7 @@ use pb::NodeAdmissionBlocker as Blocker;
 // Bound diagnostic work per query independently of protobuf enum numbering.
 const MAX_REPORTED_ADMISSION_BLOCKERS: usize = 32;
 
-fn node_admission(
+pub(super) fn node_admission(
     node: &StoredNode,
     live: Option<&LiveNode>,
     heartbeat_timeout: Duration,
@@ -126,15 +126,20 @@ impl CoordinatorRpc {
             .as_ref()
             .and_then(|id| snapshot.nodes.get(id))
             .map(|node| {
-                node_admission(
+                let mut admission = node_admission(
                     node,
                     state.live.get(&node.node.id),
                     self.0.heartbeat_timeout,
-                )
+                );
+                if !state.scale_open(&node.node.id) {
+                    admission.accepting_allocations = false;
+                    admission.admission_blockers.push("scale_hold".into());
+                }
+                admission
             });
         if let Some((paused, local)) = node
             .as_ref()
-            .filter(|node| node.scheduling_paused)
+            .filter(|node| node.scheduling_paused || !state.scale_open(&node.node_id))
             .zip(local_owners)
         {
             // A claim may have committed before its publication/response has

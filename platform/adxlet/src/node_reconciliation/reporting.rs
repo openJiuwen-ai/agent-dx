@@ -292,6 +292,7 @@ impl NodeReporting {
             registration.reconciling = false;
         }
         observe_admission(&self.manager, registration, true);
+        registration.resource_usage = self.manager.scaling_usage();
         registration.pressure = crate::resources::report_from(&self.manager.pressure_state());
         self.published.send_replace(self.state.clone());
         let mut request = Request::new(self.state.registration.clone());

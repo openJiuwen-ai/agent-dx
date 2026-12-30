@@ -302,6 +302,15 @@ impl CoordinatorRpc {
         state
             .live_claimant(&node, &candidate.node_session_id, self.0.heartbeat_timeout)
             .map_err(status)?;
+        // The pilot is central-only. LocalFirst must not race a scale hold
+        // via a separate persistent claim. Existing owners still replay below.
+        if state.scheduler.scale_gate(&node).is_some()
+            && !state.lifecycle.environments.contains_key(&spec.id)
+        {
+            return Ok(pb::ClaimEnvironmentResponse {
+                outcome: Some(Outcome::Fallback(true)),
+            });
+        }
         if let Some(transport) = fresh_transport {
             if recovery_required
                 || state.session.missing_publication_hint(&spec.id) != Some(transport)

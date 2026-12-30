@@ -17,7 +17,8 @@ pub(super) fn prepare(owner: &Inner, state: &State, id: &str) -> Option<Plan> {
     let node = state.nodes.get(&stored.assignment.node_id)?.clone();
     let session_id = node.session.as_ref()?.id.clone();
     let live = state.live.get(&node.node.id)?;
-    if !node.node.available
+    if !state.scale_open(&node.node.id)
+        || !node.node.available
         || !live.inspected
         || live.expired
         || live.session != session_id

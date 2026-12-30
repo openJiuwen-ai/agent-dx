@@ -45,6 +45,8 @@ mod observation;
 mod process_maintenance;
 mod recovery;
 mod resume;
+mod scaling;
+use crate::scaling::{QueueBudget, QueueDeadline, Scaling};
 mod scheduling;
 mod snapshot_preparation;
 mod snapshots;
@@ -379,6 +381,7 @@ impl Specs {
 }
 
 struct State {
+    scaling: Scaling,
     session: Session,
     scheduler: Coordinator,
     specs: Specs,
@@ -395,7 +398,7 @@ struct State {
     live: BTreeMap<String, LiveNode>,
     recovering: BTreeMap<String, RecoveryWatch>,
     retired_sessions: BTreeSet<(String, String)>,
-    scheduling_deadlines: BTreeMap<String, tokio::time::Instant>,
+    scheduling_deadlines: BTreeMap<String, QueueDeadline>,
     // Local ownership CAS batches run outside the state lock. Cancellation must
     // wait until their result has been synchronized or authoritatively fenced.
     claims_in_flight: BTreeMap<String, BTreeMap<String, usize>>,
@@ -730,6 +733,9 @@ fn create_lock_cleanup_preserves_live_identity() {
 }
 
 struct Inner {
+    // Installed once before serving. Snapshot and create RPCs can bypass
+    // scaling entirely without acquiring State in legacy and shadow modes.
+    scaling_runtimes: std::sync::OnceLock<Arc<BTreeSet<String>>>,
     business: Arc<std::sync::RwLock<Option<observation::BusinessSnapshot>>>,
     business_fenced: Arc<std::sync::atomic::AtomicBool>,
     volume_domains: std::sync::RwLock<BTreeMap<String, adx_core::volumes::StorageDomain>>,
@@ -1138,6 +1144,7 @@ impl CoordinatorRpc {
             })
             .collect();
         let service = Self(Arc::new(Inner {
+            scaling_runtimes: Default::default(),
             business: Arc::new(std::sync::RwLock::new(business)),
             business_fenced: Default::default(),
             upgrade_lock: Mutex::new(()),
@@ -1160,6 +1167,7 @@ impl CoordinatorRpc {
             state: Mutex::new(State {
                 session,
                 scheduler,
+                scaling: Default::default(),
                 specs,
                 failed_environments: saved
                     .environments
@@ -1661,6 +1669,15 @@ impl CoordinatorRpc {
         let schedule_timeout = scheduling_timeout(r.schedule_timeout_seconds)
             .ok_or_else(|| Status::invalid_argument("schedule timeout must not exceed 24 hours"))?;
         let deadline = create_deadline(&r)?;
+        let schedule_timeout = if self.0.scaling_runtimes.get().is_some_and(|classes| {
+            r.spec
+                .as_ref()
+                .is_some_and(|s| classes.contains(&s.runtime_class))
+        }) {
+            QueueBudget::from_request(&r, schedule_timeout, deadline)
+        } else {
+            schedule_timeout.into()
+        };
         if r.request_id.len() > 256 {
             return Err(Status::invalid_argument("request ID too long"));
         }
@@ -1718,7 +1735,7 @@ impl CoordinatorRpc {
     async fn create(
         &self,
         raw: pb::EnvironmentSpec,
-        schedule_timeout: Duration,
+        schedule_timeout: impl Into<QueueBudget>,
         create_deadline: adx_transport::deadline::Deadline,
         _expected_assignment: Option<adx_core::Assignment>,
         request_id: String,
@@ -1781,7 +1798,7 @@ impl CoordinatorRpc {
             Box::pin(self.create_attempt(
                 raw,
                 &mut prepared_spec,
-                schedule_timeout,
+                schedule_timeout.into(),
                 create_deadline,
                 request_id,
             )),
@@ -1805,7 +1822,7 @@ impl CoordinatorRpc {
         &self,
         raw: pb::EnvironmentSpec,
         prepared_spec: &mut Option<EnvironmentSpec>,
-        schedule_timeout: Duration,
+        schedule_timeout: QueueBudget,
         create_deadline: adx_transport::deadline::Deadline,
         request_id: String,
     ) -> std::result::Result<pb::EnvironmentResult, Status> {
@@ -1872,7 +1889,7 @@ impl CoordinatorRpc {
         &self,
         raw: pb::EnvironmentSpec,
         prepared_spec: &mut Option<EnvironmentSpec>,
-        schedule_timeout: Duration,
+        schedule_timeout: QueueBudget,
         create_deadline: adx_transport::deadline::Deadline,
         request_id: String,
         stats: Arc<ScheduleStats>,
@@ -1973,7 +1990,8 @@ impl CoordinatorRpc {
                         central_batch::Admission {
                             spec: spec.clone(),
                             creation: creation.clone(),
-                            queue_timeout: schedule_timeout,
+                            queue_timeout: schedule_timeout.timeout,
+                            extend_until: schedule_timeout.limit,
                             deadline: create_deadline,
                             stats: Arc::clone(&stats),
                         },
@@ -2112,6 +2130,13 @@ impl CoordinatorRpc {
                     })?;
                 continue;
             }
+            if state.scheduler.scaling.managed() {
+                if let (Some(old), Some(ticket)) =
+                    (schedule_deadline, state.scheduling_deadlines.get(&spec.id))
+                {
+                    schedule_deadline = Some(ticket.current(old));
+                }
+            }
             if schedule_deadline.is_some_and(|deadline| {
                 tokio::time::Instant::now() >= deadline && !state.specs.contains_key(&spec.id)
             }) {
@@ -2137,21 +2162,28 @@ impl CoordinatorRpc {
                     *prepared_spec = Some(spec.clone());
                 }
                 schedule_deadline.get_or_insert_with(|| {
-                    *state
+                    state
                         .scheduling_deadlines
                         .entry(spec.id.clone())
                         .or_insert_with(|| {
-                            (tokio::time::Instant::now() + schedule_timeout)
-                                .min(create_deadline.instant())
+                            QueueDeadline::new(
+                                (tokio::time::Instant::now() + schedule_timeout.timeout)
+                                    .min(create_deadline.instant()),
+                                None,
+                            )
                         })
+                        .at
                 });
             } else {
                 state.scheduler.submit(spec.clone()).map_err(status)?;
                 state.specs.insert_queued(spec.clone(), creation.clone());
                 stats.submitted();
-                let deadline =
-                    (tokio::time::Instant::now() + schedule_timeout).min(create_deadline.instant());
-                state.scheduling_deadlines.insert(spec.id.clone(), deadline);
+                let deadline = (tokio::time::Instant::now() + schedule_timeout.timeout)
+                    .min(create_deadline.instant());
+                state.scheduling_deadlines.insert(
+                    spec.id.clone(),
+                    QueueDeadline::new(deadline, schedule_timeout.limit),
+                );
                 schedule_deadline.get_or_insert(deadline);
             }
             let skip = std::mem::take(&mut first_batched_round)
@@ -2221,7 +2253,8 @@ impl CoordinatorRpc {
                     .get(&stored.assignment.node_id)
                     .ok_or_else(|| Status::unavailable("owner node unavailable"))?
                     .clone();
-                if !node.node.available
+                if !state.scale_open(&node.node.id)
+                    || !node.node.available
                     || state.live.get(&node.node.id).is_none_or(|n| {
                         n.last_seen.elapsed() >= self.0.heartbeat_timeout || !n.inspected
                     })
@@ -2271,14 +2304,26 @@ impl CoordinatorRpc {
                 }
                 continue;
             }
+            let retry = state.scheduler.scaling.retry_at;
             drop(state);
             let deadline = schedule_deadline.expect("submitted request has a queue deadline");
             if progress {
                 tokio::task::yield_now().await;
             } else {
-                if tokio::time::timeout_at(deadline.min(create_deadline.instant()), changed)
-                    .await
-                    .is_ok()
+                if tokio::time::timeout_at(
+                    retry
+                        .unwrap_or(deadline)
+                        .min(deadline)
+                        .min(create_deadline.instant()),
+                    changed,
+                )
+                .await
+                .is_ok()
+                {
+                    continue;
+                }
+                if retry.is_some()
+                    && tokio::time::Instant::now() < deadline.min(create_deadline.instant())
                 {
                     continue;
                 }
@@ -2309,7 +2354,7 @@ impl CoordinatorRpc {
             ));
         }
         if state.lifecycle.environments.contains_key(&spec.id)
-            || state.scheduling_deadlines.get(&spec.id) != Some(&deadline)
+            || state.scheduling_deadlines.get(&spec.id).map(|t| t.at) != Some(deadline)
         {
             return Ok(None);
         }
@@ -3266,6 +3311,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                         // above, so without this refresh a topology gap
                         // would never be detected as a change.
                         state.recovering.remove(&r.node_id);
+                        state.scaling_heartbeat(&r.node_id);
                         state.observe_metric_node(&r.node_id);
                         if state.nodes[&r.node_id].node.available {
                             state.scheduler.reconsider_node(&r.node_id);
@@ -3366,6 +3412,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     create_channel,
                 },
             );
+            state.scaling_heartbeat(&node_id);
             if topology_changed {
                 let domains = service.volume_domains(&state).map_err(status)?;
                 state.refresh_volume_topology(&domains).map_err(status)?;
@@ -3904,7 +3951,9 @@ mod cancellation_tests {
             assert_eq!(state.claims_in_flight[&spec.id]["node"], 1);
             state.scheduler.submit(spec.clone()).unwrap();
             state.specs.insert(spec.id.clone(), spec.clone());
-            state.scheduling_deadlines.insert(spec.id.clone(), deadline);
+            state
+                .scheduling_deadlines
+                .insert(spec.id.clone(), QueueDeadline::new(deadline, None));
         }
         let uncertain = rpc.expire_pending(&spec, deadline).await.unwrap_err();
         assert_eq!(uncertain.code(), tonic::Code::DeadlineExceeded);
@@ -3931,7 +3980,7 @@ mod cancellation_tests {
             state.specs.insert(cancelled.id.clone(), cancelled.clone());
             state
                 .scheduling_deadlines
-                .insert(cancelled.id.clone(), deadline);
+                .insert(cancelled.id.clone(), QueueDeadline::new(deadline, None));
         }
         let failure = rpc
             .expire_pending(&cancelled, deadline)

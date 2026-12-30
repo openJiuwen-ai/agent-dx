@@ -79,6 +79,7 @@ pub(super) struct Admission {
     pub(super) spec: EnvironmentSpec,
     pub(super) creation: CreationSummary,
     pub(super) queue_timeout: Duration,
+    pub(super) extend_until: Option<tokio::time::Instant>,
     pub(super) deadline: adx_transport::deadline::Deadline,
     pub(super) stats: Arc<ScheduleStats>,
 }
@@ -93,6 +94,7 @@ pub(super) struct Pending {
 }
 
 struct Ticket {
+    extend_until: Option<tokio::time::Instant>,
     spec: EnvironmentSpec,
     creation: CreationSummary,
     deadline: tokio::time::Instant,
@@ -149,6 +151,7 @@ impl Inner {
         permit.send(Pending {
             ticket: Ticket {
                 spec: admission.spec,
+                extend_until: admission.extend_until,
                 creation: admission.creation,
                 deadline,
                 stats: admission.stats,
@@ -195,9 +198,10 @@ fn admit(state: &mut State, ticket: &Ticket) -> Result<bool> {
     state.lifecycle.requests.upsert(&spec.id, |ids| {
         ids.insert(ticket.creation.request_id.clone());
     });
-    state
-        .scheduling_deadlines
-        .insert(spec.id.clone(), ticket.deadline);
+    state.scheduling_deadlines.insert(
+        spec.id.clone(),
+        QueueDeadline::new(ticket.deadline, ticket.extend_until),
+    );
     state
         .specs
         .insert_queued(spec.clone(), ticket.creation.clone());
@@ -266,7 +270,7 @@ fn resolve(
             plan,
         )))));
     }
-    if state.scheduling_deadlines.get(id) != Some(&ticket.deadline)
+    if state.scheduling_deadlines.get(id).map(|d| d.at) != Some(ticket.deadline)
         || state.specs.get(id) != Some(&ticket.spec)
         || state.claims_in_flight.contains_key(id)
         || state.scheduler.recovery_requests.contains(id)
@@ -323,9 +327,21 @@ fn collect_ready(
         visited += 1;
         pending.after = Some(id.clone());
         pending.remaining = pending.remaining.saturating_sub(1);
-        let Some(ticket) = pending.get(id) else {
+        let Some(ticket) = pending.entries.get_mut(id) else {
             continue;
         };
+        if let Some(current) = ticket
+            .extend_until
+            .and_then(|_| state.scheduling_deadlines.get(id))
+        {
+            let at = current.current(ticket.deadline);
+            if at != ticket.deadline {
+                pending.deadlines.remove(&(ticket.deadline, id.clone()));
+                pending.deadlines.insert((at, id.clone()));
+                ticket.deadline = at;
+                ticket.extend_until = None;
+            }
+        }
         if let Some(result) = resolve(owner, state, ticket, &mut diagnostic) {
             if let Some(ticket) = pending.remove(id) {
                 completed.push((ticket, result));
@@ -367,7 +383,7 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
         // Keep this notification alive across bounded continuation turns. A
         // cancellation of an already-scanned ticket must trigger another
         // sweep, even when it arrives while another chunk is being drained.
-        loop {
+        let load_retry = loop {
             while batch.len() < MAX_BATCH {
                 let Ok(item) = input.try_recv() else { break };
                 batch.push(item);
@@ -427,18 +443,23 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
                         ..
                     } = &mut *state;
                     let attempted = std::cell::RefCell::new(&mut attempted);
-                    let round = scheduler.schedule_batched_round(shard, &|id| {
-                        pending.get(id).is_some_and(|ticket| {
-                            if attempted.borrow_mut().insert(id.to_owned()) {
-                                ticket.stats.attempt();
-                                ticket.stats.round();
-                            }
-                            ticket.admissible()
-                                && specs.get(id) == Some(&ticket.spec)
-                                && scheduling_deadlines.get(id) == Some(&ticket.deadline)
-                                && !claims_in_flight.contains_key(id)
-                        })
-                    });
+                    let round = scheduler.schedule_pending_round(
+                        shard,
+                        Some(&|id| {
+                            pending.get(id).is_some_and(|ticket| {
+                                if attempted.borrow_mut().insert(id.to_owned()) {
+                                    ticket.stats.attempt();
+                                    ticket.stats.round();
+                                }
+                                ticket.admissible()
+                                    && specs.get(id) == Some(&ticket.spec)
+                                    && scheduling_deadlines.get(id).map(|d| d.at)
+                                        == Some(ticket.deadline)
+                                    && !claims_in_flight.contains_key(id)
+                            })
+                        }),
+                        scheduling_deadlines,
+                    );
                     match round {
                         Ok(round) => {
                             notify = !round.assignments.is_empty();
@@ -463,6 +484,7 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
                     }
                 }
             }
+            let retry = state.scheduler.scaling.retry_at;
             drop(state);
             for (ticket, result) in completed {
                 result.respond(ticket);
@@ -477,10 +499,11 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
                 tokio::task::yield_now().await;
                 continue;
             }
-            break;
-        }
+            break retry;
+        };
         if !pending.is_empty() {
             if let Some(deadline) = pending.next_deadline() {
+                let deadline = load_retry.map_or(deadline, |retry| retry.min(deadline));
                 tokio::select! {
                     item = input.recv() => {
                         if let Some(item) = item {

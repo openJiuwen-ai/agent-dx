@@ -1,0 +1,244 @@
+syntax = "proto3";
+package adx.control.v1;
+import "environment_types.proto";
+
+// One immutable scan. Sample and ledger clocks are independent of heartbeat retries.
+message NodeResourceUsage {
+  uint64 sample_seq = 1;
+  uint64 sampled_at_unix_ms = 2;
+  repeated RuntimeSample runtimes = 3;
+  bool full_inventory = 4;
+  Resources local_reserved = 5;
+  uint64 ledger_revision = 6;
+  uint64 ledger_observed_at_unix_ms = 7;
+  bool resource_fresh = 8;
+  NodeSafetySample node_cpu = 9;
+  NodeSafetySample node_memory = 10;
+  uint64 inventory_revision = 11;
+  uint64 covered_revision = 12;
+}
+message RuntimeSample {
+  string runtime_class = 1;
+  uint64 cpu_time_delta_ns = 2;
+  uint64 interval_ns = 3;
+  uint64 memory_usage_bytes = 4;
+  uint32 expected = 5;
+  uint32 fresh = 6;
+  uint32 missing = 7;
+  uint32 stale = 8;
+  uint64 oldest_sample_unix_ms = 9;
+  bool cpu_valid = 10;
+  bool memory_valid = 11;
+}
+message NodeSafetySample {
+  optional uint64 used = 1; // mCPU or bytes
+  uint64 limit = 2;
+  string source = 3;
+  uint64 source_revision = 4;
+  uint64 observed_at_unix_ms = 5;
+  string node_uid = 6;
+}
+
+// SC always initiates. The coordinator never submits a cloud operation.
+service ScalingService {
+  rpc SyncCloudFacts(CloudUpdate) returns (CloudAck);
+  rpc WatchPlans(ScalingScope) returns (ScalingPlan);
+  rpc ApplyAdmission(AdmissionChange) returns (AdmissionResult);
+  rpc RevalidatePlan(PlanCheck) returns (PlanProof);
+  rpc ReportOperation(CloudUpdate) returns (CloudAck);
+}
+message ScalingScope {
+  string cluster_id = 1;
+  string pool_id = 2;
+  string runtime_class = 3;
+  uint64 leader_epoch = 4; // zero only for the initial probe
+  uint64 executor_epoch = 5;
+  uint64 policy_version = 6;
+  uint64 template_revision = 7;
+  string controller_id = 8;
+}
+message NodeIdentity {
+  string node_id = 1;
+  string session_id = 2;
+  string node_uid = 3;
+  string provider_id = 4;
+  string instance_id = 5;
+}
+message CloudMember {
+  NodeIdentity identity = 1;
+  uint64 created_at_ms = 2;
+  bool removable = 3; // SC verified ECS identity, billing, protection, worker and business Pods
+  bool isolated = 4;
+  uint64 retry_after_ms = 5;
+}
+enum DeliveryState {
+  DELIVERY_STATE_UNSPECIFIED = 0;
+  CONFIRMED_FUTURE = 1;
+  BOUND = 2;
+  ACCEPTING = 3;
+  FAILED = 4;
+  DEFERRED = 5;
+  REMOVED = 6;
+}
+message DeliverySlot {
+  uint32 slot_index = 1;
+  string instance_id = 2;
+  DeliveryState state = 3;
+  bool initial = 4; // confirmed unbound to both Kubernetes and ADX
+  bool ever_ready = 5;
+  uint64 eta_ms = 6; // absolute time, zero unless progressing
+  uint64 template_revision = 7;
+}
+message Expansion {
+  string operation_id = 1;
+  uint32 requested = 2;
+  uint64 cloud_intent_at_ms = 3;
+  bool cloud_confirmed = 4;
+  bool cloud_rejected = 5;
+  repeated DeliverySlot slots = 6;
+  uint64 operation_revision = 7;
+}
+enum DrainPhase {
+  DRAIN_PHASE_UNSPECIFIED = 0;
+  PREPARING = 1;
+  MARKED = 2;
+  RELEASING = 3;
+  RESTORING = 4;
+}
+message Drain {
+  string drain_id = 1;
+  uint64 operation_revision = 2;
+  NodeIdentity identity = 3;
+  DrainPhase phase = 4;
+  uint64 started_at_ms = 5;
+  uint64 pause_confirmed_at_ms = 6;
+  Resources reserved_floor = 7;
+  EmptyEvidence empty = 8;
+  uint64 cloud_intent_at_ms = 9;
+  bool cloud_rejected = 10;
+  bool uncordon_confirmed = 11;
+  string removal_batch = 12;
+}
+message EmptyEvidence {
+  uint64 leader_epoch = 1;
+  string session_id = 2;
+  uint64 since_ms = 3;
+  uint64 ledger_revision = 4;
+  uint64 inventory_revision = 5;
+  uint64 observed_at_ms = 6;
+  uint64 catalog_revision = 7;
+  uint64 executor_epoch = 8;
+}
+message CloudOperations {
+  repeated Expansion up = 1;
+  repeated Drain down = 2;
+  repeated NodeIdentity retired = 3;
+}
+// Every frame carries an explicit complete replacement of the operation set.
+// A delta also compares base_revision. Partial pages are never installed.
+message CloudUpdate {
+  ScalingScope scope = 1;
+  bool full = 2;
+  uint64 cloud_revision = 3;
+  uint64 base_revision = 4;
+  uint64 valid_until_ms = 5;
+  uint64 observed_at_ms = 6;
+  uint32 desired = 7;
+  uint32 member_count = 8;
+  bool active = 9;
+  bool cloud_attribution_known = 10;
+  repeated CloudMember members = 11;
+  CloudOperations operations = 12;
+  uint64 last_add_ms = 13;
+  uint64 last_remove_ms = 14;
+  uint64 retry_after_ms = 15;
+  bool exclusive = 16;
+  bool placement_verified = 17;
+  bool recovery_safe = 18;
+  bool no_new_down = 19;
+  uint32 log_version = 20;
+  uint64 accepted_plan_seq = 21;
+  bool dry_run = 22;
+  string rejection = 23;
+}
+message CloudAck {
+  uint64 leader_epoch = 1;
+  uint64 installed_revision = 2;
+  bool need_full = 3;
+  repeated NodeIdentity accepting = 4;
+  repeated ScalingTarget observations = 5;
+}
+enum PlanAction {
+  HOLD = 0;
+  EXPAND = 1;
+  BEGIN_DRAIN = 2;
+  CANCEL_DRAIN = 3;
+  REMOVE = 4;
+}
+message ScalingTarget {
+  NodeIdentity identity = 1;
+  string drain_id = 2;
+  uint64 operation_revision = 3;
+  Resources reserved = 4;
+  uint64 owners = 5;
+  uint64 claims = 6;
+  uint64 dependencies = 7;
+  EmptyEvidence empty = 8;
+}
+message PlanReason {
+  string code = 1;
+  uint32 eligible = 2;
+  uint32 placed_existing = 3;
+  uint32 placed_future = 4;
+  uint32 pending_nodes = 5;
+  uint32 high_water_nodes = 6;
+  uint32 minimum_nodes = 7;
+  uint32 before_grace_nodes = 8;
+  uint32 future_nodes = 9;
+  Resources remaining_capacity = 10;
+  Resources allocated = 11;
+  uint32 allocation_nodes = 12; // diagnostic comparison only
+}
+message ScalingPlan {
+  ScalingScope scope = 1;
+  string plan_id = 2;
+  uint64 plan_seq = 3;
+  uint64 cloud_revision = 4;
+  uint64 observation_revision = 5;
+  PlanAction action = 6;
+  uint32 delta = 7;
+  repeated ScalingTarget targets = 8;
+  PlanReason reason = 9;
+  uint64 valid_until_ms = 10;
+  bool shadow = 11;
+}
+enum AdmissionAction {
+  ADMISSION_ACTION_UNSPECIFIED = 0;
+  PAUSE = 1;
+  RESUME_CHECK = 2;
+  RESUME = 3;
+}
+message AdmissionChange {
+  ScalingScope scope = 1;
+  uint64 cloud_revision = 2;
+  Drain operation = 3;
+  AdmissionAction action = 4;
+}
+message AdmissionResult {
+  bool accepting = 1;
+  repeated string blockers = 2;
+  uint64 observation_revision = 3;
+}
+message PlanCheck {
+  ScalingPlan plan = 1;
+  string operation_id = 2;
+  uint64 cloud_revision = 3;
+  bool final_check = 4;
+}
+message PlanProof {
+  bool allow = 1;
+  string reason = 2;
+  string operation_id = 3;
+  ScalingPlan plan = 4;
+  uint64 valid_until_ms = 5;
+}

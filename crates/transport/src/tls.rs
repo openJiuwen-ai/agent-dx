@@ -325,6 +325,7 @@ impl TlsFiles {
             let principal = match role.as_str() {
                 "coordinator" => Principal::Coordinator,
                 "apiserver" => Principal::ApiServer,
+                "scaling-controller" => Principal::ScalingController,
                 "ingress" => Principal::Ingress,
                 value if value.strip_prefix("node:").is_some_and(|id| !id.is_empty()) => {
                     Principal::Node(value[5..].into())

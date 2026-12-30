@@ -9,6 +9,7 @@ use inventory::Inventory;
 /// Incremental Node observations plus shared scheduler publication handles.
 /// Scrapes never acquire State or ask a background task to copy it.
 pub(super) struct Published {
+    pub(super) scaling: crate::published_metrics::PublishedMap<crate::scaling::Gauges>,
     scheduler: std::sync::RwLock<Arc<crate::PublishedSchedulerMetrics>>,
     nodes: crate::published_metrics::PublishedMap<NodeObservation>,
 }
@@ -26,6 +27,7 @@ impl Published {
         Self {
             scheduler: std::sync::RwLock::new(scheduler.published_metrics()),
             nodes: Default::default(),
+            scaling: Default::default(),
         }
     }
 
@@ -232,6 +234,12 @@ impl CoordinatorRpc {
                 service.0.created.load(std::sync::atomic::Ordering::Relaxed)
             ));
             output.push_str(&service.business_metrics(queued, &summary)?);
+            let mut scaling = adx_observability::metrics::Text::default();
+            let now = adx_core::observation::now_millis().unwrap_or_default();
+            for (pool, sample) in service.0.metrics.scaling.snapshot() {
+                sample.write(&mut scaling, &pool, now);
+            }
+            output.push_str(&scaling.finish());
             output.push_str(&session.publication_metrics()?);
             verify_recovery(&lifecycle, recovery.epoch, recovery.generation)?;
             Ok(output)

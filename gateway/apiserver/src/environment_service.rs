@@ -737,6 +737,14 @@ impl EnvironmentService {
                 request_id: request_id.to_owned(),
                 spec: Some(spec.clone()),
                 caller: Some(caller.clone()),
+                schedule_limit_unix_ms: if timeouts.source == "default" {
+                    deadline
+                        .unix_millis()
+                        .saturating_sub(timeouts.init_seconds.saturating_mul(1000))
+                } else {
+                    0
+                },
+                schedule_timeout_source: timeouts.source.into(),
                 schedule_timeout_seconds: timeouts.schedule_seconds,
                 create_timeout_seconds: timeouts.create_seconds,
                 create_deadline_unix_millis: deadline.unix_millis(),

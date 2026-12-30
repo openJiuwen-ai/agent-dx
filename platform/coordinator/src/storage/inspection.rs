@@ -633,11 +633,18 @@ impl Session {
     }
 
     pub(crate) fn inventory_quiescent(&self) -> bool {
-        self.inspection
-            .recovery
-            .lock()
-            .is_ok_and(|guard| guard.pending == 0 && self.inspection.is_ready())
-            && self.store.healthy_transport_generation() == Some(self.transport_generation())
+        self.quiescent_inventory_revision().is_some()
+    }
+
+    /// A detached inspection is valid only if no snapshot or input hold
+    /// changed (or is being written) between capture and publication.
+    pub(crate) fn quiescent_inventory_revision(&self) -> Option<u64> {
+        let revision = {
+            let guard = self.inspection.recovery.lock().ok()?;
+            (guard.pending == 0 && self.inspection.is_ready()).then_some(guard.revision)?
+        };
+        (self.store.healthy_transport_generation() == Some(self.transport_generation()))
+            .then_some(revision)
     }
 
     /// Run at startup or after an ambiguous write, before serving cached catalogs.

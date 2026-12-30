@@ -154,6 +154,25 @@ impl TenantQueue {
             }
         }
     }
+    /// Snapshot the next sweep without advancing the real tenant or FIFO cursors.
+    pub(crate) fn fair_entries(&self) -> Vec<&Entry> {
+        let mut turns = std::collections::VecDeque::new();
+        let mut next = self.head.as_ref();
+        while let Some(tenant) = next {
+            turns.push_back(self.queues[tenant].values());
+            next = self.tenants[tenant].1.as_ref();
+        }
+        let mut entries = Vec::with_capacity(self.len);
+        while let Some(mut turn) = turns.pop_front() {
+            if let Some(entry) = turn.next() {
+                entries.push(entry);
+                if turn.len() > 0 {
+                    turns.push_back(turn);
+                }
+            }
+        }
+        entries
+    }
     pub(crate) fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.queues.values().flat_map(BTreeMap::values)
     }

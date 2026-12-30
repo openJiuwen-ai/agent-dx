@@ -26,6 +26,7 @@ impl Interceptor for Caller {
             let role = match principal {
                 Principal::Coordinator => "coordinator",
                 Principal::ApiServer => "apiserver",
+                Principal::ScalingController => "scaling-controller",
                 Principal::Ingress => "ingress",
                 Principal::Node(id) => {
                     request.metadata_mut().insert_bin(

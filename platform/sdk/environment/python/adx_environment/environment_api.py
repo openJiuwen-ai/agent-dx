@@ -52,7 +52,13 @@ from .tunnel_protocol import DEFAULT_MAX_INFLIGHT, validate_max_inflight
 
 logger = logging.getLogger(__name__)
 
+
+class _DefaultScheduleTimeout(int):
+    """Keep the public 30-second default distinguishable from a caller's 30."""
+
+
 DEFAULT_SCHEDULE_TIMEOUT = 30
+_OMITTED_SCHEDULE_TIMEOUT = _DefaultScheduleTimeout(DEFAULT_SCHEDULE_TIMEOUT)
 _INIT_CALL_TIMEOUT = 30
 CREATE_TIMEOUT_BUFFER = 30
 _CREATE_TIMEOUT_RESERVE = _INIT_CALL_TIMEOUT + CREATE_TIMEOUT_BUFFER
@@ -87,7 +93,7 @@ def _resolve_create_timeouts(
     if schedule_timeout_invalid:
         raise ValueError("schedule_timeout must be a positive integer")
 
-    resolved_schedule = DEFAULT_SCHEDULE_TIMEOUT if schedule_timeout is None else schedule_timeout
+    resolved_schedule = DEFAULT_SCHEDULE_TIMEOUT if schedule_timeout is None else int(schedule_timeout)
     if create_timeout is None and "ADX_ENVIRONMENT_CREATE_TIMEOUT" not in os.environ:
         resolved_create = resolved_schedule + reserve
     else:
@@ -408,7 +414,7 @@ class Environment:
         cpu_limit: int = 0,
         mem_limit: int = 0,
         idle_timeout: int = 300,
-        schedule_timeout: int = 30,
+        schedule_timeout: int = _OMITTED_SCHEDULE_TIMEOUT,
         env: Optional[Dict[str, str]] = None,
         name: Optional[str] = None,
         cwd: Optional[str] = None,
@@ -482,6 +488,8 @@ class Environment:
                 accepted; the SDK expands its effective create budget to also
                 cover runtime initialization.
             schedule_timeout: Scheduling budget in seconds (default 30).
+                Only an omitted budget may be extended once for confirmed
+                capacity within the original create deadline.
             env: Environment variables to set in the environment.
             name: Logical name for the environment instance.
             cwd: Default command directory inside the environment. Execd creates
@@ -730,6 +738,9 @@ class Environment:
             "idleAction": idle_action.value,
             "createTimeoutSeconds": resolved_create_timeout,
             "scheduleTimeoutSeconds": resolved_schedule_timeout,
+            "scheduleTimeoutSource": (
+                "default" if schedule_timeout is _OMITTED_SCHEDULE_TIMEOUT or schedule_timeout is None else "explicit"
+            ),
             "initCallTimeoutSeconds": init_timeout,
             "rootfs": ({"runtime": runtime} if runtime is not None else {}),
         }

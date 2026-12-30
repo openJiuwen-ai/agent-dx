@@ -277,3 +277,14 @@ mixed-release binary deployment or Kubernetes upgrade.
 
 Environment directory snapshot and large-delta transfer semantics are defined in
 [directory synchronization](directory-sync.md).
+
+## Optional scaling controller
+
+[scaling.proto](scaling.proto) defines the optional field 17 of
+`RegisterNodeRequest` and the controller-initiated `ScalingService`.
+The worker sends an immutable per-scan summary. Missing samples mean unknown.
+`CreateEnvironmentRequest` fields 9 and 10 carry the queue timeout source
+and absolute extension ceiling. Legacy senders omit both and retain their
+existing deadline. Neither addition changes Redis ownership records or
+the Execd tunnel. See [configuration and validation](../../../docs/deployment/scaling-coordinator.md)
+for scope fencing, delivery slots, shadow mode and the mock controller.

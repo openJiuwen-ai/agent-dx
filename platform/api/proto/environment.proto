@@ -4,6 +4,7 @@ package adx.control.v1;
 
 // Versioned internal Environment control. All callers authenticate with mTLS.
 import public "environment_types.proto";
+import public "scaling.proto";
 import public "snapshot.proto";
 import public "snapshot_preparation.proto";
 import public "volume.proto";
@@ -158,6 +159,7 @@ message RegisterNodeRequest {
   // Active node-local gates for this heartbeat's accepting_allocations decision.
   // An empty list on a rejecting report means the reason was not reported.
   repeated NodeAdmissionBlocker admission_blockers = 16;
+  NodeResourceUsage resource_usage = 17;
 }
 
 enum NodeAdmissionBlocker {
@@ -242,6 +244,8 @@ message CreateEnvironmentRequest {
   string request_id = 7;
   reserved 8;
   reserved "user_metadata";
+  string schedule_timeout_source = 9; // default, explicit or unknown (including absent)
+  uint64 schedule_limit_unix_ms = 10; // negotiated outer bound after init reserve
 }
 
 message GetEnvironmentRequest { string environment_id = 1; CallerContext caller = 2; }

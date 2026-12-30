@@ -18,6 +18,7 @@ pub enum Principal {
     Coordinator,
     ApiServer,
     Ingress,
+    ScalingController,
     Node(String),
 }
 
@@ -89,6 +90,7 @@ impl Peers {
         {
             Some("coordinator") => Ok(Principal::Coordinator),
             Some("apiserver") => Ok(Principal::ApiServer),
+            Some("scaling-controller") => Ok(Principal::ScalingController),
             Some("ingress") => Ok(Principal::Ingress),
             Some("node") => {
                 let id = request

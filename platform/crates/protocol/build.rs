@@ -10,6 +10,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proto = manifest.join("../../api/proto");
     for file in [
         "environment.proto",
+        "scaling.proto",
         "environment_types.proto",
         "access_control.proto",
         "egress_control.proto",

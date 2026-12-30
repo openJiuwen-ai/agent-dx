@@ -21,6 +21,7 @@ pub mod readiness;
 mod recovery_tests;
 pub mod routes;
 pub mod rpc;
+pub mod scaling;
 mod shard;
 pub mod standby;
 pub mod storage;
@@ -99,6 +100,7 @@ impl SchedulingFailureView {
 
 pub struct Coordinator {
     shards: Vec<ShardScheduler>,
+    scaling: scaling::Overlay,
     node_shards: BTreeMap<String, usize>,
     requests: BTreeMap<String, (usize, EnvironmentSpec)>,
     recovery_requests: BTreeSet<String>,
@@ -304,6 +306,7 @@ impl Coordinator {
                 .map(|_| ShardScheduler::new(framework.clone()))
                 .collect(),
             node_shards: BTreeMap::new(),
+            scaling: Default::default(),
             requests: BTreeMap::new(),
             recovery_requests: BTreeSet::new(),
             next_shard: 0,
@@ -440,7 +443,7 @@ impl Coordinator {
             }
             return Ok(shard);
         }
-        let preferred = if spec.snapshot_id.is_some() {
+        let preferred = if spec.snapshot_id.is_some() || self.scaling.manages(&spec.runtime_class) {
             self.candidate_shard(&spec, &BTreeSet::new(), None)?
         } else {
             None
@@ -452,6 +455,7 @@ impl Coordinator {
             shard
         });
         self.requests.insert(spec.id.clone(), (shard, spec.clone()));
+        self.scaling.queue_changed();
         self.shards[shard].enqueue(spec, recovery);
         self.wake(shard);
         Ok(shard)
@@ -485,7 +489,7 @@ impl Coordinator {
         excluded: &BTreeSet<String>,
         skip: Option<usize>,
     ) -> Result<Option<(String, usize)>> {
-        let mut best: Option<(u64, String, usize)> = None;
+        let mut best: Option<(scaling::CandidateRank, String, usize)> = None;
         for (id, shard) in self.shards.iter_mut().enumerate() {
             if skip == Some(id) {
                 continue;
@@ -508,7 +512,8 @@ impl Coordinator {
     }
 
     fn defer_or_transfer(&mut self, shard: usize, entry: queue::Entry) -> Result<()> {
-        if entry.spec.snapshot_id.is_none()
+        if !self.scaling.manages(&entry.spec.runtime_class)
+            && entry.spec.snapshot_id.is_none()
             && !self.volume_placement.contains_key(&entry.spec.id)
             && !self.recovery_requests.contains(&entry.spec.id)
         {
@@ -527,18 +532,30 @@ impl Coordinator {
             self.shards[shard].defer(entry);
             return Ok(());
         };
+        self.transfer(shard, target, entry, excluded)
+    }
+
+    fn transfer(
+        &mut self,
+        shard: usize,
+        target: usize,
+        entry: queue::Entry,
+        excluded: BTreeSet<String>,
+    ) -> Result<()> {
         let Some((owner, _)) = self.requests.get_mut(&entry.spec.id) else {
             self.shards[shard].defer(entry);
             return Err(Error::Conflict);
         };
         *owner = target;
         self.shards[shard].forget_queued(&entry.spec.id);
+        self.scaling.queue_changed();
         self.shards[target].accept_transfer(entry, excluded);
         self.wake(target);
         Ok(())
     }
 
     pub fn set_volume_placement(&mut self, id: &str, placement: VolumePlacement) {
+        self.scaling.queue_changed();
         self.volume_placement.insert(id.to_owned(), placement);
         if let Some((shard, _)) = self.requests.get(id) {
             self.wake(*shard);
@@ -579,6 +596,7 @@ impl Coordinator {
         for shard in &mut self.shards {
             shard.forget_queued(id);
         }
+        self.scaling.queue_changed();
         self.requests.remove(id);
         self.recovery_requests.remove(id);
         self.volume_placement.remove(id);
@@ -741,18 +759,19 @@ impl Coordinator {
     /// Coalesced event-loop interface. Every wake observes an already-published
     /// snapshot, including status-only node changes. Empty/stalled queues sleep.
     pub fn take_ready_shard(&mut self) -> Option<usize> {
+        self.retry_hot_nodes();
         self.ready.pop_front()
     }
     /// A returned reservation must be kept until the node confirms cleanup.
     pub fn schedule(&mut self, shard: usize) -> Result<Option<Assignment>> {
-        let mut round = self.run_round(shard, 1, None)?;
+        let mut round = self.run_round(shard, 1, None, None)?;
         if let Some(error) = round.error {
             return Err(error);
         }
         Ok(round.assignments.pop())
     }
     pub fn schedule_round(&mut self, shard: usize) -> Result<RoundOutcome> {
-        self.run_round(shard, usize::MAX, None)
+        self.run_round(shard, usize::MAX, None, None)
     }
     /// Bounded central round; expired or cancelled tickets never reserve capacity.
     pub(crate) fn schedule_batched_round(
@@ -760,13 +779,14 @@ impl Coordinator {
         shard: usize,
         admissible: &dyn Fn(&str) -> bool,
     ) -> Result<RoundOutcome> {
-        self.run_round(shard, usize::MAX, Some(admissible))
+        self.run_round(shard, usize::MAX, Some(admissible), None)
     }
     fn run_round(
         &mut self,
         shard: usize,
         max_assignments: usize,
         admissible: Option<&dyn Fn(&str) -> bool>,
+        deadlines: Option<&BTreeMap<String, scaling::QueueDeadline>>,
     ) -> Result<RoundOutcome> {
         let d = self.shards.get_mut(shard).ok_or(Error::NotFound)?;
         self.ready.retain(|id| *id != shard);
@@ -822,6 +842,7 @@ impl Coordinator {
                 &self.config,
                 &shard::SelectionScope {
                     volumes: &self.volume_placement,
+                    deadlines,
                     admissible: admissible.map(|_| &central_admissible as &dyn Fn(&str) -> bool),
                 },
             ) {
@@ -835,6 +856,12 @@ impl Coordinator {
                     self.journal.record(&assignment.node_id);
                     self.wake_pending(Some(shard));
                     outcome.assignments.push(assignment);
+                }
+                Ok(Attempt::WaitForCapacity(entry, at)) => {
+                    if let Err(error) = self.wait_or_transfer(shard, entry, at) {
+                        outcome.error = Some(error);
+                        break;
+                    }
                 }
                 Ok(Attempt::Deferred(entry)) => {
                     if let Err(error) = self.defer_or_transfer(shard, entry) {

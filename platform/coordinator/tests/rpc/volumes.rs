@@ -191,6 +191,7 @@ async fn inspection_reports_latest_authorized_volume_execution() {
     let report = pb::RegisterNodeRequest {
         pressure: None,
         pressure_disposition: Default::default(),
+        resource_usage: None,
         admission_blockers: vec![],
         checkpoint_scopes: Default::default(),
         storage_mounts: Default::default(),
@@ -432,6 +433,8 @@ async fn release_volume_owner_rejects_foreign_pending_requests_before_cancellati
                     tenant_id: "tenant-b".into(),
                     administrator: false,
                 }),
+                schedule_limit_unix_ms: 0,
+                schedule_timeout_source: String::new(),
                 schedule_timeout_seconds: 60,
                 create_timeout_seconds: 90,
                 create_deadline_unix_millis: 0,
@@ -530,6 +533,7 @@ async fn drained_coordinator_still_grants_volume_authorization_for_an_admitted_c
     let report = pb::RegisterNodeRequest {
         pressure: None,
         pressure_disposition: Default::default(),
+        resource_usage: None,
         admission_blockers: vec![],
         checkpoint_scopes: Default::default(),
         storage_mounts: Default::default(),

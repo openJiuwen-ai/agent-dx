@@ -83,6 +83,8 @@ struct Config {
     sandboxd_health_failure_seconds: u64,
     #[serde(default = "metrics_interval")]
     metrics_interval_seconds: u64,
+    #[serde(default)]
+    scaling_observation: Option<adxlet::metrics::scaling::Observation>,
     rpc_timeout_seconds: u64,
     #[serde(default = "runtime_ready_timeout")]
     runtime_ready_timeout_seconds: u64,
@@ -663,6 +665,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(alias) = manager.checkpoint_storage_alias() {
         labels.insert("ADX_CHECKPOINT_STORAGE".into(), alias.into());
     }
+    let mut sampler = config
+        .scaling_observation
+        .map(|source| {
+            source.sampler(
+                labels
+                    .get("ADX_NODE_UID")
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+            )
+        })
+        .transpose()?;
     let registration = pb::RegisterNodeRequest {
         storage_mounts: Default::default(),
         node_id: config.node_id.clone(),
@@ -679,6 +692,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         checkpoint_scopes,
         pressure: None,
         pressure_disposition: Default::default(),
+        resource_usage: None,
         admission_blockers: vec![pb::NodeAdmissionBlocker::Reconciling as i32],
     };
     // Bind before registration so dispatch cannot race an unbound address.
@@ -929,7 +943,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if let Err(error) = manager.sample_metrics().await {
+            let result = match &mut sampler {
+                Some(sampler) => sampler.sample(&manager).await,
+                None => manager.sample_metrics().await,
+            };
+            if let Err(error) = result {
                 adx_observability::warn!("environment observation incomplete: {error}");
             }
         }

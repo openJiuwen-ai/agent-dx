@@ -5,6 +5,27 @@ use serde_json::Value;
 use std::collections::HashMap;
 use tonic::Status;
 
+#[derive(Default, Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum ScheduleSource {
+    #[default]
+    Unknown,
+    Default,
+    Explicit,
+}
+impl ScheduleSource {
+    fn validate(self, seconds: i64) -> Result<&'static str, Status> {
+        match self {
+            Self::Unknown => Ok("unknown"),
+            Self::Default if matches!(seconds, 0 | 30) => Ok("default"),
+            Self::Explicit if seconds > 0 => Ok("explicit"),
+            _ => Err(invalid(
+                "scheduleTimeoutSource conflicts with scheduleTimeoutSeconds",
+            )),
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Create {
@@ -46,6 +67,8 @@ struct Create {
     create_timeout: i64,
     #[serde(rename = "scheduleTimeoutSeconds")]
     schedule_timeout: i64,
+    #[serde(rename = "scheduleTimeoutSource")]
+    schedule_source: ScheduleSource,
     #[serde(rename = "initCallTimeoutSeconds")]
     init_timeout: i64,
     #[serde(rename = "inheritEntrypoint")]
@@ -943,6 +966,7 @@ pub fn create_spec_with_oversubscription(
             root.runtime
         )));
     }
+    r.schedule_source.validate(r.schedule_timeout)?;
     resolve_create_timeout(r.create_timeout, r.schedule_timeout, r.init_timeout)?;
     if r.create_timeout < 0 || r.schedule_timeout < 0 || r.init_timeout < 0 || r.idle < 0 {
         return Err(invalid("timeouts cannot be negative"));
@@ -1470,6 +1494,8 @@ pub fn create_timeout(body: &Value) -> Result<u64, Status> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreateTimeouts {
+    pub source: &'static str,
+    pub init_seconds: u64,
     pub create_seconds: u64,
     pub schedule_seconds: u64,
 }
@@ -1486,6 +1512,12 @@ pub fn create_timeouts(body: &Value) -> Result<CreateTimeouts, Status> {
         u64::try_from(r.schedule_timeout).map_err(|_| invalid("invalid schedule timeout"))?
     };
     Ok(CreateTimeouts {
+        source: r.schedule_source.validate(r.schedule_timeout)?,
+        init_seconds: if r.init_timeout == 0 {
+            30
+        } else {
+            u64::try_from(r.init_timeout).map_err(|_| invalid("invalid init timeout"))?
+        },
         create_seconds,
         schedule_seconds,
     })

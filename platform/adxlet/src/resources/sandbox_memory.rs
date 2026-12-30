@@ -21,6 +21,23 @@ pub(crate) struct SandboxUsage {
 }
 
 impl SandboxMemory {
+    /// Raw capacity and charge are independent of host reclaim estimates.
+    pub(crate) fn charge(parent: &Path) -> Result<(u64, u64)> {
+        let read = |path| fs::read_to_string(path).map_err(unavailable);
+        let limit = read(parent.join("memory.max"))?
+            .trim()
+            .parse::<u64>()
+            .map_err(invalid)?;
+        if limit == 0 {
+            return Err(invalid("zero sandbox memory limit"));
+        }
+        let current = read(parent.join("memory.current"))?
+            .trim()
+            .parse::<u64>()
+            .map_err(invalid)?;
+        Ok((current, limit))
+    }
+
     /// Read the hierarchical counters independently from pressure. Even an
     /// unlimited parent can have descendants that hit their own memory limits.
     pub fn read(parent: &Path, procfs: &Path) -> Result<Self> {
@@ -61,17 +78,7 @@ impl SandboxUsage {
 
     fn read(parent: &Path, procfs: &Path) -> Result<Self> {
         let read = |path| fs::read_to_string(path).map_err(unavailable);
-        let limit = read(parent.join("memory.max"))?
-            .trim()
-            .parse::<u64>()
-            .map_err(invalid)?;
-        if limit == 0 {
-            return Err(invalid("zero sandbox memory limit"));
-        }
-        let current = read(parent.join("memory.current"))?
-            .trim()
-            .parse::<u64>()
-            .map_err(invalid)?;
+        let (current, limit) = SandboxMemory::charge(parent)?;
         let stat = read(parent.join("memory.stat"))?;
         let stat_value = |key: &str| {
             counter(&stat, key)
