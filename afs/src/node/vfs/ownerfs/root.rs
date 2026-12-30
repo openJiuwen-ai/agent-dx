@@ -34,6 +34,12 @@ use crate::node::storage::{DirectoryHandle, FileStore, LocalFs, StoragePath};
 const TRASH_DIR: &str = ".ownerfs-trash";
 /// Meta accepts at most this many tombstones in one clear request.
 const MAX_TOMBSTONE_CLEAR_BATCH: usize = crate::meta::owner_roots::MAX_CLEAR_ROOT_TOMBSTONES;
+/// Upper bound on workers per batch when calling `recover_root` concurrently at
+/// startup. N workspaces take `ceil(N / C)` batches: parallel within a batch,
+/// serial across batches. It bounds the number of RPCs in flight at once (at
+/// most C per batch), not the total thread count; N roots still spawn N threads
+/// in total, just C at a time, so Meta is not flooded by every recover at once.
+const STARTUP_RECOVER_CONCURRENCY: usize = 8;
 
 /// Meta 使用的稳定根身份；与 FUSE inode、磁盘目录名均不同。
 ///
@@ -4122,6 +4128,10 @@ impl RootManager {
             }
         }
 
+        // Collect native live roots to recover from Meta concurrently. Legacy,
+        // isolated, conflict, zombie and records without an active identity keep
+        // their original serial paths and are settled in place.
+        let mut recover_batch: Vec<LocalRootRecord> = Vec::new();
         for record in records.into_values() {
             if record.has_legacy_layout() {
                 self.reconcile_legacy_root(
@@ -4187,7 +4197,13 @@ impl RootManager {
                 self.catalog.remove_prepared_root(&record)?;
                 continue;
             }
-            let grant = self.meta.recover_root(&record, &self.session_id)?;
+            recover_batch.push(record);
+        }
+
+        // Recover concurrently, then cache serially in RootId order once every
+        // recover has succeeded (fail-closed semantics unchanged).
+        let grants = self.recover_live_roots(recover_batch)?;
+        for (record, grant) in grants {
             self.cache_local_root(&record, grant)?;
         }
 
@@ -4195,6 +4211,84 @@ impl RootManager {
             afs_logging::warn!("root.tombstone.clear_failed"; "error" => error.to_string());
         }
         Ok(())
+    }
+
+    /// Recover live roots from Meta in batches: parallel within a batch, serial
+    /// across batches, at most `STARTUP_RECOVER_CONCURRENCY` workers per batch.
+    ///
+    /// Failure semantics (unchanged from the serial version):
+    /// - **Fail-closed**: any recover failure returns an error and yields none of
+    ///   the grants that already succeeded.
+    /// - **Fail-fast across batches**: each chunk is checked when it finishes; the
+    ///   first failing chunk returns immediately and later chunks issue no further
+    ///   recover RPCs, so no surplus writes reach Meta for the remaining roots.
+    /// - **All-or-nothing within a batch**: `std::thread::scope` must join every
+    ///   spawned thread, so the other recovers in a failing chunk still run to
+    ///   completion; an RPC already sent cannot be cancelled.
+    /// - **No partial publish**: grants are returned only when every recover
+    ///   succeeds, and only then does the caller run `cache_local_root`.
+    /// - **Deterministic error**: results are sorted by `RootId` and the first
+    ///   failure is reported, so the error does not drift with scheduling order.
+    fn recover_live_roots(
+        &self,
+        batch: Vec<LocalRootRecord>,
+    ) -> Result<Vec<(LocalRootRecord, RootGrant)>> {
+        let meta = &self.meta;
+        let session_id = &self.session_id;
+        let mut recovered: Vec<(LocalRootRecord, Result<RootGrant>)> =
+            Vec::with_capacity(batch.len());
+
+        for chunk in batch.chunks(STARTUP_RECOVER_CONCURRENCY) {
+            let chunk_results = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|record| {
+                        let record = record.clone();
+                        let meta = std::sync::Arc::clone(meta);
+                        let session_id = session_id.clone();
+                        scope.spawn(move || {
+                            // Worker threads run outside the runtime, so block_on
+                            // is allowed here.
+                            let grant = meta.recover_root(&record, &session_id);
+                            (record, grant)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().map_err(|_| {
+                            afs_error::Error::coded(
+                                afs_error::CLIENT_WORKER_FAILED,
+                                "ownerfs startup recover worker panicked",
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            // Fail fast across batches: return as soon as this chunk has a
+            // failure so later batches issue no recover RPC. Pick the first
+            // failure in RootId order within the chunk to keep the error
+            // deterministic.
+            if chunk_results.iter().any(|(_, result)| result.is_err()) {
+                let failed = chunk_results
+                    .into_iter()
+                    .filter(|(_, result)| result.is_err())
+                    .min_by_key(|(record, _)| record.id.0.clone())
+                    .map(|(_, result)| result)
+                    .expect("checked above");
+                return Err(failed.expect_err("checked above"));
+            }
+            recovered.extend(chunk_results);
+        }
+
+        // Deterministic error: sort by RootId and report the first failure.
+        recovered.sort_by(|a, b| a.0.id.0.cmp(&b.0.id.0));
+        let mut successes = Vec::with_capacity(recovered.len());
+        for (record, result) in recovered {
+            successes.push((record, result?));
+        }
+        Ok(successes)
     }
 
     fn legacy_has_competing_path(&self, record: &LocalRootRecord) -> Result<bool> {
@@ -6626,6 +6720,284 @@ mod tests {
             rights: vec![RootRight::Lookup, RootRight::Read, RootRight::Write],
             fencing_token: "fence-1".into(),
         }
+    }
+
+    /// Scripted Meta stub for startup recovery: serves many active roots, can
+    /// inject a failure or panic per root, and records the recover call count
+    /// and peak concurrency (used to verify batch boundaries, fail-fast and
+    /// worker panics). `prepare_ids` is matched per root; a root without an
+    /// entry is not checked so tests can focus on concurrency alone.
+    #[derive(Default)]
+    struct StartupRecoverMeta {
+        active: Mutex<HashMap<RootId, RootLocation>>,
+        prepare_ids: Mutex<HashMap<RootId, String>>,
+        fail_recover: Mutex<HashMap<RootId, afs_error::Error>>,
+        panic_recover: Mutex<HashSet<RootId>>,
+        recover_calls: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        inflight: std::sync::atomic::AtomicUsize,
+        delay: Mutex<Option<std::time::Duration>>,
+    }
+
+    impl RootMeta for StartupRecoverMeta {
+        fn reserve_root(&self, _: &RootId, _: &str, _: bool) -> Result<RootReservation> {
+            unreachable!("not used by startup recover tests")
+        }
+
+        fn activate_root(&self, _: &PreparedRoot, _: u64) -> Result<RootGrant> {
+            unreachable!("not used by startup recover tests")
+        }
+
+        fn abort_root(&self, _: &RootReservation) -> Result<()> {
+            unreachable!("not used by startup recover tests")
+        }
+
+        fn deactivate_root(&self, _: &RootId, _: u64, _: &str, _: &str, _: bool) -> Result<()> {
+            unreachable!("not used by startup recover tests")
+        }
+
+        fn lookup_root(&self, id: &RootId) -> Result<Option<RootLocation>> {
+            Ok(self.active.lock().unwrap().get(id).cloned())
+        }
+
+        fn list_owner_roots(&self, home: &str) -> Result<OwnerRootInventory> {
+            let active = self
+                .active
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|root| root.home_node_id == home)
+                .cloned()
+                .collect();
+            Ok(OwnerRootInventory {
+                active,
+                pending: Vec::new(),
+                tombstones: Vec::new(),
+                prepare_ids: self.prepare_ids.lock().unwrap().clone(),
+            })
+        }
+
+        fn acquire_root(&self, _: &RootId, _: RootRight) -> Result<RootGrant> {
+            unreachable!("not used by startup recover tests")
+        }
+
+        fn validate_root_access(&self, _: &PresentedRootAccess, _: &str) -> Result<RootGrant> {
+            unreachable!("not used by startup recover tests")
+        }
+
+        fn recover_root(&self, record: &LocalRootRecord, session: &str) -> Result<RootGrant> {
+            use std::sync::atomic::Ordering;
+            let current = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(current, Ordering::SeqCst);
+            if let Some(delay) = *self.delay.lock().unwrap() {
+                std::thread::sleep(delay);
+            }
+            self.recover_calls.fetch_add(1, Ordering::SeqCst);
+            if self.panic_recover.lock().unwrap().contains(&record.id) {
+                self.inflight.fetch_sub(1, Ordering::SeqCst);
+                panic!("injected recover panic for {}", record.id.0);
+            }
+            if let Some(error) = self.fail_recover.lock().unwrap().get(&record.id).cloned() {
+                self.inflight.fetch_sub(1, Ordering::SeqCst);
+                return Err(error);
+            }
+            let prepare_ok = self
+                .prepare_ids
+                .lock()
+                .unwrap()
+                .get(&record.id)
+                .map(|id| id == &record.local_prepare_id)
+                .unwrap_or(true);
+            if !prepare_ok {
+                self.inflight.fetch_sub(1, Ordering::SeqCst);
+                return Err(invalid_grant("prepare identity mismatch"));
+            }
+            if let Some(location) = self.active.lock().unwrap().get_mut(&record.id) {
+                location.home_session_id = session.to_string();
+            }
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
+            let mut grant = recovery_grant(record.id.clone(), session);
+            grant.epoch = record.epoch;
+            Ok(grant)
+        }
+    }
+
+    /// Build a local candidate record for a native live root. The id derives
+    /// from the name via `root_id_from_name`, and data_dir follows the same
+    /// formula the catalog validates.
+    fn live_record(name: &str, epoch: u64) -> LocalRootRecord {
+        let name_os = OsStr::new(name);
+        let id = root_id_from_name(name_os).unwrap();
+        let data_dir = root_data_dir(name_os, epoch).unwrap();
+        LocalRootRecord {
+            id,
+            name: name_os.to_os_string(),
+            epoch,
+            data_dir,
+            local_prepare_id: format!("prepare-{epoch}:old-session"),
+            adopted: false,
+        }
+    }
+
+    /// Build a RootManager from an empty Meta snapshot. `reconcile_on_startup`
+    /// returns normally with no active records, and the test then calls
+    /// `recover_live_roots` directly to verify concurrency, failures and panics.
+    fn open_manager_with(disk: &Arc<LocalFs>, meta: Arc<dyn RootMeta>) -> RootManager {
+        let catalog = LocalFsRootCatalog::new(disk.clone())
+            .lock_and_open()
+            .unwrap();
+        RootManager::open_with_catalog(
+            "node-a".into(),
+            "session-a".into(),
+            meta,
+            disk.clone(),
+            catalog,
+        )
+        .unwrap()
+    }
+
+    /// Register the active location and prepare identity for a set of roots
+    /// (epoch fixed at 1).
+    fn seed_active_roots(meta: &StartupRecoverMeta, ids: &[RootId]) {
+        let mut active = meta.active.lock().unwrap();
+        let mut prepare = meta.prepare_ids.lock().unwrap();
+        for id in ids {
+            active.insert(
+                id.clone(),
+                RootLocation {
+                    id: id.clone(),
+                    epoch: 1,
+                    home_node_id: "node-a".into(),
+                    home_session_id: "old-session".into(),
+                    quota_limit_bytes: None,
+                },
+            );
+            prepare.insert(id.clone(), "prepare-1:old-session".into());
+        }
+    }
+
+    /// Batch boundary: 9 roots span two batches of `8 + 1`, all recover and are
+    /// cached, and peak concurrency never exceeds 8.
+    #[test]
+    fn recover_live_roots_spans_batches_and_caches_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(StartupRecoverMeta::default());
+        // Open an observable concurrency window so the peak records overlap.
+        *meta.delay.lock().unwrap() = Some(std::time::Duration::from_millis(5));
+        let ids: Vec<RootId> = (0..9)
+            .map(|i| seed_startup_root(&disk, &format!("ws{i}"), 1))
+            .collect();
+        seed_active_roots(&meta, &ids);
+        let manager =
+            RootManager::open("node-a".into(), "session-a".into(), meta.clone(), disk).unwrap();
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 9);
+        assert_eq!(
+            meta.recover_calls.load(std::sync::atomic::Ordering::SeqCst),
+            9
+        );
+        assert_eq!(meta.peak.load(std::sync::atomic::Ordering::SeqCst), 8);
+    }
+
+    /// Deterministic error: with several roots failing differently, the returned
+    /// error is the first failure in RootId order, and repeated runs agree
+    /// (no drift with concurrent scheduling).
+    #[test]
+    fn recover_live_roots_fails_on_first_error_in_sorted_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(StartupRecoverMeta::default());
+        let manager = open_manager_with(&disk, meta.clone());
+        let batch = vec![
+            live_record("e", 1),
+            live_record("d", 1),
+            live_record("c", 1),
+            live_record("b", 1),
+            live_record("a", 1),
+        ];
+        // Fail b and d; sorted as a < b < c < d < e, the first failure is b.
+        meta.fail_recover.lock().unwrap().insert(
+            batch[3].id.clone(),
+            afs_error::Error::coded(afs_error::NODE_OWNER_INVALID_GRANT, "injected b failure"),
+        );
+        meta.fail_recover.lock().unwrap().insert(
+            batch[1].id.clone(),
+            afs_error::Error::coded(afs_error::NODE_OWNER_INVALID_GRANT, "injected d failure"),
+        );
+        for _ in 0..5 {
+            let err = manager.recover_live_roots(batch.clone()).unwrap_err();
+            assert!(err.to_string().contains("injected b failure"), "got: {err}");
+        }
+    }
+
+    /// No partial publish: when any recover fails, `RootManager::open` fails as
+    /// a whole and publishes no workspace (`reconcile_on_startup` returns on the
+    /// `Err` from `recover_live_roots`, so `cache_local_root` never runs).
+    #[test]
+    fn startup_recover_failure_publishes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(StartupRecoverMeta::default());
+        let ids: Vec<RootId> = (0..3)
+            .map(|i| seed_startup_root(&disk, &format!("ws{i}"), 1))
+            .collect();
+        seed_active_roots(&meta, &ids);
+        meta.fail_recover.lock().unwrap().insert(
+            ids[1].clone(),
+            afs_error::Error::coded(
+                afs_error::NODE_OWNER_INVALID_GRANT,
+                "injected recover failure",
+            ),
+        );
+        let result = RootManager::open("node-a".into(), "session-a".into(), meta.clone(), disk);
+        let err = result.err().expect("a failed recover must fail closed");
+        assert!(err.to_string().contains("injected recover failure"));
+    }
+
+    /// Worker panic: when a root's recover panics, the whole call returns
+    /// `CLIENT_WORKER_FAILED` instead of letting the panic unwind the process.
+    #[test]
+    fn recover_live_roots_reports_worker_panic() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(StartupRecoverMeta::default());
+        let manager = open_manager_with(&disk, meta.clone());
+        let batch = vec![live_record("a", 1), live_record("b", 1)];
+        meta.panic_recover
+            .lock()
+            .unwrap()
+            .insert(batch[0].id.clone());
+        let err = manager.recover_live_roots(batch).unwrap_err();
+        assert_eq!(err.code(), afs_error::CLIENT_WORKER_FAILED);
+    }
+
+    /// Fail-fast across batches: after the first batch (8 roots) fails, later
+    /// batches issue no recover RPC (the 9th root is never called; the 8 roots
+    /// in the failing batch all run because the scope joins every thread).
+    #[test]
+    fn recover_live_roots_stops_after_first_failed_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(StartupRecoverMeta::default());
+        let manager = open_manager_with(&disk, meta.clone());
+        let batch: Vec<_> = (0..9).map(|i| live_record(&format!("ws{i}"), 1)).collect();
+        let ids: Vec<RootId> = batch.iter().map(|record| record.id.clone()).collect();
+        seed_active_roots(&meta, &ids);
+        meta.fail_recover.lock().unwrap().insert(
+            batch[0].id.clone(),
+            afs_error::Error::coded(
+                afs_error::NODE_OWNER_INVALID_GRANT,
+                "injected first failure",
+            ),
+        );
+        let err = manager.recover_live_roots(batch).unwrap_err();
+        assert!(err.to_string().contains("injected first failure"));
+        // All 8 in the first batch run (all-or-nothing within a batch); the 9th
+        // in the second batch does not (fail-fast).
+        assert_eq!(
+            meta.recover_calls.load(std::sync::atomic::Ordering::SeqCst),
+            8
+        );
     }
 
     fn write_workspace_seed(source: &std::path::Path, asset: &str) {
