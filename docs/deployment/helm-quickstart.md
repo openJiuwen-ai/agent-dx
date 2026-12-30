@@ -6,7 +6,7 @@
 
 - 操作端需要 Helm、kubectl、curl 和 Python 3。以下命令从主仓根目录执行，使用 kubectl 当前的集群 context。
 - Kubernetes 必须允许 `adx-node` 以 privileged 和 root 运行。能调度 Node 的 Linux Worker 需支持 EROFS、bridge netfilter，以及独立的 mount 和 cgroup 命名空间。使用 cgroup v2 时，需提供 `cpu`、`memory`、`pids` 控制器。
-- 准备与 Chart 和 Worker 架构匹配的 Control、Node 镜像。Control 需要在 `/opt/adx/bin` 提供 `adxctl`、`adx-coordinator`、`adx-apiserver` 和 `adx-ingress`。Node 需要在 `/opt/adx/bin` 提供 `adxctl` 和 `adxlet`，在 `/opt/adx/backend` 提供 `sandboxd` 和 `runsc`，并包含 `/usr/bin/tini`、Python 3、运行时系统工具及配套 Execd EROFS 文件。平台二进制和 EROFS 的构建入口为仓库根目录的 `make platform-release`。 [运行环境](runtime-environment.md) · [sandboxd 来源](../../third_party/sandboxd/source.json)
+- Control 和 Node 镜像要与 Worker 架构匹配，且都要包含同一发布包的 `/opt/adx/manifest.json`。已有镜像时，向提供方确认 Node 内的 RootFS 路径。自行构建时参考[从源码准备镜像](#从源码准备镜像)。
 
 在 Worker 上加载 `br_netfilter`、`erofs` 模块，或确认对应功能已编入内核：
 
@@ -106,3 +106,64 @@ Execd 就绪时返回 `{"status":"ok"}`。创建响应丢失时，用同一个 `
 如果 Node 未就绪，先运行 `kubectl -n adx-demo describe pod adx-node-0` 检查调度、镜像拉取和 Secret 挂载，再运行 `kubectl -n adx-demo logs adx-node-0 -c runtime` 查看 sandboxd 和 adxlet 启动情况。
 
 需要按需启动 HTTP 服务时，在同一命名空间继续安装可选的 `adx-run`。 [Agent 快速启动](../../recipes/adx-run/deploy/quickstart.md)
+
+## 从源码准备镜像
+
+在与 Worker 同架构的 Linux 构建机上，从仓库根目录用同一个 Bash 会话执行。下例使用 Ubuntu 24.04 运行镜像，构建机的 glibc 需与其兼容。准备 Docker、仓库指定的 Rust 工具链及对应架构的 musl target、musl-gcc、protoc、Python 构建环境、erofs-utils 和 Redis 7.2.5 的两个可执行文件。完整工具版本可参考 [CI 构建镜像](../../build/images/Dockerfile.ci)。构建时需要下载 [sandboxd](../../third_party/sandboxd/source.json)、runsc 和 RootFS 依赖。
+
+将 `registry` 改为可推送的仓库路径，先用 `docker login` 登录。确认 `redis-server` 和 `redis-cli` 均在 PATH 中。每次构建使用新的发布目录，Cargo 缓存与日常开发隔离。
+
+```bash
+set -euo pipefail
+registry=registry.example.com/team
+tag=$(git rev-parse --short HEAD)
+mkdir -p out/helm-quickstart
+work=$(mktemp -d "$PWD/out/helm-quickstart/build.XXXXXXXX")
+package="$work/package"
+ADX_REDIS_SERVER="$(command -v redis-server)" \
+ADX_REDIS_CLI="$(command -v redis-cli)" \
+ADX_RELEASE_TARGET="$(rustc -vV | sed -n 's/^host: //p')" \
+ADX_RELEASE_OUTPUT="$package" ADX_WITH_SANDBOXD=1 \
+CARGO_TARGET_DIR="$PWD/out/helm-quickstart/cargo" make platform-release JOBS=4
+python3 build/release/package.py verify "$package"
+```
+
+Control 运行控制面和通用 Ingress。Node 使用发布包的安装工具按摘要安装 RootFS 和 Execd，保留配套的初始化程序和后端工具。[运行环境](runtime-environment.md) · [Chart 镜像要求](../../deploy/helm/README.md)
+
+```bash
+cat > "$work/Dockerfile" <<'DOCKERFILE'
+FROM ubuntu:24.04 AS base
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3t64 \
+    && rm -rf /var/lib/apt/lists/*
+COPY manifest.json /opt/adx/manifest.json
+
+FROM base AS control
+COPY bin/adxctl bin/adx-coordinator bin/adx-apiserver bin/adx-ingress /opt/adx/bin/
+
+FROM base AS install
+RUN apt-get update && apt-get install -y --no-install-recommends python3
+COPY . /package/
+RUN python3 /package/lib/package_manifest.py --host-architecture --install-prefix /opt/adx /package
+
+FROM base AS node
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tini python3 util-linux mount iproute2 iptables ipset kmod procps e2fsprogs erofs-utils \
+    libseccomp2 libapparmor1 && rm -rf /var/lib/apt/lists/* \
+    && update-alternatives --set iptables /usr/sbin/iptables-legacy \
+    && update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
+COPY bin/adxctl bin/adxlet bin/adx-relay /opt/adx/bin/
+COPY runtime/sandboxd/ /opt/adx/backend/
+COPY --from=install /opt/adx/runtime/ /opt/adx/runtime/
+DOCKERFILE
+
+for role in control node; do
+  image="$registry/adx-$role:$tag"
+  docker build -f "$work/Dockerfile" --target "$role" -t "$image" "$package"
+  docker push "$image"
+done
+digest=$(sha256sum "$package/runtime/adx-runtime-rootfs.img" | cut -d ' ' -f1)
+printf 'images:\n  control: %s\n  node: %s\nruntime_payload_path: /opt/adx/runtime/%s.erofs\n' \
+  "$registry/adx-control:$tag" "$registry/adx-node:$tag" "$digest"
+```
+
+用输出的 `images` 和 `runtime_payload_path` 替换[安装 Core](#安装-core) 中的对应字段，保留其余配置。
