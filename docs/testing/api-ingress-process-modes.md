@@ -4,6 +4,10 @@
 
 API Server 和 Ingress 保持独立模块、监听与 TLS 身份。`gateway::ingress::IngressService` 统一负责 Ingress 的监听、Coordinator 路由订阅、认证缓存、连接池和排空；`adx-apiserver` 与 `adx-ingress` 只是两种托管方式。
 
+两种模式的 Ingress 公共监听器都请求 4096 个待接收连接，Linux 上的实际队列长度受 `net.core.somaxconn` 限制。健康检查监听器和应用层准入限制保持不变。
+
+普通反向代理复用的连接在发送前失效时，只有传输层能交回尚未发送的原请求，才允许重新选择连接。已发出的请求不会因丢失响应而重放。WebSocket 升级仍使用新连接。
+
 ## 共进程（默认）
 
 同一部署包含 `apiserver` 和 `ingress` 两个逻辑角色，API Server 未设置 `ingress_mode` 或设置为 `embedded` 时，`adxctl render` 只生成一个 `adx-apiserver` 进程。它把 Ingress 控制配置作为 `ingress_control` 写入 API Server 私有配置，并把 Ingress 的 `ADX_DATA_PLANE_*` 环境合并给该进程。
