@@ -3,7 +3,15 @@ use adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1;
 use tonic::{Request, Status};
 
 pub const REQUIRED: &str = "x-adx-required-capabilities";
+
+/// Protocol support is fixed per component version. Readiness belongs to placement and execution.
 pub const COORDINATOR: &[&str] = &[INLINE_ACCESS_CAPABILITY_V1];
+pub const ADXLET: &[&str] = &[INLINE_ACCESS_CAPABILITY_V1];
+
+/// Encode a service's interceptor inventory for discovery or registration.
+pub fn advertised(supported: &[&str]) -> Vec<String> {
+    supported.iter().copied().map(String::from).collect()
+}
 
 /// Derive requirements again for each dispatch, including retries and queued creates.
 pub fn execution_requirements(inline_access: bool) -> &'static [&'static str] {
@@ -52,13 +60,11 @@ pub fn check<'a>(
 
 /// Validate gRPC metadata before dispatch. Do not read the inventory on ordinary calls.
 #[allow(clippy::result_large_err)] // tonic's interceptor contract requires Status.
-pub fn interceptor(
-    inventory: impl Fn() -> &'static [&'static str] + Clone,
-) -> impl tonic::service::Interceptor + Clone {
+pub fn interceptor(supported: &'static [&'static str]) -> impl tonic::service::Interceptor + Clone {
     move |request: Request<()>| {
         if request.metadata().contains_key(REQUIRED) {
             let values = request.metadata().get_all(REQUIRED);
-            check(values.iter().map(|v| v.as_encoded_bytes()), inventory())?;
+            check(values.iter().map(|v| v.as_encoded_bytes()), supported)?;
         }
         Ok(request)
     }
@@ -95,7 +101,7 @@ mod tests {
         let plain = require(plain, execution_requirements(false)).unwrap();
         assert!(!plain.metadata().contains_key(REQUIRED));
         assert_eq!(
-            interceptor(|| panic!("plain requests must skip inventory"))
+            interceptor(&[])
                 .call(plain)
                 .unwrap()
                 .metadata()
@@ -106,7 +112,7 @@ mod tests {
         let names: &'static [&str] = &["first-v1", "next-v2"];
         for supported in [names, &["first-v1"], &[]] {
             let request = require(Request::new(()), names).unwrap();
-            let result = interceptor(move || supported).call(request);
+            let result = interceptor(supported).call(request);
             if supported == names {
                 assert!(result.is_ok());
             } else {
@@ -118,10 +124,7 @@ mod tests {
             .metadata_mut()
             .append(REQUIRED, "inline-access-v1, missing-v1".parse().unwrap());
         assert_eq!(
-            interceptor(|| COORDINATOR)
-                .call(request)
-                .unwrap_err()
-                .code(),
+            interceptor(COORDINATOR).call(request).unwrap_err().code(),
             Code::Unimplemented
         );
     }

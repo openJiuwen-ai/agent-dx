@@ -26,32 +26,16 @@ impl Snapshot {
             selective_egress: vec![],
         }
     }
-    fn inline_classes(&self) -> impl Iterator<Item = &str> {
-        self.runtime_classes
+    pub fn apply(&self, report: &mut pb::RegisterNodeRequest) {
+        use adx_core::scheduling::{NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1};
+        let classes: Vec<_> = self
+            .runtime_classes
             .iter()
             .filter(|class| {
                 !class.is_empty() && !class.contains(',') && self.selective_egress.contains(class)
             })
             .map(String::as_str)
-    }
-
-    fn capabilities(&self) -> &'static [&'static str] {
-        if self.inline_classes().next().is_some() {
-            &[adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1]
-        } else {
-            &[]
-        }
-    }
-
-    pub fn apply(&self, report: &mut pb::RegisterNodeRequest) {
-        use adx_core::scheduling::{NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1};
-        report.capabilities = self
-            .capabilities()
-            .iter()
-            .copied()
-            .map(String::from)
             .collect();
-        let classes: Vec<_> = self.inline_classes().collect();
         if !classes.is_empty() {
             report.labels.insert(
                 NODE_INLINE_ACCESS_LABEL.into(),
@@ -75,13 +59,6 @@ impl Snapshot {
             .collect();
         report.runtime_classes.clone_from(&self.runtime_classes);
     }
-}
-
-/// Read the latest inventory only for requests that declare requirements.
-pub fn capability_guard(
-    latest: watch::Receiver<Snapshot>,
-) -> impl tonic::service::Interceptor + Clone {
-    adx_protocol::capabilities::interceptor(move || latest.borrow().capabilities())
 }
 
 /// Publish the runtime inventory and verified storage roots used by admission.
@@ -230,24 +207,36 @@ mod tests {
     use tonic::service::Interceptor;
 
     #[test]
-    fn guard_and_heartbeat_follow_the_same_live_inventory() {
-        let (tx, rx) = watch::channel(Snapshot::new(Observation {
+    fn inline_capability_survives_egress_readiness_changes() {
+        use adx_protocol::capabilities::{self, ADXLET};
+        let mut snapshot = Snapshot::new(Observation {
             capacity: Default::default(),
             devices: vec![],
-        }));
-        let mut guard = capability_guard(rx.clone());
-        let mut report = pb::RegisterNodeRequest::default();
-        for (runtime, ready) in [("runc", false), ("runsc", true), ("kata", false)] {
-            tx.send_modify(|s| {
-                s.runtime_classes = vec![runtime.into()];
-                s.selective_egress = vec!["runsc".into()];
-            });
-            rx.borrow().apply(&mut report);
-            let names = adx_protocol::capabilities::execution_requirements(true);
-            assert_eq!(report.capabilities == names, ready);
-            let request =
-                adx_protocol::capabilities::require(tonic::Request::new(()), names).unwrap();
-            assert_eq!(guard.call(request).is_ok(), ready);
+        });
+        let mut guard = capabilities::interceptor(ADXLET);
+        let names = capabilities::execution_requirements(true);
+        let mut report = pb::RegisterNodeRequest {
+            capabilities: capabilities::advertised(ADXLET),
+            ..Default::default()
+        };
+        for (runtime, egress, ready) in [
+            ("runc", Some("runsc"), false),
+            ("runsc", Some("runsc"), true),
+            ("runsc", None, false),
+            ("runsc", Some("runsc"), true),
+        ] {
+            snapshot.runtime_classes = vec![runtime.into()];
+            snapshot.selective_egress = egress.into_iter().map(String::from).collect();
+            snapshot.apply(&mut report);
+            assert_eq!(report.capabilities, ADXLET);
+            assert_eq!(
+                report
+                    .labels
+                    .contains_key(adx_core::scheduling::NODE_INLINE_ACCESS_LABEL),
+                ready
+            );
+            let request = capabilities::require(tonic::Request::new(()), names).unwrap();
+            assert!(guard.call(request).is_ok());
             assert!(guard.call(tonic::Request::new(())).is_ok());
         }
     }

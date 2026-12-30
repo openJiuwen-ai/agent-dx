@@ -344,7 +344,11 @@ matchers. Only supported selectors restrict the match.
 
 Configuring `access` requires an administrator API key. Callers without that
 permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the
-node session must advertise the same capability and the requested runtime in `ADX_INLINE_ACCESS` (for example `v1:runc,runsc`). Legacy `v1` covers runsc only. Use a stateful network policy.
+node session must advertise the same static protocol capability. For placement,
+the node must also list the requested runtime in its current `ADX_INLINE_ACCESS`
+label (for example `v1:runc,runsc`). Legacy `v1` covers runsc only. Temporary
+loss of egress readiness changes the label while protocol support stays fixed.
+Use a stateful network policy.
 Access selects a domain and TCP port, not a node alias. The sandbox must resolve
 the name through sandboxd. New connections follow the IPv4 answers learned for
 that sandbox until replaced or expired. Without a live match the original ACL

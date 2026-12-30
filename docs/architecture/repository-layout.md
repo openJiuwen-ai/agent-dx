@@ -37,9 +37,11 @@ OwnerFs 的读窗口、预读与目录批量由读会话管理。Node 公共数�
 
 SDK 通过 `GET /api/environment/v1/capabilities` 预查 API Server。API Server 复用 `Coordinator.GetCapabilities` 检查带 inline access 的创建请求。HTTP 头与 gRPC Metadata 统一使用 `x-adx-required-capabilities`。每一跳只校验本服务的能力，接收方在进入业务处理前拒绝非法声明或缺失的能力。授权、归属、会话、版本及目标运行时校验继续生效。见 [HTTP 契约](../../gateway/apiserver/docs/environment-lifecycle-api.md#required-control-plane-capabilities)。
 
-adxlet 从当前运行时观测和选择性出口状态生成能力。每次 `RegisterNode` 心跳携带本会话的完整集合。Coordinator 只从有效会话的报告生成 `WatchNodes` 目录，不把能力集合写入 Redis。新 Coordinator 只将同时声明 `inline-access-v1` 和对应运行时范围的节点用于受管创建，缺少能力列表的旧节点需要先升级。LocalFirst 使用同一条件。既有环境沿用 Owner 查询，节点目录只用于预选，最终由目标进程校验。
+Cap 表示该组件版本理解并支持的协议语义。组件启动后能力集合保持不变。adxlet 在每次 `RegisterNode` 心跳中携带本进程的完整静态集合。Coordinator 只从有效会话的报告生成 `WatchNodes` 目录，不把能力集合写入 Redis。
 
-接入新语义时，定义稳定的版本化名字，将服务的发现结果和入口校验绑定到同一能力表。发送方用 `adx_protocol::capabilities::require` 在新请求上声明本跳所需集合。根据业务字段逐跳生成，禁止透传上游声明。例如 API Server 依据 access 配置向 Coordinator 或本地 adxlet 声明要求，重试、转发、调度后下发和恢复从请求或已保存的规格重建。若执行语义需要跨进程恢复，必须能从业务记录还原。能力本身不替代业务参数，也不授权降级执行。
+以 `inline-access-v1` 为例，Relay 重启或 sandboxd 暂时不可用时，adxlet 保留协议声明，用 `ADX_INLINE_ACCESS` 标签动态报告已就绪的运行时范围。Coordinator 和 LocalFirst 只将同时声明该能力且标签匹配目标运行时的节点用于受管创建，缺少能力列表的旧节点需要先升级。既有环境沿用 Owner 查询。目标节点仍需检查运行时支持并在环境就绪前完成出口策略安装。
+
+接入新语义时，定义稳定的版本化名字，让发现结果和入口校验共用同一张静态能力表。将运行时状态和依赖健康度留给调度及执行检查。发送方用 `adx_protocol::capabilities::require` 在新请求上声明本跳所需集合。根据业务字段逐跳生成，禁止透传上游声明。例如 API Server 依据 access 配置向 Coordinator 或本地 adxlet 声明要求，重试、转发、调度后下发和恢复从请求或已保存的规格重建。若执行语义需要跨进程恢复，必须能从业务记录还原。能力本身不替代业务参数，也不授权降级执行。
 
 ## 可选 E2B 兼容链路
 

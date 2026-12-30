@@ -806,7 +806,7 @@ async fn run_primary(
     let mut server = tokio::spawn(
         builder
             .layer(tonic::service::interceptor(
-                adx_protocol::capabilities::interceptor(|| adx_protocol::capabilities::COORDINATOR),
+                adx_protocol::capabilities::interceptor(adx_protocol::capabilities::COORDINATOR),
             ))
             .add_service(
                 pb::volume_execution_service_server::VolumeExecutionServiceServer::new(rpc.clone()),

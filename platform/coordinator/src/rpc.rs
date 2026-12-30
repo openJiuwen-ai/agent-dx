@@ -2529,11 +2529,8 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         {
             return Err(Status::permission_denied("API Server required"));
         }
-        let capabilities = adx_protocol::capabilities::COORDINATOR
-            .iter()
-            .copied()
-            .map(String::from)
-            .collect();
+        let capabilities =
+            adx_protocol::capabilities::advertised(adx_protocol::capabilities::COORDINATOR);
         Ok(Response::new(pb::GetCapabilitiesResponse { capabilities }))
     }
     async fn retire_dormant(

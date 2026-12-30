@@ -736,7 +736,7 @@ impl Fixture {
                 .add_service(pb::node_service_server::NodeServiceServer::new(endpoint.clone()))
                 .add_service(pb::coordinator_service_server::CoordinatorServiceServer::with_interceptor(
                     endpoint.clone(),
-                    adx_protocol::capabilities::interceptor(|| adx_protocol::capabilities::COORDINATOR),
+                    adx_protocol::capabilities::interceptor(adx_protocol::capabilities::COORDINATOR),
                 ))
                 .add_service(pb::volume_service_server::VolumeServiceServer::new(endpoint.clone()))
                 .add_service(pb::environment_directory_service_server::EnvironmentDirectoryServiceServer::new(endpoint))
