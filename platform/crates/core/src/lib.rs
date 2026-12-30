@@ -54,6 +54,8 @@ pub enum Error {
     Invalid(String),
     #[error("capability not supported: {0}")]
     UnsupportedCapability(UnsupportedCapability),
+    #[error("control RPC or required capability is not supported")]
+    ControlUnimplemented,
     #[error("request conflicts with existing state")]
     Conflict,
     #[error("snapshot is in use by sandboxes {sandbox_ids:?} or templates {template_ids:?}")]

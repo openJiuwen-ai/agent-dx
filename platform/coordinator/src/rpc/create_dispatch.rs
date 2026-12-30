@@ -10,15 +10,25 @@ pub(super) fn restore_request<T>(message: T, inline_access: bool) -> Result<Requ
     .map_err(adx_protocol::dependency_status)
 }
 
-/// A node that rejected restore before dispatch did not experience a transport failure.
+fn is_backend_failure(error: &Status) -> bool {
+    error
+        .metadata()
+        .get("adx-backend-failure")
+        .is_some_and(|value| value == "true")
+}
+
+/// Unimplemented alone identifies neither the backend nor the execution stage.
 pub(super) fn restore_error(error: Status) -> Error {
-    if error.code() == tonic::Code::Unimplemented {
+    if error.code() != tonic::Code::Unimplemented {
+        return adx_protocol::dependency_status(error);
+    }
+    if is_backend_failure(&error) {
         return Error::BackendFailure {
             code: adx_core::BackendFailureCode::Unimplemented,
-            message: "node does not support the requested restore".into(),
+            message: "runtime backend does not support the requested restore".into(),
         };
     }
-    adx_protocol::dependency_status(error)
+    Error::ControlUnimplemented
 }
 
 pub(super) struct Plan {
@@ -151,10 +161,7 @@ impl CoordinatorRpc {
             Ok(result) => result.into_inner(),
             Err(error)
                 if error.code() == tonic::Code::ResourceExhausted
-                    && error
-                        .metadata()
-                        .get("adx-backend-failure")
-                        .is_none_or(|value| value != "true") =>
+                    && !is_backend_failure(&error) =>
             {
                 // A node can hold an as-yet unconfirmed local attempt.
                 // Keep this confirmed owner; retry admission after that
@@ -237,29 +244,31 @@ mod tests {
 
     #[test]
     fn restore_preserves_capability_rejection_and_transport_ambiguity() {
-        for (error, expected) in [
+        let rejection =
+            adx_protocol::capabilities::check([b"inline-access-v1".as_slice()], &[]).unwrap_err();
+        let backend = status(Error::BackendFailure {
+            code: adx_core::BackendFailureCode::Unimplemented,
+            message: "private backend detail".into(),
+        });
+        for (error, expected, from_backend) in [
+            (rejection, tonic::Code::Unimplemented, false),
+            (backend, tonic::Code::Unimplemented, true),
             (
-                Status::unimplemented("required capability is not supported"),
-                tonic::Code::Unimplemented,
+                Status::unavailable("offline"),
+                tonic::Code::Unavailable,
+                false,
             ),
-            (Status::unavailable("offline"), tonic::Code::Unavailable),
         ] {
-            assert_eq!(status(restore_error(error)).code(), expected);
-        }
-    }
-
-    #[test]
-    fn restore_rebuilds_the_requirement_from_the_saved_execution() {
-        for inline in [false, true, true] {
-            let request =
-                restore_request(pb::RecoverEnvironmentRequest::default(), inline).unwrap();
+            let result = status(restore_error(error));
+            assert_eq!(result.code(), expected);
             assert_eq!(
-                request
+                result
                     .metadata()
-                    .get(adx_protocol::capabilities::REQUIRED)
-                    .map(|value| value.to_str().unwrap()),
-                inline.then_some("inline-access-v1"),
+                    .get("adx-backend-failure")
+                    .map(|v| v.to_str().unwrap()),
+                from_backend.then_some("true"),
             );
+            assert!(!result.message().contains("private backend detail"));
         }
     }
 

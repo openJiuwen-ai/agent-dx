@@ -512,6 +512,7 @@ pub fn not_accepted_status(status: &tonic::Status) -> bool {
 
 pub fn status(error: adx_core::Error) -> tonic::Status {
     match error {
+        Error::ControlUnimplemented => tonic::Status::unimplemented(error.to_string()),
         Error::UnsupportedCapability(capability) => {
             let mut status = tonic::Status::invalid_argument(format!(
                 "capability not supported: {capability}"
