@@ -110,6 +110,8 @@ message RecoverEnvironmentRequest {
   uint64 coordinator_epoch = 4;
   reserved 5;
   reserved "access";
+  // Actual recovery semantics; Pause restores lifecycle post-delivery hooks.
+  RestorePurpose restore_purpose = 6;
 }
 message EnsureRunningRequest {
   string environment_id = 1; CallerContext caller = 2; reserved 3;
