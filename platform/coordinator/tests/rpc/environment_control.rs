@@ -62,6 +62,7 @@ async fn paused_controls_use_native_creation_and_retention_when_owner_is_offline
             state: EnvironmentState::Running,
             revision: 2,
             runtime: adx_core::Runtime {
+                control_auth: Default::default(),
                 control_token_hash: Some([1; 32]),
                 id: format!("{id}-1"),
                 ip: Some("10.0.0.2".parse().unwrap()),
@@ -85,6 +86,7 @@ async fn paused_controls_use_native_creation_and_retention_when_owner_is_offline
         record.resources_held = false;
         record.runtime.ip = None;
         record.checkpoint = Some(adx_core::RestorePoint {
+            supports_source_ip_control: false,
             recovery_profile: Default::default(),
             id: format!("pause-{id}"),
             origin: None,

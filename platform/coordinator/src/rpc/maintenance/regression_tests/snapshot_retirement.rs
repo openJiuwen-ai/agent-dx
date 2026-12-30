@@ -192,6 +192,7 @@ async fn detached_clone_does_not_hold_a_reused_id() -> Result<()> {
     record.checkpoint = Some(adx_core::RestorePoint {
         id: "copy".into(),
         origin: Some(snapshot(&session, "input").await.origin()?),
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         source_runtime_id: "seed-1".into(),
         artifact: artifact("copy"),
@@ -246,6 +247,7 @@ async fn legacy_deleted_cannot_authorize_new_copy() -> Result<()> {
     record.checkpoint = Some(adx_core::RestorePoint {
         id: "copy".into(),
         origin: Some(old.origin()?),
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         source_runtime_id: "seed-1".into(),
         artifact: artifact("copy"),
@@ -266,6 +268,7 @@ async fn recovery_rejects_foreign_origin_without_snapshot_id() {
     record.checkpoint = Some(adx_core::RestorePoint {
         id: "copy".into(),
         origin: Some(golden(&session).await.origin().unwrap()),
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         source_runtime_id: "seed-1".into(),
         artifact: artifact("copy"),

@@ -177,6 +177,7 @@ async fn periodic_comparison_keeps_a_published_pause_without_recommitting() {
             size_bytes: 8,
         },
         source_runtime_id: record.runtime.id.clone(),
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         expires_at_unix_seconds: None,
         origin: None,

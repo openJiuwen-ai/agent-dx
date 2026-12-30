@@ -85,6 +85,9 @@ fn valid_id(id: &str) -> bool {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// Captured Execd capability, never an authentication assertion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_source_ip_control: bool,
     pub id: String,
     pub names: Vec<String>,
     #[serde(default)]
@@ -167,6 +170,7 @@ impl Snapshot {
             source_node_id,
             source_runtime_id,
             artifact,
+            supports_source_ip_control: false,
             recovery_profile: Default::default(),
             deferred_reclamation: false,
             revision: 1,

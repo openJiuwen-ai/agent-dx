@@ -2323,7 +2323,7 @@ async fn assert_blocked_control_endpoint(mode: adx_core::execution::TrafficMode)
     let token = "12".repeat(32);
     let launch = adxlet::RuntimeLaunch {
         spec: &spec,
-        control_token: Some(&token),
+        control: adxlet::LaunchControl::Token(&token),
     };
     let request = start_request(
         launch,
@@ -2434,14 +2434,14 @@ async fn router_forwards_control_tokens_on_direct_start_and_restore() {
     let second = "ab".repeat(32);
     let launch = adxlet::RuntimeLaunch {
         spec: &spec,
-        control_token: Some(&first),
+        control: adxlet::LaunchControl::Token(&first),
     };
     let ip = router.start(launch, "i-1", 1, &[]).await.unwrap();
     assert_eq!(router.start(launch, "i-1", 1, &[]).await.unwrap(), ip);
     let checkpoint = tempfile::tempdir().unwrap();
     let restored = adxlet::RuntimeLaunch {
         spec: &spec,
-        control_token: Some(&second),
+        control: adxlet::LaunchControl::Token(&second),
     };
     let restored_ip = router
         .restore(restored, "i-2", 2, &[], checkpoint.path())
@@ -2454,8 +2454,20 @@ async fn router_forwards_control_tokens_on_direct_start_and_restore() {
             .unwrap(),
         restored_ip
     );
+    server.release.add_permits(2);
+    let source = adxlet::RuntimeLaunch {
+        spec: &spec,
+        control: adxlet::LaunchControl::SourceIp,
+    };
+    router.start(source, "i-3", 3, &[]).await.unwrap();
+    router
+        .restore(source, "i-4", 4, &[], checkpoint.path())
+        .await
+        .unwrap();
     let requests = server.starts.lock().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 4);
+    assert!(!requests[2].envs.contains_key("ADX_RUNTIME_CONTROL_TOKEN"));
+    assert_eq!(requests[3].envs["ADX_RUNTIME_CONTROL_TOKEN"], "");
     assert_eq!(requests[0].envs["ADX_RUNTIME_CONTROL_TOKEN"], first);
     assert_eq!(requests[1].envs["ADX_RUNTIME_CONTROL_TOKEN"], second);
 }
@@ -2507,7 +2519,7 @@ async fn blocked_restore_uses_target_node_control_endpoint_and_credential() {
         .restore_from(
             adxlet::RuntimeLaunch {
                 spec: &spec,
-                control_token: Some(&target_token),
+                control: adxlet::LaunchControl::Token(&target_token),
             },
             &target.runtime_id,
             target.ownership_generation,
@@ -3596,6 +3608,7 @@ async fn historical_execd_survives_restore_recapture_and_restart() {
         spec: old.clone(),
         assignment: assignment.clone(),
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "i-2".into(),
             ip: Some(ip),

@@ -765,6 +765,7 @@ impl Controller {
             self.sync().await?;
             return Err(error);
         }
+        let supports_source_ip_control = self.supports_source_ip_control();
         // This accepted call runs to settlement even if the HTTP caller disconnects.
         if let Err(error) = self
             .services
@@ -784,6 +785,10 @@ impl Controller {
             cleanup?;
             return Err(error);
         }
+        // Keep the stream alive during capture so the guest does not snapshot
+        // a reconnect to the old identity. Revoke before Remove returns the
+        // backend's address lease, even if the stop outcome remains uncertain.
+        self.retire_control();
         // Checkpoint success confirms the artifact, not completion of the backend's
         // asynchronous exit notification. Idempotent remove is the stop barrier.
         // Withdraw the old IP before sandboxd can reuse it. Resume installs
@@ -796,9 +801,6 @@ impl Controller {
             self.transition(Event::Fail)?;
             self.sync().await?;
             return Err(error);
-        }
-        if let Some(control) = &self.services.runtime_control {
-            control.retire(&self.record);
         }
         self.record_stopped_runtime();
         // The stop barrier has completed; pre-pause usage is no longer current.
@@ -827,6 +829,7 @@ impl Controller {
                 }
                 self.record.snapshot_source = None;
                 self.record.checkpoint = Some(RestorePoint {
+                    supports_source_ip_control,
                     recovery_profile: recovery_profile.clone(),
                     origin: None,
                     id: request.operation_id.clone(),
@@ -869,6 +872,7 @@ impl Controller {
         }
         self.record.snapshot_source = None;
         self.record.checkpoint = Some(RestorePoint {
+            supports_source_ip_control,
             recovery_profile,
             origin: None,
             id: request.operation_id.clone(),
@@ -928,6 +932,7 @@ impl Controller {
             .reserve(&runtime_id, &self.record.spec, &self.record.assignment)
             .map_err(ResumeFailure::admission)?;
         self.record.runtime.id = runtime_id;
+        let previous_mode = self.record.runtime.control_auth;
         let previous_hash = self.record.runtime.control_token_hash.take();
         self.held = true;
         self.record.resources_held = true;
@@ -942,7 +947,7 @@ impl Controller {
         let mut execution_admitted = false;
         let submissions = self.submissions.clone();
         let initialization = async {
-            let token = self.prepare_runtime_control()?;
+            let token = self.prepare_runtime_control(true)?;
             let execution = self
                 .services
                 .sink
@@ -952,7 +957,9 @@ impl Controller {
             execution_admitted = true;
             let launch = crate::RuntimeLaunch {
                 spec: &execution,
-                control_token: Some(&token),
+                control: token
+                    .as_deref()
+                    .map_or(crate::LaunchControl::SourceIp, crate::LaunchControl::Token),
             };
             let runtime_started = Instant::now();
             self.record.runtime.ip = Some(
@@ -972,6 +979,7 @@ impl Controller {
                     )
                     .await?,
             );
+            self.bind_runtime_control_ip()?;
             let runtime_ms = runtime_started.elapsed().as_secs_f64() * 1_000.0;
             // The resumed runtime is fenced before readiness is observable,
             // mirroring the create path: the start-class directive (resume
@@ -1022,6 +1030,7 @@ impl Controller {
                         // Admission refused before granting this attempt. Keep
                         // the previous identity for the next Paused retry.
                         self.record.runtime.id = previous_runtime_id;
+                        self.record.runtime.control_auth = previous_mode;
                         self.record.runtime.control_token_hash = previous_hash;
                     }
                     self.transition(Event::Rollback)?;

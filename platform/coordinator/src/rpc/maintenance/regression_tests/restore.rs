@@ -533,6 +533,7 @@ async fn snapshot_retirement_reuses_only_the_committed_foreign_checkpoint() -> R
     let mut cp = adx_core::RestorePoint {
         origin: Some(source.origin()?),
         id: "copy".into(),
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         artifact: source.artifact,
         expires_at_unix_seconds: None,

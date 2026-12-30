@@ -4,6 +4,8 @@ use adx_core::{Error, Result};
 /// of the deployment's optional component mTLS certificates.
 #[derive(serde::Deserialize)]
 pub struct StreamConfig {
+    #[serde(default)]
+    pub auth_mode: adx_core::ControlAuthMode,
     pub listen: std::net::SocketAddr,
     pub advertised_address: String,
     // Older AgentOS deployments can retain key_file. Never open or store its path.

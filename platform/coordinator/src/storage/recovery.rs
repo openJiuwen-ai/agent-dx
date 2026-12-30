@@ -506,6 +506,7 @@ impl Session {
                 state: EnvironmentState::Paused,
                 revision: 1,
                 runtime: adx_core::Runtime {
+                    control_auth: Default::default(),
                     control_token_hash: None,
                     id: adx_core::runtime_id(&stored_environment.spec.id, replacement.generation),
                     ip: None,

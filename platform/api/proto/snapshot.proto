@@ -42,6 +42,7 @@ message AgentTemplateReference { string name = 1; string version = 2; }
 message AgentBindingReference { string binding_id = 1; string environment_id = 2; }
 
 message ReusableSnapshot {
+  bool supports_source_ip_control = 16;
   // A trusted node validated the execution's durable artifact contract.
   bool deferred_reclamation = 15;
   map<string,string> recovery_profile = 14;

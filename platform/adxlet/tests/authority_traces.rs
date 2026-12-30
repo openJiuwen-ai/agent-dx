@@ -147,6 +147,7 @@ async fn authority_cycles_are_silent_and_log_diagnostics() {
         state: EnvironmentState::Pending,
         revision: 0,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: None,
             id: format!("{}-1", spec.id),
             ip: None,

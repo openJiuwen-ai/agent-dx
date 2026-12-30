@@ -625,11 +625,50 @@ pub struct Assignment {
     pub devices: Vec<scheduling::DeviceAllocation>,
 }
 
+/// Authentication is fixed for one execution, including reconnect and takeover.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlAuthMode {
+    #[default]
+    Token,
+    SourceIp,
+}
+impl ControlAuthMode {
+    pub fn is_token(&self) -> bool {
+        *self == Self::Token
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::SourceIp => "source_ip",
+        }
+    }
+}
+impl Runtime {
+    pub fn source_ipv4(&self) -> Result<std::net::Ipv4Addr> {
+        match self.ip {
+            Some(std::net::IpAddr::V4(ip))
+                if !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast() =>
+            {
+                Ok(ip)
+            }
+            _ => Err(Error::Invalid(
+                "source_ip requires a usable execution IPv4 address".into(),
+            )),
+        }
+    }
+}
+
 /// One concrete node-local realization of an Environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Runtime {
     pub id: String,
     pub ip: Option<std::net::IpAddr>,
+    #[serde(default, skip_serializing_if = "ControlAuthMode::is_token")]
+    pub control_auth: ControlAuthMode,
     /// SHA-256 of this execution's Execd bearer token. Pending records have no credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_token_hash: Option<[u8; 32]>,

@@ -4,6 +4,8 @@ Deploys the Core Agent-DX platform (`adx-coordinator`, `adx-apiserver`, `adx-nod
 
 For Worker and registry preparation, installation, and the first Environment, see the [single-tenant HTTP quickstart](../../docs/deployment/helm-quickstart.md).
 
+For [runtime control](../../docs/deployment/runtime-control-stream.md), keep `node.runtime_control_auth_mode` at its default `token` unless the platform guarantees exclusive source IPs and direct connections. Before selecting `source_ip`, upgrade all coordinators and runtime images and copy `runtime_control_auth_modes` from the deployed package manifest into `node.runtime_control_auth_modes`. The chart rejects an undeclared mode and checks the effective mode during node readiness. Drain source-IP executions before downgrading.
+
 `helm show values deploy/helm` lists the default configuration. Helm merges the environment values into these defaults. Workload manifests live under `templates/`, and `files/node/` contains only the runtime assets bundled into the Node ConfigMap.
 
 ## `ingress.mode`

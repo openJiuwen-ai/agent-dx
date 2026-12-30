@@ -1518,6 +1518,7 @@ async fn heartbeat_expiry_reconciliation_and_old_session_fencing() {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "held-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
@@ -2008,6 +2009,7 @@ async fn coordinator_restart_retains_silent_nodes_until_a_probe_declares_them_lo
             state: EnvironmentState::Running,
             revision: 2,
             runtime: adx_core::Runtime {
+                control_auth: Default::default(),
                 control_token_hash: Some([1; 32]),
                 id: "held-1".into(),
                 ip: Some("10.0.0.2".parse().unwrap()),
@@ -2273,6 +2275,7 @@ async fn published_routes_drive_real_gateway_streams_and_reconnect_to_new_coordi
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "routed-1".into(),
             ip: Some("127.0.0.1".parse().unwrap()),
@@ -4373,12 +4376,14 @@ async fn shared_checkpoint_recovery(
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "held-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
         resources_held: true,
         checkpoint: Some(RestorePoint {
+            supports_source_ip_control: false,
             recovery_profile: profile,
             id: "pause".into(),
             artifact: artifact.clone(),
@@ -4827,6 +4832,7 @@ async fn a_continuing_node_survives_a_primary_change_without_reconciliation() {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "held-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
@@ -4986,6 +4992,7 @@ async fn a_real_two_step_registration_survives_a_primary_change_without_reconcil
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "held-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),

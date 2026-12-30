@@ -499,6 +499,7 @@ pub(crate) fn spawn(
             spec,
             assignment,
             runtime: adx_core::Runtime {
+                control_auth: Default::default(),
                 control_token_hash: None,
                 id: runtime_id,
                 ip: None,
@@ -1937,7 +1938,34 @@ impl Controller {
     }
 
     /// Arm the stream before calling either backend: Hello may precede the Start reply.
-    fn prepare_runtime_control(&mut self) -> Result<String> {
+    fn prepare_runtime_control(&mut self, restoring: bool) -> Result<Option<String>> {
+        let mode = self
+            .services
+            .runtime_control
+            .as_ref()
+            .map(|control| control.auth_mode())
+            .unwrap_or_default();
+        let source = self
+            .record
+            .checkpoint
+            .as_ref()
+            .or(self.record.snapshot_source.as_ref());
+        self.record.runtime.control_auth =
+            if restoring && !source.is_some_and(|cp| cp.supports_source_ip_control) {
+                adx_core::ControlAuthMode::Token
+            } else {
+                mode
+            };
+        if !self.record.runtime.control_auth.is_token() {
+            self.record.runtime.control_token_hash = None;
+            self.record.runtime.ip = None;
+            self.services
+                .runtime_control
+                .as_ref()
+                .ok_or(Error::Conflict)?
+                .expect_runtime(&self.record)?;
+            return Ok(None);
+        }
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes)
             .map_err(|_| Error::Unavailable("cannot generate runtime control token".into()))?;
@@ -1945,7 +1973,32 @@ impl Controller {
         self.record.runtime.control_token_hash =
             Some(adx_protocol::runtime_stream::token_hash(&token));
         self.services.readiness.expect_runtime(&self.record)?;
-        Ok(token)
+        Ok(Some(token))
+    }
+
+    fn bind_runtime_control_ip(&self) -> Result<()> {
+        if !self.record.runtime.control_auth.is_token() {
+            self.services
+                .runtime_control
+                .as_ref()
+                .ok_or(Error::Conflict)?
+                .set_source_ip(&self.record)?;
+        }
+        Ok(())
+    }
+
+    fn supports_source_ip_control(&self) -> bool {
+        self.services
+            .runtime_control
+            .as_ref()
+            .and_then(|control| control.pending_checkpoint(&self.record).ok().flatten())
+            .is_some_and(|status| status.supports_source_ip_control)
+    }
+
+    fn retire_control(&self) {
+        if let Some(control) = &self.services.runtime_control {
+            control.retire(&self.record);
+        }
     }
 
     fn transition(&mut self, event: Event) -> Result<()> {
@@ -2186,20 +2239,22 @@ impl Controller {
                     .checkpoint_supported(&self.record.spec.runtime_class)
                     .await?;
             }
-            let token = self.prepare_runtime_control()?;
+            let restoring = restore_checkpoint || self.record.spec.snapshot_id.is_some();
+            let token = self.prepare_runtime_control(restoring)?;
             let mut execution = self
                 .services
                 .sink
                 .prepare_execution(&self.record, &previous_runtime_id)
                 .await?;
             self.create_stage(adx_core::observation::CreateStage::RuntimeStart);
-            let restoring = restore_checkpoint || self.record.spec.snapshot_id.is_some();
             if !restart && !restoring {
                 self.select_vm_artifacts(&mut execution);
             }
             let launch = crate::RuntimeLaunch {
                 spec: &execution,
-                control_token: Some(&token),
+                control: token
+                    .as_deref()
+                    .map_or(crate::LaunchControl::SourceIp, crate::LaunchControl::Token),
             };
             let runtime_start_started = Instant::now();
             self.record.runtime.ip = Some(
@@ -2293,6 +2348,7 @@ impl Controller {
                     })
                     .await?,
             );
+            self.bind_runtime_control_ip()?;
             let runtime_start_ms = runtime_start_started.elapsed().as_secs_f64() * 1_000.0;
             // Fence, configure and open egress access before readiness is
             // observable: an access-managed runtime never reports Ready
@@ -2354,6 +2410,7 @@ impl Controller {
         let (runtime_start_ms, runtime_ready_ms, route_activate_ms) = match attempt {
             Ok(stages) => stages,
             Err(start_error) => {
+                self.retire_control();
                 let start_error = if matches!(start_error, Error::Unavailable(_))
                     && self
                         .create_deadline
@@ -2518,6 +2575,7 @@ impl Controller {
         self.services.metrics.remove(&self.metrics_registration);
         self.cleanup_pending
             .store(true, std::sync::atomic::Ordering::Release);
+        self.retire_control();
         let mut traffic_retired = false;
         let result = timeout(self.services.operation_timeout, async {
             self.services.routes.retire(&self.record).await?;
@@ -2541,9 +2599,6 @@ impl Controller {
                             .is_ok();
                     }
                 }
-            }
-            if let Some(control) = &self.services.runtime_control {
-                control.retire(&self.record);
             }
             traffic_retired = egress_retired;
             self.services.runtime.remove(&self.record.runtime.id).await

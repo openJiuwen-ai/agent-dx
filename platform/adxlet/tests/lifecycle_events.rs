@@ -96,7 +96,11 @@ impl RuntimeDriver for Backend {
         devices: &[adx_core::scheduling::DeviceAllocation],
         _: tokio::time::Instant,
     ) -> Result<std::net::IpAddr> {
-        *self.token.lock().unwrap() = launch.control_token.unwrap().to_owned();
+        *self.token.lock().unwrap() = match launch.control {
+            adxlet::LaunchControl::Token(token) => token,
+            _ => panic!("expected token"),
+        }
+        .to_owned();
         self.start(launch, id, generation, devices).await
     }
     async fn start(
@@ -380,6 +384,7 @@ impl Fixture {
             failure: None,
             checkpoint: None,
             requested_checkpoint: None,
+            supports_source_ip_control: false,
             requested_checkpoint_deadline_unix_millis: None,
             active_requests: 0,
             active_commands: 0,

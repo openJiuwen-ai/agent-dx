@@ -203,6 +203,7 @@ impl Controller {
         // when the wire timeout rounds up, including while waiting for the
         // runtime to confirm it resumed. An exited runtime may never confirm.
         let mut phase = "runtime-capture";
+        snapshot.supports_source_ip_control = self.supports_source_ip_control();
         let captured = tokio::time::timeout_at(deadline, async {
             self.services
                 .runtime
@@ -448,6 +449,7 @@ impl super::Controller {
             return Err(error);
         }
         self.record.snapshot_source = Some(adx_core::RestorePoint {
+            supports_source_ip_control: snapshot.supports_source_ip_control,
             recovery_profile: snapshot.recovery_profile,
             id: snapshot.id.clone(),
             artifact: snapshot.artifact.clone(),

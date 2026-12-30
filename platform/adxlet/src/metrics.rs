@@ -383,6 +383,12 @@ impl Adxlet {
     pub fn metrics(&self) -> String {
         self.prune_retired_environments();
         let mut output = self.services.metrics.render(false);
+        if let Some(control) = &self.services.runtime_control {
+            output.push_str(&format!(
+                "adxlet_runtime_control_auth_mode{{mode=\"{}\"}} 1\n",
+                control.auth_mode().as_str()
+            ));
+        }
         output.push_str(&adx_observability::trace::metrics());
         output.push_str(&adx_observability::process::metrics());
         let managed_environments = u64::try_from(
@@ -715,6 +721,7 @@ mod tests {
                 devices: vec![],
             },
             runtime: adx_core::Runtime {
+                control_auth: Default::default(),
                 control_token_hash: Some([1; 32]),
                 id: runtime.into(),
                 ip: None,
