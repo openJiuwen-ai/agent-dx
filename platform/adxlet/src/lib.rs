@@ -433,6 +433,8 @@ pub trait RuntimeDriver: Send + Sync {
 pub struct RestoreSource<'a> {
     pub path: &'a std::path::Path,
     pub origin: Option<&'a adx_core::runtime::RuntimeIdentity>,
+    pub purpose: adx_core::runtime::RestorePurpose,
+    pub operation_id: Option<&'a str>,
 }
 
 #[async_trait]
@@ -469,6 +471,16 @@ pub trait Readiness: Send + Sync {
 
 #[async_trait]
 pub trait Routes: Send + Sync {
+    /// Close new business stream admission and confirm the Relay closed it
+    /// without waiting for already accepted streams to finish.
+    async fn close_admission(&self, record: &EnvironmentRecord) -> Result<()> {
+        let (session, revision, _) = self.activity(record).await?;
+        if self.quiesce(record, &session, revision).await? {
+            Ok(())
+        } else {
+            Err(Error::Conflict)
+        }
+    }
     /// Control new CONNECT admission for an unavailable execution.
     async fn set_runtime_unavailable(
         &self,
@@ -484,7 +496,6 @@ pub trait Routes: Send + Sync {
     async fn runtime_admission(&self, _record: &EnvironmentRecord) -> Option<bool> {
         None
     }
-
     /// Close new business streams and wait for already accepted streams to end.
     /// A caller-supplied deadline bounds the wait; failure may leave admission
     /// closed, so callers retaining a Running execution must reopen it.

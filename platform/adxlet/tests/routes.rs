@@ -18,7 +18,13 @@ use data_plane_gateway::{
         Relay,
     },
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{net::UnixListener, sync::Semaphore};
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
@@ -280,6 +286,94 @@ impl RelayService for Handler {
     ) -> Result<Response<UpdateBindingResponse>, Status> {
         self.0.update_binding(request).await
     }
+}
+
+struct EpochSwitch {
+    service: Arc<BindingService>,
+    switched: AtomicBool,
+}
+#[tonic::async_trait]
+impl RelayService for EpochSwitch {
+    type WatchActivityStream = <BindingService as RelayService>::WatchActivityStream;
+    async fn watch_activity(
+        &self,
+        request: Request<pb::GetBindingStateRequest>,
+    ) -> Result<Response<Self::WatchActivityStream>, Status> {
+        self.service.watch_activity(request).await
+    }
+    async fn set_environment_admission(
+        &self,
+        request: Request<pb::EnvironmentAdmissionRequest>,
+    ) -> Result<Response<pb::EnvironmentAdmissionResponse>, Status> {
+        if !self.switched.swap(true, Ordering::SeqCst) {
+            let state = self.service.inspect().await;
+            self.service.begin(state).await?;
+            return Err(Status::failed_precondition(
+                "proxy synchronization session changed",
+            ));
+        }
+        self.service.set_environment_admission(request).await
+    }
+    async fn get_environment_activity(
+        &self,
+        request: Request<pb::GetEnvironmentActivityRequest>,
+    ) -> Result<Response<pb::EnvironmentActivityState>, Status> {
+        self.service.get_environment_activity(request).await
+    }
+    async fn get_binding_state(
+        &self,
+        request: Request<pb::GetBindingStateRequest>,
+    ) -> Result<Response<pb::BindingState>, Status> {
+        self.service.get_binding_state(request).await
+    }
+    async fn begin_bindings(
+        &self,
+        request: Request<pb::BindingState>,
+    ) -> Result<Response<pb::BindingState>, Status> {
+        self.service.begin_bindings(request).await
+    }
+    async fn replace_bindings(
+        &self,
+        request: Request<pb::BindingSnapshot>,
+    ) -> Result<Response<pb::BindingState>, Status> {
+        self.service.replace_bindings(request).await
+    }
+    async fn takeover_bindings(
+        &self,
+        request: Request<pb::TakeoverBindingsRequest>,
+    ) -> Result<Response<pb::BindingState>, Status> {
+        self.service.takeover_bindings(request).await
+    }
+    async fn update_binding(
+        &self,
+        request: Request<UpdateBindingRequest>,
+    ) -> Result<Response<UpdateBindingResponse>, Status> {
+        self.service.update_binding(request).await
+    }
+}
+
+#[tokio::test]
+async fn close_admission_retries_when_epoch_changes_between_read_and_write() {
+    let relay = Relay::new(GatewayPolicy::new(vec![]))
+        .with_route_enforcement()
+        .with_activity_tracker(Arc::new(data_plane_gateway::node::ActivityTracker::new(
+            "epoch-switch",
+        )));
+    let binding = Arc::new(BindingService::new(Arc::new(relay)));
+    let (_server, routes) = start(EpochSwitch {
+        service: binding,
+        switched: AtomicBool::new(false),
+    })
+    .await;
+    let record = record();
+    routes.activate(&record).await.unwrap();
+    assert!(matches!(
+        routes.close_admission(&record).await,
+        Err(Error::Unavailable(_))
+    ));
+    routes.ensure_synced().await.unwrap();
+    routes.activate(&record).await.unwrap();
+    routes.close_admission(&record).await.unwrap();
 }
 #[tokio::test]
 async fn grpc_applies_retries_and_retirement_fences_old_activation() {

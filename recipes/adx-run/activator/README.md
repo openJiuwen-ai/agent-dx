@@ -87,7 +87,7 @@ incarnation 在进程生命周期内保持稳定：初始化重试复用同一�
 
 - 创建：`POST /api/environment/v1/environments`，将 `adx-<generation>` 拆为 namespace/name，保留镜像、隔离 runtime、资源、业务 env、模板 service 端口、渲染后的 mounts、模板 lifecycle、`init_timeout_seconds`、`readiness_probe` 和 `inheritEntrypoint=true`。Activator 将模板和部署出站规则合并到 `network`。模板 readiness 支持 HTTP、TCP 或 exec 单动作，Activator 映射为公共 Environment 的 `readinessProbe`；runtime profile 由 API Server 注入。显式启动覆盖与保留环境变量在提交前拒绝。
 - 查询：`GET /api/instances?instance_id=<id>`，检查单条记录的 ID，Running 才标记 ready。记录中的 `failure` 原样转换为 `RuntimeFailure` 保留在观察结果中；该字段存在但无法解析时返回 Unavailable，不忽略。没有返回的 runtime ID 不合成；404 表示当前不可见，不能确认已删除。
-- 删除：`DELETE /api/environment/v1/environments/<id>`，API Server 确认成功返回 Deleted；明确 HTTP 404 返回 NotFound，Activator 对这两种结果均按 generation 条件清理 Binding 及其 parameters。断连、超时或不完整响应保留 OutcomeUnknown，不清理绑定。
+- 删除：`DELETE /api/environment/v1/environments/<id>`，API Server 确认成功返回 Deleted；明确 HTTP 404 返回 NotFound，Activator 对这两种结果均按 generation 条件清理 Binding 及其 parameters。断连、超时或不完整响应保留 OutcomeUnknown，不清理绑定。删除请求的 HTTP 等待受入口剩余期限和 Activator `request_timeout_seconds`（默认 60 秒）约束，不自动叠加模板 `lifecycle.termination_grace_period_seconds`；若退出宽限期长于可用请求预算，客户端可能先超时并保留 Deleting 记录，此时应增大请求预算后用同一 AgentBinding 重试删除，不能据此清理或重建绑定。
 - 暂停：`POST /api/environment/v1/environments/<id>/pause`，只提交检查点捕获预算。请求头 `x-adx-request-id` 以 `pause-activator-` 加由租户和 Environment ID 计算的哈希开头。显式暂停（`bindings/pause`）在后面附加一个每次请求新生成的后缀：Platform 只接受一个操作 ID 对应的一次状态变化，Environment 恢复之后再次暂停如果沿用之前的 ID，请求会被拒绝。API Server 返回 Paused 后才算成功；HTTP 409 映射 Conflict，400 映射 Invalid，其余失败和不可读的响应为 OutcomeUnknown。
 - 恢复：`POST /api/environment/v1/environments/<id>/resume`，请求头 `x-adx-request-id` 为 `resume-activator-` 加同样的哈希。API Server 同步等待 Running 提交后返回，返回的 Environment ID 一致且状态为 `running` 才算成功，否则为 OutcomeUnknown。HTTP 404 和 409 映射 Conflict，400 映射 Invalid，501 映射 Unsupported，401 和 403 表示上游鉴权不可用。
 - 删除使用由动作、tenant 和 Environment ID 确定的 `X-Request-Id`；创建还包含持久化的尝试序号，仅在确定分配前取消，或 CREATE 明确终态且再次确认 Env 不存在后推进；同一组 Activator 副本须使用一致的创建规格、网络配置与 `request_timeout_seconds`，未完成操作期间改变请求体会被 API Server 的幂等校验拒绝。禁止重定向及自动重放。HTTP 400/409 映射 Invalid/Conflict，查询 403 映射 NotFound；创建/删除 403 和所有 401 表示上游鉴权不可用，不触发删除收尾。读响应丢失为 Unavailable，写响应丢失为 OutcomeUnknown。
@@ -137,7 +137,7 @@ incarnation 在进程生命周期内保持稳定：初始化重试复用同一�
 
 ## 休眠实例的解析
 
-模板 `lifecycle` 的空闲窗口、暂停保留期、超时和存储设置映射到 `idleTimeoutSeconds`、`idleAction`、`pauseOptions`。默认策略不额外写入请求字段。生命周期状态只作为平台观察值，不持久化到 `AgentBinding`。暂停相关状态返回稳定的目标身份，`ready` 仍为 `false`。业务请求通过鉴权后，由网关发起 `EnsureRunning` 唤醒环境。缓存命中、缓存未命中和显式绕过缓存时均使用这一流程。[自动暂停与按需恢复](../reference.md#自动暂停与按需恢复)
+模板 `lifecycle` 的空闲窗口、暂停保留期、超时和存储设置映射到 `idleTimeoutSeconds`、`idleAction`、`pauseOptions`；可选 `hooks` 映射到 `lifecycleHooks`，`termination_grace_period_seconds` 映射到 `terminationGracePeriodSeconds`。默认策略不额外写入请求字段。生命周期状态只作为平台观察值，不持久化到 `AgentBinding`。暂停相关状态返回稳定的目标身份，`ready` 仍为 `false`。业务请求通过鉴权后，由网关发起 `EnsureRunning` 唤醒环境。缓存命中、缓存未命中和显式绕过缓存时均使用这一流程。[自动暂停与按需恢复](../reference.md#自动暂停与按需恢复)
 
 `bindings/status`、`bindings/pause` 和 `bindings/resume` 由请求触发，经 `Environment` 接口的 `pause` 和 `resume` 访问 Platform。`Environment::resume` 默认返回 `Unsupported`，HTTP 适配器调用 Platform 的恢复接口。Activator 仍不实现恢复控制器，不在后台轮询或恢复 Environment。
 

@@ -1,6 +1,6 @@
 # Environment SDK 公开能力与端到端覆盖
 
-本清单从 `adx_environment` 的公开导出反向检查端到端用例。当前 `__all__` 有 54 个名字，包含
+本清单从 `adx_environment` 的公开导出反向检查端到端用例。当前 `__all__` 有 58 个名字，包含
 操作入口类、错误类型、数据／策略类型，以及 `resources()` 和
 `SDK_CAPABILITIES`。`Commands` 与 `Filesystem` 不单独顶层导出，但由 `Environment` 属性返回，
 也是用户接口。`EnvironmentFailure` 是 `EnvironmentInfo.failure` 使用的结构化失败数据，

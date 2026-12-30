@@ -30,6 +30,8 @@ from .types import (
     ResumeResult,
     RestartPolicy,
     PausePolicy,
+    LifecycleHook,
+    LifecycleHooks,
     RetentionPolicy,
     IdleAction,
     CheckpointStorage,
@@ -46,6 +48,7 @@ SDK_CAPABILITIES = frozenset(
         "multiplexed-command-watch",
         "attach-paused-environment",
         "inline-access-v1",
+        "lifecycle-hooks-v1",
     }
 )
 
@@ -85,6 +88,8 @@ __all__ = [
     "ResumeResult",
     "RestartPolicy",
     "PausePolicy",
+    "LifecycleHook",
+    "LifecycleHooks",
     "RetentionPolicy",
     "IdleAction",
     "CheckpointStorage",

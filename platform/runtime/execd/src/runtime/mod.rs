@@ -37,6 +37,7 @@ mod entrypoint;
 mod envd;
 mod file_search;
 mod fs;
+mod hooks;
 mod httpserver;
 mod logging;
 mod probes;
@@ -112,6 +113,44 @@ fn identity_from(
     identity.validate().map_err(std::io::Error::other)?;
     Ok(Some(identity))
 }
+
+fn hook_budget(
+    deadline_unix_millis: Option<u64>,
+    hook: &adx_core::lifecycle::LifecycleHook,
+) -> Option<Duration> {
+    match deadline_unix_millis {
+        None => Some(Duration::from_secs(hook.timeout_seconds)),
+        Some(deadline) => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            (deadline > now).then(|| Duration::from_millis(deadline - now))
+        }
+    }
+}
+
+fn log_hook(
+    identity: &RuntimeIdentity,
+    operation_id: &str,
+    name: &'static str,
+    compensation: bool,
+    execution: &control::HookExecution,
+    duration_ms: u128,
+) {
+    execd_info!(
+        "[execd-hook] event=environment_lifecycle_hook environment_id={} runtime_id={} ownership_generation={} operation_id={} hook={} compensation={} duration_ms={} result={} exit_code={:?}",
+        identity.environment_id,
+        identity.runtime_id,
+        identity.ownership_generation,
+        operation_id,
+        name,
+        compensation,
+        duration_ms,
+        execution.result(),
+        execution.exit_code,
+    );
+}
 struct RuntimeHooks {
     checkpoint: Option<Arc<checkpoint_socket::CheckpointSocket>>,
     http: httpserver::HttpServerControl,
@@ -120,7 +159,32 @@ struct RuntimeHooks {
     envd: Arc<tokio::sync::Mutex<Option<envd::EnvdManager>>>,
 }
 impl control::CheckpointHooks for RuntimeHooks {
-    fn prepare_checkpoint(&self) -> control::Cooperation<'_> {
+    fn execute_hook<'a>(
+        &'a self,
+        _name: &'static str,
+        hook: &'a adx_core::lifecycle::LifecycleHook,
+        budget: Duration,
+    ) -> control::HookRun<'a> {
+        Box::pin(async move { Ok(hooks::run(hook, budget).await) })
+    }
+    fn begin_termination(
+        &self,
+        request: &adx_core::runtime::BeginTermination,
+    ) -> adx_core::Result<adx_core::runtime::TerminationStatus> {
+        entrypoint::begin_termination(&request.operation_id)
+    }
+    fn termination_status(&self) -> Option<adx_core::runtime::TerminationStatus> {
+        entrypoint::termination_status()
+    }
+    fn subscribe_termination(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Option<adx_core::runtime::TerminationStatus>>> {
+        Some(entrypoint::subscribe_termination())
+    }
+    fn prepare_checkpoint(
+        &self,
+        _request: &adx_core::runtime::PrepareCheckpoint,
+    ) -> control::Cooperation<'_> {
         Box::pin(async {
             // Set before any freeze can happen: waits whose deadline
             // expires across the cycle park on the cycle notification
@@ -144,7 +208,10 @@ impl control::CheckpointHooks for RuntimeHooks {
             Ok(())
         })
     }
-    fn rollback_checkpoint_prepare(&self) -> control::Cooperation<'_> {
+    fn rollback_checkpoint_prepare(
+        &self,
+        _request: Option<&adx_core::runtime::PrepareCheckpoint>,
+    ) -> control::Cooperation<'_> {
         Box::pin(async {
             // The freeze never happened: parkers wake and fail at their
             // (genuine) deadlines immediately.
@@ -160,7 +227,10 @@ impl control::CheckpointHooks for RuntimeHooks {
             Ok(())
         })
     }
-    fn resume_after_checkpoint(&self) -> control::Cooperation<'_> {
+    fn resume_after_checkpoint(
+        &self,
+        _request: Option<&adx_core::runtime::PrepareCheckpoint>,
+    ) -> control::Cooperation<'_> {
         Box::pin(async {
             // Resumed without a restore: the deadlines were never re-armed,
             // so parkers wake and fail at their genuine deadlines.
@@ -213,6 +283,34 @@ impl RuntimeHooks {
         let path = crate::startup::restore_environment_file_path()
             .ok_or_else(|| std::io::Error::other("restore environment is required"))?;
         let environment = crate::startup::read_environment_file(&path, log_warn)?;
+        let deadline_unix_millis = environment
+            .get(adx_core::runtime::RESTORE_DEADLINE_UNIX_MILLIS_ENV)
+            .map(|value| {
+                value.parse::<u64>().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "restore deadline is invalid",
+                    )
+                })
+            })
+            .transpose()?;
+        let post_resume = environment
+            .get(adx_core::runtime::RESTORE_POST_RESUME_ENV)
+            .map(|value| {
+                serde_json::from_str::<adx_core::lifecycle::LifecycleHook>(value).map_err(|error| {
+                    std::io::Error::other(format!("invalid post_resume hook: {error}"))
+                })
+            })
+            .transpose()?;
+        if post_resume.is_some() && deadline_unix_millis.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "post_resume restore requires a deadline",
+            ));
+        }
+        if let Some(hook) = &post_resume {
+            hook.validate().map_err(std::io::Error::other)?;
+        }
         // The mask is checkpointed process state; reject a restore that
         // would keep a different mask than the environment now advertises.
         let saved = std::env::var_os(crate::umask::ENV);
@@ -325,6 +423,25 @@ impl RuntimeHooks {
                 .rearm(&expired_waits)
                 .map_err(std::io::Error::other)?;
         }
+        if let Some(hook) = post_resume {
+            let operation_id = environment
+                .get(adx_core::runtime::RESTORE_OPERATION_ID_ENV)
+                .map(String::as_str)
+                .unwrap_or("");
+            let started = std::time::Instant::now();
+            let execution = match hook_budget(deadline_unix_millis, &hook) {
+                Some(budget) => hooks::run(&hook, budget).await,
+                None => hooks::HookExecution::skipped_budget(),
+            };
+            log_hook(
+                &restored.target,
+                operation_id,
+                "post_resume",
+                false,
+                &execution,
+                started.elapsed().as_millis(),
+            );
+        }
         Ok(restored)
     }
 }
@@ -378,7 +495,14 @@ async fn boot(
     });
     if let Some(identity) = identity {
         let controller = control::Controller::new(identity, hooks.clone())?;
-        if probe_config.as_ref().is_some_and(|c| c.readiness.is_some()) {
+        if let Some(readiness) = probe_config
+            .as_ref()
+            .and_then(|config| config.readiness.as_ref())
+        {
+            controller.set_readiness_probe_budget(
+                readiness.initial_delay_seconds,
+                readiness.timeout_seconds,
+            )?;
             controller.begin_probe_initialization()?;
         }
         control::install(controller.clone())?;
