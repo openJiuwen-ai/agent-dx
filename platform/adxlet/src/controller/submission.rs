@@ -325,6 +325,7 @@ mod tests {
 
     fn pause_envelope(operation_id: &str) -> Envelope {
         envelope(Command::Pause(PauseRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             disconnect_streams_after_seconds: None,
             operation_id: operation_id.into(),
             expected_revision: 1,
@@ -422,6 +423,7 @@ mod tests {
         let (snapshot_reply, _) = oneshot::channel();
         let snapshot = Command::Snapshot(
             SnapshotRequest {
+                mode: adx_core::checkpoint::CaptureMode::Full,
                 kind: adx_core::snapshots::SnapshotKind::Regular,
                 operation_id: "snapshot".into(),
                 expected_revision: 1,

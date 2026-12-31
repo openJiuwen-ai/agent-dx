@@ -280,6 +280,7 @@ mod tests {
             ),
             config,
             rootfs_identity,
+            vm_bootstrap_identity: None,
             recovery_profiles: published,
             starts: Default::default(),
             backend_ids: Default::default(),
@@ -291,16 +292,28 @@ mod tests {
             "resources":{"cpu_millis":1000, "memory_bytes":1024, "disk_bytes":0}
         }))
         .unwrap();
-        assert_eq!(driver.recovery_profile(&spec, None).unwrap(), expected);
+        use adx_core::checkpoint::CaptureMode;
+        assert_eq!(
+            driver
+                .recovery_profile(&spec, None, CaptureMode::Full)
+                .unwrap(),
+            expected
+        );
         let mut local = spec.clone();
         local.execution.rootfs = Some(local_root());
         let mut mutable = spec.clone();
         mutable.image = "image:latest".into();
-        assert!(driver.recovery_profile(&mutable, None).unwrap().is_empty());
+        assert!(driver
+            .recovery_profile(&mutable, None, CaptureMode::Full)
+            .unwrap()
+            .is_empty());
         std::fs::write(&root, b"other-rootfs").unwrap();
-        assert!(driver.recovery_profile(&local, None).unwrap().is_empty());
+        assert!(driver
+            .recovery_profile(&local, None, CaptureMode::Full)
+            .unwrap()
+            .is_empty());
         assert!(matches!(
-            driver.recovery_profile(&spec, None),
+            driver.recovery_profile(&spec, None, CaptureMode::Full),
             Err(Error::Unavailable(_))
         ));
     }

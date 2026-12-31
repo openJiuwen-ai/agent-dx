@@ -88,6 +88,11 @@ pub struct Snapshot {
     /// Captured Execd capability, never an authentication assertion.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_source_ip_control: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::checkpoint::CaptureMode::is_full"
+    )]
+    pub mode: crate::checkpoint::CaptureMode,
     pub id: String,
     pub names: Vec<String>,
     #[serde(default)]
@@ -159,6 +164,7 @@ impl Snapshot {
             .and_then(|duration| u64::try_from(duration.as_millis()).ok())
             .ok_or_else(|| Error::Unavailable("snapshot capture clock unavailable".into()))?;
         let s = Self {
+            mode: Default::default(),
             id,
             names,
             kind,
@@ -182,6 +188,13 @@ impl Snapshot {
     }
     pub fn validate(&self) -> Result<()> {
         self.template.validate()?;
+        if self.kind == SnapshotKind::Golden
+            && self.mode == crate::checkpoint::CaptureMode::Filesystem
+        {
+            return Err(Error::Invalid(
+                "golden snapshots require full capture".into(),
+            ));
+        }
         if !valid_id(&self.id)
             || !valid_id(&self.source_node_id)
             || !valid_id(&self.source_runtime_id)
@@ -418,6 +431,7 @@ impl Snapshot {
         self.id == other.id
             && self.names == other.names
             && self.kind == other.kind
+            && self.mode == other.mode
             && self.created_at_unix_ms == other.created_at_unix_ms
             && self.matches_template(&other.template)
             && self.source_node_id == other.source_node_id

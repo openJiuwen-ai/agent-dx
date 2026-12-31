@@ -510,6 +510,7 @@ async fn scoped_v1_deferral_preserves_user_pause_and_unsupported_runtime() {
                 channel(&rig.source.report.node_address, Principal::ApiServer).await,
             )
             .pause_environment(pb::PauseEnvironmentRequest {
+                mode: 0,
                 assignment: Some(assignment.clone()),
                 caller: caller(),
                 operation_id: "user-pause".into(),
@@ -1062,6 +1063,7 @@ async fn evacuation_capacity_loss(automatic: bool) {
         channel(&rig.address, Principal::Ingress).await,
     )
     .ensure_running(pb::EnsureRunningRequest {
+        explicit_resume: false,
         expected_runtime_id: stale_route.clone(),
         environment_id: "sleep".into(),
         caller: caller(),
@@ -1937,6 +1939,7 @@ async fn abort_preserves_user_pause_after_migration_acceptance() {
         channel(&rig.source.report.node_address, Principal::ApiServer).await,
     );
     node.pause_environment(pb::PauseEnvironmentRequest {
+        mode: 0,
         disconnect_streams_after_seconds: None,
         assignment: Some(assignment),
         caller: caller(),

@@ -738,6 +738,7 @@ async fn node_loss_releases_reserved_and_current_authorized_volumes_with_the_fai
     running.runtime.ip = Some("10.0.0.1".parse().unwrap());
     running.checkpoint = Some(adx_core::RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: recovery_profile::qualify(&mut running.spec.clone()),
         id: "checkpoint".into(),
         origin: None,
@@ -1820,6 +1821,7 @@ async fn volume_claim_batch_and_delete_preserve_request_identity_and_creation_su
             // durable checkpoint cleanup authority in the same transaction.
             record.checkpoint = Some(adx_core::RestorePoint {
                 supports_source_ip_control: false,
+                mode: adx_core::checkpoint::CaptureMode::Full,
                 recovery_profile: Default::default(),
                 id: "volume-cleanup".into(),
                 origin: None,

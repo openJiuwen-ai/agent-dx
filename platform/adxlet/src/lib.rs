@@ -281,14 +281,7 @@ pub trait RuntimeDriver: Send + Sync {
     ) -> Result<std::net::IpAddr> {
         tokio::time::timeout_at(
             deadline,
-            self.restore_from(
-                launch,
-                runtime_id,
-                generation,
-                devices,
-                source.path,
-                source.origin,
-            ),
+            self.restore_from(launch, runtime_id, generation, devices, source),
         )
         .await
         .map_err(|_| Error::Unavailable("runtime restore deadline exceeded".into()))?
@@ -298,6 +291,27 @@ pub trait RuntimeDriver: Send + Sync {
     }
     async fn stats(&self, _runtime_id: &str) -> Result<metrics::RuntimeUsage> {
         Err(Error::Unavailable("runtime usage is unavailable".into()))
+    }
+    async fn checkpoint_mode_supported(
+        &self,
+        runtime: &str,
+        mode: adx_core::checkpoint::CaptureMode,
+    ) -> Result<()> {
+        match mode {
+            adx_core::checkpoint::CaptureMode::Full => self.checkpoint_supported(runtime).await,
+            adx_core::checkpoint::CaptureMode::Filesystem => Err(Error::UnsupportedCapability(
+                adx_core::UnsupportedCapability::CheckpointRestore,
+            )),
+        }
+    }
+    async fn checkpoint_filesystem(
+        &self,
+        _runtime_id: &str,
+        _path: &std::path::Path,
+        _timeout: Duration,
+        _leave_running: bool,
+    ) -> std::result::Result<(), CheckpointFailure> {
+        Err(Error::UnsupportedCapability(adx_core::UnsupportedCapability::CheckpointRestore).into())
     }
     async fn checkpoint_supported(&self, _runtime: &str) -> Result<()> {
         Err(Error::Invalid(
@@ -310,8 +324,14 @@ pub trait RuntimeDriver: Send + Sync {
         &self,
         _spec: &EnvironmentSpec,
         _verified: Option<&execd_history::VerifiedTree>,
+        mode: adx_core::checkpoint::CaptureMode,
     ) -> Result<std::collections::BTreeMap<String, String>> {
-        Ok(Default::default())
+        match mode {
+            adx_core::checkpoint::CaptureMode::Full => Ok(Default::default()),
+            adx_core::checkpoint::CaptureMode::Filesystem => Err(Error::UnsupportedCapability(
+                adx_core::UnsupportedCapability::CheckpointRestore,
+            )),
+        }
     }
     async fn checkpoint(
         &self,
@@ -357,15 +377,19 @@ pub trait RuntimeDriver: Send + Sync {
         runtime_id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
-        path: &std::path::Path,
-        origin: Option<&adx_core::runtime::RuntimeIdentity>,
+        source: RestoreSource<'_>,
     ) -> Result<std::net::IpAddr> {
-        if origin.is_some() {
+        if source.mode == adx_core::checkpoint::CaptureMode::Filesystem {
+            return Err(Error::UnsupportedCapability(
+                adx_core::UnsupportedCapability::CheckpointRestore,
+            ));
+        }
+        if source.origin.is_some() {
             return Err(Error::Invalid(
                 "runtime does not support snapshot cloning".into(),
             ));
         }
-        self.restore(launch, runtime_id, generation, devices, path)
+        self.restore(launch, runtime_id, generation, devices, source.path)
             .await
     }
     /// Read-only inventory of managed runtimes. Failure is never an empty list.
@@ -446,7 +470,24 @@ pub trait RuntimeDriver: Send + Sync {
     async fn remove(&self, runtime_id: &str) -> Result<()>;
 }
 
+/// A failed filesystem RPC may have confirmed the source and its writer settled.
+#[derive(Debug)]
+pub struct CheckpointFailure {
+    pub error: Error,
+    pub source_running: bool,
+}
+
+impl From<Error> for CheckpointFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            source_running: false,
+        }
+    }
+}
+
 pub struct RestoreSource<'a> {
+    pub mode: adx_core::checkpoint::CaptureMode,
     pub path: &'a std::path::Path,
     pub origin: Option<&'a adx_core::runtime::RuntimeIdentity>,
     pub purpose: adx_core::runtime::RestorePurpose,

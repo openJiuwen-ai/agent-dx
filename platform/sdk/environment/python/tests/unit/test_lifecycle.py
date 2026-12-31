@@ -136,8 +136,11 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(callable(resume), "Environment.resume must exist")
         self.assertEqual(
             list(inspect.signature(pause).parameters),
-            ["self", "retention", "timeout_seconds"],
+            ["self", "retention", "timeout_seconds", "mode"],
         )
+        mode = inspect.signature(pause).parameters["mode"]
+        self.assertEqual(mode.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertEqual(mode.default, "full")
         self.assertEqual(
             list(inspect.signature(resume).parameters),
             ["self"],

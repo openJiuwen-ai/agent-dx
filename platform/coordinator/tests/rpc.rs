@@ -338,11 +338,10 @@ impl RuntimeDriver for Backend {
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
-        path: &std::path::Path,
-        origin: Option<&adx_core::runtime::RuntimeIdentity>,
+        source: adxlet::RestoreSource<'_>,
     ) -> Result<std::net::IpAddr> {
         let spec = launch.spec;
-        if let Some(origin) = origin {
+        if let Some(origin) = source.origin {
             assert_ne!(origin.environment_id, spec.id);
             let snapshot = self
                 .session
@@ -355,7 +354,8 @@ impl RuntimeDriver for Backend {
                     environment_id: spec.id.clone()
                 }));
         }
-        self.restore(launch, id, generation, devices, path).await
+        self.restore(launch, id, generation, devices, source.path)
+            .await
     }
     async fn restore(
         &self,
@@ -748,6 +748,7 @@ async fn lifecycle_rpc_scenario() {
         tonic::Code::PermissionDenied
     );
     let mut pause = pb::PauseEnvironmentRequest {
+        mode: 0,
         disconnect_streams_after_seconds: None,
         node_session_id: String::new(),
         assignment: Some(assignment.clone()),
@@ -3513,6 +3514,7 @@ async fn snapshot_gc_and_publication_replay() {
         .record
         .unwrap();
     let request = pb::CreateSnapshotRequest {
+        mode: 0,
         node_session_id: String::new(),
         kind: pb::SnapshotKind::Regular as i32,
         assignment: source.assignment.clone(),
@@ -4000,6 +4002,7 @@ impl RuntimeDriver for RecoveryBackend {
         &self,
         spec: &EnvironmentSpec,
         _: Option<&adxlet::execd_history::VerifiedTree>,
+        _: adx_core::checkpoint::CaptureMode,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         Ok(recovery_profile::qualify(&mut spec.clone()))
     }
@@ -4027,15 +4030,14 @@ impl RuntimeDriver for RecoveryBackend {
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
-        path: &std::path::Path,
-        origin: Option<&adx_core::runtime::RuntimeIdentity>,
+        source: adxlet::RestoreSource<'_>,
     ) -> Result<std::net::IpAddr> {
         let spec = launch.spec;
-        let origin = origin.expect("source checkpoint identity required");
+        let origin = source.origin.expect("source checkpoint identity required");
         assert_eq!(origin.environment_id, spec.id);
         assert!(origin.ownership_generation < generation);
         assert_eq!(
-            std::fs::read(path.join("memory")).unwrap(),
+            std::fs::read(source.path.join("memory")).unwrap(),
             b"saved runtime state"
         );
         self.0.start(launch, id, generation, devices).await
@@ -4393,6 +4395,7 @@ async fn shared_checkpoint_recovery(
         resources_held: true,
         checkpoint: Some(RestorePoint {
             supports_source_ip_control: false,
+            mode: adx_core::checkpoint::CaptureMode::Full,
             recovery_profile: profile,
             id: "pause".into(),
             artifact: artifact.clone(),
@@ -4479,6 +4482,7 @@ async fn shared_checkpoint_recovery(
     if dormant {
         pb::coordinator_service_client::CoordinatorServiceClient::new(channel(ma, "ingress").await)
             .ensure_running(pb::EnsureRunningRequest {
+                explicit_resume: false,
                 run_timeout_seconds: None,
                 environment_id: "held".into(),
                 expected_runtime_id: old.runtime.id.clone(),

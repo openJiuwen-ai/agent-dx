@@ -437,6 +437,7 @@ async fn running_journal_restores_cpu_and_device_reservations_before_publication
     paused.resources_held = false;
     paused.runtime.ip = None;
     paused.checkpoint = Some(RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         origin: None,
         supports_source_ip_control: false,
         recovery_profile: Default::default(),
@@ -791,6 +792,7 @@ async fn healthy_lifecycle_and_new_allocations_do_not_wait_for_a_peers_publicati
                 .environment(healthy.spec, healthy.assignment)
                 .unwrap()
                 .pause(PauseRequest {
+                    mode: adx_core::checkpoint::CaptureMode::Full,
                     disconnect_streams_after_seconds: None,
                     operation_id: "pause-during-peer-recovery".into(),
                     expected_revision: healthy.revision,

@@ -295,10 +295,10 @@ impl Controller {
                 let (operation_id, expected_revision) = self
                     .capture_preparation
                     .as_ref()
-                    .filter(|(operation, _)| {
+                    .filter(|(operation, _, _)| {
                         operation.kind == LifecycleKind::Pause && operation.id.starts_with(&prefix)
                     })
-                    .map(|(operation, _)| (operation.id.clone(), operation.expected_revision))
+                    .map(|(operation, _, _)| (operation.id.clone(), operation.expected_revision))
                     .unwrap_or_else(|| {
                         (
                             format!("{prefix}{}", uuid::Uuid::new_v4()),
@@ -306,6 +306,7 @@ impl Controller {
                         )
                     });
                 self.pause(PauseRequest {
+                    mode: adx_core::checkpoint::CaptureMode::Full,
                     disconnect_streams_after_seconds: None,
                     operation_id,
                     expected_revision,
@@ -328,11 +329,11 @@ impl Controller {
                 let prepared = self
                     .capture_preparation
                     .as_ref()
-                    .filter(|(operation, _)| {
+                    .filter(|(operation, _, _)| {
                         operation.kind == LifecycleKind::Pause && operation.id.starts_with(&prefix)
                     })
                     .cloned();
-                if let (Some((operation, path)), Some(checkpoint)) =
+                if let (Some((operation, path, _)), Some(checkpoint)) =
                     (prepared, self.services.checkpoint.clone())
                 {
                     let cleanup = self

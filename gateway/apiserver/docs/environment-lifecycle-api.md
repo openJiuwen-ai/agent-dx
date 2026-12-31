@@ -465,6 +465,10 @@ still reject fields they do not know: upgrade the control plane and nodes first,
 and inventory/drain/recreate or migrate existing old-Execd instances and paused
 points before enabling these fields or rolling back to a strict old reader.
 
+Environments with a configured pause or resume hook require `mode: "full"` for
+Pause. A filesystem Pause returns `INVALID_ARGUMENT` before capture in this case.
+Reusable Snapshot does not invoke pause or resume hooks.
+
 `prePause` runs after pause admission is closed and before checkpoint capture.
 Completion, non-zero exit, timeout or spawn failure are recorded and the pause
 continues; a hook never sends SIGTERM to the workload. If a started pre hook is

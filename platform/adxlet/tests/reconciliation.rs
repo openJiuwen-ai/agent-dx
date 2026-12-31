@@ -1514,6 +1514,7 @@ async fn failed_capture_reservation_does_not_block_node_reconciliation() {
     failed.runtime.ip = None;
     failed.snapshot_source = Some(adx_core::RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         origin: Some(adx_core::runtime::RuntimeIdentity {
             environment_id: "source".into(),

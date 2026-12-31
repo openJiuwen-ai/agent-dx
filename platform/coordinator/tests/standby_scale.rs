@@ -124,6 +124,7 @@ async fn seed(redis: &common::Redis, count: usize) -> RedisStore {
     record.spec = template.spec.clone();
     record.snapshot_source = Some(adx_core::RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         origin: Some(artifact.origin().unwrap()),
         id: artifact.id.clone(),

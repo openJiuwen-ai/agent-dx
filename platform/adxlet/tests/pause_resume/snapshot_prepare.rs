@@ -214,6 +214,7 @@ async fn check_prepare_failure(outcome: Outcome) {
     };
     let (mut send, mut commands) = connect(&status).await;
     let request = SnapshotRequest {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         kind: adx_core::snapshots::SnapshotKind::Regular,
         operation_id: "snapshot".into(),
         expected_revision: source.revision,

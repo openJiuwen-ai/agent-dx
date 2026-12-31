@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PauseRequest {
+    pub mode: adx_core::checkpoint::CaptureMode,
     /// Planned upgrades may disconnect streams after this explicit grace period.
     /// `None` waits for idle without disconnecting; `Some(0)` disconnects immediately.
     /// A value requires a `task:` operation and must be at most 3600 seconds.
@@ -66,6 +67,7 @@ pub struct PreparePlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotRequest {
+    pub mode: adx_core::checkpoint::CaptureMode,
     pub kind: adx_core::snapshots::SnapshotKind,
     pub operation_id: String,
     pub expected_revision: u64,
@@ -106,6 +108,15 @@ pub(crate) fn retained_workload(record: &EnvironmentRecord) -> Option<&str> {
 
 #[async_trait]
 pub trait CheckpointCooperation: Send + Sync {
+    async fn filesystem_status(
+        &self,
+        _record: &EnvironmentRecord,
+        _preparing: bool,
+    ) -> Result<PreparedCheckpoint> {
+        Err(Error::Unavailable(
+            "filesystem capture requires runtime control".into(),
+        ))
+    }
     async fn workload_status(
         &self,
         _record: &EnvironmentRecord,
@@ -166,6 +177,25 @@ pub(crate) fn abort_deadline(operation_timeout: std::time::Duration) -> tokio::t
 }
 #[async_trait]
 impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
+    async fn filesystem_status(
+        &self,
+        record: &EnvironmentRecord,
+        preparing: bool,
+    ) -> Result<PreparedCheckpoint> {
+        let status = self.status(record).await?;
+        if let Some(failure) = status.failure {
+            return Err(Error::ProbeFailed(failure));
+        }
+        if status.phase != adx_core::runtime::RuntimePhase::Running
+            || (preparing && status.requested_checkpoint.is_some())
+        {
+            return Err(Error::Conflict);
+        }
+        status.validate_required_services(record.spec.required_services())?;
+        Ok(PreparedCheckpoint {
+            supports_source_ip_control: status.supports_source_ip_control,
+        })
+    }
     async fn prepare_plan(
         &self,
         record: &EnvironmentRecord,
@@ -308,6 +338,7 @@ mod pause_request_storage_tests {
 
     fn request(storage: Option<CheckpointStorage>) -> PauseRequest {
         PauseRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             disconnect_streams_after_seconds: None,
             operation_id: "pause-1".into(),
             expected_revision: 1,

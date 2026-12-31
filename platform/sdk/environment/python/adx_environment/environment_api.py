@@ -240,6 +240,7 @@ class Environment:
                 items = [EnvironmentInfo(
                     id=str(info["id"]), state=str(info["status"]), cpu=info.get("required_cpu"),
                     memory=info.get("required_mem"), image=info.get("image"),
+                    checkpoint_mode=info.get("checkpointMode", "full") if info.get("status") == "paused" else None,
                     failure=EnvironmentFailure(**info["failure"]) if info.get("failure") else None,
                 ) for info in page["items"]]
             except (KeyError, TypeError, ValueError) as exc:
@@ -308,7 +309,10 @@ class Environment:
         names = payload.get("names") or []
         if not snapshot_id or not isinstance(names, list) or not all(isinstance(name, str) for name in names):
             raise EnvironmentError("invalid reusable Snapshot response")
-        return SnapshotInfo(snapshot_id=snapshot_id, names=tuple(names))
+        mode = payload.get("mode", "full")
+        if mode not in ("full", "filesystem"):
+            raise EnvironmentError("invalid reusable Snapshot mode")
+        return SnapshotInfo(snapshot_id=snapshot_id, names=tuple(names), mode=mode)
 
     @staticmethod
     def _get_snapshot(client: Any, snapshot_id: str) -> SnapshotInfo:
@@ -1219,6 +1223,7 @@ class Environment:
             cpu=info.get("required_cpu", self._cpu),
             memory=info.get("required_mem", self._memory),
             image=info.get("image", self._image),
+            checkpoint_mode=info.get("checkpointMode", "full") if info.get("status") == "paused" else None,
             failure=EnvironmentFailure(**info["failure"]) if info.get("failure") else None,
         )
 
@@ -1227,8 +1232,11 @@ class Environment:
         *,
         name: Optional[str] = None,
         timeout_seconds: int = ADX_GET_DEFAULT_TIMEOUT,
+        mode: str = "full",
     ) -> SnapshotInfo:
         """Create a non-expiring reusable Snapshot and keep this environment running."""
+        if mode not in ("full", "filesystem"):
+            raise ValueError("mode must be full or filesystem")
         if self._closed:
             raise RuntimeError("environment is closed")
         if name is not None and (not isinstance(name, str) or not name.strip()):
@@ -1237,23 +1245,20 @@ class Environment:
             raise ValueError("timeout_seconds must be a positive integer")
         if timeout_seconds <= 0 or timeout_seconds > 3600:
             raise ValueError("timeout_seconds must be between 1 and 3600")
+        mode_args = {} if mode == "full" else {"mode": mode}
         tunnel = getattr(self, "_tunnel_client", None)
-        if tunnel is None:
-            return self._snapshot_info(
+        with tunnel.checkpoint_inflight() if tunnel is not None else contextlib.nullcontext():
+            snapshot = self._snapshot_info(
                 self._client.create_snapshot(
                     self._sid,
                     name=name.strip() if name is not None else None,
                     timeout_seconds=timeout_seconds,
+                    **mode_args,
                 )
             )
-        with tunnel.checkpoint_inflight():
-            return self._snapshot_info(
-                self._client.create_snapshot(
-                    self._sid,
-                    name=name.strip() if name is not None else None,
-                    timeout_seconds=timeout_seconds,
-                )
-            )
+        if snapshot.mode != mode:
+            raise EnvironmentError("snapshot response mode differs from the request")
+        return snapshot
 
     def _probe_environment_state(self) -> str:
         """Control-plane state probe for the inference-wait wiring.
@@ -1278,6 +1283,7 @@ class Environment:
         retention: Optional[RetentionPolicy] = None,
         *,
         timeout_seconds: int = ADX_GET_DEFAULT_TIMEOUT,
+        mode: str = "full",
     ) -> PauseResult:
         """Pause and return a validated checkpoint with committed metadata.
 
@@ -1290,21 +1296,29 @@ class Environment:
             raise ValueError("timeout_seconds must be a positive integer")
         if timeout_seconds <= 0 or timeout_seconds > 3600:
             raise ValueError("timeout_seconds must be between 1 and 3600")
+        if mode not in ("full", "filesystem"):
+            raise ValueError("mode must be full or filesystem")
         if self._closed:
             raise RuntimeError("environment is closed")
+        mode_args = {} if mode == "full" else {"mode": mode}
         result = self._client.pause(
-            self._sid, retention.to_dict() if retention is not None else None, timeout_seconds=timeout_seconds
+            self._sid,
+            retention.to_dict() if retention is not None else None,
+            timeout_seconds=timeout_seconds,
+            **mode_args,
         )
         pause = PauseResult(
             environment_id=str(result.get("environmentId") or ""),
             snapshot_id=str(result.get("snapshotId") or ""),
             size=int(result.get("size") or 0),
             state=str(result.get("state") or ""),
+            mode=result.get("mode", "full"),
             expires_at=int(result["expiresAt"]) if result.get("expiresAt") is not None else None,
         )
         pause_result_invalid = (
             pause.environment_id != self._sid
             or pause.state != "paused"
+            or pause.mode != mode
             or not pause.snapshot_id
             or pause.size <= 0
             or "expiresAt" not in result

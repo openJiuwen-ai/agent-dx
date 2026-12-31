@@ -30,6 +30,7 @@ pub(super) async fn paused_fixture() -> (
     record.runtime.ip = None;
     record.checkpoint = Some(adx_core::RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: profile,
         id: "pause".into(),
         origin: None,
@@ -282,6 +283,7 @@ async fn node_loss_preserves_dormancy_and_does_not_enqueue_restore() {
     paused.runtime.ip = None;
     paused.checkpoint = Some(adx_core::RestorePoint {
         supports_source_ip_control: false,
+        mode: adx_core::checkpoint::CaptureMode::Full,
         recovery_profile: Default::default(),
         id: "pause".into(),
         origin: None,
