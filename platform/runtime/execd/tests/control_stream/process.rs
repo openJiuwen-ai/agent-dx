@@ -111,6 +111,7 @@ fn record() -> EnvironmentRecord {
         state: EnvironmentState::Starting,
         revision: 1,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some(token_hash(TOKEN)),
             id: "i-1".into(),
             ip: None,
@@ -233,7 +234,10 @@ impl RuntimeDriver for ManagedRuntime {
         );
         *self.process.lock().unwrap() = Some(start_with_token(
             &self.address,
-            launch.control_token.unwrap(),
+            match launch.control {
+                adxlet::LaunchControl::Token(token) => token,
+                _ => panic!("expected token"),
+            },
         ));
         // Deliberately let Ready arrive before the backend Start response.
         self.hub.wait_ready(&identity()).await?;
@@ -558,4 +562,74 @@ async fn idle_barrier_rejects_inflight_and_stale_activity_and_abort_reopens_http
     reopened.read_to_end(&mut response).await.unwrap();
     assert!(!String::from_utf8_lossy(&response).starts_with("HTTP/1.1 503"));
     assert!(control.status(&record).await.unwrap().activity_revision > current.activity_revision);
+}
+
+#[tokio::test]
+async fn restored_binary_sends_empty_token_after_explicit_clear() {
+    use adx_protocol::runtime::{self as pb, runtime_control_service_server::*};
+    use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+
+    struct ObserveHello(tokio::sync::mpsc::Sender<(bool, RuntimeStatus)>);
+    #[tonic::async_trait]
+    impl RuntimeControlService for ObserveHello {
+        type OpenControlStream = ReceiverStream<Result<pb::RuntimeCommand, tonic::Status>>;
+
+        async fn open_control(
+            &self,
+            request: tonic::Request<tonic::Streaming<pb::RuntimeEvent>>,
+        ) -> Result<tonic::Response<Self::OpenControlStream>, tonic::Status> {
+            let first = request.into_inner().message().await?.unwrap();
+            let Some(pb::runtime_event::Event::Hello(hello)) = first.event else {
+                panic!("first event must be a Hello");
+            };
+            let status = serde_json::from_slice(&hello.status_json).unwrap();
+            let _ = self.0.send((hello.token.is_empty(), status)).await;
+            Err(tonic::Status::unavailable("observation complete"))
+        }
+    }
+
+    let source = setup(None, true).await;
+    source.client.abort();
+    source.hub.disconnect(&identity()).unwrap();
+    let mut process = start(&source.address);
+    source.hub.wait_ready(&identity()).await.unwrap();
+    let control = RuntimeControlClient::new(1, Duration::from_secs(2))
+        .unwrap()
+        .with_stream(source.hub.clone());
+    let original = record();
+    let status = control.status(&original).await.unwrap();
+    assert!(status.supports_source_ip_control);
+    control
+        .prepare(&original, "restore", status.revision)
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let target = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(RuntimeControlServiceServer::new(ObserveHello(tx)))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    std::fs::write(
+        process.temp.path().join("env"),
+        format!("ADX_ENVIRONMENT_ID=i\nADX_RUNTIME_ID=i-2\nADX_OWNERSHIP_GENERATION=2\nADX_RUNTIME_CONTROL_ADDRESS=http://{address}\nADX_RUNTIME_CONTROL_TOKEN=\n"),
+    ).unwrap();
+    source.hub.retire(&identity());
+    source.server.abort();
+    process
+        .writer
+        .take()
+        .unwrap()
+        .write_all(b"restore")
+        .unwrap();
+    let (empty, status) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    target.abort();
+    assert!(empty);
+    assert_eq!(status.identity.runtime_id, "i-2");
+    assert!(status.supports_source_ip_control);
 }

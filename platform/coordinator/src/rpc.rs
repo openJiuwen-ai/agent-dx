@@ -3648,6 +3648,7 @@ mod reconciliation_tests {
                 state: EnvironmentState::Failed,
                 revision: 2,
                 runtime: adx_core::Runtime {
+                    control_auth: Default::default(),
                     control_token_hash: None,
                     id: "failed-1".into(),
                     ip: None,

@@ -287,13 +287,13 @@ impl CheckpointCooperation for Backend {
         &self,
         _: &EnvironmentRecord,
         plan: adxlet::checkpoint::PreparePlan,
-    ) -> Result<()> {
+    ) -> Result<adxlet::checkpoint::PreparedCheckpoint> {
         self.prepare_ids.lock().unwrap().push(plan.operation_id);
         self.event("prepare");
         if *self.fail_prepare.lock().unwrap() {
             return Err(adx_core::Error::Unavailable("prepare reply lost".into()));
         }
-        Ok(())
+        Ok(Default::default())
     }
     async fn abort_unstarted_until(
         &self,
@@ -485,6 +485,7 @@ fn runtime_status(identity: &RuntimeIdentity) -> RuntimeStatus {
         phase: RuntimePhase::Running,
         checkpoint: None,
         requested_checkpoint: None,
+        supports_source_ip_control: false,
         requested_checkpoint_deadline_unix_millis: None,
         active_requests: 0,
         active_commands: 0,

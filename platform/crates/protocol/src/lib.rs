@@ -415,6 +415,13 @@ impl TryFrom<control::EnvironmentRecord> for adx_core::EnvironmentRecord {
             restart_attempts: v.restart_attempts,
             restart_pending: v.restart_pending,
             runtime: adx_core::Runtime {
+                control_auth: match control::ControlAuthMode::try_from(runtime.control_auth)
+                    .map_err(|_| {
+                        Error::Invalid("unknown runtime control authentication mode".into())
+                    })? {
+                    control::ControlAuthMode::Token => adx_core::ControlAuthMode::Token,
+                    control::ControlAuthMode::SourceIp => adx_core::ControlAuthMode::SourceIp,
+                },
                 control_token_hash: if runtime.control_token_hash.is_empty() {
                     None
                 } else {
@@ -466,6 +473,10 @@ impl TryFrom<adx_core::EnvironmentRecord> for control::EnvironmentRecord {
             failure: v.failure.map(|failure| Box::new(failure.into())),
             observation: v.observation.map(Into::into),
             runtime: Some(control::Runtime {
+                control_auth: match v.runtime.control_auth {
+                    adx_core::ControlAuthMode::Token => control::ControlAuthMode::Token,
+                    adx_core::ControlAuthMode::SourceIp => control::ControlAuthMode::SourceIp,
+                } as i32,
                 control_token_hash: v
                     .runtime
                     .control_token_hash
@@ -666,6 +677,7 @@ impl From<adx_core::RestorePoint> for control::RestorePoint {
             expires_at_unix_seconds: v.expires_at_unix_seconds,
             origin: v.origin.map(Into::into),
             source_runtime_id: v.source_runtime_id,
+            supports_source_ip_control: v.supports_source_ip_control,
             recovery_profile: v.recovery_profile.into_iter().collect(),
             artifact: Some(control::CheckpointArtifact {
                 storage: v.artifact.storage,
@@ -696,6 +708,7 @@ impl TryFrom<control::RestorePoint> for adx_core::RestorePoint {
             expires_at_unix_seconds: v.expires_at_unix_seconds,
             origin: v.origin.map(TryInto::try_into).transpose()?,
             source_runtime_id: v.source_runtime_id,
+            supports_source_ip_control: v.supports_source_ip_control,
             recovery_profile: v.recovery_profile.into_iter().collect(),
             artifact: adx_core::CheckpointArtifact {
                 storage: a.storage,

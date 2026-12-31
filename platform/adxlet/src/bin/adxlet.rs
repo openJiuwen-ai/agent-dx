@@ -542,7 +542,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         control = control.with_token(token)?;
     }
     if let Some((_, hub)) = &stream_setup {
-        control = control.with_stream(hub.clone());
+        let mode = config
+            .runtime_control
+            .as_ref()
+            .ok_or("runtime_control required")?
+            .auth_mode;
+        control = control.with_stream(hub.clone()).with_auth_mode(mode);
+        adx_observability::info!(
+            event = "runtime_control_configured",
+            auth_mode = mode.as_str(),
+            "effective runtime control authentication for new executions"
+        );
     }
     let readiness = ExecdReadiness::with_client(
         runtime.clone(),

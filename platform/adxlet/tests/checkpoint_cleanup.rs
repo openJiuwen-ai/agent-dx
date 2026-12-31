@@ -69,8 +69,8 @@ impl CheckpointCooperation for Noop {
         &self,
         _: &EnvironmentRecord,
         _: adxlet::checkpoint::PreparePlan,
-    ) -> Result<()> {
-        Ok(())
+    ) -> Result<adxlet::checkpoint::PreparedCheckpoint> {
+        Ok(Default::default())
     }
 
     async fn abort_unstarted_until(

@@ -20,8 +20,14 @@
 {{- end -}}
 {{- $_ := set $node "pressure" $pressure -}}
 {{- end -}}
+{{- if and (eq $n.runtime_control_auth_mode "source_ip") (or (not (has "source_ip" $n.runtime_control_auth_modes)) (not (hasKey $n "runtime_control_port"))) -}}
+{{- fail "source_ip requires runtime_control_port and source_ip in the target manifest runtime_control_auth_modes" -}}
+{{- end -}}
 {{- if hasKey $n "runtime_control_port" -}}
 {{- $_ := set $node "runtime_control" (dict "listen" (printf "0.0.0.0:%v" $n.runtime_control_port) "advertised_address" (printf "http://${ADX_NODE_HOST}:%v" $n.runtime_control_port)) -}}
+{{- if eq $n.runtime_control_auth_mode "source_ip" -}}
+{{- $_ := set $node.runtime_control "auth_mode" "source_ip" -}}
+{{- end -}}
 {{- end -}}
 {{- if hasKey $n "storage_mounts" }}{{ $_ := set $node "storage_mounts" $n.storage_mounts }}{{ end -}}
 {{- if and (hasKey $n "checkpoint_storage") (dig "checkpoint_storage" "enabled" true $n) }}{{ $_ := set $node "checkpoint_storage" (omit $n.checkpoint_storage "enabled") }}{{ end -}}

@@ -242,7 +242,10 @@ impl Controller {
                 },
             )
             .await
-            .and_then(|()| super::workload_checkpoint::remaining_backend_timeout(Some(deadline)));
+            .and_then(|prepared| {
+                snapshot.supports_source_ip_control = prepared.supports_source_ip_control;
+                super::workload_checkpoint::remaining_backend_timeout(Some(deadline))
+            });
         let timeout = match prepared {
             Ok(timeout) => timeout,
             Err(error) => {
@@ -514,6 +517,7 @@ impl super::Controller {
             return Err(error);
         }
         self.record.snapshot_source = Some(adx_core::RestorePoint {
+            supports_source_ip_control: snapshot.supports_source_ip_control,
             recovery_profile: snapshot.recovery_profile,
             id: snapshot.id.clone(),
             artifact: snapshot.artifact.clone(),

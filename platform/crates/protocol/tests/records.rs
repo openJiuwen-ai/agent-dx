@@ -245,6 +245,7 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
             size_bytes: 0,
         }],
         snapshot_source: Some(adx_core::RestorePoint {
+            supports_source_ip_control: false,
             recovery_profile: std::collections::BTreeMap::from([(
                 "ADX_RECOVERY_RUNTIME_runc".into(),
                 "captured-runtime".into(),
@@ -278,6 +279,7 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "i-9".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
@@ -300,6 +302,24 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
     );
     let wire = control::EnvironmentRecord::try_from(r.clone()).unwrap();
     assert_eq!(EnvironmentRecord::try_from(wire.clone()).unwrap(), r);
+    let mut source = r.clone();
+    source.runtime.control_auth = adx_core::ControlAuthMode::SourceIp;
+    source.runtime.control_token_hash = None;
+    assert!(serde_json::to_value(&r.runtime)
+        .unwrap()
+        .get("control_auth")
+        .is_none());
+    assert_eq!(
+        serde_json::to_value(&source.runtime).unwrap()["control_auth"],
+        "source_ip"
+    );
+    let mut encoded = control::EnvironmentRecord::try_from(source.clone()).unwrap();
+    assert_eq!(
+        EnvironmentRecord::try_from(encoded.clone()).unwrap(),
+        source
+    );
+    encoded.runtime.as_mut().unwrap().control_auth = 99;
+    assert!(EnvironmentRecord::try_from(encoded).is_err());
     let mut stopped = r.clone();
     let failure = stopped.failure.as_mut().unwrap();
     failure.reason = adx_core::RuntimeFailureReason::RuntimeStopped;
@@ -404,6 +424,7 @@ fn workspace_quota_failure_roundtrips_with_its_evidence() {
         state: EnvironmentState::Failed,
         revision: 2,
         runtime: Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "i-9".into(),
             ip: None,
@@ -508,6 +529,7 @@ fn capture_reservation_is_not_a_restorable_checkpoint() {
     assert_eq!(restored.batch, 1);
     assert_eq!(restored.artifacts, vec![artifact.clone()]);
     let point = control::RestorePoint {
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         id: "capture".into(),
         artifact: Some(artifact),

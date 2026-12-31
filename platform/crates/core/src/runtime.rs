@@ -106,6 +106,9 @@ pub struct CheckpointStatus {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeStatus {
+    /// Captured Execd capability, never an authentication assertion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_source_ip_control: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<crate::probes::ProbeFailure>,
     pub identity: RuntimeIdentity,

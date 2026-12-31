@@ -10,6 +10,7 @@ use adx_protocol::{
 };
 use std::{
     collections::HashMap,
+    net::{IpAddr, Ipv4Addr},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -48,8 +49,12 @@ impl Drop for Pending {
         }
     }
 }
+enum Auth {
+    Token([u8; 32]),
+    SourceIp(watch::Sender<Option<Ipv4Addr>>),
+}
 struct Slot {
-    control_token_hash: [u8; 32],
+    auth: Auth,
     session: Mutex<Option<Session>>,
     status: watch::Sender<Option<RuntimeStatus>>,
     observed_session: AtomicU64,
@@ -83,18 +88,56 @@ impl RuntimeControlHub {
     /// Arm before invoking Start: a fast Execd may register before Start returns.
     /// Reconciliation arms only records whose authoritative ownership is valid.
     pub fn expect(&self, identity: &RuntimeIdentity, control_token_hash: [u8; 32]) -> Result<()> {
+        self.arm(identity, Auth::Token(control_token_hash))
+    }
+    /// Arm before Start, or restore a running slot with its authoritative address.
+    pub(crate) fn expect_source_ip(
+        &self,
+        identity: &RuntimeIdentity,
+        ip: Option<Ipv4Addr>,
+    ) -> Result<()> {
+        self.arm(identity, Auth::SourceIp(watch::channel(ip).0))
+    }
+    fn arm(&self, identity: &RuntimeIdentity, auth: Auth) -> Result<()> {
         identity.validate()?;
         let mut slots = self.0.slots.lock().map_err(poisoned)?;
-        let slot = slots.entry(key(identity)).or_insert_with(|| {
-            Arc::new(Slot {
-                control_token_hash,
-                session: Mutex::default(),
-                status: watch::channel(None).0,
-                observed_session: AtomicU64::new(0),
-                retired: AtomicBool::new(false),
-            })
+        let entry = match slots.entry(key(identity)) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                return match (&entry.get().auth, auth) {
+                    (Auth::Token(old), Auth::Token(new)) if *old == new => Ok(()),
+                    (Auth::SourceIp(old), Auth::SourceIp(new))
+                        if *old.borrow() == *new.borrow() =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(Error::Conflict),
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => entry,
+        };
+        entry.insert(Arc::new(Slot {
+            auth,
+            session: Mutex::default(),
+            status: watch::channel(None).0,
+            observed_session: AtomicU64::new(0),
+            retired: AtomicBool::new(false),
+        }));
+        Ok(())
+    }
+    /// Only the Start/Restore result may complete a waiting execution.
+    pub(crate) fn set_source_ip(&self, identity: &RuntimeIdentity, ip: Ipv4Addr) -> Result<()> {
+        let slot = self.slot(identity)?;
+        let Auth::SourceIp(expected) = &slot.auth else {
+            return Err(Error::Conflict);
+        };
+        expected.send_if_modified(|value| {
+            if slot.retired.load(Ordering::Acquire) || value.is_some() {
+                return false;
+            }
+            *value = Some(ip);
+            true
         });
-        if slot.control_token_hash != control_token_hash {
+        if *expected.borrow() != Some(ip) {
             return Err(Error::Conflict);
         }
         Ok(())
@@ -213,6 +256,9 @@ impl RuntimeControlHub {
             .and_then(|mut s| s.remove(&key(identity)));
         if let Some(slot) = slot {
             slot.retired.store(true, Ordering::Release);
+            if let Auth::SourceIp(ip) = &slot.auth {
+                ip.send_replace(None);
+            }
             if let Ok(mut session) = slot.session.lock() {
                 if let Some(old) = session.take() {
                     close(old);
@@ -480,57 +526,146 @@ impl pb::runtime_control_service_server::RuntimeControlService for RuntimeContro
         }
         let identity = status.identity.clone();
         // Do not disclose which executions are registered to unauthenticated peers.
-        let slot = self
-            .slot(&identity)
-            .and_then(|slot| {
-                verify_token(&slot.control_token_hash, &hello.token)?;
-                Ok(slot)
-            })
-            .map_err(|_| Status::unauthenticated("invalid execution credential"))?;
+        let invalid = || Status::unauthenticated("invalid execution credential");
+        let slot = self.slot(&identity).map_err(|_| invalid())?;
+        let waiting = match &slot.auth {
+            Auth::Token(hash) => {
+                verify_token(hash, &hello.token).map_err(|_| invalid())?;
+                None
+            }
+            Auth::SourceIp(ip) => {
+                let mut changes = ip.subscribe();
+                let expected = *changes.borrow_and_update();
+                match expected {
+                    Some(addr) if transport.peer() == IpAddr::V4(addr) => None,
+                    Some(_) => return Err(invalid()),
+                    None => Some(changes),
+                }
+            }
+        };
         let session_id = self
             .0
             .sequence
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
             .map_err(|_| Status::resource_exhausted("runtime stream sequence exhausted"))?;
         let (commands, receiver) = mpsc::channel(16);
-        {
-            let mut current = slot
-                .session
-                .lock()
-                .map_err(|_| Status::unavailable("runtime control lock poisoned"))?;
-            if slot.retired.load(Ordering::Acquire) {
-                return Err(Status::failed_precondition("execution retired"));
+        transport.claim(&identity).map_err(|error| match error {
+            Error::Conflict => {
+                Status::failed_precondition("runtime connection belongs to another execution")
             }
-            transport.claim(&identity).map_err(|error| match error {
-                Error::Conflict => {
-                    Status::failed_precondition("runtime connection belongs to another execution")
+            error => Status::unavailable(error.to_string()),
+        })?;
+        let session = Session {
+            id: session_id,
+            transport: Some(transport.clone()),
+            commands,
+            pending: HashMap::new(),
+        };
+        let hub = self.clone();
+        if let Some(changes) = waiting {
+            // Return headers immediately. Only this stream owns its unpublished snapshot.
+            tokio::spawn(async move {
+                if let Some(latest) =
+                    wait_for_ip(&slot, changes, &mut incoming, &session, status).await
+                {
+                    if hub.activate(&slot, session, latest).is_ok() {
+                        hub.consume(incoming, identity, slot, session_id).await;
+                        return;
+                    }
                 }
-                error => Status::unavailable(error.to_string()),
-            })?;
-            if let Some(mut old) = current.replace(Session {
-                id: session_id,
-                transport: Some(transport.clone()),
-                commands,
-                pending: HashMap::new(),
-            }) {
+                slot.close_unowned(&transport);
+            });
+        } else {
+            if self.activate(&slot, session, status).is_err() {
+                slot.close_unowned(&transport);
+                return Err(Status::failed_precondition(
+                    "invalid or retired runtime hello",
+                ));
+            }
+            tokio::spawn(async move {
+                hub.consume(incoming, identity, slot, session_id).await;
+            });
+        }
+        Ok(Response::new(ReceiverStream::new(receiver)))
+    }
+}
+
+// A claimed connection no longer has a registration deadline. Retire it on
+// cancellation or invalid input unless a newer stream owns the same socket.
+impl Slot {
+    fn close_unowned(&self, transport: &transport::Connection) {
+        if let Ok(current) = self.session.lock() {
+            if current
+                .as_ref()
+                .and_then(|session| session.transport.as_ref())
+                .is_some_and(|owner| owner.same(transport))
+            {
+                return;
+            }
+            transport.close();
+        }
+    }
+}
+
+async fn wait_for_ip(
+    slot: &Slot,
+    mut changes: watch::Receiver<Option<Ipv4Addr>>,
+    incoming: &mut tonic::Streaming<pb::RuntimeEvent>,
+    session: &Session,
+    mut latest: RuntimeStatus,
+) -> Option<RuntimeStatus> {
+    let peer = session.transport.as_ref()?.peer();
+    while !slot.retired.load(Ordering::Acquire) {
+        let event = tokio::select! {
+            biased;
+            _ = session.commands.closed() => return None,
+            changed = changes.changed() => {
+                changed.ok()?;
+                return (changes.borrow().map(IpAddr::V4) == Some(peer)).then_some(latest);
+            }
+            next = incoming.message() => next.ok()??,
+        };
+        let pb::runtime_event::Event::StatusJson(bytes) = event.event? else {
+            return None;
+        };
+        let update = decode_status(&bytes).ok()?;
+        if update.identity != latest.identity || update.revision < latest.revision {
+            return None;
+        }
+        latest = update;
+    }
+    None
+}
+
+impl RuntimeControlHub {
+    fn activate(&self, slot: &Slot, session: Session, status: RuntimeStatus) -> Result<()> {
+        let session_id = session.id;
+        let identity = status.identity.clone();
+        {
+            let mut current = slot.session.lock().map_err(poisoned)?;
+            if slot.retired.load(Ordering::Acquire)
+                || slot.observed_session.load(Ordering::Relaxed) > session_id
+                || current
+                    .as_ref()
+                    .is_some_and(|active| active.id > session_id)
+            {
+                return Err(Error::Conflict);
+            }
+            if let Some(mut old) = current.take() {
                 if old
                     .transport
                     .as_ref()
-                    .is_some_and(|previous| previous.same(&transport))
+                    .zip(session.transport.as_ref())
+                    .is_some_and(|(previous, transport)| previous.same(transport))
                 {
                     old.transport = None;
                 }
                 close(old);
             }
+            *current = Some(session);
             slot.status.send_replace(None);
         }
-        self.observe(&slot, session_id, status, &identity)
-            .map_err(|_| Status::failed_precondition("invalid runtime hello"))?;
-        let hub = self.clone();
-        tokio::spawn(async move {
-            hub.consume(incoming, identity, slot, session_id).await;
-        });
-        Ok(Response::new(ReceiverStream::new(receiver)))
+        self.observe(slot, session_id, status, &identity)
     }
 }
 
@@ -556,6 +691,7 @@ mod tests {
             phase: RuntimePhase::Running,
             checkpoint: None,
             requested_checkpoint: None,
+            supports_source_ip_control: false,
             requested_checkpoint_deadline_unix_millis: None,
             active_requests: 0,
             active_commands: 0,
@@ -705,6 +841,29 @@ mod tests {
         assert!(hub.is_empty());
     }
     #[test]
+    fn runtime_control_mode_is_explicit_and_defaults_to_token() {
+        use adx_core::ControlAuthMode::{SourceIp, Token};
+        for (extra, expected) in [
+            ("", Some(Token)),
+            (r#","auth_mode":"token""#, Some(Token)),
+            (r#","auth_mode":"source_ip""#, Some(SourceIp)),
+            (r#","auth_mod":"source_ip""#, Some(Token)),
+            (r#","auth_mode":"auto""#, None),
+            (r#","auth_mode":true"#, None),
+        ] {
+            let config = format!(
+                r#"{{"listen":"0.0.0.0:19003","advertised_address":"http://10.0.0.1:19003"{extra}}}"#
+            );
+            assert_eq!(
+                adx_core::compat::from_str::<StreamConfig>(&config)
+                    .ok()
+                    .map(|c| c.auth_mode),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn control_stream_configuration_needs_no_node_key() {
         let config = serde_json::from_str::<StreamConfig>(
             r#"{"listen":"127.0.0.1:19003","advertised_address":"http://127.0.0.1:19003"}"#,
@@ -725,6 +884,7 @@ mod tests {
     #[test]
     fn control_stream_rejects_hostname_and_rekey_of_live_execution() {
         let config = StreamConfig {
+            auth_mode: Default::default(),
             listen: "127.0.0.1:19003".parse().unwrap(),
             advertised_address: "http://node.example:19003".into(),
             _legacy_key_file: Default::default(),

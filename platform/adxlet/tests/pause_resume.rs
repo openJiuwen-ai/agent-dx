@@ -48,6 +48,7 @@ struct Backend {
     workload_ack_failures: Mutex<usize>,
     lose_workload_reply: Mutex<bool>,
     prepare_ids: Mutex<Vec<String>>,
+    prepare_supports_source_ip: std::sync::atomic::AtomicBool,
     prepare_pause_calls: Mutex<Vec<PreparePauseCall>>,
     restore_calls: Mutex<Vec<(adx_core::runtime::RestorePurpose, Option<String>)>>,
     restore_deadlines: Mutex<Vec<tokio::time::Instant>>,
@@ -108,6 +109,7 @@ struct Backend {
     workload_phase: Mutex<Option<adx_core::runtime::CheckpointPhase>>,
     background_restore: Mutex<bool>,
     last_control_token: Mutex<Option<String>>,
+    disconnect_on_retire: Mutex<Option<adxlet::control_stream::RuntimeControlHub>>,
     observe_proxy_activity: std::sync::atomic::AtomicBool,
 }
 type PreparePauseCall = (
@@ -213,7 +215,10 @@ impl RuntimeDriver for Backend {
         _: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<std::net::IpAddr> {
         self.event("start");
-        *self.last_control_token.lock().unwrap() = launch.control_token.map(str::to_owned);
+        *self.last_control_token.lock().unwrap() = match launch.control {
+            adxlet::LaunchControl::Token(token) => Some(token.to_owned()),
+            adxlet::LaunchControl::Disabled | adxlet::LaunchControl::SourceIp => None,
+        };
         if *self.fail_start.lock().unwrap() {
             return Err(Error::Unavailable("start rejected".into()));
         }
@@ -384,7 +389,7 @@ impl CheckpointCooperation for Backend {
         &self,
         _: &EnvironmentRecord,
         plan: adxlet::checkpoint::PreparePlan,
-    ) -> Result<()> {
+    ) -> Result<adxlet::checkpoint::PreparedCheckpoint> {
         if plan.preparation_deadline_unix_millis.is_some() {
             self.prepare_pause_calls.lock().unwrap().push((
                 plan.operation_id.clone(),
@@ -420,7 +425,11 @@ impl CheckpointCooperation for Backend {
         if *self.fail_prepare.lock().unwrap() {
             return Err(Error::Unavailable("prepare reply lost".into()));
         }
-        Ok(())
+        Ok(adxlet::checkpoint::PreparedCheckpoint {
+            supports_source_ip_control: self
+                .prepare_supports_source_ip
+                .load(std::sync::atomic::Ordering::Relaxed),
+        })
     }
     async fn workload_status(
         &self,
@@ -442,6 +451,7 @@ impl CheckpointCooperation for Backend {
                     }
                 }),
                 requested_checkpoint: Some(id),
+                supports_source_ip_control: false,
                 requested_checkpoint_deadline_unix_millis: *self
                     .workload_deadline_unix_millis
                     .lock()
@@ -617,8 +627,13 @@ impl Routes for Backend {
         self.event("activate");
         Ok(())
     }
-    async fn retire(&self, _: &EnvironmentRecord) -> Result<()> {
+    async fn retire(&self, record: &EnvironmentRecord) -> Result<()> {
         self.event("retire");
+        if let Some(hub) = self.disconnect_on_retire.lock().unwrap().take() {
+            hub.disconnect(&adxlet::runtime_control::RuntimeControlClient::identity(
+                record,
+            ))?;
+        }
         *self.runtime_unavailable.lock().unwrap() = false;
         Ok(())
     }
@@ -2097,6 +2112,9 @@ impl adxlet::checkpoint::SnapshotCatalog for Backend {
 async fn reusable_snapshot_survives_source_deletion_and_retries_without_checkpointing() {
     use adxlet::checkpoint::SnapshotRequest;
     let (_temp, backend, node, spec, assignment) = fixture();
+    backend
+        .prepare_supports_source_ip
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let h = node.environment(spec, assignment).unwrap();
     let created = h.create().await.unwrap();
     let request = SnapshotRequest {
@@ -2107,6 +2125,7 @@ async fn reusable_snapshot_survives_source_deletion_and_retries_without_checkpoi
         timeout_seconds: 60,
     };
     let saved = h.snapshot(request.clone()).await.unwrap();
+    assert!(saved.snapshot.supports_source_ip_control);
     assert_eq!(
         saved.snapshot.recovery_profile,
         backend
@@ -3000,6 +3019,7 @@ async fn recovery_with_unusable_checkpoint_settles_failed_without_image_start() 
         spec,
         assignment,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "environment-2".into(),
             ip: None,
@@ -3008,6 +3028,7 @@ async fn recovery_with_unusable_checkpoint_settles_failed_without_image_start() 
         revision: 1,
         resources_held: false,
         checkpoint: Some(adx_core::RestorePoint {
+            supports_source_ip_control: false,
             recovery_profile,
             id: "recovery".into(),
             source_runtime_id: "environment-1".into(),
@@ -3103,6 +3124,7 @@ async fn shared_recovery_fixture() -> (
         spec,
         assignment,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "environment-2".into(),
             ip: None,
@@ -3111,6 +3133,7 @@ async fn shared_recovery_fixture() -> (
         revision: 1,
         resources_held: false,
         checkpoint: Some(adx_core::RestorePoint {
+            supports_source_ip_control: false,
             id: "recovery".into(),
             source_runtime_id: "environment-1".into(),
             expires_at_unix_seconds: None,
@@ -3356,6 +3379,7 @@ async fn recovery_retries_publication_without_repeating_backend_restore() {
             spec,
             assignment,
             runtime: adx_core::Runtime {
+                control_auth: Default::default(),
                 control_token_hash: Some([1; 32]),
                 id: "environment-2".into(),
                 ip: None,
@@ -3364,6 +3388,7 @@ async fn recovery_retries_publication_without_repeating_backend_restore() {
             revision: 1,
             resources_held: false,
             checkpoint: Some(adx_core::RestorePoint {
+                supports_source_ip_control: false,
                 recovery_profile,
                 id: "recovery".into(),
                 source_runtime_id: "environment-1".into(),
@@ -3671,44 +3696,66 @@ async fn restart_retires_uncommitted_workload_checkpoint_without_recapture() {
 }
 
 #[tokio::test]
-async fn pause_retires_control_state_only_after_the_backend_stop_barrier() {
+async fn pause_revokes_control_before_stop_but_retains_capacity_until_confirmed() {
+    use adx_core::ControlAuthMode::{SourceIp, Token};
     use adxlet::{control_stream::RuntimeControlHub, runtime_control::RuntimeControlClient};
-    let (_temp, backend, node, spec, assignment) = fixture();
-    let hub = RuntimeControlHub::new(Duration::from_secs(2)).unwrap();
-    let node = node
-        .with_runtime_control(
-            RuntimeControlClient::new(1, Duration::from_secs(2))
-                .unwrap()
-                .with_stream(hub.clone()),
+    for mode in [Token, SourceIp] {
+        let (_temp, backend, node, spec, assignment) = fixture();
+        let hub = RuntimeControlHub::new(Duration::from_secs(2)).unwrap();
+        let node = node
+            .with_runtime_control(
+                RuntimeControlClient::new(1, Duration::from_secs(2))
+                    .unwrap()
+                    .with_stream(hub.clone())
+                    .with_auth_mode(mode),
+            )
+            .unwrap();
+        let handle = node.environment(spec, assignment).unwrap();
+        let created = handle.create().await.unwrap();
+        let identity = RuntimeControlClient::identity(&created.record);
+        assert_eq!(created.record.runtime.control_auth, mode);
+        if mode == Token {
+            hub.expect(
+                &identity,
+                created.record.runtime.control_token_hash.unwrap(),
+            )
+            .unwrap();
+        } else {
+            assert!(created.record.runtime.control_token_hash.is_none());
+        }
+        assert_eq!(hub.len(), 1);
+        let paused = handle.pause(pause(created.record.revision)).await.unwrap();
+        assert_eq!(paused.record.state, EnvironmentState::Paused);
+        assert!(
+            hub.is_empty(),
+            "stopped execution must not keep a control slot or reconnect authority"
+        );
+        assert!(hub.observed(&identity).is_err());
+
+        let running = handle.resume(resume(paused.record.revision)).await.unwrap();
+        let identity = RuntimeControlClient::identity(&running.record);
+        // The mock backend supplied no Execd capability. This is a legacy restore.
+        assert_eq!(running.record.runtime.control_auth, Token);
+        hub.expect(
+            &identity,
+            running.record.runtime.control_token_hash.unwrap(),
         )
         .unwrap();
-    let handle = node.environment(spec, assignment).unwrap();
-    let created = handle.create().await.unwrap();
-    let identity = RuntimeControlClient::identity(&created.record);
-    hub.expect(&identity, [1; 32]).unwrap();
-    let paused = handle.pause(pause(created.record.revision)).await.unwrap();
-    assert_eq!(paused.record.state, EnvironmentState::Paused);
-    assert!(
-        hub.is_empty(),
-        "stopped execution must not keep a control slot or reconnect authority"
-    );
-    assert!(hub.observed(&identity).is_err());
-
-    let running = handle.resume(resume(paused.record.revision)).await.unwrap();
-    let identity = RuntimeControlClient::identity(&running.record);
-    hub.expect(&identity, [1; 32]).unwrap();
-    *backend.fail_remove.lock().unwrap() = true;
-    let mut request = pause(running.record.revision);
-    request.operation_id = "pause-stop-unknown".into();
-    assert!(handle.pause(request).await.is_err());
-    assert_eq!(
-        hub.len(),
-        1,
-        "unknown backend stop must not discard control state"
-    );
-    *backend.fail_remove.lock().unwrap() = false;
-    handle.delete().await.unwrap();
-    assert!(hub.is_empty());
+        *backend.fail_remove.lock().unwrap() = true;
+        let mut request = pause(running.record.revision);
+        request.operation_id = "pause-stop-unknown".into();
+        assert!(handle.pause(request).await.is_err());
+        assert!(
+            hub.is_empty(),
+            "an uncertain stop cannot authorize reconnect"
+        );
+        assert!(hub.observed(&identity).is_err());
+        assert_ne!(node.used(), Resources::default());
+        *backend.fail_remove.lock().unwrap() = false;
+        handle.delete().await.unwrap();
+        assert!(hub.is_empty());
+        assert_eq!(node.used(), Resources::default());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -4364,6 +4411,7 @@ async fn workload_retry_case(failure: WorkloadRetryFailure) {
         failure: None,
         checkpoint: None,
         requested_checkpoint: None,
+        supports_source_ip_control: false,
         requested_checkpoint_deadline_unix_millis: None,
         active_requests: 1,
         active_commands: 0,
@@ -5552,7 +5600,7 @@ async fn restore_deadline_is_fixed_before_volume_preparation() {
     );
 }
 
-async fn pause_control_fixture() -> TickIdleControl {
+async fn pause_control_fixture(disconnect_on_retire: bool) -> TickIdleControl {
     use adx_protocol::{runtime as pb, runtime_stream::token_hash};
     use adxlet::{control_stream::RuntimeControlHub, runtime_control::RuntimeControlClient};
     use tokio::sync::mpsc;
@@ -5604,6 +5652,7 @@ async fn pause_control_fixture() -> TickIdleControl {
             .unwrap();
     let (send, receive) = mpsc::channel(16);
     let status = adx_core::runtime::RuntimeStatus {
+        supports_source_ip_control: false,
         required_services: Default::default(),
         identity: identity.clone(),
         revision: 1,
@@ -5631,7 +5680,59 @@ async fn pause_control_fixture() -> TickIdleControl {
         .unwrap()
         .into_inner();
     hub.wait_ready(&identity).await.unwrap();
+    if disconnect_on_retire {
+        *backend.disconnect_on_retire.lock().unwrap() = Some(hub);
+    }
     (temp, backend, handle, send, commands, server, status)
+}
+
+#[tokio::test]
+async fn pause_keeps_prepared_capability_after_control_disconnect() {
+    use adx_core::runtime::{CheckpointPhase, CheckpointStatus, RuntimePhase};
+    use adx_protocol::{runtime as pb, runtime_stream::ControlOperation};
+    let (_temp, backend, handle, send, mut commands, server, mut status) =
+        pause_control_fixture(true).await;
+    let revision = handle.sync().await.unwrap().record.revision;
+    let responder = async {
+        while let Some(command) = commands.message().await.unwrap() {
+            match serde_json::from_slice(&command.operation_json).unwrap() {
+                ControlOperation::Status => {}
+                ControlOperation::Prepare(request) => {
+                    status.revision += 1;
+                    status.phase = RuntimePhase::Prepared;
+                    status.supports_source_ip_control = true;
+                    status.checkpoint = Some(CheckpointStatus {
+                        operation_id: request.operation_id,
+                        phase: CheckpointPhase::Prepared,
+                        error: None,
+                    });
+                }
+                other => panic!("unexpected control operation: {other:?}"),
+            }
+            send.send(pb::RuntimeEvent {
+                event: Some(pb::runtime_event::Event::Reply(pb::RuntimeReply {
+                    request_id: command.request_id,
+                    status_json: serde_json::to_vec(&status).unwrap(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+            if status.phase == RuntimePhase::Prepared {
+                return;
+            }
+        }
+        panic!("control stream ended before Prepare");
+    };
+    let (paused, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(handle.pause(pause(revision)), responder)
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let record = paused.unwrap().record;
+    assert!(backend.disconnect_on_retire.lock().unwrap().is_none());
+    assert!(record.checkpoint.unwrap().supports_source_ip_control);
 }
 
 #[tokio::test]
@@ -5639,7 +5740,7 @@ async fn pause_prepare_timeout_aborts_with_independent_budget_and_confirms_runni
     use adx_protocol::runtime_stream::ControlOperation;
     use std::sync::atomic::{AtomicBool, Ordering};
     let (_temp, backend, handle, send, mut commands, server, initial) =
-        pause_control_fixture().await;
+        pause_control_fixture(false).await;
     let prepared = Arc::new(AtomicBool::new(false));
     let aborted = Arc::new(AtomicBool::new(false));
     let saw_preparing = Arc::new(AtomicBool::new(false));
@@ -5819,6 +5920,7 @@ async fn tick_idle_control_fixture() -> TickIdleControl {
             .unwrap();
     let (send, receive) = mpsc::channel(16);
     let status = adx_core::runtime::RuntimeStatus {
+        supports_source_ip_control: false,
         required_services: Default::default(),
         identity,
         revision: 1,

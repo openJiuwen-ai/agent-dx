@@ -747,6 +747,7 @@ mod tests {
         record.resources_held = false;
         record.checkpoint = Some(adx_core::RestorePoint {
             origin: None,
+            supports_source_ip_control: false,
             recovery_profile: Default::default(),
             id: "pause".into(),
             artifact: adx_core::CheckpointArtifact {

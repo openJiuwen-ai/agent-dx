@@ -4,15 +4,21 @@
 
 ## 建连与身份
 
-每条连接的首帧必须是 Hello，包含完整 RuntimeStatus 和执行凭证。adxlet 在 sandboxd Start/restore 前登记预期身份，故 Ready 可以早于 Start 的返回；重启对账仅为权威目录允许的执行重新登记。未登记执行不能因主动注册而获得归属或资源。
+每条连接的首帧必须是 Hello，包含完整 RuntimeStatus 和 Token 字段（来源 IP 模式为空）。adxlet 在 sandboxd Start/restore 前登记预期身份，故 Ready 可以早于 Start 的返回；重启对账仅为权威目录允许的执行重新登记。未登记执行不能因主动注册而获得归属或资源。
 
-adxlet 在调用后端前为每次新执行生成 32 字节安全随机数，编码为 64 个小写十六进制字符。启动参数只向 Execd 传递本次 Token。控制流按 {environment_id, runtime_id, ownership_generation} 查找预先登记的执行，用恒定时间比较 Hello 中 Token 原文的 SHA-256 摘要和登记值。校验成功前不得替换已有会话。
+默认的 `token` 模式下，adxlet 在调用后端前为每次新执行生成 32 字节安全随机数，编码为 64 个小写十六进制字符。启动参数只向 Execd 传递本次 Token。控制流按 {environment_id, runtime_id, ownership_generation} 查找预先登记的执行，用恒定时间比较 Hello 中 Token 原文的 SHA-256 摘要和登记值。校验成功前不得替换已有会话。
 
-Runtime.control_token_hash 是 32 字节摘要，与 Running 结果一起持久化。同一执行重连使用原 Token，启动对账从权威执行记录恢复摘要，不需要节点密钥文件。缺少摘要的 Running 记录不能接管。恢复、克隆与冷重启使用新的执行身份和随机 Token。普通用户规格不能覆盖控制地址或凭证。
+Token 模式下，Runtime.control_token_hash 是 32 字节摘要，与 Running 结果一起持久化。同一执行重连使用原 Token，启动对账从权威执行记录恢复摘要，不需要节点密钥文件。缺少摘要的 Running 记录不能接管。恢复、克隆与冷重启使用新的执行身份和随机 Token。普通用户规格不能覆盖控制地址或凭证。
 
-Hello 验证成功后的 Running 状态就是 Ready 通知。adxlet 等待通知并确认 sandboxd 执行仍在运行，随后应用 Relay 绑定和提交创建结果。创建就绪直接等待状态通知；正常生命周期订阅最新流状态，断流使观测失效并进入重连流程。同一身份的新连接替代旧连接；旧连接的迟到状态、结果和断线清理不能修改新连接。删除/失效清理及暂停确认后端停止后撤销预期身份，迟到重连被拒绝。恢复使用新 Runtime 身份登记，旧执行槽位不会跨恢复累积。
+`source_ip` 模式不使用 Token 或摘要。adxlet 按相同的执行三元组查找槽位，核对 TCP 对端与本次后端 Start/Restore 返回的执行 IPv4。IP 未知时先接受流，解除未注册连接的 5 秒限制，单独保存每条流的最新状态。等待期间不发命令、不发布 Ready，也不替换活动会话。地址确定后只激活来源匹配的流。启动失败、超时和退役关闭等待连接。两种模式互不回退，重连和接管沿用执行记录中的模式。同一 runtime_id 不允许修改模式。
 
-此端点独立于节点组件 RPC 的 mTLS 监听，当前使用节点私有网络内的 HTTP/2 和执行凭证，不读取组件证书。它不应暴露在公网；凭证不提供传输加密。部署需允许 Runtime 到本节点端点的网络访问。
+RuntimeStatus、Snapshot 和 RestorePoint 的 `supports_source_ip_control` 缺省为 false。新 Execd 上报 true。暂停和可复用快照保存 Prepare 成功回包中的能力位，随后断流不改变本次捕获的结果。恢复或克隆时由目标节点配置和该能力共同决定新执行的模式。缺少能力时使用新 Token。旧 Runtime 未写 `control_auth` 时按 Token 处理。
+
+冷重启使用当前部署的 Execd 时按节点配置选择。若仍绑定历史 Execd，只有上一执行已用来源 IP 且目标配置仍为 `source_ip` 时才能免 Token，否则生成新的执行 Token。
+
+Hello 验证成功后的 Running 状态就是 Ready 通知。adxlet 等待通知并确认 sandboxd 执行仍在运行，随后应用 Relay 绑定和提交创建结果。创建就绪直接等待状态通知；正常生命周期订阅最新流状态，断流使观测失效并进入重连流程。同一身份的新连接替代旧连接；旧连接的迟到状态、结果和断线清理不能修改新连接。删除、失效清理和暂停在释放执行地址前撤销预期身份，迟到重连被拒绝。恢复使用新 Runtime 身份登记，旧执行槽位不会跨恢复累积。
+
+此端点独立于节点组件 RPC 的 mTLS 监听，当前使用节点私有网络内的 HTTP/2 和执行级认证，不读取组件证书。它不应暴露在公网；凭证不提供传输加密。部署需允许 Runtime 到本节点端点的网络访问。
 
 ## 双向消息
 

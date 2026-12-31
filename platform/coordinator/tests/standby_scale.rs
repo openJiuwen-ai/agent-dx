@@ -84,6 +84,7 @@ async fn seed(redis: &common::Redis, count: usize) -> RedisStore {
         state: adx_core::EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "scale-000000-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
@@ -122,6 +123,7 @@ async fn seed(redis: &common::Redis, count: usize) -> RedisStore {
     let record = template.result.as_mut().unwrap();
     record.spec = template.spec.clone();
     record.snapshot_source = Some(adx_core::RestorePoint {
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         origin: Some(artifact.origin().unwrap()),
         id: artifact.id.clone(),

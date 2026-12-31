@@ -173,6 +173,9 @@ impl CheckpointCleanup {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestorePoint {
+    /// Captured Execd capability, never an authentication assertion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_source_ip_control: bool,
     #[serde(default)]
     pub origin: Option<crate::runtime::RuntimeIdentity>,
     /// Measured capture-time runtime and rootfs identity for cross-node recovery.

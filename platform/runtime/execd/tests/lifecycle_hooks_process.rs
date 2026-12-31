@@ -84,6 +84,7 @@ fn env_record(generation: u64) -> EnvironmentRecord {
         state: EnvironmentState::Running,
         revision: 1,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: format!("i-{generation}"),
             ip: Some("127.0.0.1".parse().unwrap()),

@@ -335,7 +335,13 @@ message WorkspaceQuota {
   uint64 sampled_at_unix_millis = 4;
 }
 
+enum ControlAuthMode {
+  CONTROL_AUTH_MODE_TOKEN = 0;
+  CONTROL_AUTH_MODE_SOURCE_IP = 1;
+}
+
 message Runtime {
+  ControlAuthMode control_auth = 4;
   string id = 1;
   string ip = 2;
   // SHA-256 of the execution's control token, never the bearer token itself.
@@ -446,7 +452,7 @@ message CheckpointArtifact { string storage = 1; string location = 2; uint64 siz
 
 message RuntimeIdentity { string environment_id = 1; string runtime_id = 2; uint64 ownership_generation = 3; }
 
-message RestorePoint { RuntimeIdentity origin = 5; string id = 1; CheckpointArtifact artifact = 2; optional uint64 expires_at_unix_seconds = 3; string source_runtime_id = 4; map<string,string> recovery_profile = 6; }
+message RestorePoint { RuntimeIdentity origin = 5; string id = 1; CheckpointArtifact artifact = 2; optional uint64 expires_at_unix_seconds = 3; string source_runtime_id = 4; map<string,string> recovery_profile = 6; bool supports_source_ip_control = 7; }
 
 enum LifecycleKind { LIFECYCLE_KIND_UNSPECIFIED = 0; LIFECYCLE_KIND_PAUSE = 1; LIFECYCLE_KIND_RESUME = 2; LIFECYCLE_KIND_SNAPSHOT = 3; LIFECYCLE_KIND_NETWORK = 4; LIFECYCLE_KIND_RELOAD = 5; }
 enum RestorePurpose {

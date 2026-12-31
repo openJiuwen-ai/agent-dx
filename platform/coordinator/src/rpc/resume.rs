@@ -1042,6 +1042,7 @@ mod tests {
                 size_bytes: 1,
             },
             expires_at_unix_seconds: None,
+            supports_source_ip_control: false,
             recovery_profile: Default::default(),
             origin: None,
         });

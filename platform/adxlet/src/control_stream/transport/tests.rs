@@ -62,6 +62,7 @@ fn status() -> RuntimeStatus {
         phase: RuntimePhase::Running,
         checkpoint: None,
         requested_checkpoint: None,
+        supports_source_ip_control: false,
         requested_checkpoint_deadline_unix_millis: None,
         required_services: Default::default(),
         failure: None,
@@ -78,6 +79,16 @@ async fn connected_client(
     pb::runtime_control_service_client::RuntimeControlServiceClient<tonic::transport::Channel>,
     Arc<Notify>,
 ) {
+    connected_client_from(address, std::net::Ipv4Addr::LOCALHOST).await
+}
+
+async fn connected_client_from(
+    address: std::net::SocketAddr,
+    source: std::net::Ipv4Addr,
+) -> (
+    pb::runtime_control_service_client::RuntimeControlServiceClient<tonic::transport::Channel>,
+    Arc<Notify>,
+) {
     let closed = Arc::new(Notify::new());
     let observer = closed.clone();
     let channel = tonic::transport::Endpoint::new(format!("http://{address}"))
@@ -86,7 +97,11 @@ async fn connected_client(
             let closed = observer.clone();
             async move {
                 Ok::<_, io::Error>(TokioIo::new(ObservedIo {
-                    stream: TcpStream::connect(address).await?,
+                    stream: {
+                        let socket = tokio::net::TcpSocket::new_v4()?;
+                        socket.bind((source, 0).into())?;
+                        socket.connect(address).await?
+                    },
                     closed,
                 }))
             }
@@ -368,5 +383,146 @@ async fn tcp_peer_without_a_runtime_hello_is_closed_without_http2_keepalive() {
         completion.is_ok(),
         "An unregistered TCP peer must not survive indefinitely before HTTP/2/Hello completes"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn early_source_ip_hello_is_not_a_session_and_retires_with_slot() {
+    let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
+    let state = status();
+    let id = &state.identity;
+    hub.expect_source_ip(id, None).unwrap();
+    assert!(hub.expect(id, [1; 32]).is_err());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(hub.clone().serve(listener));
+    let (mut client, closed) = connected_client(address).await;
+    let peer = hello(&mut client, "", &state).await.unwrap();
+    assert!(hub.observed(id).unwrap().is_none());
+    assert!(hub
+        .request(id, adx_protocol::runtime_stream::ControlOperation::Status)
+        .await
+        .is_err());
+    hub.retire(id);
+    tokio::time::timeout(Duration::from_secs(2), closed.notified())
+        .await
+        .unwrap();
+    drop(peer);
+    server.abort();
+}
+
+#[tokio::test]
+async fn source_ip_promotes_newest_matching_stream_after_registration_deadline() {
+    let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
+    let mut state = status();
+    let id = state.identity.clone();
+    hub.expect_source_ip(&id, None).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(hub.clone().serve(listener));
+    // Production addresses are validated by Runtime::source_ipv4 before binding.
+    let (mut a, _) = connected_client(([127, 0, 0, 1], port).into()).await;
+    let (mut b, closed) = connected_client(([127, 0, 0, 1], port).into()).await;
+    let first = hello(&mut a, "", &state).await.unwrap();
+    state.revision = 2;
+    let second = hello(&mut b, "", &state).await.unwrap();
+    let mut updates = hub.subscribe(&id).unwrap();
+    assert!(updates.borrow().is_none());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    hub.set_source_ip(&id, std::net::Ipv4Addr::LOCALHOST)
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        updates.wait_for(|s| s.as_ref().is_some_and(|s| s.revision == 2)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(hub.set_source_ip(&id, [10, 0, 0, 2].into()).is_err());
+    assert_eq!(hub.observed(&id).unwrap(), Some(state.clone()));
+    hub.retire(&id);
+    tokio::time::timeout(Duration::from_secs(2), closed.notified())
+        .await
+        .unwrap();
+    drop((first, second));
+
+    // Reallocating the same address must not transfer the old identity or state.
+    let mut next = status();
+    next.identity.runtime_id.push_str("-next");
+    hub.expect_source_ip(&next.identity, Some(std::net::Ipv4Addr::LOCALHOST))
+        .unwrap();
+    let (mut reused, _) = connected_client(([127, 0, 0, 1], port).into()).await;
+    let stale = hello(&mut reused, "", &state).await.err().unwrap();
+    assert_eq!(stale.code(), tonic::Code::Unauthenticated);
+    assert!(hub.observed(&next.identity).unwrap().is_none());
+    let current = hello(&mut reused, "", &next).await.unwrap();
+    assert_eq!(hub.observed(&next.identity).unwrap(), Some(next.clone()));
+    hub.retire(&next.identity);
+    drop(current);
+
+    hub.expect_source_ip(&id, Some([10, 0, 0, 3].into()))
+        .unwrap();
+    let (mut c, _) = connected_client(([127, 0, 0, 1], port).into()).await;
+    let error = hello(&mut c, &"07".repeat(32), &state).await.err().unwrap();
+    assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    assert!(hub.observed(&id).unwrap().is_none());
+    server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wrong_source_cannot_displace_a_waiting_or_active_peer() {
+    let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
+    let state = status();
+    let id = &state.identity;
+    hub.expect_source_ip(id, None).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(hub.clone().serve(listener));
+    let (mut client, _) = connected_client(address).await;
+    let valid = hello(&mut client, "", &state).await.unwrap();
+    let other = [127, 0, 0, 2].into();
+    let (mut peer, closed) = connected_client_from(address, other).await;
+    let mut wrong = state.clone();
+    wrong.revision = 9;
+    let waiting = hello(&mut peer, &"07".repeat(32), &wrong).await.unwrap();
+    let mut updates = hub.subscribe(id).unwrap();
+    hub.set_source_ip(id, std::net::Ipv4Addr::LOCALHOST)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), closed.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), updates.wait_for(Option::is_some))
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut late, _) = connected_client_from(address, other).await;
+    let error = hello(&mut late, &"07".repeat(32), &wrong)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    assert_eq!(hub.observed(id).unwrap(), Some(state.clone()));
+    hub.retire(id);
+    drop((valid, waiting));
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancelled_waiter_releases_claimed_transport_before_start_returns() {
+    let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
+    let state = status();
+    hub.expect_source_ip(&state.identity, None).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(hub.clone().serve(listener));
+    let (mut client, closed) = connected_client(address).await;
+    drop(hello(&mut client, "", &state).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), closed.notified())
+        .await
+        .unwrap();
+    assert!(hub.observed(&state.identity).unwrap().is_none());
     server.abort();
 }

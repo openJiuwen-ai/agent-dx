@@ -393,6 +393,10 @@ impl RuntimeHooks {
             if key == "EXECD_HTTP_TOKEN" {
                 continue;
             }
+            if key == "ADX_RUNTIME_CONTROL_TOKEN" && value.is_empty() {
+                std::env::remove_var(key);
+                continue;
+            }
             std::env::set_var(key, value);
         }
         if let Some(token) = environment.get("EXECD_HTTP_TOKEN") {

@@ -448,6 +448,7 @@ mod tests {
         })).unwrap();
         let profile = crate::rpc::recovery_test_profile::qualify(&mut stored.spec);
         let point = adx_core::RestorePoint {
+            supports_source_ip_control: false,
             recovery_profile: profile.clone(),
             origin: None,
             id: "checkpoint".into(),

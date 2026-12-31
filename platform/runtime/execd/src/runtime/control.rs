@@ -135,6 +135,7 @@ impl Controller {
                     phase: RuntimePhase::Running,
                     checkpoint: None,
                     requested_checkpoint: None,
+                    supports_source_ip_control: true,
                     requested_checkpoint_deadline_unix_millis: None,
                     active_requests: 0,
                     active_commands: 0,

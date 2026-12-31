@@ -109,6 +109,7 @@ impl pb::node_service_server::NodeService for SourceNode {
                     id: operation.operation_id.clone(),
                     artifact,
                     origin: None,
+                    supports_source_ip_control: false,
                     recovery_profile: Default::default(),
                     expires_at_unix_seconds: None,
                     source_runtime_id: record.runtime.id.clone(),
@@ -592,6 +593,7 @@ fn running_record() -> EnvironmentRecord {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "environment-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),

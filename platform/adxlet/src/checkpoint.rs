@@ -49,6 +49,12 @@ pub struct ResumeRequest {
     pub expected_revision: u64,
 }
 
+/// Capabilities confirmed by this Prepare reply survive a later disconnect.
+#[derive(Default)]
+pub struct PreparedCheckpoint {
+    pub supports_source_ip_control: bool,
+}
+
 #[derive(Clone)]
 pub struct PreparePlan {
     pub operation_id: String,
@@ -122,7 +128,11 @@ pub trait CheckpointCooperation: Send + Sync {
         ))
     }
     /// Single checkpoint preparation entry with its fixed phase deadline.
-    async fn prepare_plan(&self, record: &EnvironmentRecord, plan: PreparePlan) -> Result<()>;
+    async fn prepare_plan(
+        &self,
+        record: &EnvironmentRecord,
+        plan: PreparePlan,
+    ) -> Result<PreparedCheckpoint>;
     /// Resolve a failed snapshot prepare before any backend dispatch. An error
     /// leaves the outcome unknown and the original reservation in place.
     async fn rollback_snapshot_prepare(
@@ -156,7 +166,11 @@ pub(crate) fn abort_deadline(operation_timeout: std::time::Duration) -> tokio::t
 }
 #[async_trait]
 impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
-    async fn prepare_plan(&self, record: &EnvironmentRecord, plan: PreparePlan) -> Result<()> {
+    async fn prepare_plan(
+        &self,
+        record: &EnvironmentRecord,
+        plan: PreparePlan,
+    ) -> Result<PreparedCheckpoint> {
         let status = self.status_until(record, plan.deadline).await?;
         let request = adx_core::runtime::PrepareCheckpoint {
             idle_revision: plan.idle_revision,
@@ -168,7 +182,9 @@ impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
         };
         self.prepare_request_until(record, request, plan.deadline)
             .await
-            .map(|_| ())
+            .map(|status| PreparedCheckpoint {
+                supports_source_ip_control: status.supports_source_ip_control,
+            })
     }
     async fn workload_status(
         &self,

@@ -158,6 +158,7 @@ async fn check_prepare_failure(outcome: Outcome) {
     let handle = node.environment(spec, assignment).unwrap();
     let source = handle.create().await.unwrap().record;
     let mut status = RuntimeStatus {
+        supports_source_ip_control: false,
         identity: RuntimeControlClient::identity(&source),
         revision: 1,
         phase: RuntimePhase::Running,
