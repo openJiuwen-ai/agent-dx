@@ -137,6 +137,9 @@ impl Controller {
     }
 
     pub(super) async fn workload_checkpoint(&mut self) -> Result<bool> {
+        if self.snapshot_release_pending() {
+            return Ok(false);
+        }
         // Runtime events and monitoring bypass lifecycle request replay. Defer
         // their capture too: preparation cleanup must not release a pending
         // reusable snapshot's staged reservation or retained input holds.

@@ -95,6 +95,8 @@ struct Backend {
     fail_prepare: Mutex<bool>,
     fail_abort: Mutex<bool>,
     fail_discard: Mutex<bool>,
+    discard_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    discarded: tokio::sync::Notify,
     strict_revision: Mutex<bool>,
     fail_remove: Mutex<bool>,
     remove_then_timeout: Mutex<bool>,

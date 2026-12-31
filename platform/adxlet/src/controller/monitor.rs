@@ -72,7 +72,13 @@ impl Controller {
                     usage,
                 );
             }
-            if self.workload_checkpoint().await? {
+            if self.snapshot_release_pending() {
+                // Keep monitoring health even if the sink is still unavailable.
+                if let Err(error) = self.release_unpublished_snapshot().await {
+                    self.retry_lifecycle();
+                    adx_observability::warn!(%error, "snapshot reservation release pending");
+                }
+            } else if self.workload_checkpoint().await? {
                 return Ok(());
             }
             // A lost Prepare reply can leave a healthy guest behind its barrier.

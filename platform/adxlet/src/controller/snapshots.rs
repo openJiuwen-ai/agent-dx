@@ -47,6 +47,14 @@ pub(super) struct SnapshotPublication {
     stage: PublicationStage,
 }
 
+// Scoped to the live execution by LifecycleEvents. Only a failed initial
+// publication can authorize replay across the reservation's own revisions.
+pub(super) struct SnapshotRetry {
+    request: SnapshotRequest,
+    revision: u64,
+    release_pending: bool,
+}
+
 // A release published in the background can still answer the original caller.
 // It no longer owns an artifact or blocks a new lifecycle operation.
 pub(super) struct SnapshotRejection {
@@ -232,11 +240,33 @@ impl Controller {
             Err(Error::NotFound) => (),
             Err(error) => return Err(error),
         }
-        self.replay_operation(
-            &request.operation_id,
-            request.expected_revision,
-            LifecycleKind::Snapshot,
-        )?;
+        // A retry may beat the background release. Finish it first, then
+        // validate at the released revision. Keep the caller's original
+        // revision for the operation record and API Server acknowledgement.
+        let expected = match self.events.snapshot_retry.as_deref() {
+            Some(retry) if retry.request.operation_id == request.operation_id => {
+                if retry.revision != self.record.revision || !same_request(&retry.request, &request)
+                {
+                    return Err(Error::Conflict);
+                }
+                if retry.release_pending {
+                    // A blocking store can remove the directory even if its
+                    // future is dropped. Finish local release before timing out.
+                    self.discard_unpublished_snapshot().await?;
+                    let timed_out =
+                        || Error::Unavailable("snapshot reservation release timed out".into());
+                    if Instant::now() >= deadline {
+                        return Err(timed_out());
+                    }
+                    tokio::time::timeout_at(deadline, self.publish_snapshot_release())
+                        .await
+                        .map_err(|_| timed_out())??;
+                }
+                self.record.revision
+            }
+            _ => request.expected_revision,
+        };
+        self.replay_operation(&request.operation_id, expected, LifecycleKind::Snapshot)?;
 
         // Validate names before any lifecycle mutation.
         let mut snapshot = Snapshot::new_with_kind(
@@ -264,6 +294,9 @@ impl Controller {
         )
         .await
         .map_err(|_| Error::Unavailable("snapshot timed out preparing Execd".into()))??;
+        // A replay may already have sent Prepare. Publication failure only
+        // proves the guest was untouched for a newly allocated slot.
+        let fresh = self.capture_preparation.is_none();
         // Capture directly for the reusable Snapshot. It never owns an anonymous restore point.
         let staged = self
             .capture_directory(
@@ -276,7 +309,17 @@ impl Controller {
         self.reserve_running_inputs(&policy, services.store.as_ref(), &staged, false)
             .await?;
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
-        self.publish_snapshot_state(deadline).await?;
+        if let Err(error) = self.publish_snapshot_state(deadline).await {
+            if fresh {
+                self.events.snapshot_retry = Some(Box::new(SnapshotRetry {
+                    request,
+                    revision: self.record.revision,
+                    release_pending: true,
+                }));
+                self.retry_lifecycle();
+            }
+            return Err(error);
+        }
         let prepared = services
             .cooperation
             .prepare_plan(
@@ -393,6 +436,51 @@ impl Controller {
             stage: PublicationStage::Captured(policy),
         });
         self.finish_snapshot_publication(deadline).await
+    }
+
+    pub(super) fn snapshot_release_pending(&self) -> bool {
+        self.events
+            .snapshot_retry
+            .as_ref()
+            .is_some_and(|r| r.release_pending)
+    }
+
+    pub(super) async fn release_unpublished_snapshot(&mut self) -> Result<()> {
+        self.discard_unpublished_snapshot().await?;
+        self.publish_snapshot_release().await
+    }
+
+    async fn discard_unpublished_snapshot(&mut self) -> Result<()> {
+        if let Some((_, staged)) = self.capture_preparation.clone() {
+            let services = self.services.checkpoint.clone().ok_or(Error::Conflict)?;
+            self.discard_unstarted_capture(services.store.as_ref(), &staged)
+                .await?;
+            // The reservation may already be journaled or accepted remotely.
+            // Retry its removal at one newer revision even after a lost reply.
+            let previous = self.record.revision;
+            self.record.revision = previous.checked_add(1).ok_or(Error::Conflict)?;
+            self.durability = None;
+            if let Some(retry) = &mut self.events.snapshot_retry {
+                if retry.revision == previous {
+                    retry.revision = self.record.revision;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn publish_snapshot_release(&mut self) -> Result<()> {
+        // The local journal can still contain the reservation. Keep capture
+        // blocked until the Coordinator accepts the release at this revision.
+        if self.replay_or_sync().await?.durability != Durability::Published {
+            return Err(Error::Unavailable(
+                "snapshot reservation release pending".into(),
+            ));
+        }
+        if let Some(retry) = &mut self.events.snapshot_retry {
+            retry.release_pending = false;
+        }
+        Ok(())
     }
 
     async fn finish_snapshot_publication(&mut self, deadline: Instant) -> Result<SnapshotResult> {

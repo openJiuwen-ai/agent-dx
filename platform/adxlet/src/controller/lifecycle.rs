@@ -282,6 +282,12 @@ impl Controller {
         revision: u64,
         kind: LifecycleKind,
     ) -> Result<std::path::PathBuf> {
+        // The failed publication still owns its stage until the release commits.
+        if self.snapshot_release_pending() {
+            return Err(Error::Unavailable(
+                "snapshot reservation release pending".into(),
+            ));
+        }
         if let Some((op, path)) = &self.capture_preparation {
             if op.id == id && op.expected_revision == revision && op.kind == kind {
                 return Ok(path.clone());
@@ -295,6 +301,7 @@ impl Controller {
         }
         self.check_capture_turn(services, id).await?;
         let path = services.store.begin_capture().await?;
+        self.events.snapshot_retry = None;
         self.capture_preparation = Some((
             CompletedOperation {
                 id: id.into(),
