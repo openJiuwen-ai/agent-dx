@@ -2453,11 +2453,9 @@ impl Sandboxd {
         let output = path.to_owned();
         let request = move |remaining: Duration| {
             let mut body = capture.clone();
-            body.timeout_seconds = body.timeout_seconds.min(
-                u32::try_from(remaining.as_secs())
-                    .unwrap_or(u32::MAX)
-                    .max(1),
-            );
+            body.timeout_seconds = body
+                .timeout_seconds
+                .min(checkpoint_timeout_seconds(remaining));
             let mut req = Request::new(body);
             req.metadata_mut().insert(
                 "x-checkpoint-retention",
@@ -2470,10 +2468,9 @@ impl Sandboxd {
         // Retain the operation guard on caller cancellation, as with Start.
         *state = StartState::Uncertain;
         tokio::spawn(async move {
-            let mut first = request(duration);
             // Keep the optional metadata lookup under the same cancellation
             // guard as dispatch. A slow mount must not strand a prepared guest.
-            let root = if let Some(expected) = &receipt {
+            let (first, root) = if let Some(expected) = &receipt {
                 let root =
                     tokio::time::timeout_at(deadline, inventory::private_root(&expected.output))
                         .await
@@ -2487,7 +2484,7 @@ impl Sandboxd {
                     *state = StartState::CaptureReply(output, Err(failure.clone()));
                     return Err(failure);
                 }
-                first.set_timeout(remaining);
+                let mut first = request(remaining);
                 if let (Some(value), Ok(attempt)) = (
                     root.and_then(|(dev, ino)| format!("{dev}:{ino}").parse().ok()),
                     expected.attempt.parse(),
@@ -2497,9 +2494,9 @@ impl Sandboxd {
                         .metadata_mut()
                         .insert("x-checkpoint-attempt-v1", attempt);
                 }
-                root
+                (first, root)
             } else {
-                None
+                (request(duration), None)
             };
             let mut result = client.checkpoint(first).await;
             // Only an acknowledged pending stop permits replay. A lost
@@ -2576,6 +2573,15 @@ impl Sandboxd {
     }
 }
 
+// The RPC deadline stays precise. Round the whole-second body up so an
+// optional stat cannot turn a two-second request into a one-second one.
+fn checkpoint_timeout_seconds(remaining: Duration) -> u32 {
+    let seconds = remaining
+        .as_secs()
+        .saturating_add(u64::from(remaining.subsec_nanos() != 0));
+    u32::try_from(seconds).unwrap_or(u32::MAX).max(1)
+}
+
 fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::RuntimeFailure {
     use adx_core::RuntimeFailureReason::{Exited, OomKilled, RuntimeStopped};
     let result = response.get_ref();
@@ -2605,6 +2611,16 @@ fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::
 mod tests {
     use super::*;
     use prost::Message;
+
+    #[test]
+    fn checkpoint_body_uses_the_remaining_budget_after_output_lookup() {
+        for (ms, expected) in [(1, 1), (1000, 1), (1001, 2), (59001, 60), (42100, 43)] {
+            assert_eq!(
+                checkpoint_timeout_seconds(Duration::from_millis(ms)),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn vm_bootstrap_advertises_the_selected_drive_alongside_bind() {

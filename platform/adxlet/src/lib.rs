@@ -203,10 +203,11 @@ impl From<Error> for CaptureFailure {
 pub type CaptureResult = std::result::Result<(), CaptureFailure>;
 
 /// Ephemeral proof for the exact, exclusively reserved execution-v2 output.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReservedInventory {
     dependencies_sha256: [u8; 32],
-    tree: checkpoint::SyncedInventory,
+    // A matching declaration still binds a reply that requires full seal.
+    tree: Option<Arc<checkpoint::SyncedInventory>>,
 }
 pub type ReservedCaptureResult = std::result::Result<Option<ReservedInventory>, CaptureFailure>;
 

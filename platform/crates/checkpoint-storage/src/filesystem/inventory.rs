@@ -29,12 +29,15 @@ pub struct SyncedEntry {
 }
 
 impl SyncedInventory {
-    fn verified_manifest(&self, root: &Path) -> Result<Vec<u8>> {
-        if self.size_bytes == 0 || self.entries.is_empty() || self.entries.len() > 512 {
+    pub const MAX_ENTRIES: usize = 512;
+
+    /// Check the declaration's shape, without authorizing publication or
+    /// accessing the filesystem. A full seal must still inspect the output.
+    pub fn validate_layout(&self) -> Result<()> {
+        if self.size_bytes == 0 || self.entries.is_empty() {
             return Err(Error::Conflict);
         }
         let mut seen = BTreeMap::new();
-        let mut files = Vec::new();
         let mut total = 0u64;
         for (i, e) in self.entries.iter().enumerate() {
             let name = e.path.as_str();
@@ -52,9 +55,28 @@ impl SyncedInventory {
                     return Err(Error::Conflict);
                 }
             }
-            if seen.insert(name, e.directory).is_some() {
+            if e.inode == 0
+                || (e.directory && e.size_bytes != 0)
+                || seen.insert(name, e.directory).is_some()
+            {
                 return Err(Error::Conflict);
             }
+            total = total.checked_add(e.size_bytes).ok_or(Error::Conflict)?;
+        }
+        if total != self.size_bytes {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    fn verified_manifest(&self, root: &Path) -> Result<Vec<u8>> {
+        if self.entries.len() > Self::MAX_ENTRIES {
+            return Err(Error::Conflict);
+        }
+        self.validate_layout()?;
+        let mut files = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            let name = e.path.as_str();
             // Parent-first, one no-follow lookup per entry, no directory enumeration.
             let path = if i == 0 {
                 root.to_owned()
@@ -64,7 +86,6 @@ impl SyncedInventory {
             let m = fs::symlink_metadata(path).map_err(io_error)?;
             let ns = |sec: i64, nsec: i64| i128::from(sec) * 1_000_000_000 + i128::from(nsec);
             if m.dev() != self.device
-                || e.inode == 0
                 || m.ino() != e.inode
                 || ns(m.mtime(), m.mtime_nsec()) != i128::from(e.mtime_ns)
                 || ns(m.ctime(), m.ctime_nsec()) != i128::from(e.ctime_ns)
@@ -73,24 +94,20 @@ impl SyncedInventory {
                 return Err(Error::Conflict);
             }
             if e.directory {
-                if !m.is_dir() || e.size_bytes != 0 {
+                if !m.is_dir() {
                     return Err(Error::Conflict);
                 }
             } else {
                 if !m.is_file() || m.nlink() != 1 || e.size_bytes != m.len() {
                     return Err(Error::Conflict);
                 }
-                total = total.checked_add(e.size_bytes).ok_or(Error::Conflict)?;
                 files.push((PathBuf::from(name), e.size_bytes));
             }
-        }
-        if total != self.size_bytes {
-            return Err(Error::Conflict);
         }
         files.sort();
         let bytes = serde_json::to_vec(&Manifest {
             version: 1,
-            size_bytes: total,
+            size_bytes: self.size_bytes,
             files,
         })
         .map_err(io_error)?;
