@@ -184,3 +184,32 @@ result = {
 open(path, 'w').write(json.dumps(result, indent=2) + '\n')
 print(json.dumps(result, indent=2))
 PY
+
+# One-off offline replay for nightly 437 on the image maintenance worker.
+if [[ ${1:-rust} == python ]]; then
+  baseline=dabc8ff344f0506c4bdf52e0792b204b573f5ed0
+  original=$(python3 -c 'import json; print(json.load(open("build/images/python-environment.json"))["ci_image"])')
+  [[ $(git rev-parse HEAD^) == "$baseline" ]]
+  docker pull "$original"
+  for run in before after; do
+    revision=$baseline
+    image=$original
+    if [[ $run == after ]]; then
+      revision=$BUILDKITE_COMMIT
+      image=$published
+    fi
+    echo "--- Offline SDK replay: $run $revision $image"
+    code=0
+    git archive "$revision" | docker run --rm -i --network none --platform "$platform" \
+      -e "BUILDKITE_COMMIT=$revision" -e BUILDKITE_BUILD_ID -w /workspace "$image" \
+      bash -ec 'tar -xf -; ls /opt/adx-python-wheels; bash build/sdk/ci.sh; /tmp/adx-sdk-install/bin/python -m pip check; cat out/buildkite/sdk/install-smoke.json' \
+      2>&1 | tee "$output/replay-$run.log" || code=$?
+    echo "$code" | tee "$output/replay-$run.rc"
+    if [[ $run == before ]]; then
+      [[ "$code" == 1 ]]
+      grep -F 'No matching distribution found for certifi>=2026.10.18' "$output/replay-$run.log"
+    elif [[ "$code" != 0 ]]; then
+      exit "$code"
+    fi
+  done
+fi
