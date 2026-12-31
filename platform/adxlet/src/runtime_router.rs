@@ -302,6 +302,17 @@ impl RuntimeDriver for RuntimeRouter {
             .running_capture_reply(id, path)
             .await
     }
+    async fn checkpoint_reserved_snapshot(
+        &self,
+        id: &str,
+        path: &Path,
+        timeout: Duration,
+    ) -> crate::ReservedCaptureResult {
+        self.owner(id)
+            .await?
+            .checkpoint_reserved_snapshot(id, path, timeout)
+            .await
+    }
     async fn checkpoint_running(
         &self,
         id: &str,

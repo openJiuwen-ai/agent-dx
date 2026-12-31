@@ -1,4 +1,7 @@
 //! Direct filesystem access: capture and restore keep the same pathname.
+pub(super) mod inventory;
+#[cfg(test)]
+mod inventory_tests;
 mod mount;
 use super::{io_error, scan, CheckpointAccess, RestoreAccess};
 use adx_core::{CheckpointArtifact, Error, Result};
@@ -401,6 +404,16 @@ impl CheckpointAccess for FilesystemCheckpointStore {
             })
         })
         .await
+    }
+    async fn seal_inventory(
+        &self,
+        staged: &Path,
+        inventory: &inventory::SyncedInventory,
+    ) -> Result<(CheckpointArtifact, RestoreAccess)> {
+        let staged = staged.to_owned();
+        let inventory = inventory.clone();
+        self.blocking(move |store| store.publish_inventory(staged, inventory))
+            .await
     }
     async fn prepare_restore(&self, artifact: &CheckpointArtifact) -> Result<RestoreAccess> {
         let identity = artifact.clone();
