@@ -58,6 +58,7 @@ async fn deleting_after_many_shared_workload_captures_only_submits_the_last_poin
 }
 
 struct ReservedStore {
+    backend: Arc<Backend>,
     local: LocalCheckpointStore,
     root: PathBuf,
     fail_retention: bool,
@@ -85,6 +86,10 @@ impl CheckpointAccess for ReservedStore {
         self.local.begin_capture().await
     }
     async fn capture_references(&self, path: &Path) -> Result<Vec<CheckpointArtifact>> {
+        // The filesystem store resolves the staged path before returning its ID.
+        if !path.is_dir() {
+            return Err(Error::NotFound);
+        }
         Ok(vec![CheckpointArtifact {
             storage: "shared".into(),
             scope: SCOPE.into(),
@@ -93,7 +98,14 @@ impl CheckpointAccess for ReservedStore {
         }])
     }
     async fn discard_staged(&self, path: &Path) -> Result<()> {
-        self.local.discard_staged(path).await
+        self.local.discard_staged(path).await?;
+        // A blocking removal can finish before its acknowledgement is polled.
+        let gate = self.backend.discard_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            self.backend.discarded.notify_one();
+            gate.notified().await;
+        }
+        Ok(())
     }
     async fn retain_staged(&self, path: &Path) -> Result<CheckpointArtifact> {
         if self.fail_retention {
@@ -137,6 +149,7 @@ fn shared_node_with_control(
         .declared_capture
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let store = ReservedStore {
+        backend: backend.clone(),
         local: LocalCheckpointStore::new(temp.path().into()).unwrap(),
         root: temp.path().into(),
         fail_retention,
@@ -155,6 +168,224 @@ fn shared_node_with_control(
     node.update_capacity(spec.resources, Duration::from_secs(60))
         .unwrap();
     node
+}
+
+#[tokio::test]
+async fn failed_snapshot_reservation_publication_releases_before_next_capture() {
+    for (journaled, slow_discard) in [(false, false), (true, false), (false, true)] {
+        let (temp, backend, _, mut spec, assignment) = fixture();
+        spec.runtime_class = "runsc".into();
+        backend
+            .declare_running_inputs
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        *backend.strict_revision.lock().unwrap() = true;
+        let (node, journal) = if journaled {
+            let (node, journal) = snapshot_journal_node(&temp, &backend, spec.resources);
+            (node, Some(journal))
+        } else {
+            (shared_node(&temp, &backend, &spec, false), None)
+        };
+        let handle = node.environment(spec, assignment).unwrap();
+        let source = handle.create().await.unwrap().record;
+        let request = SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "unpublished".into(),
+            expected_revision: source.revision,
+            names: vec![],
+            timeout_seconds: 1,
+        };
+        *backend.unavailable_commit.lock().unwrap() = true;
+        let error = handle.snapshot(request.clone()).await.unwrap_err();
+        let expected = if journaled {
+            "publication timed out"
+        } else {
+            "Coordinator unavailable"
+        };
+        assert!(
+            matches!(error, Error::Unavailable(ref reason) if reason.contains(expected)),
+            "{error:?}"
+        );
+        if slow_discard {
+            *backend.unavailable_commit.lock().unwrap() = false;
+            let gate = Arc::new(tokio::sync::Notify::new());
+            *backend.discard_gate.lock().unwrap() = Some(gate.clone());
+            let retry = handle.snapshot(request.clone());
+            tokio::pin!(retry);
+            tokio::select! {
+                result = &mut retry => panic!("retry finished before discard: {result:?}"),
+                () = backend.discarded.notified() => {}
+            }
+            // Drive the retry deadline while the discard acknowledgement is withheld.
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(request.timeout_seconds + 1)).await;
+            tokio::time::resume();
+            gate.notify_one();
+            assert_eq!(
+                retry.await.unwrap_err(),
+                Error::Unavailable("snapshot reservation release timed out".into())
+            );
+        }
+        // Without a user retry, fail the first release commit too.
+        handle.tick().await.unwrap();
+        if journaled {
+            let pending = handle.sync().await.unwrap();
+            assert_eq!(pending.durability, Durability::Journaled);
+            assert_eq!(pending.record.revision, source.revision + 2);
+            assert_eq!(
+                handle
+                    .snapshot(SnapshotRequest {
+                        operation_id: "too-early".into(),
+                        expected_revision: pending.record.revision,
+                        ..request.clone()
+                    })
+                    .await
+                    .unwrap_err(),
+                Error::Unavailable("snapshot reservation release pending".into())
+            );
+            assert_eq!(
+                handle.sync().await.unwrap().record.revision,
+                pending.record.revision
+            );
+        } else {
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
+        *backend.unavailable_commit.lock().unwrap() = false;
+        if journaled {
+            handle.tick().await.unwrap();
+        } else if !slow_discard {
+            // No more commands. The actor's retry must reach the sink on its own.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while backend.committed_records.lock().unwrap()["environment"].revision
+                    == source.revision
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            tokio::time::resume();
+        }
+        assert!(backend.prepare_ids.lock().unwrap().is_empty());
+        assert!(!backend.events.lock().unwrap().iter().any(|e| matches!(
+            e.as_str(),
+            "abort" | "checkpoint-running" | "retire" | "remove"
+        )));
+        let after = backend.committed_records.lock().unwrap()["environment"].clone();
+        assert_eq!(after.revision, source.revision + 2);
+        assert_eq!(after.runtime, source.runtime);
+        assert!(after.resources_held && after.execution_artifacts.is_empty());
+        assert!(after
+            .observation
+            .as_ref()
+            .is_none_or(|o| o.capture.is_none()));
+        assert!(!std::fs::read_dir(temp.path())
+            .unwrap()
+            .any(|e| e.unwrap().path().is_dir()));
+        if let Some(journal) = journal {
+            assert_eq!(journal.pending().await.unwrap(), 0);
+        }
+        let saved = handle
+            .snapshot(SnapshotRequest {
+                operation_id: "next".into(),
+                expected_revision: after.revision,
+                timeout_seconds: 30,
+                ..request.clone()
+            })
+            .await
+            .unwrap();
+        // A different operation has advanced the source. The old request is stale.
+        assert_eq!(handle.snapshot(request).await.unwrap_err(), Error::Conflict);
+        let paused = handle
+            .pause(pause(saved.environment.record.revision))
+            .await
+            .unwrap();
+        assert_eq!(paused.record.state, EnvironmentState::Paused);
+    }
+}
+
+#[tokio::test]
+async fn failed_snapshot_reservation_replays_original_request() {
+    for (after_tick, fail_release) in [(false, false), (true, false), (false, true)] {
+        let (temp, backend, _, spec, assignment) = fixture();
+        backend
+            .declare_running_inputs
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        *backend.strict_revision.lock().unwrap() = true;
+        let node = shared_node(&temp, &backend, &spec, false);
+        let handle = node.environment(spec, assignment).unwrap();
+        let source = handle.create().await.unwrap().record;
+        let request = SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "snapshot-retry".into(),
+            expected_revision: source.revision,
+            names: vec!["original".into()],
+            timeout_seconds: 30,
+        };
+        *backend.unavailable_commit.lock().unwrap() = true;
+        assert_eq!(
+            handle.snapshot(request.clone()).await.unwrap_err(),
+            Error::Unavailable("Coordinator unavailable".into())
+        );
+        if fail_release {
+            assert_eq!(
+                handle.snapshot(request.clone()).await.unwrap_err(),
+                Error::Unavailable("Coordinator unavailable".into())
+            );
+            assert!(backend.prepare_ids.lock().unwrap().is_empty());
+        }
+        *backend.unavailable_commit.lock().unwrap() = false;
+        if after_tick {
+            handle.tick().await.unwrap();
+        }
+        for changed in [
+            SnapshotRequest {
+                names: vec!["different".into()],
+                ..request.clone()
+            },
+            SnapshotRequest {
+                kind: adx_core::snapshots::SnapshotKind::Golden,
+                ..request.clone()
+            },
+            SnapshotRequest {
+                expected_revision: source.revision - 1,
+                ..request.clone()
+            },
+        ] {
+            assert_eq!(handle.snapshot(changed).await.unwrap_err(), Error::Conflict);
+        }
+        // The API server reuses the original expected revision on retries.
+        let saved = handle.snapshot(request.clone()).await.unwrap();
+        assert_eq!(saved.environment.record.runtime, source.runtime);
+        assert_eq!(
+            saved
+                .environment
+                .record
+                .last_operation
+                .unwrap()
+                .expected_revision,
+            source.revision
+        );
+        assert_eq!(
+            handle.snapshot(request).await.unwrap().snapshot,
+            saved.snapshot
+        );
+        assert_eq!(
+            backend.prepare_ids.lock().unwrap().as_slice(),
+            ["snapshot-retry"]
+        );
+        assert_eq!(
+            backend
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| *e == "checkpoint-running")
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]
@@ -1072,6 +1303,7 @@ async fn check_journaled_rejection(replay: bool) {
         .declared_capture
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let store = ReservedStore {
+        backend: backend.clone(),
         local: LocalCheckpointStore::new(temp.path().into()).unwrap(),
         root: temp.path().into(),
         fail_retention: false,

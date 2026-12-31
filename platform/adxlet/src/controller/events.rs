@@ -14,6 +14,7 @@ pub(super) struct LifecycleEvents {
     runtime_availability: Option<RuntimeAvailability>,
     retry: Option<Deadline>,
     retry_attempts: u32,
+    pub(super) snapshot_retry: Option<Box<super::snapshots::SnapshotRetry>>,
     pub(super) reopen_idle: bool,
     pub(super) reactivate_route: bool,
     pub(super) runtime_fence: RuntimeFence,
@@ -162,6 +163,10 @@ impl Controller {
             }
             return runtime_check
                 .map(|check| self.events.retry.map_or(check, |retry| check.max(retry)));
+        }
+        if self.snapshot_release_pending() {
+            let release = self.events.retry.unwrap_or_else(Deadline::now);
+            return Some(runtime_check.map_or(release, |check| check.min(release)));
         }
         let reopen_idle = self.record.state == EnvironmentState::Running && self.events.reopen_idle;
         if self.services.runtime_control.is_none()
@@ -580,6 +585,9 @@ impl Controller {
                 }
             }
             self.check_runtime_availability().await?;
+        }
+        if self.record.state == EnvironmentState::Running && self.snapshot_release_pending() {
+            self.release_unpublished_snapshot().await?;
         }
         if self.record.state == EnvironmentState::Running && self.events.reopen_idle {
             self.recover_idle_admission().await?;
