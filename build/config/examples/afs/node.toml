@@ -86,10 +86,12 @@ trace_endpoint = "http://127.0.0.1:4317"
 # outlet_import_root = "/opt/adx/imports"
 # outlet_users_root = "/opt/adx/data/afs/node-a/ownerfs" # actual data path; same on every Node
 # outlet_nfs_addr = "192.168.2.10"
-# Home resolves omitted uid/gid from this account, falling back to 1000.
+# Home resolves omitted IDs from this account at request time. With the API
+# enabled, a missing account also fails startup before Meta registration.
+# Set both numeric defaults to skip account lookup. There is no fallback.
 # ownerfs_workspace_default_user = "agentos"
-# ownerfs_workspace_default_uid = 1000
-# ownerfs_workspace_default_gid = 1000
+# ownerfs_workspace_default_uid = 2000
+# ownerfs_workspace_default_gid = 2000
 # [ownerfs_workspace_api]
 # listen = "127.0.0.1:18889"
 

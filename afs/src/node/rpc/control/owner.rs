@@ -214,14 +214,15 @@ impl OwnerControl for OwnerControlService {
     ) -> Result<Response<afs_protocol::node_control::WorkspaceDefaultsReply>, Status> {
         let owner = self
             .owner_locks
-            .as_ref()
+            .clone()
             .ok_or_else(|| Status::unimplemented("OwnerFs is disabled"))?;
         let authenticator = self.owner_authenticator.as_ref().ok_or_else(|| {
             Status::permission_denied("workspace defaults require authenticated peer")
         })?;
         authenticate_peer(authenticator.as_ref(), &request)?;
-        let (uid, gid) = owner
-            .workspace_defaults()
+        let (uid, gid) = crate::node::bridge::spawn_blocking(move || owner.workspace_defaults())
+            .await
+            .map_err(|error| coded_status(afs_error::IO_OTHER, error.to_string()))?
             .map_err(|err| Status::unavailable(err.to_string()))?;
         Ok(Response::new(
             afs_protocol::node_control::WorkspaceDefaultsReply { uid, gid },

@@ -4,7 +4,7 @@
 //! Startup order (a contract: no ingress before registration, no mount before
 //! the local API, no service before the mounts):
 //!
-//! 1. Metrics; bind the gRPC and REST TCP listeners; session ID; Meta
+//! 1. Workspace identity preflight; metrics; bind the gRPC and REST TCP listeners; session ID; Meta
 //!    endpoint and advertised endpoint checks.
 //! 2. DFS storage: read-work metrics, outboard budget, the local ChunkStore.
 //! 3. The Node descriptor (capabilities, the ChunkStore's device).
@@ -85,6 +85,12 @@ async fn assemble_and_serve(
     on_shutdown: impl FnOnce() -> std::time::Instant,
     #[cfg(feature = "ownerfs")] hixl: &mut hixl::Hixl,
 ) -> Result<(), BoxError> {
+    // Reject an unusable workspace identity before registering or adopting roots.
+    #[cfg(feature = "ownerfs")]
+    if cfg.ownerfs && cfg.ownerfs_workspace_api.is_some() {
+        let defaults = crate::config::WorkspaceDefaults::from_config(&cfg);
+        super::bridge::spawn_blocking(move || defaults.resolve()).await??;
+    }
     // Validate credentials before binding any listener.
     let security =
         afs_transport::grpc::SecurityManager::new_for_node(cfg.tls_config(), cfg.local_node_ip())?;
@@ -288,4 +294,24 @@ fn start_background(
     let _ = state;
     #[cfg(not(feature = "dfs"))]
     let _ = backends;
+}
+
+#[cfg(all(test, feature = "ownerfs"))]
+#[tokio::test]
+async fn workspace_default_identity_is_checked_before_binding_or_registration() {
+    use crate::config::{Cli, Role, WorkspaceApiConfig};
+    use clap::Parser;
+    let mut cfg = Config::resolve(Role::Node, Cli::parse_from(["afs-node"])).unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.grpc_listen = occupied.local_addr().unwrap();
+    cfg.ownerfs = true;
+    cfg.ownerfs_workspace_api = Some(WorkspaceApiConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+    });
+    cfg.ownerfs_workspace_default_user = format!("afs-missing-{}", uuid::Uuid::new_v4());
+    let missing = cfg.ownerfs_workspace_default_user.clone();
+    let error = run_node(cfg, Observability::new().unwrap(), std::time::Instant::now)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(&missing), "{error}");
 }
