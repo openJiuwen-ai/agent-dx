@@ -962,7 +962,7 @@ async fn a_late_reply_must_match_the_original_reservation() {
         let reserved = h.sync().await.unwrap().record;
         assert_network_change_blocked(&h, &backend, &reserved).await;
         let slot = &reserved.execution_artifacts[0];
-        let staged = temp.path().join(&slot.location);
+        let staged = temp.path().join(&slot.location).canonicalize().unwrap();
         let reply = |result| Some((reserved.runtime.id.clone(), staged.clone(), result));
         if rejected {
             let rejection = Error::Invalid("capture rejected".into());
@@ -1082,7 +1082,11 @@ async fn check_journaled_rejection(replay: bool) {
     );
     *backend.fail_workload_checkpoint.lock().unwrap() = false;
     let reserved = h.sync().await.unwrap().record;
-    let staged = temp.path().join(&reserved.execution_artifacts[0].location);
+    let staged = temp
+        .path()
+        .join(&reserved.execution_artifacts[0].location)
+        .canonicalize()
+        .unwrap();
     let rejection = Error::Invalid("capture rejected".into());
     *backend.late_reply.lock().unwrap() = Some((
         reserved.runtime.id.clone(),
