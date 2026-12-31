@@ -579,6 +579,7 @@ fn spawn_controller(
         next_run_timeout: None,
         capture_preparation: None,
         snapshot_publication: None,
+        snapshot_rejection: None,
         intent_retry: None,
         recovery_files: None,
         execution_files: vec![],
@@ -1358,6 +1359,7 @@ struct Controller {
     stopped_runtime_ids: Vec<String>,
     capture_preparation: Option<(adx_core::CompletedOperation, std::path::PathBuf)>,
     snapshot_publication: Option<snapshots::SnapshotPublication>,
+    snapshot_rejection: Option<Box<snapshots::SnapshotRejection>>,
     create_deadline: Option<tokio::time::Instant>,
     auto_pause_guard: Option<AutoPauseGuard>,
     demand: Arc<std::sync::atomic::AtomicU64>,
@@ -2007,6 +2009,8 @@ impl Controller {
         self.durability = Some(durability);
         if durability == Durability::Published {
             self.stopped_runtime_ids.clear();
+            // A tick can publish the release after the snapshot caller timed out.
+            self.finish_rejected_snapshot();
         }
         self.publish_view();
         self.clean_obsolete_checkpoints().await?;
@@ -2571,6 +2575,7 @@ impl Controller {
             .store(false, std::sync::atomic::Ordering::Release);
         self.capture_preparation = None;
         self.snapshot_publication = None;
+        self.snapshot_rejection = None;
         self.recovery_files = None;
         self.execution_files.clear();
         self.protection_pending.clear();

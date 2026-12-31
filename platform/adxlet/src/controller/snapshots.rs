@@ -38,6 +38,21 @@ pub(super) struct SnapshotPublication {
     stage: PublicationStage,
 }
 
+// A release published in the background can still answer the original caller.
+// It no longer owns an artifact or blocks a new lifecycle operation.
+pub(super) struct SnapshotRejection {
+    revision: u64,
+    request: SnapshotRequest,
+    error: Error,
+}
+
+fn same_request(a: &SnapshotRequest, b: &SnapshotRequest) -> bool {
+    a.operation_id == b.operation_id
+        && a.expected_revision == b.expected_revision
+        && a.kind == b.kind
+        && a.names == b.names
+}
+
 impl SnapshotPublication {
     pub(super) fn awaiting_confirmation(&self) -> bool {
         matches!(
@@ -55,6 +70,11 @@ fn publication_jitter_ms(environment_id: &str, generation: u64) -> u64 {
 }
 
 impl Controller {
+    pub(super) fn finish_rejected_snapshot(&mut self) {
+        self.snapshot_publication
+            .take_if(|p| matches!(p.stage, PublicationStage::RejectionRecorded(_)));
+    }
+
     async fn publish_snapshot_state(&mut self, deadline: Instant) -> Result<OperationResult> {
         let mut delay_ms = 10_u64;
         let jitter_ms =
@@ -116,14 +136,22 @@ impl Controller {
                     "prior capture outcome unconfirmed".into(),
                 ));
             }
-            if original.operation_id != request.operation_id
-                || original.expected_revision != request.expected_revision
-                || original.kind != request.kind
-                || original.names != request.names
-            {
+            if !same_request(original, &request) {
                 return Err(Error::Conflict);
             }
             return self.finish_snapshot_publication(deadline).await;
+        }
+        if let Some(rejected) = &self.snapshot_rejection {
+            if rejected.revision != self.record.revision {
+                self.snapshot_rejection = None;
+            } else if rejected.request.operation_id == request.operation_id {
+                if !same_request(&rejected.request, &request) {
+                    return Err(Error::Conflict);
+                }
+                let error = rejected.error.clone();
+                self.snapshot_rejection = None;
+                return Err(error);
+            }
         }
         // Probe before stopping the source; creating a cluster snapshot needs Coordinator.
         match catalog.get(&id).await {
@@ -349,10 +377,15 @@ impl Controller {
                     }
                 }
                 PublicationStage::RejectionRecorded(error) => {
-                    if self.durability != Some(Durability::Published) {
-                        self.publish_snapshot_state(deadline).await?;
+                    if let Err(failure) = self.publish_snapshot_state(deadline).await {
+                        self.snapshot_rejection = Some(Box::new(SnapshotRejection {
+                            revision: self.record.revision,
+                            request: pending.request,
+                            error,
+                        }));
+                        return Err(failure);
                     }
-                    self.snapshot_publication = None;
+                    self.snapshot_rejection = None;
                     return Err(error);
                 }
                 PublicationStage::AwaitingResume(policy) => {
