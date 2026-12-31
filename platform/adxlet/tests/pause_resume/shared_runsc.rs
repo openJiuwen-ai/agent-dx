@@ -762,6 +762,438 @@ async fn reload_releases_the_old_online_reservation_only_after_stop() {
 }
 
 #[tokio::test]
+async fn lost_snapshot_reply_is_not_a_version_conflict_or_a_second_capture() {
+    let (temp, backend, _, spec, assignment) = fixture();
+    let node = shared_node(&temp, &backend, &spec, false);
+    let h = node.environment(spec, assignment).unwrap();
+    let running = h.create().await.unwrap();
+    let request = SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "unknown".into(),
+        expected_revision: running.record.revision,
+        names: vec!["base".into()],
+        timeout_seconds: 60,
+    };
+    *backend.fail_workload_checkpoint.lock().unwrap() = true;
+    let original = h.snapshot(request.clone()).await.unwrap_err();
+    assert_eq!(original, Error::Unavailable("reply lost".into()));
+    let reserved = h.sync().await.unwrap().record;
+    assert!(reserved.revision > request.expected_revision);
+    let [slot] = reserved.execution_artifacts.as_slice() else {
+        panic!("missing reservation")
+    };
+    // Even a complete-looking declaration is not a successful runtime reply.
+    declare_current_input(&reserved, &temp.path().join(&slot.location));
+    assert_eq!(h.snapshot(request.clone()).await.unwrap_err(), original);
+    for changed in [
+        SnapshotRequest {
+            names: vec!["other".into()],
+            ..request.clone()
+        },
+        SnapshotRequest {
+            expected_revision: reserved.revision,
+            ..request.clone()
+        },
+        SnapshotRequest {
+            operation_id: "other".into(),
+            ..request.clone()
+        },
+    ] {
+        assert_eq!(h.snapshot(changed).await.unwrap_err(), Error::Conflict);
+    }
+    let next = SnapshotRequest {
+        operation_id: "other".into(),
+        expected_revision: reserved.revision,
+        ..request
+    };
+    assert!(matches!(h.snapshot(next).await, Err(Error::Unavailable(_))));
+    assert!(matches!(
+        h.pause(pause(reserved.revision)).await,
+        Err(Error::Unavailable(_))
+    ));
+    // Reapplying the same policy does not change the captured template.
+    h.update_network_policy(None, "network".into(), reserved.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.sync().await.unwrap().record.execution_artifacts,
+        reserved.execution_artifacts
+    );
+    assert!(backend.snapshots.lock().unwrap().is_empty());
+    assert_eq!(backend.prepare_ids.lock().unwrap().len(), 1);
+    assert!(!backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e == "remove" || e == "abort"));
+    h.delete().await.unwrap();
+}
+
+fn network_policy() -> adx_core::execution::NetworkPolicy {
+    use adx_core::execution::{NetworkAction, NetworkPolicy, TrafficMode, TrafficPolicy};
+    NetworkPolicy {
+        traffic: Some(TrafficPolicy {
+            ingress_default_action: NetworkAction::Deny,
+            egress_default_action: NetworkAction::Allow,
+            rules: vec![],
+            mode: TrafficMode::Stateful,
+        }),
+        dns: None,
+    }
+}
+
+async fn assert_network_change_blocked(
+    h: &adxlet::EnvironmentHandle,
+    backend: &Backend,
+    reserved: &EnvironmentRecord,
+) {
+    let result = h
+        .update_network_policy(
+            Some(network_policy()),
+            "network-update".into(),
+            reserved.revision,
+        )
+        .await;
+    assert_eq!(result.unwrap_err(), Error::Conflict);
+    assert!(!backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e == "apply-network"));
+    assert_eq!(h.sync().await.unwrap().record, *reserved);
+}
+
+async fn check_network_change_after_publication(h: &adxlet::EnvironmentHandle) {
+    let revision = h.sync().await.unwrap().record.revision;
+    let updated = h
+        .update_network_policy(Some(network_policy()), "network-update".into(), revision)
+        .await
+        .unwrap();
+    let next = h
+        .snapshot(SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "next".into(),
+            expected_revision: updated.record.revision,
+            names: vec![],
+            timeout_seconds: 60,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next.snapshot.template.execution.network,
+        Some(network_policy())
+    );
+}
+
+#[tokio::test]
+async fn shared_snapshot_retries_the_missing_handoff_without_recapturing() {
+    let (temp, backend, _, spec, assignment) = fixture();
+    backend
+        .declare_running_inputs
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let node = shared_node(&temp, &backend, &spec, false);
+    let h = node.environment(spec, assignment).unwrap();
+    let running = h.create().await.unwrap();
+    let request = SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "missing-handoff".into(),
+        expected_revision: running.record.revision,
+        names: vec![],
+        timeout_seconds: 60,
+    };
+    let entered = Arc::new(tokio::sync::Notify::new());
+    *backend.missing_resume_notification.lock().unwrap() = Some(entered.clone());
+    let first = h.snapshot(request.clone());
+    tokio::pin!(first);
+    tokio::select! {
+        result = &mut first => panic!("returned before handoff: {result:?}"),
+        () = entered.notified() => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    assert!(
+        matches!(first.await, Err(Error::Unavailable(s)) if s.contains("runtime-resume-handoff"))
+    );
+    assert!(backend.snapshots.lock().unwrap().is_empty());
+    let reserved = h.sync().await.unwrap().record;
+    assert!(matches!(reserved.execution_artifacts.as_slice(), [a] if a.size_bytes == 0));
+    assert_network_change_blocked(&h, &backend, &reserved).await;
+    *backend.missing_resume_notification.lock().unwrap() = None;
+    let saved = h.snapshot(request.clone()).await.unwrap();
+    assert_eq!(
+        saved.snapshot.artifact.location,
+        reserved.execution_artifacts[0].location
+    );
+    assert!(saved.snapshot.artifact.size_bytes > 0);
+    assert_eq!(h.snapshot(request).await.unwrap().snapshot, saved.snapshot);
+    assert_eq!(backend.prepare_ids.lock().unwrap().len(), 1);
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| *e == "checkpoint-running")
+            .count(),
+        1
+    );
+    check_network_change_after_publication(&h).await;
+    h.delete().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_late_reply_must_match_the_original_reservation() {
+    for (rejected, fail_commit) in [(true, false), (true, true), (false, false)] {
+        let (temp, backend, _, spec, assignment) = fixture();
+        let node = shared_node(&temp, &backend, &spec, false);
+        let h = node.environment(spec, assignment).unwrap();
+        let running = h.create().await.unwrap();
+        let request = SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "delayed".into(),
+            expected_revision: running.record.revision,
+            names: vec![],
+            timeout_seconds: 60,
+        };
+        *backend.running_checkpoint_delay.lock().unwrap() = Duration::from_secs(120);
+        let first = h.snapshot(request.clone());
+        tokio::pin!(first);
+        tokio::select! {
+            result = &mut first => panic!("returned before capture: {result:?}"),
+            () = backend.checkpoint_entered.notified() => {}
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        let timeout = first.await.unwrap_err();
+        assert!(matches!(&timeout, Error::Unavailable(s) if s.contains("runtime-capture")));
+        assert_eq!(h.snapshot(request.clone()).await.unwrap_err(), timeout);
+        let reserved = h.sync().await.unwrap().record;
+        assert_network_change_blocked(&h, &backend, &reserved).await;
+        let slot = &reserved.execution_artifacts[0];
+        let staged = temp.path().join(&slot.location).canonicalize().unwrap();
+        let reply = |result| Some((reserved.runtime.id.clone(), staged.clone(), result));
+        if rejected {
+            let rejection = Error::Invalid("capture rejected".into());
+            *backend.late_reply.lock().unwrap() =
+                reply(Err(adxlet::CaptureFailure::NotStarted(rejection.clone())));
+            *backend.fail_abort.lock().unwrap() = true;
+            assert!(matches!(
+                h.snapshot(request.clone()).await,
+                Err(Error::Unavailable(_))
+            ));
+            assert_eq!(
+                h.sync().await.unwrap().record.execution_artifacts,
+                reserved.execution_artifacts
+            );
+            assert!(staged.is_dir());
+            *backend.fail_abort.lock().unwrap() = false;
+            if fail_commit {
+                *backend.unavailable_commit.lock().unwrap() = true;
+                assert_eq!(
+                    h.snapshot(request.clone()).await.unwrap_err(),
+                    Error::Unavailable("Coordinator unavailable".into())
+                );
+                assert!(!staged.exists());
+                // The local release is final even if the backend reply expires.
+                *backend.late_reply.lock().unwrap() = None;
+                *backend.unavailable_commit.lock().unwrap() = false;
+            }
+            assert_eq!(h.snapshot(request.clone()).await.unwrap_err(), rejection);
+            assert!(!staged.exists());
+            let released = backend.committed_records.lock().unwrap()["environment"].clone();
+            assert!(released.execution_artifacts.is_empty());
+            assert_eq!(released.revision, reserved.revision + 1);
+            assert_eq!(h.snapshot(request).await.unwrap_err(), Error::Conflict);
+            assert_eq!(h.sync().await.unwrap().record, released);
+            // One unconfirmed abort, then one confirmed abort.
+            assert_eq!(
+                backend
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| *e == "abort")
+                    .count(),
+                2
+            );
+            assert!(backend.snapshots.lock().unwrap().is_empty());
+        } else {
+            std::fs::write(staged.join("memory"), b"actual saved memory").unwrap();
+            *backend.late_reply.lock().unwrap() = reply(Ok(()));
+            // A late success still has to pass the ordinary dependency checks.
+            assert!(matches!(
+                h.snapshot(request.clone()).await,
+                Err(Error::Unavailable(_))
+            ));
+            assert!(backend.snapshots.lock().unwrap().is_empty());
+            declare_current_input(&reserved, &staged);
+            let saved = h.snapshot(request).await.unwrap();
+            assert_eq!(saved.snapshot.artifact.location, slot.location);
+            assert!(saved.snapshot.artifact.size_bytes > 0);
+        }
+        assert_eq!(backend.prepare_ids.lock().unwrap().len(), 1);
+        assert_eq!(
+            backend
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| *e == "checkpoint-running")
+                .count(),
+            1
+        );
+        *backend.running_checkpoint_delay.lock().unwrap() = Duration::ZERO;
+        backend
+            .declare_running_inputs
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        check_network_change_after_publication(&h).await;
+        h.delete().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn publishing_a_journaled_rejection_unblocks_the_source_without_snapshot_replay() {
+    check_journaled_rejection(false).await;
+}
+
+#[tokio::test]
+async fn a_journaled_rejection_can_still_be_replayed_after_publication() {
+    check_journaled_rejection(true).await;
+}
+
+async fn check_journaled_rejection(replay: bool) {
+    let (temp, backend, _, spec, assignment) = fixture();
+    let (node, journal) = snapshot_journal_node(&temp, &backend, spec.resources);
+    backend
+        .declared_capture
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let store = ReservedStore {
+        local: LocalCheckpointStore::new(temp.path().into()).unwrap(),
+        root: temp.path().into(),
+        fail_retention: false,
+    };
+    let node = node
+        .with_checkpointing(Arc::new(store), backend.clone())
+        .unwrap();
+    let h = node.environment(spec, assignment).unwrap();
+    let request = SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "delayed".into(),
+        expected_revision: h.create().await.unwrap().record.revision,
+        names: vec![],
+        timeout_seconds: 1,
+    };
+    *backend.fail_workload_checkpoint.lock().unwrap() = true;
+    assert_eq!(
+        h.snapshot(request.clone()).await.unwrap_err(),
+        Error::Unavailable("reply lost".into())
+    );
+    *backend.fail_workload_checkpoint.lock().unwrap() = false;
+    let reserved = h.sync().await.unwrap().record;
+    let staged = temp
+        .path()
+        .join(&reserved.execution_artifacts[0].location)
+        .canonicalize()
+        .unwrap();
+    let rejection = Error::Invalid("capture rejected".into());
+    *backend.late_reply.lock().unwrap() = Some((
+        reserved.runtime.id.clone(),
+        staged.clone(),
+        Err(adxlet::CaptureFailure::NotStarted(rejection.clone())),
+    ));
+    *backend.unavailable_commit.lock().unwrap() = true;
+    assert_eq!(
+        h.snapshot(request.clone()).await.unwrap_err(),
+        Error::Unavailable("snapshot state publication timed out".into())
+    );
+    assert!(!staged.exists());
+    *backend.late_reply.lock().unwrap() = None;
+    let released = h.sync().await.unwrap();
+    assert_eq!(released.durability, Durability::Journaled);
+    assert_eq!(released.record.revision, reserved.revision + 1);
+    assert!(released.record.execution_artifacts.is_empty());
+    assert_network_change_blocked(&h, &backend, &released.record).await;
+    assert!(journal.pending().await.unwrap() > 0);
+
+    *backend.unavailable_commit.lock().unwrap() = false;
+    h.tick().await.unwrap();
+    assert_eq!(journal.pending().await.unwrap(), 0);
+    assert_eq!(
+        backend.committed_records.lock().unwrap()["environment"],
+        released.record
+    );
+    if replay {
+        let mut changed = request.clone();
+        changed.expected_revision = released.record.revision;
+        assert_eq!(h.snapshot(changed).await.unwrap_err(), Error::Conflict);
+        assert_eq!(h.snapshot(request.clone()).await.unwrap_err(), rejection);
+        assert_eq!(h.snapshot(request).await.unwrap_err(), Error::Conflict);
+    }
+    backend
+        .declare_running_inputs
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    check_network_change_after_publication(&h).await;
+    assert_eq!(backend.snapshots.lock().unwrap().len(), 1);
+    {
+        let events = backend.events.lock().unwrap();
+        assert_eq!(events.iter().filter(|e| *e == "abort").count(), 1);
+        assert_eq!(
+            events.iter().filter(|e| *e == "checkpoint-running").count(),
+            2
+        );
+    }
+    h.delete().await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_after_unknown_snapshot_uses_the_previous_point() {
+    let (temp, backend, _, spec, assignment) = fixture();
+    backend
+        .declare_running_inputs
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let node = shared_node(&temp, &backend, &spec, false);
+    let h = node.environment(spec, assignment).unwrap();
+    h.create().await.unwrap();
+    *backend.workload_request.lock().unwrap() = Some("previous".into());
+    h.tick().await.unwrap();
+    let previous = h.sync().await.unwrap().record;
+    *backend.fail_workload_checkpoint.lock().unwrap() = true;
+    let request = SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "lost".into(),
+        expected_revision: previous.revision,
+        names: vec![],
+        timeout_seconds: 60,
+    };
+    assert!(matches!(
+        h.snapshot(request).await,
+        Err(Error::Unavailable(_))
+    ));
+    let pending = h.sync().await.unwrap().record;
+    assert_eq!(pending.checkpoint, previous.checkpoint);
+    assert!(pending
+        .execution_artifacts
+        .iter()
+        .any(|a| a.size_bytes == 0));
+    let restored = h
+        .reload("reload".into(), pending.revision)
+        .await
+        .unwrap()
+        .record;
+    assert_ne!(restored.runtime.id, previous.runtime.id);
+    assert!(restored
+        .execution_artifacts
+        .iter()
+        .all(|a| a.size_bytes > 0));
+    assert!(backend.snapshots.lock().unwrap().is_empty());
+    h.delete().await.unwrap();
+}
+
+#[tokio::test]
 async fn withdrawn_publication_replay_finishes_without_republishing() {
     let (temp, backend, _, spec, assignment) = fixture();
     backend

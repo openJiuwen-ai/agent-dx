@@ -105,6 +105,7 @@ struct Backend {
     workload_deadline_unix_millis: Mutex<Option<u64>>,
     workload_checkpoint_timeouts: Mutex<Vec<Duration>>,
     fail_workload_checkpoint: Mutex<bool>,
+    late_reply: Mutex<Option<(String, std::path::PathBuf, adxlet::CaptureResult)>>,
     reject_running_capture: Mutex<bool>,
     workload_phase: Mutex<Option<adx_core::runtime::CheckpointPhase>>,
     background_restore: Mutex<bool>,
@@ -228,6 +229,10 @@ impl RuntimeDriver for Backend {
     async fn is_running(&self, id: &str) -> Result<bool> {
         Ok(self.running.lock().unwrap().contains(id))
     }
+    async fn apply_network(&self, _: &str, _: &EnvironmentSpec) -> Result<()> {
+        self.event("apply-network");
+        Ok(())
+    }
     async fn observe(&self, id: &str) -> Result<adxlet::RuntimeStatus> {
         Ok(adxlet::RuntimeStatus {
             running: self.running.lock().unwrap().contains(id),
@@ -276,6 +281,14 @@ impl RuntimeDriver for Backend {
             return Err(Error::Unavailable("lost stopping reply".into()));
         }
         Ok(())
+    }
+    async fn running_capture_reply(&self, id: &str, path: &Path) -> Option<adxlet::CaptureResult> {
+        self.late_reply
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(owner, dir, _)| owner == id && dir == path)
+            .map(|(_, _, result)| result.clone())
     }
     async fn checkpoint_running(
         &self,
@@ -2072,8 +2085,7 @@ impl adxlet::checkpoint::SnapshotCatalog for Backend {
         if *self.fail_snapshot_publish.lock().unwrap() {
             return Err(Error::Unavailable("catalog unavailable".into()));
         }
-        // Match Coordinator's real publication precondition: a source must
-        // commit its temporary artifact hold before the catalog accepts it.
+        // The Coordinator checks the source template as well as the runtime and hold.
         if !self
             .committed_records
             .lock()
@@ -2081,6 +2093,7 @@ impl adxlet::checkpoint::SnapshotCatalog for Backend {
             .get(&snapshot.template.id)
             .is_some_and(|record| {
                 record.runtime.id == snapshot.source_runtime_id
+                    && snapshot.matches_template(&record.spec)
                     && record.execution_artifacts.contains(&snapshot.artifact)
             })
         {

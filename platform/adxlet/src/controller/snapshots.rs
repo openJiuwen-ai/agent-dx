@@ -25,6 +25,9 @@ pub(super) enum SnapshotRollback {
 
 #[derive(Clone)]
 enum PublicationStage {
+    AwaitingReply(crate::CapturePolicy, Error),
+    RejectionRecorded(Error),
+    AwaitingResume(crate::CapturePolicy),
     Captured(crate::CapturePolicy),
     CaptureRecorded(CaptureInputs),
     ReadyToSeal(CaptureInputs),
@@ -44,6 +47,30 @@ pub(super) struct SnapshotPublication {
     stage: PublicationStage,
 }
 
+// A release published in the background can still answer the original caller.
+// It no longer owns an artifact or blocks a new lifecycle operation.
+pub(super) struct SnapshotRejection {
+    revision: u64,
+    request: SnapshotRequest,
+    error: Error,
+}
+
+fn same_request(a: &SnapshotRequest, b: &SnapshotRequest) -> bool {
+    a.operation_id == b.operation_id
+        && a.expected_revision == b.expected_revision
+        && a.kind == b.kind
+        && a.names == b.names
+}
+
+impl SnapshotPublication {
+    pub(super) fn awaiting_confirmation(&self) -> bool {
+        matches!(
+            self.stage,
+            PublicationStage::AwaitingReply(..) | PublicationStage::AwaitingResume(_)
+        )
+    }
+}
+
 fn publication_jitter_ms(environment_id: &str, generation: u64) -> u64 {
     let mut hasher = DefaultHasher::new();
     environment_id.hash(&mut hasher);
@@ -52,6 +79,11 @@ fn publication_jitter_ms(environment_id: &str, generation: u64) -> u64 {
 }
 
 impl Controller {
+    pub(super) fn finish_rejected_snapshot(&mut self) {
+        self.snapshot_publication
+            .take_if(|p| matches!(p.stage, PublicationStage::RejectionRecorded(_)));
+    }
+
     async fn publish_snapshot_state(&mut self, deadline: Instant) -> Result<OperationResult> {
         let mut delay_ms = 10_u64;
         let jitter_ms =
@@ -155,14 +187,30 @@ impl Controller {
             .ok_or_else(|| Error::Unavailable("snapshot catalog not configured".into()))?;
         if let Some(pending) = &self.snapshot_publication {
             let original = &pending.request;
-            if original.operation_id != request.operation_id
-                || original.expected_revision != request.expected_revision
-                || original.kind != request.kind
-                || original.names != request.names
+            if pending.awaiting_confirmation()
+                && original.operation_id != request.operation_id
+                && request.expected_revision == self.record.revision
             {
+                return Err(Error::Unavailable(
+                    "prior capture outcome unconfirmed".into(),
+                ));
+            }
+            if !same_request(original, &request) {
                 return Err(Error::Conflict);
             }
             return self.finish_snapshot_publication(deadline).await;
+        }
+        if let Some(rejected) = &self.snapshot_rejection {
+            if rejected.revision != self.record.revision {
+                self.snapshot_rejection = None;
+            } else if rejected.request.operation_id == request.operation_id {
+                if !same_request(&rejected.request, &request) {
+                    return Err(Error::Conflict);
+                }
+                let error = rejected.error.clone();
+                self.snapshot_rejection = None;
+                return Err(error);
+            }
         }
         // Probe before stopping the source; creating a cluster snapshot needs Coordinator.
         match catalog.get(&id).await {
@@ -271,21 +319,26 @@ impl Controller {
         // sandboxd takes whole seconds. The actor uses the original deadline even
         // when the wire timeout rounds up, including while waiting for the
         // runtime to confirm it resumed. An exited runtime may never confirm.
-        let mut phase = "runtime-capture";
+        let mut acknowledged = false;
         let captured = tokio::time::timeout_at(deadline, async {
             self.services
                 .runtime
                 .checkpoint_running(&self.record.runtime.id, &staged, timeout)
                 .await?;
-            phase = "runtime-resume-handoff";
+            acknowledged = true;
             services
                 .cooperation
                 .resumed(&self.record, &request.operation_id)
                 .await
                 .map_err(CaptureFailure::Uncertain)
         })
-        .await
-        .unwrap_or_else(|_| {
+        .await;
+        let phase = if acknowledged {
+            "runtime-resume-handoff"
+        } else {
+            "runtime-capture"
+        };
+        let captured = captured.unwrap_or_else(|_| {
             Err(CaptureFailure::Uncertain(Error::Unavailable(format!(
                 "snapshot timed out during {phase}"
             ))))
@@ -309,8 +362,18 @@ impl Controller {
             if matches!(policy, crate::CapturePolicy::DeclaredV1 { .. })
                 && !matches!(error, Error::ProbeFailed(_))
             {
-                // A running capture may already have switched dependencies.
-                // The published reservation protects both outcomes.
+                // Reservation advanced the revision. Match this exact retry before
+                // checking the old revision, without ever reissuing the capture.
+                self.snapshot_publication = Some(SnapshotPublication {
+                    request,
+                    snapshot,
+                    staged,
+                    stage: if acknowledged {
+                        PublicationStage::AwaitingResume(policy)
+                    } else {
+                        PublicationStage::AwaitingReply(policy, error.clone())
+                    },
+                });
                 return Err(error);
             }
             // Without a durable reservation, stop the writer before touching files.
@@ -358,6 +421,55 @@ impl Controller {
         };
         loop {
             match pending.stage {
+                PublicationStage::AwaitingReply(policy, original) => {
+                    // A declaration may precede the final sync. Only the original
+                    // RPC for this reservation can settle an ambiguous capture.
+                    let reply = self
+                        .services
+                        .runtime
+                        .running_capture_reply(&self.record.runtime.id, &pending.staged);
+                    match tokio::time::timeout_at(deadline, reply).await {
+                        Ok(Some(Ok(()))) => {
+                            pending.stage = PublicationStage::AwaitingResume(policy)
+                        }
+                        Ok(Some(Err(CaptureFailure::NotStarted(error)))) => {
+                            self.release_rejected_capture(
+                                &services,
+                                &operation_id,
+                                &pending.staged,
+                            )
+                            .await?;
+                            // The directory is gone. Retry only the release commit.
+                            pending.stage = PublicationStage::RejectionRecorded(error);
+                        }
+                        _ => return Err(original),
+                    }
+                }
+                PublicationStage::RejectionRecorded(error) => {
+                    if let Err(failure) = self.publish_snapshot_state(deadline).await {
+                        self.snapshot_rejection = Some(Box::new(SnapshotRejection {
+                            revision: self.record.revision,
+                            request: pending.request,
+                            error,
+                        }));
+                        return Err(failure);
+                    }
+                    self.snapshot_rejection = None;
+                    return Err(error);
+                }
+                PublicationStage::AwaitingResume(policy) => {
+                    tokio::time::timeout_at(
+                        deadline,
+                        services.cooperation.resumed(&self.record, &operation_id),
+                    )
+                    .await
+                    .map_err(|_| {
+                        Error::Unavailable(
+                            "snapshot timed out during runtime-resume-handoff".into(),
+                        )
+                    })??;
+                    pending.stage = PublicationStage::Captured(policy);
+                }
                 PublicationStage::Captured(policy) => {
                     let inputs = self
                         .capture_inputs(&policy, services.store.as_ref(), &pending.staged)

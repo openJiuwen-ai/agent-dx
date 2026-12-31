@@ -169,6 +169,11 @@ impl Controller {
         let mut proposed = self.record.spec.clone();
         proposed.execution.network = policy.clone();
         crate::sandboxd::validate_protected_ingress(&proposed)?;
+        // Publication checks the captured template against the live spec, even
+        // when the capture reply or resume notification arrives on a retry.
+        if self.snapshot_publication.is_some() && policy != self.record.spec.execution.network {
+            return Err(Error::Conflict);
+        }
         self.services
             .runtime
             .apply_network(&self.record.runtime.id, &proposed)
@@ -226,7 +231,13 @@ impl Controller {
         kind: LifecycleKind,
     ) -> Result<bool> {
         validate_operation(id, revision)?;
-        if let Some(pending) = &self.snapshot_publication {
+        // While the reply is unknown, the reservation already fences new
+        // captures. Leave unrelated operations on their normal revision checks.
+        if let Some(pending) = self
+            .snapshot_publication
+            .as_ref()
+            .filter(|p| p.request.operation_id == id || !p.awaiting_confirmation())
+        {
             let request = &pending.request;
             return if request.operation_id == id
                 && request.expected_revision == revision

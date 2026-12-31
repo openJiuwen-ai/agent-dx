@@ -591,6 +591,11 @@ failure, or a lost connection can be an unknown result: retry only with the
 same request ID and then query the authoritative lifecycle or catalog state.
 Do not blindly issue a new lifecycle identity for an uncertain operation.
 
+While a reusable snapshot awaits its capture reply or resume notification,
+changing the source network policy returns `409` before the runtime applies it.
+Retry the original snapshot with the same request ID. Once publication completes,
+the network policy can be changed again.
+
 SDK behavior is deliberately not identical to raw HTTP behavior:
 
 - `Environment.create_snapshot(name=None, timeout_seconds=300)` rejects blank names

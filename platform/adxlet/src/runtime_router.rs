@@ -295,6 +295,13 @@ impl RuntimeDriver for RuntimeRouter {
     async fn checkpoint(&self, id: &str, path: &Path, timeout: Duration) -> Result<()> {
         self.owner(id).await?.checkpoint(id, path, timeout).await
     }
+    async fn running_capture_reply(&self, id: &str, path: &Path) -> Option<crate::CaptureResult> {
+        self.owner(id)
+            .await
+            .ok()?
+            .running_capture_reply(id, path)
+            .await
+    }
     async fn checkpoint_running(
         &self,
         id: &str,
