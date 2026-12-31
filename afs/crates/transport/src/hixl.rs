@@ -59,6 +59,8 @@ pub use group::{GroupHostBudget, HixlRuntimeGroup, validate_group_options};
 pub enum ReadTransport {
     #[default]
     Roce,
+    /// Startup request only. The owner resolves it before publishing an engine.
+    AutoDirect,
     Hccs,
     /// HCCS direct transfer between Host Fabric windows.
     HccsFabric,
@@ -79,6 +81,7 @@ impl ReadTransport {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Roce => "roce",
+            Self::AutoDirect => "auto",
             Self::UbCtp => "ub-ctp",
             Self::Hccs | Self::HccsFabric => "hccs",
         }
@@ -724,17 +727,22 @@ impl ReadPlan {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PeerOp {
+    Connect,
+    Disconnect,
+}
+
 /// The only fakeable boundary in unit tests: every implementation below this
 /// trait represents the external CANN/HIXL/ACL side of the transport.
 #[cfg(any(feature = "hixl", test))]
 trait NativeBackend: Send + 'static {
     #[cfg(feature = "hixl")]
-    fn start(options: &RuntimeOptions) -> Result<Self, HixlError>
+    fn start(options: &mut RuntimeOptions) -> Result<Self, HixlError>
     where
         Self: Sized;
     fn hccs_domain_id(&self) -> Option<u64>;
-    fn connect(&mut self, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError>;
-    fn disconnect(&mut self, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError>;
+    fn peer_op(&mut self, op: PeerOp, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError>;
     fn reserve_export(
         &mut self,
         slot_id: u64,
@@ -845,14 +853,25 @@ impl<B: NativeBackend> RuntimeCore<B> {
     }
 
     fn new_with_generation(
-        start_backend: impl FnOnce(&RuntimeOptions) -> Result<B, HixlError>,
-        options: RuntimeOptions,
+        start_backend: impl FnOnce(&mut RuntimeOptions) -> Result<B, HixlError>,
+        mut options: RuntimeOptions,
         generation: u64,
     ) -> Result<Self, HixlError> {
         let host_pool_bytes = validate_options(&options)?;
         let mut exports = reserve_slot_states(options.export_slots, "export")?;
         let mut receives = reserve_slot_states(options.receive_slots, "receive")?;
-        let backend = start_backend(&options)?;
+        let backend = start_backend(&mut options)?;
+        if options.transport == ReadTransport::AutoDirect {
+            return Err(HixlError::new(
+                HixlPhase::Initialize,
+                HixlErrorKind::NativeFailure,
+                None,
+                "HIXL direct transport was not resolved at startup",
+            ));
+        }
+        if options.transport == ReadTransport::UbCtp {
+            options.device_listen_port = None;
+        }
         let hccs_domain_id = if options.transport.requires_super_pod_id() {
             Some(backend.hccs_domain_id().ok_or_else(|| {
                 HixlError::new(
@@ -940,7 +959,7 @@ impl<B: NativeBackend> RuntimeCore<B> {
             return Ok(());
         }
         let timeout_ms = deadline_timeout_ms(deadline, HixlPhase::Connect)?;
-        if let Err(error) = self.backend.connect(peer, timeout_ms) {
+        if let Err(error) = self.backend.peer_op(PeerOp::Connect, peer, timeout_ms) {
             if error.accepted || error.status == Some(HIXL_QUARANTINED) {
                 self.quarantine_generation();
                 return Err(HixlError::new(
@@ -977,7 +996,7 @@ impl<B: NativeBackend> RuntimeCore<B> {
         }
         let timeout_ms =
             deadline_timeout_ms(deadline, phase).inspect_err(|_| self.quarantine_generation())?;
-        if let Err(error) = self.backend.disconnect(peer, timeout_ms) {
+        if let Err(error) = self.backend.peer_op(PeerOp::Disconnect, peer, timeout_ms) {
             self.quarantine_generation();
             return Err(HixlError::new(
                 phase,
@@ -1671,12 +1690,16 @@ fn validate_options(options: &RuntimeOptions) -> Result<usize, HixlError> {
             "HIXL HCCS requires the Device buffer pool",
         ));
     }
-    if options.transport.is_fabric_mem() && options.buffer_pool {
+    if matches!(
+        options.transport,
+        ReadTransport::HccsFabric | ReadTransport::AutoDirect
+    ) && options.buffer_pool
+    {
         return Err(HixlError::new(
             HixlPhase::Initialize,
             HixlErrorKind::InvalidArgument,
             None,
-            "HIXL FabricMem cannot use the Device buffer pool",
+            "HIXL FabricMem and automatic direct selection cannot use the Device buffer pool",
         ));
     }
     let slots = options
@@ -1703,7 +1726,7 @@ fn validate_options(options: &RuntimeOptions) -> Result<usize, HixlError> {
         })?;
     if matches!(
         options.transport,
-        ReadTransport::Roce | ReadTransport::UbCtp
+        ReadTransport::Roce | ReadTransport::UbCtp | ReadTransport::AutoDirect
     ) && !options.buffer_pool
         && slots > MAX_DIRECT_REGISTRATIONS
     {
@@ -1774,12 +1797,8 @@ fn map_native_error(
 
 #[cfg(feature = "hixl")]
 enum Command {
-    Connect {
-        peer: String,
-        deadline: Instant,
-        reply: SyncSender<Result<(), HixlError>>,
-    },
-    Disconnect {
+    Peer {
+        op: PeerOp,
         peer: String,
         deadline: Instant,
         reply: SyncSender<Result<(), HixlError>>,
@@ -1974,54 +1993,46 @@ impl HixlRuntime {
     }
 
     pub fn connect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError> {
-        #[cfg(not(feature = "hixl"))]
-        {
-            let _ = (peer, deadline);
-            Err(HixlError::unsupported(
-                HixlPhase::Connect,
-                "afs-transport was built without the hixl feature",
-            ))
-        }
-        #[cfg(feature = "hixl")]
-        {
-            let (reply, receiver) = mpsc::sync_channel(1);
-            self.send(
-                Command::Connect {
-                    peer: peer.to_owned(),
-                    deadline,
-                    reply,
-                },
-                HixlPhase::Connect,
-            )?;
-            recv_reply(receiver, HixlPhase::Connect)
-        }
+        self.peer_op(PeerOp::Connect, peer, deadline)
     }
 
     /// Closes one UB CTP link after earlier owner commands. Missing peers succeed.
     /// An expired deadline or failed native close quarantines the generation.
     pub fn disconnect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError> {
+        self.peer_op(PeerOp::Disconnect, peer, deadline)
+    }
+
+    fn peer_op(&self, op: PeerOp, peer: &str, deadline: Instant) -> Result<(), HixlError> {
+        let phase = match op {
+            PeerOp::Connect => HixlPhase::Connect,
+            PeerOp::Disconnect => HixlPhase::Disconnect,
+        };
         #[cfg(not(feature = "hixl"))]
         {
             let _ = (peer, deadline);
             Err(HixlError::unsupported(
-                HixlPhase::Disconnect,
+                phase,
                 "afs-transport was built without the hixl feature",
             ))
         }
         #[cfg(feature = "hixl")]
         {
             let (reply, receiver) = mpsc::sync_channel(1);
-            // Like slot release, closing an admitted link must survive queue pressure
-            // and wait for the owner's verdict even if the deadline elapses.
-            self.release_slots(
-                Command::Disconnect {
-                    peer: peer.to_owned(),
-                    deadline,
-                    reply,
-                },
-                receiver,
-                HixlPhase::Disconnect,
-            )
+            let command = Command::Peer {
+                op,
+                peer: peer.to_owned(),
+                deadline,
+                reply,
+            };
+            match op {
+                PeerOp::Connect => {
+                    self.send(command, phase)?;
+                    recv_reply(receiver, phase)
+                }
+                // Closing an admitted link must survive queue pressure and wait for
+                // the owner's verdict even if the deadline elapses.
+                PeerOp::Disconnect => self.release_slots(command, receiver, phase),
+            }
         }
     }
 
@@ -2431,22 +2442,16 @@ fn owner_loop<B: NativeBackend>(
     let mut pipeline = async_reads::ReadPipeline::new(core.options.reader_async_depth);
     while let Some(command) = pipeline.next(&mut core, &receiver, &status) {
         let should_stop = match command {
-            Command::Connect {
+            Command::Peer {
+                op,
                 peer,
                 deadline,
                 reply,
             } => {
-                let result = core.connect(&peer, deadline);
-                update_status(&status, core.status());
-                let _ = reply.send(result);
-                false
-            }
-            Command::Disconnect {
-                peer,
-                deadline,
-                reply,
-            } => {
-                let result = core.disconnect(&peer, deadline);
+                let result = match op {
+                    PeerOp::Connect => core.connect(&peer, deadline),
+                    PeerOp::Disconnect => core.disconnect(&peer, deadline),
+                };
                 update_status(&status, core.status());
                 let _ = reply.send(result);
                 false
@@ -2595,6 +2600,10 @@ struct RetainedStart {
 #[cfg(feature = "hixl")]
 static RETAINED_STARTS: Mutex<Vec<RetainedStart>> = Mutex::new(Vec::new());
 
+// Tests that intentionally retain a handle share the process-wide diagnostic list.
+#[cfg(all(test, feature = "hixl"))]
+static RETAINED_START_TEST: Mutex<()> = Mutex::new(());
+
 /// Number of native runtimes retained after an incomplete startup cleanup. A
 /// nonzero value means the process must exit to release their device
 /// resources.
@@ -2712,8 +2721,11 @@ fn classify_start_failure(step: u8, error: NativeCallError) -> HixlError {
 unsafe impl Send for RealNative {}
 
 #[cfg(feature = "hixl")]
-impl NativeBackend for RealNative {
-    fn start(options: &RuntimeOptions) -> Result<Self, HixlError> {
+impl RealNative {
+    fn start_with_api(
+        options: &mut RuntimeOptions,
+        api: &'static ffi::Api,
+    ) -> Result<Self, HixlError> {
         let startup_error = |message| {
             HixlError::new(
                 HixlPhase::Initialize,
@@ -2725,64 +2737,91 @@ impl NativeBackend for RealNative {
         let engine_id = std::ffi::CString::new(options.engine_id.as_str()).map_err(|error| {
             startup_error(format!("engine id contains an interior NUL: {error}"))
         })?;
-        let api = ffi::api()?;
         if options.reader_async_depth != 0 && !api.supports_async_read() {
             return Err(startup_error(
                 "reader_async_depth requires a module with async READ submission and polling"
                     .into(),
             ));
         }
-        let start = if options.reader_shared_slots {
-            api.reply_receives
-                .as_ref()
-                .ok_or_else(|| {
-                    startup_error(
-                        "reader_shared_slots requires afs_hixl_start_reply_receives_v1".into(),
-                    )
-                })?
-                .afs_hixl_start_reply_receives_v1
-        } else {
-            api.afs_hixl_start_v1
-        };
-        let (buffer_pool_count, buffer_pool_size_mib) = options.buffer_pool_dims();
+        let port = options.device_listen_port.map(u32::from).unwrap_or(0);
         let mut handle = std::ptr::null_mut();
         let mut hccs_domain_id = 0;
         let mut capabilities = ffi::Capabilities::default();
-        let fabric_options = (options.fabric_mem_options != FabricMemOptions::default())
-            .then(|| ffi::FabricOptions::from(options.fabric_mem_options));
         let mut error = ErrorBuffer::default();
-        // SAFETY: inputs and the writable ABI v1 outputs live for the synchronous call;
-        // options were validated before the owner thread was spawned.
-        let status = unsafe {
-            start(
-                options.device_id,
-                engine_id.as_ptr(),
-                options.device_listen_port.map(u32::from).unwrap_or(0),
-                WINDOW_BYTES,
-                options.receive_slots,
-                options.export_slots,
-                match options.transport {
-                    ReadTransport::Roce => 1,
-                    ReadTransport::Hccs => 2,
-                    ReadTransport::HccsFabric => 3,
-                    ReadTransport::UbCtp => 4,
-                },
-                buffer_pool_count,
-                buffer_pool_size_mib,
-                fabric_options
+        let mut selected = 0;
+        let fixed_transport = match options.transport {
+            ReadTransport::AutoDirect => None,
+            ReadTransport::Roce => Some(1),
+            ReadTransport::Hccs => Some(2),
+            ReadTransport::HccsFabric => Some(3),
+            ReadTransport::UbCtp => Some(4),
+        };
+        let status = if let Some(transport) = fixed_transport {
+            let start = if options.reader_shared_slots {
+                api.reply_receives
                     .as_ref()
-                    .map_or(std::ptr::null(), std::ptr::from_ref),
-                match options.link_priority {
-                    None => 0,
-                    Some(LinkPriority::Peer2Net) => 1,
-                    Some(LinkPriority::Peer2Peer) => 2,
-                },
-                &mut capabilities,
-                &mut hccs_domain_id,
-                &mut handle,
-                error.ptr(),
-                ERR_BYTES,
-            )
+                    .ok_or_else(|| {
+                        startup_error(
+                            "reader_shared_slots requires afs_hixl_start_reply_receives_v1".into(),
+                        )
+                    })?
+                    .afs_hixl_start_reply_receives_v1
+            } else {
+                api.afs_hixl_start_v1
+            };
+            let (buffer_pool_count, buffer_pool_size_mib) = options.buffer_pool_dims();
+            let fabric_options = (options.fabric_mem_options != FabricMemOptions::default())
+                .then(|| ffi::FabricOptions::from(options.fabric_mem_options));
+            // SAFETY: the validated inputs and ABI v1 outputs live for the synchronous call.
+            unsafe {
+                start(
+                    options.device_id,
+                    engine_id.as_ptr(),
+                    port,
+                    WINDOW_BYTES,
+                    options.receive_slots,
+                    options.export_slots,
+                    transport,
+                    buffer_pool_count,
+                    buffer_pool_size_mib,
+                    fabric_options
+                        .as_ref()
+                        .map_or(std::ptr::null(), std::ptr::from_ref),
+                    match options.link_priority {
+                        None => 0,
+                        Some(LinkPriority::Peer2Net) => 1,
+                        Some(LinkPriority::Peer2Peer) => 2,
+                    },
+                    &mut capabilities,
+                    &mut hccs_domain_id,
+                    &mut handle,
+                    error.ptr(),
+                    ERR_BYTES,
+                )
+            }
+        } else {
+            let auto = api.auto_direct.as_ref().ok_or_else(|| {
+                startup_error("transport = auto requires afs_hixl_start_auto_direct_v1".into())
+            })?;
+            // SAFETY: all outputs, including the selected mode, are distinct writable
+            // locals. The engine ID and error buffer outlive the synchronous ABI call.
+            unsafe {
+                (auto.afs_hixl_start_auto_direct_v1)(
+                    options.device_id,
+                    engine_id.as_ptr(),
+                    port,
+                    WINDOW_BYTES,
+                    options.receive_slots,
+                    options.export_slots,
+                    u32::from(options.reader_shared_slots),
+                    &mut selected,
+                    &mut capabilities,
+                    &mut hccs_domain_id,
+                    &mut handle,
+                    error.ptr(),
+                    ERR_BYTES,
+                )
+            }
         };
         if status != HIXL_SUCCESS || handle.is_null() {
             // The native bridge intentionally retains a non-null failed-start
@@ -2793,6 +2832,24 @@ impl NativeBackend for RealNative {
                 capabilities.reserved[0],
                 failed_start_error(handle, status, error.message()),
             ));
+        }
+        if fixed_transport.is_none() {
+            options.transport = match selected {
+                1 => ReadTransport::Roce,
+                4 => ReadTransport::UbCtp,
+                _ => {
+                    // A live handle with an invalid mode cannot safely be reused or
+                    // treated as a clean capability refusal.
+                    return Err(classify_start_failure(
+                        0,
+                        failed_start_error(
+                            handle,
+                            status,
+                            format!("invalid auto transport {selected}"),
+                        ),
+                    ));
+                }
+            };
         }
         let handle = std::ptr::NonNull::new(handle)
             .ok_or_else(|| startup_error("native HIXL returned a null runtime handle".into()))?;
@@ -2806,37 +2863,30 @@ impl NativeBackend for RealNative {
                 .then_some(hccs_domain_id),
         })
     }
+}
+
+#[cfg(feature = "hixl")]
+impl NativeBackend for RealNative {
+    fn start(options: &mut RuntimeOptions) -> Result<Self, HixlError> {
+        Self::start_with_api(options, ffi::api()?)
+    }
 
     fn hccs_domain_id(&self) -> Option<u64> {
         self.hccs_domain_id
     }
 
-    fn connect(&mut self, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError> {
+    fn peer_op(&mut self, op: PeerOp, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError> {
         let peer = native_peer(peer)?;
         let handle = self.handle.ok_or_else(native_not_initialized)?;
         let mut error = ErrorBuffer::default();
-        // SAFETY: the handle, NUL-terminated peer, and writable error buffer are live;
-        // the owner thread has exclusive access to the native engine.
-        let status = unsafe {
-            (self.api.afs_hixl_connect)(
-                handle.as_ptr(),
-                peer.as_ptr(),
-                timeout_ms,
-                error.ptr(),
-                ERR_BYTES,
-            )
+        let call = match op {
+            PeerOp::Connect => self.api.afs_hixl_connect,
+            PeerOp::Disconnect => self.api.afs_hixl_disconnect,
         };
-        error.check_status(status, false)
-    }
-
-    fn disconnect(&mut self, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError> {
-        let peer = native_peer(peer)?;
-        let handle = self.handle.ok_or_else(native_not_initialized)?;
-        let mut error = ErrorBuffer::default();
-        // SAFETY: the ACL owner exclusively holds the engine and the peer and
-        // writable error buffer remain live throughout this synchronous call.
+        // SAFETY: both synchronous calls use the owner thread's exclusive engine
+        // handle and borrow the live NUL-terminated peer and writable error buffer.
         let status = unsafe {
-            (self.api.afs_hixl_disconnect)(
+            call(
                 handle.as_ptr(),
                 peer.as_ptr(),
                 timeout_ms,

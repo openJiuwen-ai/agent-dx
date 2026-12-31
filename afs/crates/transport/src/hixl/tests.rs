@@ -4,7 +4,7 @@ mod async_reads;
 use super::{Command, HixlRuntime};
 use super::{
     HIXL_UNSUPPORTED, HixlErrorKind, HixlPhase, NativeBackend, NativeCallError,
-    NativeTransferWindow, RuntimeCore, RuntimeOptions, RuntimeState, WINDOW_BYTES,
+    NativeTransferWindow, PeerOp, RuntimeCore, RuntimeOptions, RuntimeState, WINDOW_BYTES,
     map_native_error, validate_options,
 };
 #[cfg(feature = "hixl")]
@@ -54,7 +54,7 @@ impl FakeBackend {
 
 impl NativeBackend for FakeBackend {
     #[cfg(feature = "hixl")]
-    fn start(_: &RuntimeOptions) -> Result<Self, super::HixlError> {
+    fn start(_: &mut RuntimeOptions) -> Result<Self, super::HixlError> {
         Ok(Self::default())
     }
 
@@ -62,17 +62,20 @@ impl NativeBackend for FakeBackend {
         (!self.missing_domain).then_some(7)
     }
 
-    fn connect(&mut self, _: &str, _: u32) -> Result<(), NativeCallError> {
-        if let Some(delay) = self.connect_delay {
-            std::thread::sleep(delay);
-        }
-        self.connect_error.take().map_or(Ok(()), Err)
-    }
-
-    fn disconnect(&mut self, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError> {
+    fn peer_op(&mut self, op: PeerOp, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError> {
         assert!(timeout_ms > 0);
-        self.disconnected.push(peer.to_owned());
-        self.disconnect_error.take().map_or(Ok(()), Err)
+        match op {
+            PeerOp::Connect => {
+                if let Some(delay) = self.connect_delay {
+                    std::thread::sleep(delay);
+                }
+                self.connect_error.take().map_or(Ok(()), Err)
+            }
+            PeerOp::Disconnect => {
+                self.disconnected.push(peer.to_owned());
+                self.disconnect_error.take().map_or(Ok(()), Err)
+            }
+        }
     }
 
     fn reserve_export(&mut self, _: u64, _: u64, _: usize) -> Result<u64, NativeCallError> {
@@ -238,6 +241,37 @@ fn expired_ub_disconnect_fences_following_owner_commands() {
 
 #[test]
 #[cfg(feature = "hixl")]
+fn lost_owner_refuses_new_connections_but_fences_an_admitted_close() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut opts = options();
+    opts.transport = super::ReadTransport::UbCtp;
+    let mut core = RuntimeCore::new(FakeBackend::default(), opts).unwrap();
+    core.connect("peer", deadline).unwrap();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let runtime = HixlRuntime {
+        capabilities: Default::default(),
+        info: core.info(),
+        sender,
+        status: Arc::new(RwLock::new(core.status())),
+        owner: Mutex::new(None),
+    };
+    drop(receiver);
+
+    let refused = runtime.connect("other", deadline).unwrap_err();
+    assert_eq!(refused.phase, HixlPhase::Connect);
+    assert_eq!(refused.kind, HixlErrorKind::InvalidState);
+    assert_eq!(runtime.status().state, RuntimeState::Running);
+
+    let uncertain = runtime.disconnect("peer", deadline).unwrap_err();
+    assert_eq!(uncertain.phase, HixlPhase::Disconnect);
+    assert_eq!(uncertain.kind, HixlErrorKind::EnginePoisoned);
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Quarantined);
+    assert_eq!(status.quarantined_bytes, status.allocated_bytes);
+}
+
+#[test]
+#[cfg(feature = "hixl")]
 fn queued_writes_observe_the_preceding_ub_disconnect_result() {
     for fail in [false, true] {
         let mut opts = options();
@@ -254,7 +288,8 @@ fn queued_writes_observe_the_preceding_ub_disconnect_result() {
         let (close, closed) = mpsc::sync_channel(1);
         let (write, written) = mpsc::sync_channel(1);
         sender
-            .send(Command::Disconnect {
+            .send(Command::Peer {
+                op: PeerOp::Disconnect,
                 peer: "peer".into(),
                 deadline,
                 reply: close,
@@ -330,7 +365,8 @@ fn timed_hccs_read_returns_owner_queue_sdk_and_copy_durations() {
     let (reply, _response) = mpsc::sync_channel(1);
     runtime
         .send(
-            Command::Connect {
+            Command::Peer {
+                op: PeerOp::Connect,
                 peer: "queue-blocker".to_owned(),
                 deadline: Instant::now() + Duration::from_secs(1),
                 reply,
@@ -496,6 +532,23 @@ fn runtime_core_preserves_max_device_listen_port() {
     opts.device_listen_port = Some(u16::MAX);
     let core = RuntimeCore::new(FakeBackend::default(), opts).unwrap();
     assert_eq!(core.options.device_listen_port, Some(u16::MAX));
+}
+
+#[test]
+fn auto_direct_rejects_unresolved_startup_and_relay_options() {
+    let options = RuntimeOptions {
+        transport: super::ReadTransport::AutoDirect,
+        device_listen_port: Some(17920),
+        ..options()
+    };
+    assert!(RuntimeCore::new(FakeBackend::default(), options.clone()).is_err());
+    assert!(
+        validate_options(&RuntimeOptions {
+            buffer_pool: true,
+            ..options
+        })
+        .is_err()
+    );
 }
 
 #[test]
@@ -686,7 +739,8 @@ fn completed_read_release_survives_full_owner_queue() {
     let (reply, response) = mpsc::sync_channel(1);
     runtime
         .send(
-            Command::Connect {
+            Command::Peer {
+                op: PeerOp::Connect,
                 peer: "peer".to_owned(),
                 deadline,
                 reply,
@@ -789,7 +843,8 @@ fn completed_export_release_survives_full_owner_queue() {
     let (reply, response) = mpsc::sync_channel(1);
     runtime
         .send(
-            Command::Connect {
+            Command::Peer {
+                op: PeerOp::Connect,
                 peer: "peer".to_owned(),
                 deadline,
                 reply,
@@ -1391,6 +1446,7 @@ fn startup_fallback_requires_a_known_domain_and_clean_refusal() {
 #[test]
 #[cfg(feature = "hixl")]
 fn failed_start_error_retains_the_native_runtime() {
+    let _guard = super::RETAINED_START_TEST.lock().unwrap();
     let before = super::retained_start_count();
     let error = super::failed_start_error(
         std::ptr::without_provenance_mut::<std::ffi::c_void>(0x2000),

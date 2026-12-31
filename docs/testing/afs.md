@@ -1395,7 +1395,10 @@ cargo test --locked -p afs --test config_contract --test node_health_contract
 | 场景 | 验收条件 |
 | --- | --- |
 | 设备和启动 | 空清单两种模式都不调 SDK，显式 `hixl` 报错。仅配置设备 6 时只启动该卡且只初始化一次。重复、负数 ID、认证错误、清理不完整均不得继续。`auto` 在空清单或已确认不可用且整组已清理时，分别验证有、无 RDMA 的选择。区分设备数查询成功为零与查询错误，覆盖 ACL 返回码与 HIXL `UNSUPPORTED` 重合、失败句柄滞留和第二卡失败。核对 `/health` 返回的失败步骤、原因和清理状态，不显示原始错误全文。 |
-| UB CTP 和 feature | 分别用 `ownerfs`、`ownerfs,hixl` 运行 `config_contract`。默认链路为 RoCE；显式 `transport = "ub-ctp"` 才可解析 UB 配置。无 `hixl` 时显式模式报错，`auto` 不能启动原生 HIXL。拒绝中转池、FabricMem、独立监听端口及非法链路优先级。另在 A5 核对超节点 ID 和实际链路。 |
+| UB CTP 和 feature | 分别用 `ownerfs`、`ownerfs,hixl` 运行 `config_contract`。省略 `transport` 仍为 RoCE。无 `hixl` 时显式 `hixl` 模式报错，`data_mode = "auto"` 不能启动原生 HIXL。固定 `transport = "ub-ctp"` 时拒绝中转池、FabricMem、独立监听端口及非法链路优先级。另在 A5 核对超节点 ID 和实际链路。 |
+| 启动期协议选择 | `transport = "auto"` 分别配 `data_mode = "auto"`、`"hixl"`；拒绝中转池、显式设备监听端口和 `link_priority`。核对普通 Host 缺少 `afs_hixl_start_auto_direct_v1` 时不能启动自动直传。按[选择表](../deployment/afs.md#hixl-双端配置与排障)检查端口、`/health` 配置与运行时结果。验证与匹配的固定端按具体协议协商 v1，建链失败不换协议。 |
+| 多设备启动回滚 | 前两条 lane 协议不一致或超节点 ID 不匹配时，验证第三条 lane 不会启动，已启动的两条均回滚。不能让后续设备的“不支持”覆盖配置错误。任一回滚失败须报告 `ShutdownIncomplete`，不允许降级。 |
+| FabricMem 注册（待验收） | 分别记录接收和导出 slab 的分配器、Host 物理内存请求、AFS `MEM_HOST` 入参及 SDK 实际注册类型，并做双端真实读写校验。HIXL 9.3.0 可将 ADXL 分配的 Host 映射按 `type:device` 注册，不能据此判为 HBM 或失败；外部 ACL VMM 须单独核实。 |
 | 通道隔离 | 同时提供 RDMA 与 HIXL，`auto` 就绪后配置仍显示 `auto`，OwnerFs 工厂和 Reader 均首选 HIXL，降级不经过 RDMA。启用 DFS 时独立验证 DFS；显式 `hixl` 加 DFS 必须拒绝。 |
 | 派发边界 | 分别在建链、Prepare 前后、消费后继窗口、DMA、Commit 和部分正文交付后注入失败。仅确认未派发且无未决操作时允许一次 gRPC；已发 Prepare 后跨通道重放次数为零。核对原期限、票据归还与未知 DMA 隔离。 |
 | 健康探测 | 分开注入单 Home 建链失败和单方向故障。冷却时不派发故障方向的业务 HIXL；仅协商、一次成功、旧代次迟到均不恢复。验证同方向两次独立数据探测后，后续 I/O 才能切回，业务文件内容不变。 |
@@ -1439,6 +1442,22 @@ FabricMem 的原生夹具检查 ADXL 分配和注册期间的临时 CPU 亲和�
 Atlas 650E 双机使用真实 Meta、Node、mTLS 和 OwnerFs FUSE 挂载。访问端指定不存在的原生模块时，`auto` 报告 `module_missing` 并通过 gRPC 完成远端读、覆盖写和追加，显式 `hixl` 则在挂载前退出。另一轮仅在访问端测试进程中替换 ACL 初始化、设备数量查询和释放，模拟成功返回零设备；原生模块保持不变，核对 `no_visible_device`、`cleanup=complete` 及 gRPC 正文。正常对照使用真实 SDK 和 UB CTP，正文走 HIXL。各成功轮均在 Home 核对文件长度和摘要。
 
 无驱动构建容器的独立加载检查发现 `libascend_hal.so` 缺失，未进入 ACL 查询。这不是设备数为零的实测，也不证明任意驱动错误都能安全回退。
+
+#### A5 自动选择与固定协议互通
+
+在同一超节点的两台 Ascend 950DT 上，使用配套的 `afs-node`、`afs-meta` 和原生模块，开启 mTLS 和 OwnerFs FUSE。两端 `data_mode = "hixl"`、`fabric_mem = false`、`buffer_pool = false`，不指定 `link_priority` 或 `device_listen_port`。分别将 Reader 和 Home 的 `transport` 设为 `auto` 或 `ub-ctp`，覆盖四种组合。每次切换前排空并停止上一轮 Node。
+
+2026-12-29 的单 lane 验证使用 HDK `25.1.rc3.2`、与 CANN `9.3.0.P257` 配套的 HIXL 和 Hcomm 运行库、每端 8 个接收槽和 8 个导出槽。四组均报告 `ub_ctp_direct` 和线协议 v1；自动端报告 `soc_ub_ctp`。每组完成 1 MiB 远端读取、1 MiB 覆盖写、3 次 4 KiB 追加、fsync 和回读，Home 独立核对文件长度与 SHA-256。另读 3 个独立的 64 MiB 文件并核对摘要，计时段两端建链、协商和回退计数增量均为零。两端 HIXL 正文字节一致，gRPC 与 RDMA 正文字节为零。收发槽占用和隔离字节归零，退出后检查挂载和设备进程释放。
+
+上述四组验证使用未显式指定 `LocalCommRes` 的基线，不覆盖 A2/A3 实卡、跨域混合协议、SDK 自动建链或底层 PEER2PEER/PEER2NET 选路。不能据此推断性能等价。
+
+#### A5 UB CTP 的 LocalCommRes 1.3
+
+先运行 HIXL 原生桥夹具，核对固定和自动 UB CTP 的完整初始化参数、能力和版本未知或矛盾时的省略行为，以及初始化失败后没有二次调用。其他传输模式不得注入 1.3。库身份测试要求映射和打开的文件具有相同的设备号、inode 和大小；容器叠加文件系统可能无法确认这一点，此时应保留原参数。
+
+在[双端配置与排障](../deployment/afs.md#hixl-双端配置与排障)列出的已验证组合上，分别运行双端 `auto` 和双端 `ub-ctp`。每条启用 1.3 的 lane 应只记录一次 `AFS_HIXL_LOCAL_COMM_RES version=1.3 transport=ub_ctp`，并且达到就绪、没有降级。用前述独立文件校验正文、建链及协商增量，停机时确认 Reader 断开、Home 入站记录释放和排空。混配验证另用省略 1.3 的基线模块分别替换一端；不得把本地初始化失败计为跨端协议不兼容。
+
+2026-12-29，最终模块在同一超节点的两台 `Ascend950DT_9582` 上完成了双端 `auto` 和双端 `ub-ctp` 各一轮回归。两轮都观察到每端一次 1.3 参数标记，逐文件摘要、远端追加、断开确认、排空和设备释放均通过。混配只在此前的候选模块上验证过，不计为最终模块的混配结论。
 
 #### OwnerFs HIXL 双机回退验证
 

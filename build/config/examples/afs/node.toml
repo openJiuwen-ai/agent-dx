@@ -227,16 +227,21 @@ dfs_write_buffer_idle_bytes = 134217728
 # Supported remote buffered reads and writes have no size threshold.
 # Only Auto may fall back to RDMA or gRPC when unsupported and safe to retry.
 # Explicit HIXL is strict.
-# Match transport, memory mode, pool enablement, and enabled pool sizing on
+# Match the resolved transport, memory mode, pool enablement, and enabled pool sizing on
 # both nodes. Drain and restart both nodes when switching.
 # transport = "roce" # default; "hccs" requires supported A3s in one super-pod
-# A5 OwnerFs: both nodes must use Ascend950 devices in the same super-pod.
-# transport = "ub-ctp" # opt in explicitly with data_mode = "auto" or "hixl";
-# requires buffer_pool = false and fabric_mem = false. Auto never infers UB CTP.
-# link_priority = "PEER2PEER" # optional preference: PEER2PEER or PEER2NET (requires HIXL 9.3.0 with link_priority support)
+# transport = "auto" # select one protocol at startup with data_mode = "auto" or "hixl"
+# Rejects buffer_pool = true, device_listen_port and link_priority. No mixed protocols.
+# Ordinary Host requires ABI 1 afs_hixl_start_auto_direct_v1: A2 Ascend910B and
+# supported A3 use Device RoCE (derived port); same-pod A5 Ascend950 uses UB CTP
+# (no separate listener). fabric_mem = true selects only same-pod A3 HCCS FabricMem.
+# Fixed and auto-selected UB CTP use the same SDK resource format policy.
+# LocalCommRes 1.3 is only declared for a verified SDK pair; it is not a TOML key.
+# transport = "ub-ctp" # fixed A5 Ascend950, same super-pod, no pool or FabricMem
+# link_priority = "PEER2PEER" # fixed UB CTP only: PEER2PEER or PEER2NET (requires HIXL 9.3.0 with link_priority support)
 # Do not set device_listen_port or fabric_mem_*; use the matching libafs_hixl.so.
 # buffer_pool = false # default; required true for non-Fabric HCCS
-# fabric_mem = false # true requires HCCS and buffer_pool = false
+# fabric_mem = false # true requires "hccs" or "auto" and buffer_pool = false
 # A3 dual-device FabricMem: set fs = "ownerfs" and data_mode = "hixl" at the top.
 # Use transport = "hccs", buffer_pool = false and fabric_mem = true on both nodes.
 # Enable both device entries below with local IDs; omit device_listen_port.
@@ -271,7 +276,7 @@ dfs_write_buffer_idle_bytes = 134217728
 # engine_id overrides the full engine address. Fabric and UB CTP use only this engine
 # address and reject device_listen_port. For other modes, the
 # SDK listen port defaults to engine port + 10000 (use -10000 if +10000 exceeds
-# 65535). Override with device_listen_port if needed; port conflicts are rejected.
+# 65535). Only fixed modes with a separate listener allow device_listen_port overrides.
 # [[hixl.devices]]
 # device_id = 0  # ACL-visible NPU ID.
 # engine_id = "192.0.2.10:21000" # optional override

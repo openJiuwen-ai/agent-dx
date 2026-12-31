@@ -130,6 +130,25 @@ uint32_t afs_hixl_start_v1(int32_t device_id,
                            char *error,
                            size_t error_len);
 
+/* Optional ABI 1 direct Host startup. Selects Device RoCE on Ascend910B and
+ * supported A3 devices, or UB CTP on Ascend950 (ignores roce_listen_port).
+ * reply_receives: 0 for ACL Host receives, 1 for ordinary Host reply pages.
+ * Required out_transport reports the selected transport only on success, 0
+ * on failure. The same retained-runtime quarantine rules as start_v1 apply. */
+uint32_t afs_hixl_start_auto_direct_v1(int32_t device_id,
+                                       const char *engine_id,
+                                       uint32_t roce_listen_port,
+                                       size_t window_bytes,
+                                       size_t receive_slots,
+                                       size_t export_slots,
+                                       uint32_t reply_receives,
+                                       uint32_t *out_transport,
+                                       afs_hixl_capabilities_t *out_capabilities,
+                                       uint64_t *out_hccs_domain_id,
+                                       void **out_runtime,
+                                       char *error,
+                                       size_t error_len);
+
 /* Optional ABI 1 entry point. Supports both BufferPool relays, not FabricMem.
  * Direct RoCE and UB CTP register ordinary Host pages for receives here;
  * afs_hixl_start_v1 uses registered ACL Host receives for those direct transports.

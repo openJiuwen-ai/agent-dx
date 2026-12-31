@@ -23,6 +23,8 @@ use std::net::{IpAddr, SocketAddr};
 pub enum HixlTransport {
     #[default]
     Roce,
+    /// Select one fixed direct mode at startup; never authorize extra memory.
+    Auto,
     Hccs,
     UbCtp,
 }
@@ -164,7 +166,29 @@ struct HixlDeployment {
     bound_peers: bool,
 }
 
+fn derived_listener(endpoint: SocketAddr) -> u16 {
+    const SHIFT: u16 = 10_000;
+    let port = endpoint.port();
+    match port.checked_add(SHIFT) {
+        Some(shifted) => shifted,
+        None => port - SHIFT,
+    }
+}
+
 impl HixlConfig {
+    /// Classic transports persist their derived port in the resolved config. For
+    /// auto the port is only a RoCE candidate; UB CTP must never advertise it.
+    pub(crate) fn listener_candidate(&self, device: &HixlDeviceConfig) -> Option<u16> {
+        if self.transport == HixlTransport::Auto && !self.fabric_mem {
+            return device
+                .engine_id
+                .parse::<SocketAddr>()
+                .ok()
+                .map(derived_listener);
+        }
+        device.device_listen_port
+    }
+
     fn uses_device_listener(&self) -> bool {
         !self.fabric_mem && self.transport != HixlTransport::UbCtp
     }
@@ -184,7 +208,7 @@ impl HixlConfig {
         if self.engine_base_port == 0 {
             return Err(invalid("hixl.engine_base_port must be nonzero"));
         }
-        let uses_listener = self.uses_device_listener();
+        let uses_listener = self.uses_device_listener() && self.transport != HixlTransport::Auto;
         for device in &mut self.devices {
             if device.engine_id.is_empty() {
                 let ip = match (self.engine_ip, advertised) {
@@ -221,16 +245,11 @@ impl HixlConfig {
                 device.engine_id = SocketAddr::new(ip, port).to_string();
             }
             if uses_listener && device.device_listen_port.is_none() {
-                let port = device
+                let endpoint = device
                     .engine_id
                     .parse::<SocketAddr>()
-                    .map_err(|_| invalid("hixl device engine_id must be an explicit IP:port"))?
-                    .port();
-                const SHIFT: u16 = 10_000;
-                device.device_listen_port = Some(match port.checked_add(SHIFT) {
-                    Some(shifted) => shifted,
-                    None => port - SHIFT,
-                });
+                    .map_err(|_| invalid("hixl device engine_id must be an explicit IP:port"))?;
+                device.device_listen_port = Some(derived_listener(endpoint));
             }
         }
         Ok(())
@@ -286,7 +305,7 @@ impl HixlConfig {
                 "hixl.export_slots_per_session ({}) times ownerfs_sessions_per_home ({}) must be in 1..={MAX_OWNERFS_HIXL_SLOTS_PER_POOL} per lane",
                 self.export_slots_per_session, self.ownerfs_sessions_per_home
             )))?;
-        if matches!(self.transport, HixlTransport::Roce | HixlTransport::UbCtp)
+        if !self.fabric_mem
             && !self.buffer_pool
             && self.receive_slots + export_slots > MAX_DIRECT_REGISTRATIONS
         {
@@ -308,6 +327,13 @@ impl HixlConfig {
             mutual_tls,
             bound_peers,
         } = deployment;
+        if self.transport == HixlTransport::Auto
+            && (!matches!(data_mode, DataMode::Auto | DataMode::Hixl) || self.buffer_pool)
+        {
+            return Err(invalid(
+                "hixl.transport = auto requires data_mode = auto or hixl and buffer_pool = false; select a relay explicitly",
+            ));
+        }
         if self.transport == HixlTransport::UbCtp {
             if !matches!(data_mode, DataMode::Auto | DataMode::Hixl)
                 || self.buffer_pool
@@ -320,9 +346,12 @@ impl HixlConfig {
         } else if self.link_priority.is_some() {
             return Err(invalid("hixl.link_priority requires transport = ub-ctp"));
         }
-        if self.fabric_mem && (self.transport != HixlTransport::Hccs || self.buffer_pool) {
+        if self.fabric_mem
+            && (!matches!(self.transport, HixlTransport::Hccs | HixlTransport::Auto)
+                || self.buffer_pool)
+        {
             return Err(invalid(
-                "hixl.fabric_mem requires transport = hccs and buffer_pool = false",
+                "hixl.fabric_mem requires transport = hccs or auto and buffer_pool = false",
             ));
         }
         if self.transport == HixlTransport::Hccs && !self.fabric_mem && !self.buffer_pool {
@@ -438,6 +467,11 @@ impl HixlConfig {
                 )));
             }
 
+            if self.transport == HixlTransport::Auto && device.device_listen_port.is_some() {
+                return Err(invalid(
+                    "hixl.transport = auto does not allow an explicit device_listen_port",
+                ));
+            }
             if device.device_listen_port == Some(0) {
                 return Err(invalid(format!(
                     "hixl device at index {index} listener port must be in 1..=65535"
@@ -452,16 +486,14 @@ impl HixlConfig {
                 ));
             }
             let unresolved = !enabled && device.engine_id.is_empty();
-            if !unresolved
-                && multiple_devices
-                && self.uses_device_listener()
-                && device.device_listen_port.is_none()
+            let listener = self.listener_candidate(device);
+            if !unresolved && multiple_devices && self.uses_device_listener() && listener.is_none()
             {
                 return Err(invalid(
                     "device_listen_port must be set for every device in a multi-device config",
                 ));
             }
-            if let Some(port) = device.device_listen_port
+            if let Some(port) = listener
                 && !listener_ports.insert(port)
             {
                 return Err(invalid(format!(
@@ -525,7 +557,7 @@ impl HixlConfig {
         afs_transport::hixl::RuntimeOptions {
             device_id: device.device_id,
             engine_id: device.engine_id.clone(),
-            device_listen_port: device.device_listen_port,
+            device_listen_port: self.listener_candidate(device),
             receive_slots: self.receive_slots,
             reader_async_depth: self.reader_async_depth,
             reader_shared_slots: self.reader_shared_slots(),
@@ -533,9 +565,12 @@ impl HixlConfig {
             transport: match self.transport {
                 HixlTransport::Roce => afs_transport::hixl::ReadTransport::Roce,
                 HixlTransport::UbCtp => afs_transport::hixl::ReadTransport::UbCtp,
-                HixlTransport::Hccs if self.fabric_mem => {
+                // Until mixed endpoint registration and both data paths are qualified,
+                // Fabric permission selects the existing same-domain contract only.
+                HixlTransport::Auto | HixlTransport::Hccs if self.fabric_mem => {
                     afs_transport::hixl::ReadTransport::HccsFabric
                 }
+                HixlTransport::Auto => afs_transport::hixl::ReadTransport::AutoDirect,
                 HixlTransport::Hccs => afs_transport::hixl::ReadTransport::Hccs,
             },
             link_priority: self.link_priority.map(|priority| match priority {

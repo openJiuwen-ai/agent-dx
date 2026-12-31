@@ -2,6 +2,8 @@
 // Include the implementation to exercise the private driver metadata parser.
 #include "../../native/hixl_capabilities.cc"
 
+#include <sys/mman.h>
+#include <unistd.h>
 #include <cassert>
 #include <string>
 
@@ -47,6 +49,31 @@ Status Hixl::GetCapability(FeatureType feature, int32_t &value) {
 
 int main() {
     using namespace afs_hixl_capabilities;
+    // Use a memfd for the positive control: an overlayfs executable can have a
+    // different device in /proc/self/maps than its path, which must not match.
+    File file(fdopen(memfd_create("hixl-test", MFD_CLOEXEC), "w+b"), std::fclose);
+    File unrelated(std::tmpfile(), std::fclose);
+    assert(file && unrelated);
+    assert(ftruncate(fileno(file.get()), 4096) == 0 && ftruncate(fileno(unrelated.get()), 4096) == 0);
+    void *base = mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE, fileno(file.get()), 0);
+    assert(base != MAP_FAILED);
+    assert(mapping_matches(file.get(), base, 4096));
+    assert(!mapping_matches(file.get(), base, 4095));
+    assert(!mapping_matches(unrelated.get(), base, 4096));
+    assert(!mapping_matches(nullptr, base, 4096));
+    assert(munmap(base, 4096) == 0);
+    assert(ftruncate(fileno(unrelated.get()), 0) == 0);
+    assert(!verified_ub_libraries());
+    assert(std::fwrite("abc", 1, 3, unrelated.get()) == 3);
+    std::rewind(unrelated.get());
+    Library crypto(dlopen("libcrypto.so.3", RTLD_LOCAL | RTLD_NOW), dlclose);
+    if (crypto) {
+        assert(digest_matches(crypto.get(), unrelated.get(),
+                              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        std::rewind(unrelated.get());
+        assert(!digest_matches(crypto.get(), unrelated.get(),
+                               "ca7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    }
     assert(driver_version("Innerversion=1\nVersion=25.3.RC1\r\n") == "25.3.RC1");
     assert(driver_version("Innerversion=1\nOtherVersion=2").empty());
     assert(driver_version("Version=1\nVersion=2").empty());

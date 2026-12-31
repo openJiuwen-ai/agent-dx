@@ -84,6 +84,7 @@ pub(super) fn transport_parameters(info: &EngineInfo) -> Result<TransportParamet
     }
     use HixlMemoryKind::{ClassicHost, FabricHost};
     let (transport, memory_kind) = match (info.transport, info.hccs_domain_id) {
+        (ReadTransport::AutoDirect, _) => return Err("HIXL transport selection is incomplete"),
         (ReadTransport::UbCtp, Some(_)) if count == 0 => (HixlTransport::UbCtp, ClassicHost),
         (ReadTransport::UbCtp, _) => {
             return Err("HIXL UB CTP requires zero pool dimensions and a verified super-pod ID");
@@ -125,6 +126,17 @@ mod tests {
     use afs_metrics::Registry;
     use afs_transport::hixl::{HixlReadTiming, ReadTransport, RuntimeState, RuntimeStatus};
     use std::time::Duration;
+
+    #[cfg(feature = "ownerfs")]
+    #[test]
+    fn unresolved_auto_transport_is_never_a_wire_contract() {
+        let mut info = super::test_support::engine("192.0.2.1:7920", 1, 4096);
+        info.transport = ReadTransport::AutoDirect;
+        for domain in [None, Some(0)] {
+            info.hccs_domain_id = domain;
+            assert!(super::transport_parameters(&info).is_err());
+        }
+    }
 
     #[cfg(feature = "ownerfs")]
     #[test]

@@ -48,6 +48,8 @@ bool ub_disconnect_error = false;
 bool ub_disconnect_throw = false;
 std::set<std::string> ub_live_peers;
 bool ub_deregister_error = false;
+bool matched_lcr_libraries = false;
+bool expect_local_comm_res = false;
 size_t ub_disconnects = 0;
 size_t ub_deregistrations = 0;
 bool write_mode = false;
@@ -100,6 +102,8 @@ uint32_t sync_status = 0;
 size_t sync_calls = 0;
 size_t finalizations = 0;
 size_t feature_probes = 0;
+size_t soc_calls = 0;
+int32_t expected_soc_device = -1;
 size_t engine_init_calls = 0;
 size_t acl_init_calls = 0;
 size_t count_calls = 0;
@@ -273,7 +277,11 @@ extern "C" aclError aclrtSetCurrentContext(aclrtContext) {
     return acl_failure_step == 6 ? collision : ACL_SUCCESS;
 }
 extern "C" aclError aclrtDestroyContext(aclrtContext) { return ACL_SUCCESS; }
-extern "C" const char *aclrtGetSocName() { return soc_name; }
+extern "C" const char *aclrtGetSocName() {
+    ++soc_calls;
+    if (expected_soc_device >= 0) { assert(last_bound == expected_soc_device); }
+    return soc_name;
+}
 extern "C" aclError aclrtGetDeviceInfo(uint32_t, aclrtDevAttr attr, int64_t *value) {
     assert(attr == ACL_DEV_ATTR_SUPER_POD_ID);
     if (fail_domain) { return domain_error; }
@@ -354,6 +362,10 @@ extern "C" aclError aclrtFreeHost(void *address) {
     return ACL_SUCCESS;
 }
 
+bool afs_hixl_capabilities::verified_ub_libraries() noexcept {
+    return matched_lcr_libraries;
+}
+
 void afs_hixl_capabilities::probe_versions(afs_hixl_capabilities_t &out) noexcept {
     out = injected;
     out.auto_connect = out.client_server_comm = AFS_HIXL_CAP_UNKNOWN;
@@ -413,6 +425,11 @@ Hixl::Hixl() = default;
 Hixl::~Hixl() = default;
 Status Hixl::Initialize(const AscendString &, const std::map<AscendString, AscendString> &options) {
     ++engine_init_calls;
+    const auto lcr = options.find(AscendString("LocalCommRes"));
+    assert((lcr != options.end()) == expect_local_comm_res);
+    if (expect_local_comm_res) {
+        assert(ub_ctp_mode && std::string(lcr->second.GetString()) == R"({"version":"1.3"})");
+    }
     assert(std::string(options.at(AscendString(OPTION_AUTO_CONNECT)).GetString()) == "0");
     const auto fabric_option = AscendString("EnableUseFabricMem");
     if (fabric_mode) {
@@ -435,7 +452,8 @@ Status Hixl::Initialize(const AscendString &, const std::map<AscendString, Ascen
         const std::string expected = ub_priority == 0 ? R"({"comm_resource_config.protocol_desc":["ub_ctp:device"]})" :
             ub_priority == 1 ? R"({"comm_resource_config.protocol_desc":["ub_ctp:device"],"comm_resource_config.link_priority":"PEER2NET"})" :
                                R"({"comm_resource_config.protocol_desc":["ub_ctp:device"],"comm_resource_config.link_priority":"PEER2PEER"})";
-        assert(options.size() == 3 && global != options.end() && global->second.GetString() == expected);
+        assert(options.size() == (expect_local_comm_res ? 4U : 3U));
+        assert(global != options.end() && global->second.GetString() == expected);
         return fail_host_initialize ? FAILED : SUCCESS;
     }
     // protocol_desc would select HixlCS, whose async/direct path cannot relay.
@@ -845,6 +863,101 @@ int main(int argc, char **argv) {
     std::strcpy(injected.hixl, "9.2.0");
     injected.auto_connect = AFS_HIXL_CAP_SUPPORTED;
     injected.client_server_comm = AFS_HIXL_CAP_SUPPORTED;
+    const bool lcr_case = scenario.find("-lcr") != std::string::npos;
+    if (lcr_case) {
+        std::strcpy(injected.hdk, "25.1.rc3.2");
+        std::strcpy(injected.cann_runtime, "9.3.0");
+        injected.hixl[0] = '\0'; // Package diagnostics are optional; DSO identity is not.
+        matched_lcr_libraries = scenario != "auto-a5-lcr-unverified";
+        if (scenario == "auto-a5-lcr-known-package") { std::strcpy(injected.hixl, "9.3.0.P257"); }
+        if (scenario == "auto-a5-lcr-other-driver") { std::strcpy(injected.hdk, "25.5.0"); }
+        if (scenario == "auto-a5-lcr-other-runtime") { std::strcpy(injected.cann_runtime, "9.3.1"); }
+        if (scenario == "auto-a5-lcr-no-cs") { injected.client_server_comm = AFS_HIXL_CAP_REPORTED_ZERO; }
+        if (scenario == "auto-a5-lcr-unknown-cs") { injected.client_server_comm = AFS_HIXL_CAP_UNKNOWN; }
+        if (scenario == "auto-a5-lcr-conflict") { std::strcpy(injected.hixl, "9.2.0"); }
+        if (scenario == "auto-a5-lcr-unknown-driver") { injected.hdk[0] = '\0'; }
+        if (scenario == "auto-a5-lcr-unknown-runtime") { injected.cann_runtime[0] = '\0'; }
+        expect_local_comm_res = scenario == "auto-a5-lcr" || scenario == "auto-a5-lcr-initialize" ||
+                                scenario == "auto-a5-lcr-known-package" || scenario == "ub-lcr" ||
+                                scenario == "ub-lcr-p2p" || scenario == "ub-lcr-net";
+    }
+    if (scenario.rfind("auto-", 0) == 0) {
+        assert(afs_hixl_module_abi_version() == 1);
+        visible_devices = 4;
+        expected_soc_device = 3;
+        uint32_t selected = 99;
+        actual_domain = 99;
+        const auto start = [&](uint32_t reply, uint32_t *out) {
+            return afs_hixl_start_auto_direct_v1(3, "127.0.0.1:7920", 27666, reply_length, 2, 1,
+                                                 reply, out, &caps, &actual_domain, &runtime, error, sizeof(error));
+        };
+        if (scenario == "auto-invalid") {
+            assert(start(2, &selected) == hixl::PARAM_INVALID && !selected);
+            assert(start(0, nullptr) == hixl::PARAM_INVALID);
+            assert(!acl_init_calls && !runtime && !actual_domain);
+            return 0;
+        }
+        if (scenario == "auto-unknown") {
+            for (const char *bad : {"", "Unknown", "Ascend910", "Ascend910BB", "Ascend910_93910", "Ascend9500",
+                                    static_cast<const char *>(nullptr)}) {
+                soc_name = bad;
+                selected = 99;
+                const bool missing = !bad || !*bad;
+                assert(start(0, &selected) == (missing ? hixl::FAILED : hixl::UNSUPPORTED));
+                assert(caps.reserved[0] == (missing ? AFS_HIXL_STEP_UNKNOWN : AFS_HIXL_STEP_UNSUPPORTED_SOC));
+                assert(!selected && !runtime && !actual_domain && !engine_init_calls && !registrations);
+                assert(acl_finalize_calls == acl_init_calls && device_resets[3] == acl_init_calls);
+            }
+            return 0;
+        }
+        ub_ctp_mode = scenario.rfind("auto-a5", 0) == 0;
+        soc_name = ub_ctp_mode ? "Ascend950DT_9574" :
+                   scenario.rfind("auto-a2", 0) == 0 ? "Ascend910B2" : "Ascend910_9382";
+        if (lcr_case && ub_ctp_mode && scenario != "auto-a5-lcr-other-soc") { soc_name = "Ascend950DT_9582"; }
+        expected_listen_port = ub_ctp_mode ? 0 : 27666;
+        check_reply_pages = scenario.find("-reply") != std::string::npos;
+        fail_host_initialize = scenario.find("-initialize") != std::string::npos;
+        fail_domain = scenario == "auto-a5-domain";
+        if (scenario == "auto-a5-conflict") { assert(setenv("HCCL_INTRA_ROCE_ENABLE", "1", 1) == 0); }
+        if (scenario == "auto-a5-reply-rollback") { fail_host_alloc_at = 1; }
+        ub_null_handle = scenario == "auto-a5-register";
+        const auto status = start(check_reply_pages, &selected);
+        assert(acl_init_calls == 1 && count_calls == 1 && bind_calls == 1 && soc_calls == 1);
+        assert(std::strcmp(caps.soc, soc_name) == 0 && !caps.allocator && !fabric_opens);
+        if (status != hixl::SUCCESS) { assert(!selected && !actual_domain); }
+        if (scenario == "auto-a5-conflict" || fail_domain) {
+            assert(status == (fail_domain ? static_cast<uint32_t>(domain_error) : static_cast<uint32_t>(hixl::PARAM_INVALID)));
+            assert(caps.reserved[0] == (fail_domain ? AFS_HIXL_STEP_DOMAIN_LOOKUP : AFS_HIXL_STEP_UNKNOWN));
+            assert(!engine_init_calls && !runtime && acl_finalize_calls == 1 && device_resets[3] == 1);
+            return 0;
+        }
+        assert(engine_init_calls == 1);
+        if (fail_host_initialize || ub_null_handle) {
+            assert(status == hixl::FAILED && registrations == (ub_null_handle ? 2U : 0U));
+            assert(caps.reserved[0] == (ub_null_handle ? AFS_HIXL_STEP_ALLOCATION_REGISTRATION :
+                                                        AFS_HIXL_STEP_ENGINE_INITIALIZE));
+            if (ub_ctp_mode) {
+                assert(runtime && afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+                assert(!finalizations && !acl_finalize_calls && !ub_deregistrations);
+            } else {
+                assert(!runtime && acl_finalize_calls == 1);
+            }
+            return 0;
+        }
+        if (fail_host_alloc_at) {
+            assert(status != hixl::SUCCESS && !runtime && caps.reserved[0] == AFS_HIXL_STEP_ALLOCATION_REGISTRATION);
+            assert(ub_deregistrations == 2 && page_frees == 2 && registered_addresses.empty());
+        } else {
+            assert(status == hixl::SUCCESS && runtime && !caps.reserved[0]);
+            assert(selected == (ub_ctp_mode ? 4U : 1U) && actual_domain == (ub_ctp_mode ? 7U : 0U));
+            assert(registrations == 3 && allocations == (check_reply_pages ? 1U : 3U));
+            assert(page_attempts == (check_reply_pages ? 2U : 0U));
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+            afs_hixl_destroy(runtime);
+        }
+        assert(!allocations && page_frees == page_attempts && finalizations == 1 && acl_finalize_calls == 1);
+        return 0;
+    }
     if (scenario.rfind("startup-acl-", 0) == 0) {
         const bool retained = scenario == "startup-acl-zero-cleanup";
         const unsigned step = retained ? 3 : std::stoul(scenario.substr(std::strlen("startup-acl-")));
@@ -1070,6 +1183,10 @@ int main(int argc, char **argv) {
         injected.client_server_comm = AFS_HIXL_CAP_REPORTED_ZERO;
         std::strcpy(injected.linux_kernel, "4.19.0");
         soc_name = scenario == "ub-net" ? "Ascend950PR" : "Ascend950DT_9574";
+        if (lcr_case) {
+            soc_name = "Ascend950DT_9582";
+            injected.client_server_comm = AFS_HIXL_CAP_SUPPORTED;
+        }
         auto start_ub = [&](uint32_t priority, uint32_t port, size_t pool) {
             ub_priority = priority;
             return afs_hixl_start_v1(0, "127.0.0.1:7920", port, 4096, 1, 1, AFS_HIXL_TRANSPORT_UB_CTP,
@@ -1117,7 +1234,10 @@ int main(int argc, char **argv) {
         }
         ub_null_handle = scenario == "ub-null-handle";
         retain_failed_start = scenario == "ub-register";
-        const auto status = start_ub(scenario == "ub-p2p" ? 2 : scenario == "ub-net" ? 1 : 0, 0, 0);
+        const auto priority = scenario == "ub-p2p" || scenario == "ub-lcr-p2p" ? 2 :
+                              scenario == "ub-net" || scenario == "ub-lcr-net" ? 1 : 0;
+        const auto status = start_ub(priority, 0, 0);
+        assert(engine_init_calls == 1);
         assert(std::strcmp(caps.soc, soc_name) == 0 && caps.allocator == 0);
         assert(runtime != nullptr && registrations == 2 && allocations == 2);
         if (retain_failed_start || ub_null_handle) {

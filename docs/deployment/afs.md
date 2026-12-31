@@ -1425,7 +1425,7 @@ ADX 保留原调度策略。反查不要求修改 `workspace_affinity.root`。
 
 ### HIXL 版本与配套要求
 
-`[hixl]` 的五种模式均要求两端的 **CANN Runtime 和 HIXL 各自 ≥ 9.2.0**。构建原生模块须使用与运行环境匹配的 CANN 和 HIXL SDK 头文件（均 ≥ 9.2.0），不支持旧版头文件。宿主机 Linux、HDK 和通信库按下表配套。
+`[hixl]` 的五种实际正文路径均要求两端的 **CANN Runtime 和 HIXL 各自 ≥ 9.2.0**。构建原生模块须使用与运行环境匹配的 CANN 和 HIXL SDK 头文件（均 ≥ 9.2.0），不支持旧版头文件。宿主机 Linux、HDK 和通信库按下表配套。
 
 | 正文路径 | `transport` | `buffer_pool` | `fabric_mem` | 额外的 SDK 与通信库要求 | HDK 驱动与其他依赖 | 宿主机 Linux 内核 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -1433,7 +1433,7 @@ ADX 保留原调度策略。反查不要求修改 `workspace_affinity.root`。
 | RoCE 中转 | `"roce"` | `true` | `false` | HIXL Buffer Pool、HCCL 通信域 | 按机型和 CANN 发行包配套，未单独确认中转模式的最低 HDK 版本 | 按 HDK 配套 |
 | HCCS 中转 | `"hccs"` | `true` | `false` | HIXL Buffer Pool、HCCL 通信域 | 同上；限同一 super-pod 内受支持的 A3 | 按 HDK 配套 |
 | HCCS FabricMem 直传 | `"hccs"` | `false` | `true` | 需支持 Host FabricMem | HDK ≥ 25.5.0、灵衢计算网络 ≥ 1.5.0；限同一 super-pod 内受支持的 A3 | **≥ 5.10.0**（物理 A3 的 Host P2P 大页路径），且须与 HDK 配套 |
-| A5 UB CTP 直传 | `"ub-ctp"` | `false` | `false` | 支持 `ub_ctp:device` 和普通 Host 窗口注册的配套 HIXL | 限同一超节点内的 `Ascend950` 系列设备，须显式配置 `transport = "ub-ctp"` | 按 HDK 配套 |
+| A5 UB CTP 直传 | `"ub-ctp"` | `false` | `false` | 支持 `ub_ctp:device` 和普通 Host 窗口注册的配套 HIXL | 限同一超节点内的 `Ascend950` 系列设备 | 按 HDK 配套 |
 
 - **宿主机内核**：容器共用宿主机内核。两端都要按设备型号、发行版和完整内核版本核对 HDK 支持范围，并确认 OwnerFs 能使用 `/dev/fuse` 完成挂载。FUSE 挂载通过不能证明 FabricMem 可用。
 - **FabricMem 的内核下限**：[HIXL v9.2.0 的 ADXL 分配器](https://gitcode.com/cann/hixl/blob/60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a/src/hixl/fabric_mem/fabric_mem_allocator.cc#L158)和 [AFS 外部 VMM 分配器](../../afs/crates/transport/native/hixl_fabric.cc)都通过 `aclrtMallocPhysical` 申请 Host P2P 大页。所核对的 [驱动内核适配层](https://gitcode.com/cann/driver/blob/ef377e950a32b1641c108c59481e39e9643b7d63/src/sdk_driver/kernel_adapt/include/ka_memory_pub.h#L792)仅在编译目标内核 ≥ 5.10.0 时支持 OBMM。[物理 A3 的 HCCS 分配路径](https://gitcode.com/cann/driver/blob/ef377e950a32b1641c108c59481e39e9643b7d63/src/sdk_driver/svm/v2/master/comm/svm_master_phy_allocator.c#L32)申请 1 GiB 和 2 MiB 连续页都依赖 OBMM 初始化，回退到 2 MiB 不能绕过此限制。这是该驱动实现的必要条件，不代表所有 5.10.0 及以上内核都已通过实测。
@@ -1562,11 +1562,29 @@ native 清理和 C/C++ 退出处理器，阻塞耗尽预算时以 `124` 退出�
 
 ### HIXL 双端配置与排障
 
-`[hixl].transport` 选择链路，`buffer_pool` 控制 HIXL 中转池，`fabric_mem` 选择 Host Fabric 窗口。默认值依次为 `"roce"`、`false`、`false`。有效组合见[版本与配套要求](#hixl-版本与配套要求)。
+`[hixl].transport` 选择链路，`buffer_pool` 控制 HIXL 中转池，`fabric_mem` 选择 Host Fabric 窗口。默认值依次为 `"roce"`、`false`、`false`。固定模式见[版本与配套要求](#hixl-版本与配套要求)。仅设置 `data_mode = "auto"` 不改变默认链路。
 
-UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设备。Node 启动时检查本地设备的超节点 ID，跨节点协商时拒绝缺失或不匹配的 ID。两端 OwnerFs 均须显式配置 `transport = "ub-ctp"`，`data_mode` 可为 `hixl` 或 `auto`。`auto` 不根据设备型号推断链路。两端均须使用与 Node 配套的 `libafs_hixl.so`，保留 mTLS、`cluster_nodes` 和 `trusted_peers`，省略 `device_listen_port` 和 `fabric_mem_*`。`HCCL_INTRA_ROCE_ENABLE` 须缺省或为 `0`。
+**启动时自动选择单一协议**：`data_mode` 为 `"auto"` 或 `"hixl"` 时，可显式设置 `transport = "auto"`。此时拒绝 `buffer_pool = true`、显式 `device_listen_port` 和 `link_priority`。普通 Host 自动直传要求 `libafs_hixl.so` 导出 ABI 1 可选符号 `afs_hixl_start_auto_direct_v1`。只检查列出的设备，不扫描选卡，也不在建链失败后改试其他 HIXL 协议。
 
-`link_priority` 仅用于 UB CTP，可省略或设为 `PEER2NET`、`PEER2PEER`。显式配置时，部署方须确认实际加载的 HIXL 9.3.0 系列 SDK 支持该选项，Node 不检测此能力。健康检查的 `ub_super_pod_id` 表示硬件域，`configured_link_priority` 仅表示本地配置偏好。首选链路不可用时，SDK 可选择其他链路，实际选路以 SDK 匹配日志为准。切换前排空并停止两端 Node，同步更新二进制、模块和配置。
+| 窗口与设备 | 协议与 `actual_mode` | SDK 设备监听端口 | `auto_selection_reason` |
+| --- | --- | --- | --- |
+| 普通 Host，A2 `Ascend910B` 或受支持的 A3 | Device RoCE（`roce_direct`） | 按引擎端口推导（加 `10000`，越界则减 `10000`） | `soc_roce` |
+| 普通 Host，同一超节点内的 A5 `Ascend950` | UB CTP（`ub_ctp_direct`） | 不传 | `soc_ub_ctp` |
+| `fabric_mem = true`，同一 super-pod 内受支持的 A3 | HCCS FabricMem（`hccs_fabric`），不混用 RoCE | 不传 | `fabric_single_protocol_only` |
+
+普通 Host 自动模式在配置校验时就检查候选 RoCE 监听端口是否与其他监听端口或引擎端口冲突，即使设备最终会选中 UB CTP。若所有设备都使用 UB CTP，可显式设置 `transport = "ub-ctp"`，不再推导候选端口。
+
+每条 lane 启动后立即核对协议和所需的超节点 ID。发现组内冲突时，不再启动后续设备，按启动顺序的逆序回滚所有已启动的 lane。即使 `data_mode = "auto"`，此类冲突也会导致启动失败，不会降级。
+
+两端按具体协议协商 OwnerFs HIXL v1，结果匹配即可与固定模式互通。`/health` 的 `transport` 表示配置，`actual_mode` 表示运行时模式；仅自动选择有运行时结果时才报告 `auto_selection_reason`。没有运行时结果时，后两项均为 `null`。
+
+UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设备。Node 启动时检查本地设备的超节点 ID，跨节点协商时拒绝缺失或不匹配的 ID。两端均须使用与 Node 配套的 `libafs_hixl.so`，保留 mTLS、`cluster_nodes` 和 `trusted_peers`，省略 `device_listen_port` 和 `fabric_mem_*`。`HCCL_INTRA_ROCE_ENABLE` 须缺省或为 `0`。
+
+**UB CTP 本地通信资源**：`transport = "ub-ctp"` 和自动选中的 UB CTP 共用以下规则，不需要额外 TOML。只有设备为 `Ascend950DT_9582`、HDK 为 `25.1.rc3.2`、Runtime 为 `9.3.0`、同库 `CLIENT_SERVER_COMM` 明确支持，并且实际加载的 HIXL 和 Hcomm 与[已验证的 ARM64 9.3.0.P257 库指纹](../../afs/crates/transport/native/hixl_capabilities.cc)同时匹配时，才传 `LocalCommRes={"version":"1.3"}`。HIXL 包版本若可查，须为 `9.3.0` 或 `9.3.0.P257`。这是单一组合的验证范围，不是所有 UB CTP 部署的版本门槛。
+
+原生模块按进程缓存库核对结果。无法确认映射与文件身份、无法读取 `/proc/self/maps` 或可选的 `libcrypto.so.3` 摘要接口不可用时，省略该参数；原有 SDK 版本下限和启动检查仍有效。启动日志 `AFS_HIXL_LOCAL_COMM_RES version=1.3 transport=ub_ctp` 仅表明已准备该参数，不证明引擎初始化成功。两端独立决定是否传入，均保留 `ub_ctp:device`、`BufferPool=0:0` 和显式建链。初始化失败时不移除选项重试。回退前排空并停止 Node，再换回之前验证过的配套模块。
+
+`link_priority` 仅用于固定的 `transport = "ub-ctp"`，可省略或设为 `PEER2NET`、`PEER2PEER`。显式配置时，部署方须确认实际加载的 HIXL 9.3.0 系列 SDK 支持该选项，Node 不检测此能力。健康检查的 `ub_super_pod_id` 表示硬件域，`configured_link_priority` 仅表示本地配置偏好。首选链路不可用时，SDK 可选择其他链路，实际选路以 SDK 匹配日志为准。切换前排空并停止两端 Node，同步更新二进制、模块和配置。
 
 两种 HCCS 模式均要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。两端须匹配链路、内存模式、中转池开关，以及启用中转池时的 `buffer_pool_count` 和 `buffer_pool_size_mib`。启动后用 Node 健康状态核对实际窗口内存模式。
 

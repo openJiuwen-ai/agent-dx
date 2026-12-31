@@ -113,10 +113,14 @@ OwnerFs 的 HIXL 传输默认在设备工作线程调用 `TransferSync`。直传
 
 RoCE 和 HCCS 中转池仅支持同步传输。无论是否开启共享，所有中转接收槽和导出槽均使用普通页，不向 HIXL 注册。RoCE 和 UB CTP 直传的共享接收槽使用普通页，其余槽使用 ACL Host，均向 HIXL 注册。上述普通页按 2 MiB 虚拟地址对齐，无需配置大页。UB CTP 分别在接收池和导出池内合并注册，每组最多八槽，单槽容量、使用状态和内存预算不变。
 DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
-`[hixl].transport` 选择 `"roce"`（默认）、`"hccs"` 或 `"ub-ctp"`；`buffer_pool` 默认 `false`。RoCE 可直传或启用中转池；同一 super-pod 内受支持的 A3 设备可使用 HCCS Buffer Pool 中转或 HCCS FabricMem 直传。A5 使用 UB CTP 直传时，所有设备须位于同一超节点，两端均须显式设置 `transport = "ub-ctp"`（`data_mode` 为 `hixl` 或 `auto`），并关闭中转池和 FabricMem。两端的链路、内存模式、池开关和启用时的池参数须一致；切换前排空并停止双方 Node，更新配置后再重启。RoCE 启用中转池时，两个 Node 进程都要显式设置 `HCCL_INTRA_ROCE_ENABLE=1`、`HCCL_INTRA_PCIE_ENABLE=0` 和 `HCCL_INTER_HCCS_DISABLE=TRUE`。
+`[hixl].transport` 可固定为 `"roce"`（默认）、`"hccs"` 或 `"ub-ctp"`；`buffer_pool` 默认 `false`。RoCE 可直传或启用中转池；同一 super-pod 内受支持的 A3 设备可使用 HCCS Buffer Pool 中转或 HCCS FabricMem 直传。A5 使用 UB CTP 直传时，所有设备须位于同一超节点，且须关闭中转池和 FabricMem。两端实际使用的链路、内存模式、池开关和启用时的池参数须一致；切换前排空并停止双方 Node，更新配置后再重启。RoCE 启用中转池时，两个 Node 进程都要显式设置 `HCCL_INTRA_ROCE_ENABLE=1`、`HCCL_INTRA_PCIE_ENABLE=0` 和 `HCCL_INTER_HCCS_DISABLE=TRUE`。
 每张卡对每个 Home 复用一条控制会话。Reader 的空闲会话复用期限为 20 秒。读和缓冲写共用该会话，各自持有独立票据。`[hixl].ownerfs_sessions_per_home` 限制本节点到同一 Home 跨所有 lane 的在途读写窗口总数，默认 `8`，范围 `1..=128`，启用 HIXL 时不得小于本地设备数。后台每个 Home 最多并发预热两条 lane；前台能复用已就绪的 lane，不必等待整组建链。本地命中预热缓存不会延长 Home 会话的有效期。
 每条 lane 的导出槽数仍为 `export_slots_per_session × ownerfs_sessions_per_home`（默认 `32 × 8 = 256`），接收槽独立配置。一个 32 MiB 满读组使用八个 4 MiB 槽，窗口预算不等于实际可并发的满读组数。
-每张卡都使用一个 `[[hixl.devices]]` 条目，最多 16 项，每项只需填写 `device_id`。引擎端口默认为 `[hixl].engine_base_port`（默认 `20000`）加 `device_id`，超出端口范围时拒绝配置。引擎 IP 可用 `[hixl].engine_ip` 指定；省略时使用 `advertise_endpoint` 中的字面 IP，仅在未配置 `advertise_endpoint` 时使用 `grpc_listen` 的 IP。启用 HIXL 时，通配监听地址不能作为引擎 IP；关闭时无需为未使用的卡配置可达 IP。每项可用 `engine_id` 覆盖完整引擎地址。Fabric 和 UB CTP 仅使用引擎地址，不支持独立的 SDK 监听端口。其他模式下单卡与多卡使用同一规则：SDK 监听端口默认在引擎端口上加 `10000`，若结果超过 `65535` 则改为减 `10000`；也可逐卡设置 `device_listen_port`。端口冲突会被拒绝。共用参数放在 `[hixl]` 下、首个设备条目之前。
+`data_mode = "auto"` 不改变默认 RoCE。仅显式设置 `[hixl].transport = "auto"`（可配 `data_mode = "auto"` 或 `"hixl"`）才在启动时选定单一协议。普通 Host 按指定设备的 SoC 选择 Device RoCE（A2 Ascend910B、受支持的 A3）或同域 UB CTP（A5 Ascend950）；`fabric_mem = true` 只选同域 A3 HCCS FabricMem。自动选择不支持中转池、显式 `device_listen_port` 或 `link_priority`，不跨域混用协议。见[双端配置与排障](../docs/deployment/afs.md#hixl-双端配置与排障)。
+
+固定或自动选中 UB CTP 后，原生模块仅对[已验证的 A5 软件组合](../docs/deployment/afs.md#hixl-双端配置与排障)声明 `LocalCommRes={"version":"1.3"}`，端点仍由 SDK 生成。不能确认时省略该参数，不改变显式建链、启动失败处理或其他传输模式。无需新增配置。
+
+每张卡都使用一个 `[[hixl.devices]]` 条目，最多 16 项，每项只需填写 `device_id`。引擎端口默认为 `[hixl].engine_base_port`（默认 `20000`）加 `device_id`，超出端口范围时拒绝配置。引擎 IP 可用 `[hixl].engine_ip` 指定；省略时使用 `advertise_endpoint` 中的字面 IP，仅在未配置 `advertise_endpoint` 时使用 `grpc_listen` 的 IP。启用 HIXL 时，通配监听地址不能作为引擎 IP；关闭时无需为未使用的卡配置可达 IP。每项可用 `engine_id` 覆盖完整引擎地址。Fabric 和 UB CTP 仅使用引擎地址，不支持独立的 SDK 监听端口。其他模式下单卡与多卡使用同一规则：SDK 监听端口默认在引擎端口上加 `10000`，若结果超过 `65535` 则改为减 `10000`；仅固定模式可逐卡覆盖该端口。端口冲突会被拒绝。共用参数放在 `[hixl]` 下、首个设备条目之前。
 所有 HIXL 模式的本地接收槽和导出槽均固定为每槽 4 MiB。每条 lane 默认使用 256 个接收槽和 `32 × 8` 个导出槽，合计 2 GiB；启用中转池时另计默认 64 MiB HBM/lane。节点启动前检查全部 lane 的 Host 窗口总量，默认上限为 16 GiB。仅 A3 FabricMem 将每条 lane 的接收池和导出池容量分别向上取整到 1 GiB 的整数倍，按取整后的大小分配、注册并计入 Host 预算，填充空间不增加可用槽数。每条 lane 分配普通 Host 接收槽和导出槽时，优先选择 NPU 的 PCI NUMA 节点。无法确定 PCI 节点时，才用 `sched_getaffinity` 读取实际分配槽的 owner 线程允许使用的 CPU；只有非空掩码中的每个 CPU 都能确认属于同一个 NUMA 节点时，才用该节点。没有可信节点、已有非默认内存策略或无法设置优先策略时，沿用原策略。
 
 `AFS_HIXL_NUMA` 启动日志报告 `source=pci|worker_cpu|unknown` 和 `policy=preferred|inherited`。节点偏好不保证物理页落点，不需要新增 TOML 配置，也不会自动绑核。
@@ -127,7 +131,7 @@ DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
 
 ### HCCS FabricMem 直传
 
-两端设置 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true` 才启用 Fabric。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。两种模式都必须在协商请求和应答中显式携带有类型的 `memory_kind`；缺省或 `unspecified`（`0`）会被拒绝。Fabric 内存优先由 ADXL 分配，AFS 在分配和注册两块 ADXL slab 期间，临时将 lane 的 owner 线程限制在本卡 PCI NUMA 节点与该线程原允许 CPU 的交集，随后恢复；无法确定或设置时沿用原亲和。此举不指定物理页节点，页落点和页型仍由 SDK 管理。通过 Node 健康状态核对实际内存模式，回退时按部署文档恢复双方原配置。
+启用 Fabric 时，两端均设置 `buffer_pool = false`、`fabric_mem = true`，`transport` 可为 `"hccs"` 或 `"auto"`。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。两种模式都必须在协商请求和应答中显式携带有类型的 `memory_kind`；缺省或 `unspecified`（`0`）会被拒绝。Fabric 内存优先由 ADXL 分配，AFS 在分配和注册两块 ADXL slab 期间，临时将 lane 的 owner 线程限制在本卡 PCI NUMA 节点与该线程原允许 CPU 的交集，随后恢复；无法确定或设置时沿用原亲和。此举不指定物理页节点，页落点和页型仍由 SDK 管理。通过 Node 健康状态核对实际内存模式，回退时按部署文档恢复双方原配置。
 
 ## 当前能力边界
 

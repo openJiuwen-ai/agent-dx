@@ -1484,6 +1484,71 @@ cluster_nodes=['192.0.2.10','192.0.2.11']";
 
 #[cfg(feature = "ownerfs")]
 #[test]
+fn hixl_transport_auto_keeps_memory_authorization_and_defers_direct_selection() {
+    use afs_transport::hixl::ReadTransport;
+    for mode in ["grpc", "rdma"] {
+        let prefix =
+            OWNERFS_AUTO_PREFIX.replace("data_mode='auto'", &format!("data_mode='{mode}'"));
+        let error = resolve_hixl_table(&prefix, "transport='auto'").unwrap_err();
+        // Common mode validation runs before the HIXL-specific restrictions.
+        let expected = if mode == "rdma" && !cfg!(feature = "rdma") {
+            "rdma feature is not compiled in"
+        } else {
+            "hixl.transport"
+        };
+        assert!(error.message().contains(expected), "{error}");
+    }
+    let explicit = OWNERFS_AUTO_PREFIX.replace("data_mode='auto'", "data_mode='hixl'");
+    let table = format!(
+        "transport='auto'\nownerfs_snapshot_reads=true\ntrusted_peers=['node-192-0-2-11']\n{HIXL_DEVICE}\n{HIXL_DEVICE_ID_ONLY}"
+    );
+    for prefix in [OWNERFS_AUTO_PREFIX, explicit.as_str()] {
+        let resolved = resolve_hixl_table(prefix, &table);
+        if prefix == explicit && !cfg!(feature = "hixl") {
+            assert!(resolved.unwrap_err().message().contains("not compiled"));
+            continue;
+        }
+        let config = resolved.unwrap();
+        let printed = serde_json::to_value(&config).unwrap();
+        assert_eq!(printed["hixl"]["transport"], "auto");
+        assert!(printed["hixl"]["devices"][0]["device_listen_port"].is_null());
+        let lanes = config.hixl.runtime_options_per_device().unwrap();
+        assert_eq!(lanes[0].device_listen_port, Some(17920));
+        assert_eq!(lanes[1].device_listen_port, Some(30007));
+        for lane in lanes {
+            assert_eq!(lane.transport, ReadTransport::AutoDirect);
+            assert!(!lane.buffer_pool && lane.reader_shared_slots);
+        }
+        let fabric = resolve_hixl_table(prefix, &format!("fabric_mem=true\n{table}")).unwrap();
+        for lane in fabric.hixl.runtime_options_per_device().unwrap() {
+            assert_eq!(lane.transport, ReadTransport::HccsFabric);
+            assert_eq!(lane.device_listen_port, None);
+            assert!(!lane.buffer_pool && !lane.reader_shared_slots);
+        }
+    }
+    for setting in [
+        "buffer_pool=true",
+        "link_priority='PEER2PEER'",
+        "fabric_mem_unfold='host'",
+    ] {
+        assert!(resolve_hixl_table(OWNERFS_AUTO_PREFIX, &format!("{setting}\n{table}")).is_err());
+    }
+    for bad in [
+        format!("{table}\ndevice_listen_port=19000"),
+        table.replace("192.0.2.10:7920", "192.0.2.10:10007"),
+        table.replace("node-192-0-2-11", "untrusted"),
+        table.replace("transport='auto'", "transport='unknown'"),
+        format!("receive_slots=4000\n{table}"),
+    ] {
+        assert!(
+            resolve_hixl_table(OWNERFS_AUTO_PREFIX, &bad).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[cfg(feature = "ownerfs")]
+#[test]
 fn ub_ctp_resolves_engine_but_not_device_ports() {
     use afs_transport::hixl::{LinkPriority, ReadTransport};
     let explicit = OWNERFS_AUTO_PREFIX.replace("data_mode='auto'", "data_mode='hixl'");
