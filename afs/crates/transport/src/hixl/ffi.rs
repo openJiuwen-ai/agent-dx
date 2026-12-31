@@ -429,6 +429,77 @@ mod tests {
     }
 
     #[test]
+    fn acl_owner_stack_covers_native_initialization() {
+        use crate::hixl::{HixlRuntime, RuntimeOptions};
+
+        const CHILD: &str = "AFS_TEST_HIXL_STACK_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let options = RuntimeOptions {
+                device_listen_port: Some(17920),
+                ..RuntimeOptions::default()
+            };
+            assert!(HixlRuntime::start(options).is_err());
+            return;
+        }
+
+        // Inspect the calling pthread inside the real owner startup path, without
+        // consuming its stack or loading a device SDK. Each child has its own loader.
+        let temp = tempfile::tempdir().unwrap();
+        let module = temp.path().join(MODULE_NAME);
+        let source = r#"
+            #define _GNU_SOURCE
+            #include <pthread.h>
+            #include <stdint.h>
+            #include <stdio.h>
+            unsigned afs_hixl_module_abi_version(void) { return 1; }
+            void afs_hixl_connect(void) {} void afs_hixl_disconnect(void) {}
+            void afs_hixl_reserve_export(void) {} void afs_hixl_release_export(void) {}
+            void afs_hixl_read_sync_batch(void) {} void afs_hixl_write_batch(void) {}
+            void afs_hixl_release_receives(void) {} void afs_hixl_shutdown(void) {}
+            void afs_hixl_destroy(void) {}
+            unsigned afs_hixl_start_v1(int32_t device, const char *engine, uint32_t port,
+                size_t window, size_t receives, size_t exports, uint32_t transport,
+                size_t count, size_t pool_size, const void *options, uint32_t priority,
+                void *caps, uint64_t *domain, void **out, char *err, size_t n) {
+                pthread_attr_t attr;
+                size_t bytes;
+                if (pthread_getattr_np(pthread_self(), &attr)) return 1;
+                int rc = pthread_attr_getstacksize(&attr, &bytes);
+                pthread_attr_destroy(&attr);
+                if (!rc) fprintf(stderr, "owner_stack=%zu\n", bytes);
+                return 1; // Stop before creating a native handle.
+            }
+        "#;
+        compile(&module, source, &[std::ffi::OsStr::new("-pthread")]);
+        const MIB: usize = 1024 * 1024;
+        for (setting, minimum) in [(None, 8), (Some(2), 8), (Some(16), 16)] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "acl_owner_stack_covers_native_initialization",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("AFS_HIXL_MODULE", &module)
+                .env_remove("RUST_MIN_STACK");
+            if let Some(mib) = setting {
+                child.env("RUST_MIN_STACK", (mib * MIB).to_string());
+            }
+            let output = child.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            let bytes: usize = stderr
+                .lines()
+                .find_map(|line| line.strip_prefix("owner_stack="))
+                .expect("native startup did not report the ACL owner stack")
+                .parse()
+                .unwrap();
+            eprintln!("RUST_MIN_STACK MiB={setting:?} owner_stack={bytes}");
+            assert!(bytes >= minimum * MIB, "ACL owner stack too small: {bytes}");
+        }
+    }
+
+    #[test]
     fn async_read_requires_both_symbols_without_changing_abi_one() {
         let temp = tempfile::tempdir().unwrap();
         // Only the version probe is called; the remaining stubs test symbol resolution.

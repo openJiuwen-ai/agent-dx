@@ -39,6 +39,10 @@ pub const MAX_HOST_SLOTS_PER_POOL: usize = 4096;
 pub const MAX_DIRECT_REGISTRATIONS: usize = 4000;
 #[cfg(feature = "hixl")]
 const ERR_BYTES: usize = 512;
+// A2 Hcomm initialization can exceed a 2 MiB Rust thread stack before the
+// bridge can return a startup error. Leave headroom for native SDK frames.
+#[cfg(feature = "hixl")]
+const ACL_OWNER_MIN_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum descriptors in one native transfer batch. Mirrors `AFS_HIXL_MAX_BATCH_WINDOWS`.
 pub const MAX_BATCH_WINDOWS: usize = 64;
 /// Upper bound on outstanding native READs per lane. Zero keeps TransferSync.
@@ -1897,8 +1901,16 @@ impl HixlRuntime {
             }));
             let owner_status = Arc::clone(&status);
             let owner_options = options.clone();
+            // Builder::stack_size overrides RUST_MIN_STACK. Preserve larger deployments
+            // without changing the stack policy of any other thread in the process.
+            let stack_bytes = std::env::var("RUST_MIN_STACK")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or_default()
+                .max(ACL_OWNER_MIN_STACK_BYTES);
             let owner = thread::Builder::new()
                 .name("afs-hixl-acl-owner".to_owned())
+                .stack_size(stack_bytes)
                 .spawn(move || {
                     let result = RuntimeCore::new_with_generation(
                         RealNative::start,
