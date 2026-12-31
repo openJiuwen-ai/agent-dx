@@ -348,6 +348,7 @@ impl Controller {
         }
         self.record.snapshot_source = None;
         self.record.checkpoint = Some(RestorePoint {
+            supports_source_ip_control: status.supports_source_ip_control,
             recovery_profile,
             id: id.clone(),
             artifact,

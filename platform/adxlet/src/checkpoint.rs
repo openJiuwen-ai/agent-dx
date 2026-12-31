@@ -46,6 +46,12 @@ pub struct ResumeRequest {
     pub expected_revision: u64,
 }
 
+/// Capabilities confirmed by this Prepare reply survive a later disconnect.
+#[derive(Default)]
+pub struct PreparedCheckpoint {
+    pub supports_source_ip_control: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotRequest {
     pub kind: adx_core::snapshots::SnapshotKind,
@@ -102,13 +108,17 @@ pub trait CheckpointCooperation: Send + Sync {
             "checkpoint handoff observation unsupported".into(),
         ))
     }
-    async fn prepare(&self, record: &EnvironmentRecord, operation_id: &str) -> Result<()>;
+    async fn prepare(
+        &self,
+        record: &EnvironmentRecord,
+        operation_id: &str,
+    ) -> Result<PreparedCheckpoint>;
     async fn prepare_idle(
         &self,
         record: &EnvironmentRecord,
         operation_id: &str,
         _revision: u64,
-    ) -> Result<()> {
+    ) -> Result<PreparedCheckpoint> {
         self.prepare(record, operation_id).await
     }
     /// Caller guarantees backend checkpoint has not been invoked.
@@ -121,11 +131,13 @@ impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
         record: &EnvironmentRecord,
         id: &str,
         revision: u64,
-    ) -> Result<()> {
+    ) -> Result<PreparedCheckpoint> {
         let status = self.status(record).await?;
         self.prepare_with_idle(record, id, status.revision, Some(revision))
             .await
-            .map(|_| ())
+            .map(|status| PreparedCheckpoint {
+                supports_source_ip_control: status.supports_source_ip_control,
+            })
     }
     async fn workload_status(
         &self,
@@ -172,9 +184,13 @@ impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
-    async fn prepare(&self, record: &EnvironmentRecord, id: &str) -> Result<()> {
+    async fn prepare(&self, record: &EnvironmentRecord, id: &str) -> Result<PreparedCheckpoint> {
         let status = self.status(record).await?;
-        self.prepare(record, id, status.revision).await.map(|_| ())
+        self.prepare(record, id, status.revision)
+            .await
+            .map(|status| PreparedCheckpoint {
+                supports_source_ip_control: status.supports_source_ip_control,
+            })
     }
     async fn abort_unstarted(&self, record: &EnvironmentRecord, id: &str) -> Result<()> {
         let status = self.status(record).await?;

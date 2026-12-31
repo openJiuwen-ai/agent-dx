@@ -129,8 +129,12 @@ impl RuntimeDriver for Backend {
 }
 #[async_trait]
 impl CheckpointCooperation for Backend {
-    async fn prepare(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
-        Ok(())
+    async fn prepare(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+    ) -> Result<adxlet::checkpoint::PreparedCheckpoint> {
+        Ok(Default::default())
     }
     async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
         Ok(())
@@ -179,6 +183,7 @@ async fn authority_cycles_are_silent_and_log_diagnostics() {
         state: EnvironmentState::Pending,
         revision: 0,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: None,
             id: format!("{}-1", spec.id),
             ip: None,

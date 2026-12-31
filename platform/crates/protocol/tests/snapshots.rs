@@ -78,3 +78,51 @@ fn snapshot_wire_preserves_golden_kind_and_capture_time_and_rejects_unknown_kind
     assert_eq!(legacy.kind, SnapshotKind::Regular);
     assert_eq!(legacy.created_at_unix_ms, 0);
 }
+
+#[test]
+fn old_snapshot_rewrite_loses_only_the_optional_control_capability() {
+    use adx_protocol::control;
+    let mut capture = snapshot();
+    let mut point = adx_core::RestorePoint {
+        id: capture.id.clone(),
+        origin: None,
+        source_runtime_id: capture.source_runtime_id.clone(),
+        recovery_profile: Default::default(),
+        artifact: capture.artifact.clone(),
+        expires_at_unix_seconds: None,
+        supports_source_ip_control: false,
+    };
+    let old_snapshot = serde_json::to_value(&capture).unwrap();
+    let old_point = serde_json::to_value(&point).unwrap();
+    capture.supports_source_ip_control = true;
+    point.supports_source_ip_control = true;
+    let wire = control::ReusableSnapshot::try_from(capture.clone()).unwrap();
+    assert_eq!(Snapshot::try_from(wire).unwrap(), capture);
+    let wire = control::RestorePoint::from(point.clone());
+    assert_eq!(adx_core::RestorePoint::try_from(wire).unwrap(), point);
+    for (old, mut new) in [
+        (old_snapshot, serde_json::to_value(capture).unwrap()),
+        (old_point, serde_json::to_value(point).unwrap()),
+    ] {
+        assert_eq!(
+            new.as_object_mut()
+                .unwrap()
+                .remove("supports_source_ip_control"),
+            Some(true.into())
+        );
+        assert_eq!(old, new);
+        if old.get("template").is_some() {
+            assert!(
+                !serde_json::from_value::<Snapshot>(old)
+                    .unwrap()
+                    .supports_source_ip_control
+            );
+        } else {
+            assert!(
+                !serde_json::from_value::<adx_core::RestorePoint>(old)
+                    .unwrap()
+                    .supports_source_ip_control
+            );
+        }
+    }
+}

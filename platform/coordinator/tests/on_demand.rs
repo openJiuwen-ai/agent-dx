@@ -284,8 +284,12 @@ impl Routes for Backend {
 }
 #[async_trait]
 impl CheckpointCooperation for Backend {
-    async fn prepare(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
-        Ok(())
+    async fn prepare(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+    ) -> Result<adxlet::checkpoint::PreparedCheckpoint> {
+        Ok(Default::default())
     }
     async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
         Ok(())

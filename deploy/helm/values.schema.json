@@ -148,6 +148,8 @@
     "node": {
       "type": "object",
       "properties": {
+        "runtime_control_auth_mode": {"enum": ["token", "source_ip"]},
+        "runtime_control_auth_modes": {"type": "array", "items": {"type": "string"}},
         "mode": {
           "type": "string",
           "enum": ["embedded", "standalone"]

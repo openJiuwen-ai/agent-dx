@@ -25,6 +25,7 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 struct ConnectionInner {
+    peer: std::net::IpAddr,
     cancelled: CancellationToken,
     registered: AtomicBool,
     identity: Mutex<Option<RuntimeIdentity>>,
@@ -34,6 +35,9 @@ struct ConnectionInner {
 #[derive(Clone)]
 pub(super) struct Connection(Arc<ConnectionInner>);
 impl Connection {
+    pub(super) fn peer(&self) -> std::net::IpAddr {
+        self.0.peer
+    }
     pub(super) fn claim(&self, identity: &RuntimeIdentity) -> adx_core::Result<()> {
         let mut current =
             self.0.identity.lock().map_err(|_| {
@@ -70,9 +74,11 @@ impl ExecutionIo {
         socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO))?;
         let token = CancellationToken::new();
         let cancelled = Box::pin(token.clone().cancelled_owned());
+        let peer = stream.peer_addr()?.ip();
         Ok(Self {
             stream,
             connection: Connection(Arc::new(ConnectionInner {
+                peer,
                 cancelled: token,
                 registered: AtomicBool::new(false),
                 identity: Mutex::new(None),

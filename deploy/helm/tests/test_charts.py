@@ -620,3 +620,29 @@ class CoreHelmChartTests(unittest.TestCase):
                 f"auth.unauthenticated_tenant={bad}",
             ])
             self.assertNotEqual(res.returncode, 0, bad)
+
+    def test_runtime_control_mode_requires_target_support_and_effective_metric(self):
+        mode = "node.runtime_control_auth_mode=source_ip"
+        with self.assertRaisesRegex(AssertionError, "runtime_control_auth_modes"):
+            _render_core(extra=[mode])
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                docs = _render_core(
+                    extra=[mode] if enabled else [],
+                    extra_json=['node.runtime_control_auth_modes=["token","source_ip"]'] if enabled else [],
+                )
+                _, pod, deployment = self._node_deployment(docs)
+                node = next(s["config"] for s in deployment["services"] if s["role"] == "adxlet")
+                self.assertEqual(node["runtime_control"].get("auth_mode"), "source_ip" if enabled else None)
+                probe = pod["containers"][0]["readinessProbe"]["exec"]["command"][-1]
+                compile(probe, "<readiness>", "exec")
+                self.assertEqual('adxlet_runtime_control_auth_mode{mode="source_ip"}' in probe, enabled)
+
+    def _node_deployment(self, docs):
+        core = _by_kind_name(docs)
+        pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+        bootstrap = next(
+            volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap"
+        )
+        deployment = json.loads(core[("ConfigMap", bootstrap)]["data"]["deployment.yaml"])
+        return core, pod, deployment

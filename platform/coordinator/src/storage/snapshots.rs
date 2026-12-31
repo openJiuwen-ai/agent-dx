@@ -3,6 +3,41 @@
 use super::*;
 use adx_core::snapshots::{Reference, Snapshot, SnapshotState};
 
+// B070 readers reject unknown Snapshot fields but allow optional artifact metadata.
+// Keep the protobuf/domain layout unchanged. An old writer drops this capability,
+// so a later restore safely falls back to token authentication.
+pub(super) fn encode_snapshot(snapshot: &Snapshot) -> Result<String> {
+    if !snapshot.supports_source_ip_control {
+        return encode(snapshot);
+    }
+    let mut value = serde_json::to_value(snapshot)
+        .map_err(|_| Error::Invalid("snapshot serialization failed".into()))?;
+    let flag = value
+        .as_object_mut()
+        .and_then(|fields| fields.remove("supports_source_ip_control"))
+        .ok_or_else(|| Error::Invalid("missing snapshot control capability".into()))?;
+    value["artifact"]["supports_source_ip_control"] = flag;
+    encode(&value)
+}
+
+pub(super) fn decode_snapshot(raw: &str) -> Result<Snapshot> {
+    #[derive(Deserialize)]
+    struct Capture {
+        artifact: Capability,
+    }
+    #[derive(Deserialize)]
+    struct Capability {
+        #[serde(default)]
+        supports_source_ip_control: bool,
+    }
+    let mut snapshot: Snapshot = decode(raw)?;
+    if raw.contains("\"supports_source_ip_control\"") {
+        let capture: Capture = decode(raw)?;
+        snapshot.supports_source_ip_control |= capture.artifact.supports_source_ip_control;
+    }
+    Ok(snapshot)
+}
+
 #[derive(Default)]
 struct SourceFence<'a> {
     owners: Vec<(String, Option<String>)>,
@@ -134,7 +169,7 @@ impl Session {
             .arg(self.epoch.to_string())
             .arg(id)
             .arg(old.unwrap_or(""))
-            .arg(encode(next)?)
+            .arg(encode_snapshot(next)?)
             .arg(header.as_ref().map(encode).transpose()?.unwrap_or_default())
             .arg(
                 catalog
@@ -230,7 +265,7 @@ impl Session {
                 }
             }
             if let Some(raw) = self.snapshot_raw(&record.id).await? {
-                let old: Snapshot = decode(&raw)?;
+                let old: Snapshot = decode_snapshot(&raw)?;
                 old.validate()?;
                 return if old.same_content(&record) && old.state == SnapshotState::Ready {
                     Ok(old)
@@ -285,7 +320,7 @@ impl Session {
     }
     pub async fn get_snapshot(&self, id: &str) -> Result<Snapshot> {
         let raw = self.snapshot_raw(id).await?.ok_or(Error::NotFound)?;
-        let s: Snapshot = decode(&raw)?;
+        let s: Snapshot = decode_snapshot(&raw)?;
         s.validate()?;
         Ok(s)
     }
@@ -345,7 +380,7 @@ impl Session {
         let raw: Vec<String> = self.store.query(command).await?;
         let mut result = vec![];
         for encoded_snapshot in raw {
-            let snapshot: Snapshot = decode(&encoded_snapshot)?;
+            let snapshot: Snapshot = decode_snapshot(&encoded_snapshot)?;
             snapshot.validate()?;
             if include(&snapshot) {
                 result.push(snapshot);
@@ -361,7 +396,7 @@ impl Session {
     ) -> Result<Snapshot> {
         for attempt in 0..ATTEMPTS {
             let raw = self.snapshot_raw(id).await?.ok_or(Error::NotFound)?;
-            let mut next: Snapshot = decode(&raw)?;
+            let mut next: Snapshot = decode_snapshot(&raw)?;
             next.validate()?;
             let revision = next.revision;
             change(&mut next)?;
@@ -431,7 +466,7 @@ impl Session {
         let Some(raw) = self.snapshot_raw(&snapshot.id).await? else {
             return Ok(());
         };
-        let mut next: Snapshot = decode(&raw)?;
+        let mut next: Snapshot = decode_snapshot(&raw)?;
         next.validate()?;
         let mut source = SourceFence::default();
         let mut failure = None;
@@ -496,7 +531,7 @@ impl Session {
 impl Session {
     pub(crate) async fn seed_restore_references_for_test(&self, id: &str, count: usize) -> usize {
         let raw = self.snapshot_raw(id).await.unwrap().unwrap();
-        let mut next: Snapshot = decode(&raw).unwrap();
+        let mut next: Snapshot = decode_snapshot(&raw).unwrap();
         for i in 0..count {
             next.acquire(
                 "tenant",
@@ -507,6 +542,6 @@ impl Session {
             .unwrap();
         }
         assert!(self.snapshot_cas(id, Some(&raw), &mut next).await.unwrap());
-        encode(&next).unwrap().len()
+        encode_snapshot(&next).unwrap().len()
     }
 }

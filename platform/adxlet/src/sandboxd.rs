@@ -421,6 +421,13 @@ impl Sandboxd {
         let mut request = self
             .execution_request(launch, runtime_id, generation, devices)
             .await?;
+        if matches!(launch.control, crate::LaunchControl::SourceIp) {
+            // Restores overlay the checkpoint environment. Explicitly discard any old bearer.
+            request
+                .get_mut()
+                .envs
+                .insert("ADX_RUNTIME_CONTROL_TOKEN".into(), String::new());
+        }
         if let Some(origin) = origin {
             let context = adx_core::runtime::RuntimeRestore {
                 target: adx_core::runtime::RuntimeIdentity {
@@ -859,11 +866,22 @@ pub(crate) fn build_start_request(
         }
     }
     if let Some(address) = config.env.get("ADX_RUNTIME_CONTROL_ADDRESS") {
-        let token = launch
-            .control_token
-            .ok_or_else(|| Error::Invalid("runtime control requires an execution token".into()))?;
+        match launch.control {
+            crate::LaunchControl::Disabled => {
+                return Err(Error::Invalid(
+                    "runtime control requires explicit authentication".into(),
+                ))
+            }
+            crate::LaunchControl::Token(token) => {
+                envs.insert("ADX_RUNTIME_CONTROL_TOKEN".into(), token.to_owned());
+            }
+            crate::LaunchControl::SourceIp => {}
+        }
         envs.insert("ADX_RUNTIME_CONTROL_ADDRESS".into(), address.clone());
-        envs.insert("ADX_RUNTIME_CONTROL_TOKEN".into(), token.to_owned());
+    } else if matches!(launch.control, crate::LaunchControl::SourceIp) {
+        return Err(Error::Invalid(
+            "source_ip requires a runtime control endpoint".into(),
+        ));
     }
     envs.remove("ADX_RESTORE_ORIGIN");
     envs.insert("ADX_ENVIRONMENT_ID".into(), spec.id.clone());
@@ -2309,10 +2327,22 @@ mod tests {
             ..Config::default()
         };
         assert!(start_request((&spec).into(), "i-7", 7, &[], &config).is_err());
+        let source = crate::RuntimeLaunch {
+            spec: &spec,
+            control: crate::LaunchControl::SourceIp,
+        };
+        assert!(start_request(source, "i-7", 7, &[], &Config::default()).is_err());
+        let request = start_request(source, "i-7", 7, &[], &config).unwrap();
+        assert_eq!(
+            request.envs["ADX_RUNTIME_CONTROL_ADDRESS"],
+            "http://node:19003"
+        );
+        assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_TOKEN"));
+        assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_SECRET"));
         let token = "af".repeat(32);
         let launch = crate::RuntimeLaunch {
             spec: &spec,
-            control_token: Some(&token),
+            control: crate::LaunchControl::Token(&token),
         };
         let request = start_request(launch, "i-7", 7, &[], &config).unwrap();
         assert_eq!(
