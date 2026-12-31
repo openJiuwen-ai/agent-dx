@@ -54,12 +54,19 @@ pub trait CheckpointAccess: Send + Sync {
         }
         Ok(())
     }
+    /// Use this during capture so storage checks can yield to node reporting.
+    async fn validate_capture_policy(
+        &self,
+        policy: adx_core::lifecycle::CheckpointStorage,
+    ) -> Result<()> {
+        self.validate_policy(policy)
+    }
     async fn publish_with_policy(
         &self,
         staged: &Path,
         policy: adx_core::lifecycle::CheckpointStorage,
     ) -> Result<CheckpointArtifact> {
-        self.validate_policy(policy)?;
+        self.validate_capture_policy(policy).await?;
         if policy == adx_core::lifecycle::CheckpointStorage::Local {
             self.retain_staged(staged).await
         } else {
@@ -70,7 +77,7 @@ pub trait CheckpointAccess: Send + Sync {
     async fn begin_capture(&self) -> Result<PathBuf>;
     /// Durable input reservations recorded before a running capture starts.
     /// Zero size denotes an incomplete capture, which must never be restored.
-    fn capture_references(&self, staged: &Path) -> Result<Vec<CheckpointArtifact>> {
+    async fn capture_references(&self, staged: &Path) -> Result<Vec<CheckpointArtifact>> {
         Ok(vec![CheckpointArtifact {
             storage: "local".into(),
             scope: String::new(),

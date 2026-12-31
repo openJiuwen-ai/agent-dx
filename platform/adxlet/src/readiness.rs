@@ -1,7 +1,7 @@
 //! Execd Ready notification, or HTTP readiness when no stream is configured.
 use crate::runtime_control::RuntimeControlClient;
 use crate::{Readiness, RuntimeDriver};
-use adx_core::runtime::RuntimePhase;
+use adx_core::runtime::{CheckpointPhase, RuntimePhase, RuntimeStatus};
 use adx_core::{EnvironmentRecord, Error, Result};
 use async_trait::async_trait;
 use std::{sync::Arc, time::Duration};
@@ -62,13 +62,9 @@ impl ExecdReadiness {
     }
     async fn probe(&self, record: &EnvironmentRecord) -> Result<()> {
         let status = self.client.probe_status(record).await?;
-        self.validate_status(record, &status)
+        Self::validate_status(record, &status)
     }
-    fn validate_status(
-        &self,
-        record: &EnvironmentRecord,
-        status: &adx_core::runtime::RuntimeStatus,
-    ) -> Result<()> {
+    fn validate_status(record: &EnvironmentRecord, status: &RuntimeStatus) -> Result<()> {
         if let Some(failure) = &status.failure {
             return Err(Error::ProbeFailed(failure.clone()));
         }
@@ -77,6 +73,39 @@ impl ExecdReadiness {
         }
         status.validate_required_services(record.spec.required_services())?;
         Ok(())
+    }
+
+    pub(crate) fn checked_activity(
+        record: &EnvironmentRecord,
+        status: &RuntimeStatus,
+        rollback: Option<&str>,
+    ) -> Result<(u64, u64)> {
+        let recovering = status.checkpoint.as_ref().is_some_and(|cp| {
+            rollback == Some(cp.operation_id.as_str())
+                && match (status.phase, cp.phase) {
+                    (RuntimePhase::Preparing, CheckpointPhase::Preparing)
+                    | (RuntimePhase::Prepared, CheckpointPhase::Prepared) => true,
+                    // Both an explicit abort and guest-side rollback rearm
+                    // Execd's readiness probe. Execd owns its failure deadline.
+                    (
+                        RuntimePhase::Initializing,
+                        CheckpointPhase::Aborted | CheckpointPhase::Failed,
+                    ) => record.spec.execution.readiness_probe.is_some(),
+                    _ => false,
+                }
+        });
+        if recovering && status.failure.is_none() {
+            status.validate_required_services(record.spec.required_services())?;
+        } else {
+            Self::validate_status(record, status)?;
+        }
+        if status.activity_revision == 0 {
+            return Err(unavailable("runtime activity observation is not ready"));
+        }
+        // A detached background command belongs to the runtime, not to a live
+        // client. Its start still advances activity_revision, but it must not
+        // indefinitely prevent an otherwise idle capsule from being reaped.
+        Ok((status.activity_revision, status.active_requests))
     }
 }
 fn unavailable(error: impl std::fmt::Display) -> Error {
@@ -96,14 +125,7 @@ impl Readiness for ExecdReadiness {
     }
     async fn activity(&self, record: &EnvironmentRecord) -> Result<(u64, u64)> {
         let status = self.client.status(record).await?;
-        self.validate_status(record, &status)?;
-        if status.activity_revision == 0 {
-            return Err(unavailable("runtime activity observation is not ready"));
-        }
-        // A detached background command belongs to the runtime, not to a live
-        // client. Its start still advances activity_revision, but it must not
-        // indefinitely prevent an otherwise idle capsule from being reaped.
-        Ok((status.activity_revision, status.active_requests))
+        Self::checked_activity(record, &status, None)
     }
     async fn required_service_health(&self, record: &EnvironmentRecord) -> Result<()> {
         match self.client.status(record).await {
@@ -111,7 +133,7 @@ impl Readiness for ExecdReadiness {
                 if record.spec.required_services().next().is_some()
                     || !status.required_services.is_empty() =>
             {
-                self.validate_status(record, &status)
+                Self::validate_status(record, &status)
             }
             Ok(_) => Ok(()),
             // No configured service means an unavailable observation alone cannot
@@ -122,7 +144,7 @@ impl Readiness for ExecdReadiness {
     }
     async fn check_data_plane(&self, record: &EnvironmentRecord) -> Result<()> {
         let status = self.client.fresh_http_status(record).await?;
-        self.validate_status(record, &status)
+        Self::validate_status(record, &status)
     }
 
     async fn wait_ready(&self, record: &EnvironmentRecord) -> Result<()> {
@@ -142,7 +164,7 @@ impl Readiness for ExecdReadiness {
                     .wait_ready_notification(record)
                     .await?
                     .ok_or_else(|| unavailable("Ready notification omitted runtime status"))?;
-                self.validate_status(record, &status)?;
+                Self::validate_status(record, &status)?;
                 if !self.runtime.is_running(&record.runtime.id).await? {
                     return Err(unavailable("runtime exited before Ready"));
                 }

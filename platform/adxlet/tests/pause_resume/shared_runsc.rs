@@ -84,7 +84,7 @@ impl CheckpointAccess for ReservedStore {
     async fn begin_capture(&self) -> Result<PathBuf> {
         self.local.begin_capture().await
     }
-    fn capture_references(&self, path: &Path) -> Result<Vec<CheckpointArtifact>> {
+    async fn capture_references(&self, path: &Path) -> Result<Vec<CheckpointArtifact>> {
         Ok(vec![CheckpointArtifact {
             storage: "shared".into(),
             scope: SCOPE.into(),
@@ -102,7 +102,7 @@ impl CheckpointAccess for ReservedStore {
         self.seal(path).await
     }
     async fn seal(&self, path: &Path) -> Result<CheckpointArtifact> {
-        let mut artifact = self.capture_references(path)?.remove(0);
+        let mut artifact = self.capture_references(path).await?.remove(0);
         artifact.size_bytes = self.local.seal(path).await?.size_bytes;
         Ok(artifact)
     }
@@ -123,6 +123,16 @@ fn shared_node(
     spec: &EnvironmentSpec,
     fail_retention: bool,
 ) -> Adxlet {
+    shared_node_with_control(temp, backend, spec, fail_retention, backend.clone())
+}
+
+fn shared_node_with_control(
+    temp: &tempfile::TempDir,
+    backend: &Arc<Backend>,
+    spec: &EnvironmentSpec,
+    fail_retention: bool,
+    control: Arc<dyn CheckpointCooperation>,
+) -> Adxlet {
     backend
         .declared_capture
         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -138,7 +148,7 @@ fn shared_node(
         backend.clone(),
         backend.clone(),
     )
-    .with_checkpointing(Arc::new(store), backend.clone())
+    .with_checkpointing(Arc::new(store), control)
     .unwrap()
     .with_snapshot_catalog(backend.clone())
     .unwrap();
@@ -675,6 +685,8 @@ async fn uncertain_running_capture_preserves_the_reservation_without_a_second_ca
             h.tick().await.unwrap();
         } else {
             assert!(h.snapshot(request.clone()).await.is_err());
+            // Monitoring cannot roll back a dispatched capture with a lost reply.
+            h.tick().await.unwrap();
             assert!(h.snapshot(request.clone()).await.is_err());
         }
         let prior = backend.committed_records.lock().unwrap()["environment"].clone();
@@ -805,3 +817,6 @@ async fn withdrawn_publication_replay_finishes_without_republishing() {
         2
     );
 }
+
+#[path = "snapshot_prepare.rs"]
+mod snapshot_prepare;

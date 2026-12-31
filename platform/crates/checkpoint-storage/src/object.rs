@@ -404,14 +404,14 @@ impl CheckpointAccess for ObjectCheckpointStore {
     fn shared_scope(&self) -> Option<&str> {
         (!self.scope.is_empty()).then_some(self.scope.as_str())
     }
-    fn capture_references(&self, staged: &Path) -> Result<Vec<CheckpointArtifact>> {
+    async fn capture_references(&self, staged: &Path) -> Result<Vec<CheckpointArtifact>> {
         let path = self.staging.owned_path(staged)?;
         let id = path
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| invalid("invalid capture path"))?;
         uuid::Uuid::parse_str(id).map_err(invalid)?;
-        let mut refs = self.staging.capture_references(staged)?;
+        let mut refs = self.staging.capture_references(staged).await?;
         refs.push(CheckpointArtifact {
             storage: self.alias.clone(),
             scope: self.scope.clone(),

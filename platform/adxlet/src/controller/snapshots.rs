@@ -3,6 +3,7 @@ use super::*;
 use crate::checkpoint::{SnapshotRequest, SnapshotResult};
 use crate::CaptureFailure;
 use adx_core::{
+    runtime::RuntimePhase,
     snapshots::{snapshot_id, Snapshot, SnapshotState},
     LifecycleKind,
 };
@@ -13,6 +14,14 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
+
+// Only a failed Prepare can arm this work. A persisted reservation alone
+// cannot distinguish that case from a lost backend capture reply.
+#[derive(Clone, Copy)]
+pub(super) enum SnapshotRollback {
+    Confirm(Option<(u64, u64)>),
+    Publish,
+}
 
 #[derive(Clone)]
 enum PublicationStage {
@@ -66,6 +75,56 @@ impl Controller {
             tokio::time::sleep_until(deadline.min(Instant::now() + delay)).await;
             delay_ms = (delay_ms * 2).min(250);
         }
+    }
+
+    pub(super) async fn reconcile_snapshot_rollback(&mut self) -> Result<()> {
+        let Some(rollback) = self.events.snapshot_rollback else {
+            return Ok(());
+        };
+        if let SnapshotRollback::Confirm(_) = rollback {
+            // A disconnected stream will wake this actor on Hello. Do not
+            // hold its command queue waiting for a connection on every tick.
+            if self.control_stream_disconnected() {
+                return Err(Error::Unavailable(
+                    "snapshot preparation rollback unconfirmed".into(),
+                ));
+            }
+            let services = self.services.checkpoint.clone().ok_or(Error::Conflict)?;
+            let (op, staged) = self.capture_preparation.clone().ok_or(Error::Conflict)?;
+            let observed = self.services.runtime_control.as_ref().and_then(|control| {
+                let session = control.connected_session(&self.record)?;
+                let status = control.pending_checkpoint(&self.record).ok()??;
+                Some((session, status.revision))
+            });
+            self.events.snapshot_rollback = Some(SnapshotRollback::Confirm(observed));
+            match services
+                .cooperation
+                .rollback_snapshot_prepare(
+                    &self.record,
+                    &op.id,
+                    crate::checkpoint::abort_deadline(self.services.operation_timeout),
+                )
+                .await
+            {
+                // No backend writer was started. Release only the snapshot's
+                // reservation. Runtime health owns failure and restart policy.
+                Ok(RuntimePhase::Running | RuntimePhase::Failed) => (),
+                _ => {
+                    return Err(Error::Unavailable(
+                        "snapshot preparation rollback unconfirmed".into(),
+                    ))
+                }
+            }
+            self.discard_unstarted_capture(services.store.as_ref(), &staged)
+                .await?;
+            self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+            self.durability = None;
+            // Retry only the commit if publication fails after local release.
+            self.events.snapshot_rollback = Some(SnapshotRollback::Publish);
+        }
+        self.sync().await?;
+        self.events.snapshot_rollback = None;
+        Ok(())
     }
 
     pub(super) async fn snapshot(&mut self, request: SnapshotRequest) -> Result<SnapshotResult> {
@@ -190,30 +249,24 @@ impl Controller {
         let timeout = match prepared {
             Ok(timeout) => timeout,
             Err(error) => {
-                let aborted = services
-                    .cooperation
-                    .abort_unstarted_until(
-                        &self.record,
-                        &request.operation_id,
-                        crate::checkpoint::abort_deadline(self.services.operation_timeout),
-                    )
-                    .await;
-                if aborted.is_err() {
-                    self.cleanup(EgressTeardown::Terminal).await?;
-                    self.transition(Event::Fail)?;
+                self.events.snapshot_rollback = Some(SnapshotRollback::Confirm(None));
+                let rollback = self.reconcile_snapshot_rollback().await;
+                adx_observability::warn!(
+                    environment_id = %self.record.spec.id,
+                    operation_id = %request.operation_id,
+                    error = %error,
+                    rollback = ?rollback,
+                    "Reusable snapshot preparation failed"
+                );
+                if let Err(rollback_error) = rollback {
+                    self.retry_lifecycle();
+                    return Err(rollback_error);
                 }
-                self.clear_capture();
-                self.record
-                    .execution_artifacts
-                    .retain(|a| a.size_bytes != 0);
-                self.record.revision =
-                    self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
-                self.sync().await?;
-                services.store.discard_staged(&staged).await?;
-                self.capture_preparation = None;
                 return Err(error);
             }
         };
+        // The original request may have reclaimed its own preparation slot.
+        self.events.snapshot_rollback = None;
         self.capture_preparation = None;
         // sandboxd takes whole seconds. The actor uses the original deadline even
         // when the wire timeout rounds up, including while waiting for the

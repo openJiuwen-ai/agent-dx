@@ -1,4 +1,5 @@
 //! Lifecycle work is driven by control observations, backend exits and owned deadlines.
+use super::snapshots::SnapshotRollback;
 use super::*;
 use adx_core::runtime::{RuntimeIdentity, RuntimePhase, RuntimeStatus};
 use std::{future::Future, pin::Pin};
@@ -17,6 +18,7 @@ pub(super) struct LifecycleEvents {
     pub(super) reactivate_route: bool,
     pub(super) runtime_fence: RuntimeFence,
     workload: Option<PendingWorkload>,
+    pub(super) snapshot_rollback: Option<SnapshotRollback>,
 }
 #[derive(Clone, Copy)]
 enum Disconnect {
@@ -162,7 +164,10 @@ impl Controller {
                 .map(|check| self.events.retry.map_or(check, |retry| check.max(retry)));
         }
         let reopen_idle = self.record.state == EnvironmentState::Running && self.events.reopen_idle;
-        if self.services.runtime_control.is_none() && !reopen_idle {
+        if self.services.runtime_control.is_none()
+            && !reopen_idle
+            && self.events.snapshot_rollback.is_none()
+        {
             return runtime_check
                 .map(|check| self.events.retry.map_or(check, |retry| check.min(retry)));
         }
@@ -325,7 +330,15 @@ impl Controller {
             return self.unexpected_exit().await;
         }
         self.remember_workload(&status);
+        let revision = status.revision;
         self.events.runtime = Some(status);
+        // Status replies also wake this observer. Only a new session or revision
+        // can bypass the normal lifecycle backoff.
+        if matches!(self.events.snapshot_rollback, Some(SnapshotRollback::Confirm(previous))
+            if self.connected_control_session().map(|session| (session, revision)) != previous)
+        {
+            self.reconcile_snapshot_rollback().await?;
+        }
         self.continue_workload().await?;
         self.update_idle();
         Ok(())
@@ -575,6 +588,7 @@ impl Controller {
             self.expire_checkpoint(now).await?;
         }
         if self.record.state == EnvironmentState::Running {
+            self.reconcile_snapshot_rollback().await?;
             self.continue_workload().await?;
             if self.record.state != EnvironmentState::Running {
                 return Ok(());
@@ -731,16 +745,17 @@ impl Controller {
                 crate::EscalationMode::All => true,
             }
         };
-        let escalation = if eligible(options.escalate_checkpoint_storage, policy.storage)
-            && self.services.checkpoint.as_ref().is_some_and(|services| {
+        let shared = adx_core::lifecycle::CheckpointStorage::Shared;
+        let escalation = match &self.services.checkpoint {
+            Some(services) if eligible(options.escalate_checkpoint_storage, policy.storage) => {
                 services
                     .store
-                    .validate_policy(adx_core::lifecycle::CheckpointStorage::Shared)
-                    .is_ok()
-            }) {
-            Some(adx_core::lifecycle::CheckpointStorage::Shared)
-        } else {
-            None
+                    .validate_capture_policy(shared)
+                    .await
+                    .ok()
+                    .map(|()| shared)
+            }
+            _ => None,
         };
         let result = self
             .auto_pause(

@@ -1486,7 +1486,7 @@ impl Controller {
     ) -> Result<std::collections::BTreeMap<String, String>> {
         let checkpoint = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
         let store = &checkpoint.store;
-        store.validate_policy(policy)?;
+        store.validate_capture_policy(policy).await?;
         let Some((history, bind)) = self
             .execd_history()
             .filter(|_| policy != CheckpointStorage::Local && store.storage_alias() != "local")
@@ -2693,6 +2693,15 @@ impl Controller {
             return Err(error);
         }
         self.record_stopped_runtime();
+        // A health event can stop the guest before rollback observes Failed.
+        // Snapshot dispatch clears this slot before a writer can start. Keep it
+        // on discard errors so a cleanup retry still owns the path.
+        if let Some((op, staged)) = &self.capture_preparation {
+            if op.kind == LifecycleKind::Snapshot {
+                let services = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
+                services.store.discard_staged(staged).await?;
+            }
+        }
         self.failed_stop_pending = false;
         self.cleanup_pending
             .store(false, std::sync::atomic::Ordering::Release);

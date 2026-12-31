@@ -28,9 +28,10 @@ Read the skill for the task at hand. Follow the applicable `AGENTS.md` and use t
 ## Development and review principles
 
 - Compare current behavior with the acceptance criteria. Distinguish a bug fix from a requirement change or optional optimization. Reuse existing mechanisms and split unrelated work. Justify new state, caches, locks, protocols and defensive checks.
-- Preserve existing behavior when a feature is disabled. Document intentional changes and the versions that must interoperate. Check affected contracts during upgrades, mixed-version operation and rollback.
-  - Check Redis metadata reads and writes, Coordinator–adxlet RPCs and protocols between Ingress, Relay and Execd.
-  - Check SDK–API Server requests and responses and the SDK–Execd Tunnel protocol.
+- Follow the [component compatibility rules](docs/development/rust-coding-guidelines.md#component-compatibility) for changes to ADX interfaces. Preserve existing operations with either peer upgraded or rolled back first. Document intentional changes and the versions that must interoperate. Preserve existing behavior when a feature is disabled.
+  - Trace affected paths from the SDK through the API Server or Ingress to Coordinator, adxlet, Relay and Execd. Include local creation, Coordinator–adxlet RPCs, SDK–Execd Tunnel traffic, adxlet–Relay bindings, Execd control streams, Redis reads and writes, and the interfaces consumed by `recipes/adx-run/`.
+  - Keep optional enhancements off when support is unknown. Honor caller requirements and preserve operation identity when retrying an unknown outcome.
+  - Follow the [control-plane capability rules](docs/development/rust-coding-guidelines.md#control-plane-capabilities). A Cap declares static protocol support for a component version. Keep runtime readiness in placement and execution checks. Derive requirements per hop and verify them at the receiver before side effects.
   - For persisted records and internal messages shared across versions, accept additive optional fields, including in nested types. Give new fields a compatible default when absent and omit them on write when older readers require it. Older writers may drop unknown fields on rewrite. Do not add generic unknown-field storage or forwarding.
   - Use today's valid input as the baseline. Keep all known fields unchanged, add an optional field at any depth, and verify the same behavior. Also test the new reader with the field absent. Senders must confirm support before depending on a new requirement.
   - For snapshot preparation, replay the same UUID and request across versions. Hash the complete parsed request with the documented exclusions before typed decoding or runtime defaults. Test both registration orders and rollback with and without the new field.

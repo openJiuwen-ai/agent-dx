@@ -713,14 +713,14 @@ class AliasSnapshot:
         if raw_versions is None:
             versions: tuple[VersionWeight, ...] = ()
         elif isinstance(raw_versions, list):
-            versions = tuple(VersionWeight.from_json(item) for item in raw_versions)
+            versions = tuple(VersionWeight.from_json(item, ignore_unknown=True) for item in raw_versions)
         else:
             raise PlanValidationError("alias.config.versions must be a list")
         raw_rules = config.get("rules")
         if raw_rules is None:
             rules: tuple[AliasRule, ...] = ()
         elif isinstance(raw_rules, list):
-            rules = tuple(AliasRule.from_json(item) for item in raw_rules)
+            rules = tuple(AliasRule.from_json(item, ignore_unknown=True) for item in raw_rules)
         else:
             raise PlanValidationError("alias.config.rules must be a list")
         return cls(

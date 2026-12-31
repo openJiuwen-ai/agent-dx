@@ -140,7 +140,7 @@ impl Controller {
         // Runtime events and monitoring bypass lifecycle request replay. Defer
         // their capture too: preparation cleanup must not release a pending
         // reusable snapshot's staged reservation or retained input holds.
-        if self.snapshot_publication.is_some() {
+        if self.snapshot_publication.is_some() || self.events.snapshot_rollback.is_some() {
             return Ok(false);
         }
         let Some(services) = self.services.checkpoint.clone() else {
@@ -163,7 +163,7 @@ impl Controller {
             return Ok(false);
         };
         let _execution = self.services.execution(&self.record, "pause").await?;
-        if let Err(error) = services.store.validate_policy(storage) {
+        if let Err(error) = services.store.validate_capture_policy(storage).await {
             services
                 .cooperation
                 .finish_workload(&self.record, &id, Some(error.to_string()))
