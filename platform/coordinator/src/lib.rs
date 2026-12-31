@@ -861,7 +861,7 @@ impl Coordinator {
                 },
             );
             let reservation = match attempt {
-                Ok(Attempt::Assigned(assignment, spec)) => Ok(Some((assignment, spec))),
+                Ok(Attempt::Assigned(reservation)) => Ok(Some(reservation)),
                 Ok(Attempt::Reconsider(entry, node)) => {
                     self.balance_or_reserve(shard, generation, entry, node, deadlines)
                 }
@@ -873,14 +873,13 @@ impl Coordinator {
                 Err(error) => Err(error),
             };
             match reservation {
-                Ok(Some((assignment, spec))) => {
+                Ok(Some(shard::Reservation {
+                    assignment,
+                    placement,
+                })) => {
                     self.generation = generation;
-                    self.scaling.queue_changed(&spec.runtime_class);
-                    Arc::make_mut(&mut self.snapshot).place(PlacedEnvironment {
-                        shard_id: assignment.shard_id,
-                        spec,
-                        node_id: assignment.node_id.clone(),
-                    });
+                    self.scaling.queue_changed(&placement.spec.runtime_class);
+                    Arc::make_mut(&mut self.snapshot).place_shared(placement);
                     self.journal.record(&assignment.node_id);
                     self.wake_pending(Some(shard));
                     outcome.assignments.push(assignment);

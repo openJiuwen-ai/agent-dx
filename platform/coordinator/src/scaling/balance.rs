@@ -296,7 +296,7 @@ impl crate::Coordinator {
         entry: Entry,
         node: String,
         deadlines: Option<&BTreeMap<String, QueueDeadline>>,
-    ) -> Result<Option<(adx_core::Assignment, EnvironmentSpec)>> {
+    ) -> Result<Option<crate::shard::Reservation>> {
         if let Some((ticket, balance)) = deadlines
             .and_then(|d| d.get(&entry.spec.id))
             .and_then(|t| Some((t, t.balance.as_deref()?)))

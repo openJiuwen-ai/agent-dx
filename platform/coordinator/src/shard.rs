@@ -324,8 +324,13 @@ pub struct SchedulingStats {
     pub query_preparations: u64,
     pub attempts: u64,
 }
+pub(crate) struct Reservation {
+    pub assignment: Assignment,
+    pub placement: Arc<adx_scheduling::PlacedEnvironment>,
+}
+
 pub(crate) enum Attempt {
-    Assigned(Assignment, EnvironmentSpec),
+    Assigned(Reservation),
     Deferred(Entry),
     WaitForCapacity(Entry, tokio::time::Instant),
     Reconsider(Entry, String),
@@ -1046,7 +1051,7 @@ impl ShardScheduler {
             }
         }
         self.reserve(shard_id, generation, entry, node_id)
-            .map(|(assignment, spec)| Attempt::Assigned(assignment, spec))
+            .map(Attempt::Assigned)
     }
 
     // Keep the successful reservation in the caller's Attempt result.
@@ -1057,7 +1062,7 @@ impl ShardScheduler {
         generation: u64,
         entry: Entry,
         node_id: String,
-    ) -> Result<(Assignment, EnvironmentSpec)> {
+    ) -> Result<Reservation> {
         let state = self.nodes.get_mut(&node_id).expect("selected node exists");
         let r = &entry.spec;
         let reserved = (|| {
@@ -1101,7 +1106,17 @@ impl ShardScheduler {
         }
         self.published.queued.remove(&r.id);
         self.assigned.insert(r.id.clone(), assignment.clone());
-        Ok((assignment, entry.spec))
+        // Allocate the snapshot record once. Both local and balanced
+        // reservations can then return it without copying a large spec.
+        let placement = Arc::new(adx_scheduling::PlacedEnvironment {
+            shard_id,
+            node_id: assignment.node_id.clone(),
+            spec: entry.spec,
+        });
+        Ok(Reservation {
+            assignment,
+            placement,
+        })
     }
     pub fn retry(
         &mut self,
