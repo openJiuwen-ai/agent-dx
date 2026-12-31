@@ -1966,12 +1966,21 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.client._iwp_registry), 1)
         ok = await self._wait(lambda: len(self.execd.conns) > conns_before, timeout=20)
         self.assertTrue(ok, "the tunnel never came back")
-        ok = await self._wait(lambda: bool(self.execd.resps("outage")), timeout=15)
+        # The begin frame arrives before the stream gets its first window.
+        # Wait for the end frame before checking the complete body.
+        ok = await self._wait(
+            lambda: any(
+                f["type"] == "http_resp_end" for f in self.execd.resps("outage")
+            ),
+            timeout=15,
+        )
         self.assertTrue(ok, "the pending delivery was lost across the outage")
         self.assertEqual(
             self.execd.binary_payload("outage"), _ControllableUpstream.reply,
             "the delivery resumed with missing or extra bytes",
         )
+        frames = [frame["type"] for frame in self.execd.resps("outage")]
+        self.assertEqual(frames.count("http_resp_end"), 1, "the response ended more than once")
         self.assertEqual(_ControllableUpstream.posts, 1, "the upstream ran again after the outage")
 
     async def test_slow_status_probe_does_not_block_a_completed_resume(self):
