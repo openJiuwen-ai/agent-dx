@@ -148,21 +148,28 @@ pub struct RuntimeRootfsIdentity {
     pub sha256: String,
 }
 
+/// Node-selected control endpoint authentication. Never persist a bearer in the spec.
+#[derive(Clone, Copy)]
+pub enum LaunchControl<'a> {
+    Disabled,
+    Token(&'a str),
+    SourceIp,
+}
+
 /// Inputs scoped to one Start/Restore. Forward the entire launch through adapters.
 /// Replaying the same execution must reuse the original token. Drivers may return
 /// a cached address without updating the credentials of the running Execd.
-/// Only callers without a control endpoint may omit the token. Never persist it in the spec.
 #[derive(Clone, Copy)]
 pub struct RuntimeLaunch<'a> {
     pub spec: &'a EnvironmentSpec,
-    pub control_token: Option<&'a str>,
+    pub control: LaunchControl<'a>,
 }
 
 impl<'a> From<&'a EnvironmentSpec> for RuntimeLaunch<'a> {
     fn from(spec: &'a EnvironmentSpec) -> Self {
         Self {
             spec,
-            control_token: None,
+            control: LaunchControl::Disabled,
         }
     }
 }

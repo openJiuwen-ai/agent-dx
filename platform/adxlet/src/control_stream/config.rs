@@ -5,6 +5,8 @@ use adx_core::{Error, Result};
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamConfig {
+    #[serde(default)]
+    pub auth_mode: adx_core::ControlAuthMode,
     pub listen: std::net::SocketAddr,
     pub advertised_address: String,
     // AgentOS B070 still renders key_file on upgrade. Never open or retain its path.

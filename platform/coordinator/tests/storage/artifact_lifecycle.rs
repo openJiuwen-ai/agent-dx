@@ -46,6 +46,7 @@ async fn anonymous_artifact_follows_environment_but_live_inputs_delay_reclamatio
     let a = artifact();
     let mut r = running(specification, assignment);
     r.checkpoint = Some(RestorePoint {
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         origin: None,
         id: "pause".into(),
@@ -247,6 +248,7 @@ async fn cleanup_candidate(s: &adx_coordinator::storage::Session) -> CheckpointA
     let a = artifact();
     let mut record = running(spec("cleanup-owner"), assignment);
     record.checkpoint = Some(RestorePoint {
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         origin: None,
         id: "checkpoint".into(),
@@ -297,6 +299,7 @@ async fn shared_checkpoint_collection_bounds_each_cycle_without_hgetall() {
         record.runtime.ip = None;
         record.resources_held = false;
         record.checkpoint = Some(RestorePoint {
+            supports_source_ip_control: false,
             recovery_profile: Default::default(),
             origin: None,
             id: "pause".into(),
@@ -814,4 +817,46 @@ async fn redis_restore_to_older_state_retains_rereferenced_shared_artifact() {
     assert_eq!(coordinator.collect_shared_artifacts().await.unwrap(), 0);
     assert!(remote.get(&key).await.is_ok());
     assert_eq!(s.shared_artifacts().await.unwrap(), vec![a]);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn snapshot_capability_survives_redis_and_allows_b070_rollback() {
+    use adx_core::snapshots::Snapshot;
+    let rig = common::Redis::new().await;
+    let s = rig.store().await.begin(1).await.unwrap();
+    let mut saved = Snapshot::new(
+        "saved".into(),
+        vec![],
+        spec("owner"),
+        "node".into(),
+        "owner-1".into(),
+        artifact(),
+    )
+    .unwrap();
+    saved.supports_source_ip_control = true;
+    let saved = s.publish_snapshot(saved).await.unwrap();
+    let client = redis::Client::open(rig.url.as_str()).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let key = "adx:{test}:control:v1:snapshots";
+    let raw: String = redis::cmd("HGET")
+        .arg(key)
+        .arg(&saved.id)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    // Pre-upgrade B070 rejects new top-level fields but ignores additions to the artifact.
+    let wire: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(wire.get("supports_source_ip_control").is_none());
+    assert_eq!(s.get_snapshot(&saved.id).await.unwrap(), saved);
+    let legacy: Snapshot = serde_json::from_str(&raw).unwrap();
+    assert!(!legacy.supports_source_ip_control);
+    let _: usize = redis::cmd("HSET")
+        .arg(key)
+        .arg(&saved.id)
+        .arg(serde_json::to_string(&legacy).unwrap())
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(s.get_snapshot(&saved.id).await.unwrap(), legacy);
 }

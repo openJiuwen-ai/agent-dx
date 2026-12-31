@@ -8,6 +8,7 @@ service_overrides:
       advertised_address: ${ADX_NODE_ADDRESS}:19001
       proxy_address: ${ADX_NODE_ADDRESS}:19002
       runtime_control:
+        # After capability and network verification only, set auth_mode: source_ip here.
         listen: 0.0.0.0:19003
         advertised_address: ${ADX_RUNTIME_CONTROL_ADDRESS}
     env:

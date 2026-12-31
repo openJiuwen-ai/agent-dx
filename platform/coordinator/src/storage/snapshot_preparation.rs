@@ -106,7 +106,7 @@ impl Session {
                 .as_ref()
                 .ok_or(Error::Conflict)?;
             let raw = self.snapshot_raw(id).await?.ok_or(Error::Conflict)?;
-            let mut snapshot: Snapshot = decode(&raw)?;
+            let mut snapshot: Snapshot = decode_snapshot(&raw)?;
             snapshot.validate()?;
             if snapshot.kind != SnapshotKind::Golden
                 || snapshot.state != SnapshotState::Ready
@@ -183,7 +183,7 @@ impl Session {
             .arg(MAX_TEMPLATES)
             .arg(binding.as_ref().map_or("", |(_, snapshot)| snapshot.id.as_str()))
             .arg(binding.as_ref().map_or("", |(raw, _)| raw.as_str()))
-            .arg(binding.as_ref().map(|(_, snapshot)| encode(snapshot)).transpose()?.unwrap_or_default())
+            .arg(binding.as_ref().map(|(_, snapshot)| encode_snapshot(snapshot)).transpose()?.unwrap_or_default())
             .arg(next.registration_deadline_unix_ms.map(|value|value.to_string()).unwrap_or_default())
             .arg(capture.as_deref().unwrap_or(""))
             .arg(u8::from(idle_template(next)));

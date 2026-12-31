@@ -177,6 +177,7 @@ async fn periodic_comparison_keeps_a_published_pause_without_recommitting() {
             size_bytes: 8,
         },
         source_runtime_id: record.runtime.id.clone(),
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         expires_at_unix_seconds: None,
         origin: None,
@@ -409,8 +410,12 @@ impl StateSink for Hooks {
 }
 #[async_trait]
 impl crate::checkpoint::CheckpointCooperation for Hooks {
-    async fn prepare(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
-        Ok(())
+    async fn prepare(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+    ) -> Result<crate::checkpoint::PreparedCheckpoint> {
+        Ok(Default::default())
     }
     async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
         Ok(())

@@ -130,7 +130,7 @@ impl Controller {
         )?;
 
         // Validate names before any lifecycle mutation.
-        let snapshot = Snapshot::new_with_kind(
+        let mut snapshot = Snapshot::new_with_kind(
             request.kind,
             id.clone(),
             request.names.clone(),
@@ -168,7 +168,10 @@ impl Controller {
             .cooperation
             .prepare(&self.record, &request.operation_id)
             .await
-            .and_then(|()| super::workload_checkpoint::remaining_backend_timeout(Some(deadline)));
+            .and_then(|prepared| {
+                snapshot.supports_source_ip_control = prepared.supports_source_ip_control;
+                super::workload_checkpoint::remaining_backend_timeout(Some(deadline))
+            });
         let timeout = match prepared {
             Ok(timeout) => timeout,
             Err(error) => {
@@ -397,6 +400,7 @@ impl super::Controller {
         }
         self.record.snapshot_source = Some(adx_core::RestorePoint {
             recovery_profile: Default::default(),
+            supports_source_ip_control: snapshot.supports_source_ip_control,
             id: snapshot.id.clone(),
             artifact: snapshot.artifact.clone(),
             expires_at_unix_seconds: None,

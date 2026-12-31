@@ -609,40 +609,43 @@ impl Controller {
         .await
         .map_err(|_| Error::Unavailable("pause preparation timed out".into()))
         .and_then(|result| result);
-        if let Err(error) = preparation {
-            if idle_revision.is_some() && error == Error::Conflict {
-                // A definitive idle-barrier rejection has not changed runtime
-                // state. In particular, do not abort another workload checkpoint.
+        let supports_source_ip_control = match preparation {
+            Ok(prepared) => prepared.supports_source_ip_control,
+            Err(error) => {
+                if idle_revision.is_some() && error == Error::Conflict {
+                    // A definitive idle-barrier rejection has not changed runtime
+                    // state. In particular, do not abort another workload checkpoint.
+                    services.store.discard_staged(&staged).await?;
+                    self.capture_preparation = None;
+                    return if self.auto_pause_guard.is_some() {
+                        self.sync().await.map(Some)
+                    } else {
+                        Err(error)
+                    };
+                }
+                let abort = services
+                    .cooperation
+                    .abort_unstarted(&self.record, &request.operation_id)
+                    .await;
                 services.store.discard_staged(&staged).await?;
                 self.capture_preparation = None;
-                return if self.auto_pause_guard.is_some() {
-                    self.sync().await.map(Some)
-                } else {
-                    Err(error)
-                };
-            }
-            let abort = services
-                .cooperation
-                .abort_unstarted(&self.record, &request.operation_id)
-                .await;
-            services.store.discard_staged(&staged).await?;
-            self.capture_preparation = None;
-            if let Err(abort) = abort {
-                self.transition(Event::Fail)?;
-                let retire = self.services.routes.retire(&self.record).await;
-                let commit = self.sync().await;
-                let commit_status = if commit.is_ok() {
-                    "accepted"
-                } else {
-                    "unavailable"
-                };
-                return Err(Error::Unavailable(format!(
-                    "prepare failed: {error}; abort failed: {abort}; route retirement: \
+                if let Err(abort) = abort {
+                    self.transition(Event::Fail)?;
+                    let retire = self.services.routes.retire(&self.record).await;
+                    let commit = self.sync().await;
+                    let commit_status = if commit.is_ok() {
+                        "accepted"
+                    } else {
+                        "unavailable"
+                    };
+                    return Err(Error::Unavailable(format!(
+                        "prepare failed: {error}; abort failed: {abort}; route retirement: \
                      {retire:?}; state commit: {commit_status}"
-                )));
+                    )));
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         if let Some(guard) = &self.auto_pause_guard {
             let proxy = self.services.routes.activity(&self.record).await;
             if self.demand.load(std::sync::atomic::Ordering::Acquire) != guard.demand
@@ -749,6 +752,10 @@ impl Controller {
             self.capture_preparation = None;
             return Err(error);
         }
+        // Keep the stream alive during capture so the guest does not snapshot
+        // a reconnect to the old identity. Revoke before Remove returns the
+        // backend's address lease, even if the stop outcome remains uncertain.
+        self.retire_control();
         // Checkpoint success confirms the artifact, not completion of the backend's
         // asynchronous exit notification. Idempotent remove is the stop barrier.
         // Source deletion must be confirmed before releasing local resources.
@@ -756,9 +763,6 @@ impl Controller {
             self.transition(Event::Fail)?;
             self.sync().await?;
             return Err(error);
-        }
-        if let Some(control) = &self.services.runtime_control {
-            control.retire(&self.record);
         }
         self.record_stopped_runtime();
         // The stop barrier has completed; pre-pause usage is no longer current.
@@ -786,6 +790,7 @@ impl Controller {
                 }
                 self.record.snapshot_source = None;
                 self.record.checkpoint = Some(RestorePoint {
+                    supports_source_ip_control,
                     recovery_profile: recovery_profile.clone(),
                     origin: None,
                     id: request.operation_id.clone(),
@@ -828,6 +833,7 @@ impl Controller {
         }
         self.record.snapshot_source = None;
         self.record.checkpoint = Some(RestorePoint {
+            supports_source_ip_control,
             recovery_profile,
             origin: None,
             id: request.operation_id.clone(),
@@ -887,6 +893,7 @@ impl Controller {
             .reserve(&runtime_id, &self.record.spec, &self.record.assignment)
             .map_err(ResumeFailure::admission)?;
         self.record.runtime.id = runtime_id;
+        let previous_mode = self.record.runtime.control_auth;
         let previous_hash = self.record.runtime.control_token_hash.take();
         self.held = true;
         self.record.resources_held = true;
@@ -901,7 +908,7 @@ impl Controller {
         let mut execution_admitted = false;
         let submissions = self.submissions.clone();
         let initialization = async {
-            let token = self.prepare_runtime_control()?;
+            let token = self.prepare_runtime_control(true)?;
             let execution = self
                 .services
                 .sink
@@ -911,7 +918,9 @@ impl Controller {
             execution_admitted = true;
             let launch = crate::RuntimeLaunch {
                 spec: &execution,
-                control_token: Some(&token),
+                control: token
+                    .as_deref()
+                    .map_or(crate::LaunchControl::SourceIp, crate::LaunchControl::Token),
             };
             let runtime_started = Instant::now();
             self.record.runtime.ip = Some(
@@ -931,6 +940,7 @@ impl Controller {
                     )
                     .await?,
             );
+            self.bind_runtime_control_ip()?;
             let runtime_ms = runtime_started.elapsed().as_secs_f64() * 1_000.0;
             let ready_started = Instant::now();
             self.services.readiness.wait_ready(&self.record).await?;
@@ -975,6 +985,7 @@ impl Controller {
                         // Admission refused before granting this attempt. Keep
                         // the previous identity for the next Paused retry.
                         self.record.runtime.id = previous_runtime_id;
+                        self.record.runtime.control_auth = previous_mode;
                         self.record.runtime.control_token_hash = previous_hash;
                     }
                     self.transition(Event::Rollback)?;

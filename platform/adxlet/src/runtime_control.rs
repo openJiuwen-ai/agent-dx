@@ -189,6 +189,7 @@ pub struct RuntimeControlClient {
     port: u16,
     timeout: Duration,
     token: Option<HeaderValue>,
+    auth_mode: adx_core::ControlAuthMode,
     stream: Option<crate::control_stream::RuntimeControlHub>,
 }
 impl RuntimeControlClient {
@@ -203,6 +204,7 @@ impl RuntimeControlClient {
             port,
             timeout,
             token: None,
+            auth_mode: Default::default(),
             stream: None,
         })
     }
@@ -210,8 +212,34 @@ impl RuntimeControlClient {
         self.stream = Some(stream);
         self
     }
+    pub fn with_auth_mode(mut self, mode: adx_core::ControlAuthMode) -> Self {
+        self.auth_mode = mode;
+        self
+    }
+    pub(crate) fn auth_mode(&self) -> adx_core::ControlAuthMode {
+        self.auth_mode
+    }
+    pub(crate) fn set_source_ip(&self, record: &EnvironmentRecord) -> Result<()> {
+        self.stream
+            .as_ref()
+            .ok_or(Error::Conflict)?
+            .set_source_ip(&Self::identity(record), record.runtime.source_ipv4()?)
+    }
     pub fn expect_runtime(&self, record: &EnvironmentRecord) -> Result<()> {
         if let Some(stream) = &self.stream {
+            if !record.runtime.control_auth.is_token() {
+                if record.runtime.control_token_hash.is_some() {
+                    return Err(Error::Conflict);
+                }
+                let ip = if record.runtime.ip.is_some()
+                    || record.state == adx_core::EnvironmentState::Running
+                {
+                    Some(record.runtime.source_ipv4()?)
+                } else {
+                    None
+                };
+                return stream.expect_source_ip(&Self::identity(record), ip);
+            }
             let hash = record.runtime.control_token_hash.ok_or_else(|| {
                 Error::Invalid("execution is missing its runtime control token hash".into())
             })?;
@@ -637,6 +665,7 @@ mod tests {
             state: EnvironmentState::Running,
             revision: 2,
             runtime: adx_core::Runtime {
+                control_auth: Default::default(),
                 control_token_hash: Some([1; 32]),
                 id: "runtime-a".into(),
                 ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -699,6 +728,7 @@ mod tests {
         let expected = RuntimeStatus {
             failure: None,
             requested_checkpoint: None,
+            supports_source_ip_control: false,
             requested_checkpoint_deadline_unix_millis: None,
             identity: RuntimeControlClient::identity(&record),
             revision: 2,
@@ -789,6 +819,7 @@ mod tests {
         let expected = RuntimeStatus {
             failure: None,
             requested_checkpoint: None,
+            supports_source_ip_control: false,
             requested_checkpoint_deadline_unix_millis: None,
             identity: RuntimeControlClient::identity(&record),
             revision: 2,
@@ -847,6 +878,7 @@ mod tests {
                 serde_json::to_vec(&RuntimeStatus {
                     failure: None,
                     requested_checkpoint: None,
+                    supports_source_ip_control: false,
                     requested_checkpoint_deadline_unix_millis: None,
                     identity: RuntimeControlClient::identity(record),
                     revision: 2,

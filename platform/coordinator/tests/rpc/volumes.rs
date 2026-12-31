@@ -271,6 +271,7 @@ async fn inspection_reports_latest_authorized_volume_execution() {
         observation: None,
         spec: source,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: format!("source-{}", assignment.generation),
             ip: None,
@@ -613,6 +614,7 @@ async fn drained_coordinator_still_grants_volume_authorization_for_an_admitted_c
         observation: None,
         spec: source,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: format!("source-{}", assignment.generation),
             ip: None,

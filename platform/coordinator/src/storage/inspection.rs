@@ -521,7 +521,7 @@ impl Session {
                 ..Default::default()
             };
             for (_, raw) in snapshots {
-                let snapshot: Snapshot = decode(&raw)?;
+                let snapshot: Snapshot = decode_snapshot(&raw)?;
                 snapshot.validate()?;
                 drop(rebuilt.put_snapshot(snapshot));
             }

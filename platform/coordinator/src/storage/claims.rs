@@ -166,7 +166,7 @@ impl Session {
             // the control header. Compare their exact bytes in the same CAS.
             let snapshot = if let Some(id) = &spec.snapshot_id {
                 let raw = self.snapshot_raw(id).await?.ok_or(Error::NotFound)?;
-                let snapshot: Snapshot = decode(&raw)?;
+                let snapshot: Snapshot = decode_snapshot(&raw)?;
                 snapshot.validate()?;
                 if snapshot.template.tenant_id != spec.tenant_id
                     || !snapshot.references.contains(&Reference::Restore {
@@ -336,7 +336,7 @@ impl Session {
             let mut snapshots = BTreeMap::new();
             for id in &snapshot_ids {
                 let raw = self.snapshot_raw(id).await?.ok_or(Error::NotFound)?;
-                let snapshot: Snapshot = decode(&raw)?;
+                let snapshot: Snapshot = decode_snapshot(&raw)?;
                 snapshot.validate()?;
                 snapshots.insert(id.clone(), (raw, snapshot));
             }

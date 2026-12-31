@@ -226,6 +226,10 @@ impl control::CheckpointHooks for RuntimeHooks {
             constructor_cwd::initialize(environment.get(constructor_cwd::ENV).map(String::as_str))?;
             child_env::refresh_from_map(&environment);
             for (key, value) in &environment {
+                if key == "ADX_RUNTIME_CONTROL_TOKEN" && value.is_empty() {
+                    std::env::remove_var(key);
+                    continue;
+                }
                 std::env::set_var(key, value);
             }
             if let Some(token) = environment.get("EXECD_HTTP_TOKEN") {

@@ -65,8 +65,12 @@ impl StateSink for Noop {
 
 #[async_trait]
 impl CheckpointCooperation for Noop {
-    async fn prepare(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
-        Ok(())
+    async fn prepare(
+        &self,
+        _: &EnvironmentRecord,
+        _: &str,
+    ) -> Result<adxlet::checkpoint::PreparedCheckpoint> {
+        Ok(Default::default())
     }
 
     async fn abort_unstarted(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
