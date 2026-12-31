@@ -1395,6 +1395,7 @@ cargo test --locked -p afs --test config_contract --test node_health_contract
 | 场景 | 验收条件 |
 | --- | --- |
 | 设备和启动 | 空清单两种模式都不调 SDK，显式 `hixl` 报错。仅配置设备 6 时只启动该卡且只初始化一次。重复、负数 ID、认证错误、清理不完整均不得继续。`auto` 在空清单或已确认不可用且整组已清理时，分别验证有、无 RDMA 的选择。区分设备数查询成功为零与查询错误，覆盖 ACL 返回码与 HIXL `UNSUPPORTED` 重合、失败句柄滞留和第二卡失败。核对 `/health` 返回的失败步骤、原因和清理状态，不显示原始错误全文。 |
+| ACL 工作线程栈 | 在 Linux 子进程中分别移除 `RUST_MIN_STACK`、设为 2 MiB 和 16 MiB。通过原生启动夹具读取调用线程实际栈大小，分别至少为 8、8、16 MiB。A2 真机复测时移除进程级覆盖，核对两个 Node 就绪、Device RoCE 正文与排空。 |
 | UB CTP 和 feature | 分别用 `ownerfs`、`ownerfs,hixl` 运行 `config_contract`。默认链路为 RoCE；显式 `transport = "ub-ctp"` 才可解析 UB 配置。无 `hixl` 时显式模式报错，`auto` 不能启动原生 HIXL。拒绝中转池、FabricMem、独立监听端口及非法链路优先级。另在 A5 核对超节点 ID 和实际链路。 |
 | 通道隔离 | 同时提供 RDMA 与 HIXL，`auto` 就绪后配置仍显示 `auto`，OwnerFs 工厂和 Reader 均首选 HIXL，降级不经过 RDMA。启用 DFS 时独立验证 DFS；显式 `hixl` 加 DFS 必须拒绝。 |
 | 派发边界 | 分别在建链、Prepare 前后、消费后继窗口、DMA、Commit 和部分正文交付后注入失败。仅确认未派发且无未决操作时允许一次 gRPC；已发 Prepare 后跨通道重放次数为零。核对原期限、票据归还与未知 DMA 隔离。 |
