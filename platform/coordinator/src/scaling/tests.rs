@@ -85,6 +85,7 @@ fn request(i: u32) -> Demand {
     }))
     .unwrap();
     Demand {
+        durable: false,
         spec,
         recovery: false,
         at: NOW - 10_000,
@@ -853,15 +854,306 @@ fn ordered_scan_preserves_sparse_gates_after_skipping_labels() {
     let mut excluded = BTreeSet::new();
     for id in ["n2", "n4"] {
         assert_eq!(
-            c.best_candidate(&spec, &excluded, None).unwrap(),
+            c.best_candidate(&spec, false, &excluded, None).unwrap(),
             Some((id.into(), 0))
         );
         excluded.insert(id.into());
     }
-    assert_eq!(c.best_candidate(&spec, &excluded, None).unwrap(), None);
+    assert_eq!(
+        c.best_candidate(&spec, false, &excluded, None).unwrap(),
+        None
+    );
     c.set_scale_gate("n3", None);
     assert_eq!(
-        c.best_candidate(&spec, &excluded, None).unwrap(),
+        c.best_candidate(&spec, false, &excluded, None).unwrap(),
         Some(("n3".into(), 0))
     );
+}
+
+#[test]
+fn keepalive_preserves_plan_and_snapshot() {
+    let mut scaling = Scaling::new(vec![mock_pool()], Duration::from_secs(30)).unwrap();
+    let mut c = crate::Coordinator::new(1, Placement::Pack).unwrap();
+    c.scaling.runtimes = Some(Arc::new(scaling.managed_runtimes()));
+    let pool = scaling.pools.get_mut("p").unwrap();
+    let node = pool.config.node("n0".into());
+    c.register(node.clone()).unwrap();
+    let version = c.snapshot().revision;
+    let u = sample(NOW, 5);
+    let revision = pool.revision;
+    pool.observe("n0", "s", "uid", Some(&u), NOW);
+    assert_eq!(pool.revision, revision);
+    pool.observe("n0", "s", "uid", Some(&u), NOW + 1);
+    assert_eq!(pool.revision, revision);
+    c.register(node).unwrap();
+    assert_eq!(c.snapshot().revision, version);
+    pool.observe("n0", "other", "uid", Some(&u), NOW + 2);
+    assert!(pool.revision > revision);
+}
+
+#[test]
+fn full_after_gap_requires_delivery_evidence() {
+    let mut scaling = Scaling::new(vec![mock_pool()], Duration::from_secs(30)).unwrap();
+    let pool = scaling.pools.get_mut("p").unwrap();
+    let mut view = input(1, 0);
+    order(&mut view, &[(DeliveryState::Bound, "i0")]);
+    pool.install(view.facts.clone(), NOW).unwrap();
+    assert!(!pool.need_full);
+    let mut full = view.facts;
+    full.cloud_revision += 3;
+    full.operations.as_mut().unwrap().up.clear();
+    pool.install(full.clone(), NOW).unwrap();
+    assert!(pool.need_full);
+    pool.ready.insert("i0".into());
+    let mut delta = full.clone();
+    delta.full = false;
+    pool.install(delta, NOW).unwrap();
+    assert!(pool.need_full);
+    let mut replaced = full.clone();
+    replaced.members[0].identity.as_mut().unwrap().node_uid = "new".into();
+    pool.install(replaced, NOW).unwrap();
+    assert!(pool.need_full);
+    pool.install(full, NOW).unwrap();
+    assert!(!pool.need_full);
+}
+
+#[test]
+fn unrelated_pool_demand_does_not_prevent_drain() {
+    let mut view = input(2, 1);
+    for w in &mut view.workers {
+        load(w, 0, 5);
+    }
+    // Capture starts with no unplanned claims or blocked volume requests.
+    view.pending = false;
+    view.requests[0].spec.resources.cpu_millis = 32_000;
+    view.retain_owned_queue(&[]);
+    assert!(view.requests.is_empty());
+    assert!(!view.pending);
+    assert_eq!(view.run().unwrap().plan.action(), PlanAction::BeginDrain);
+}
+
+#[test]
+fn withdrawal_requires_the_same_intent_and_fresh_empty_evidence() {
+    let mut scaling = Scaling::new(vec![mock_pool()], Duration::from_secs(30)).unwrap();
+    let pool = scaling.pools.get_mut("p").unwrap();
+    let mut facts = input(1, 0).facts;
+    facts.last_add_ms = NOW - 5;
+    facts.accepted_plan_seq = 4;
+    let ops = facts.operations.as_mut().unwrap();
+    ops.up.push(pb::Expansion {
+        operation_id: "up".into(),
+        requested: 1,
+        cloud_intent_at_ms: NOW - 5,
+        operation_revision: 1,
+        ..Default::default()
+    });
+    ops.down.push(Drain {
+        drain_id: "down".into(),
+        identity: facts.members[0].identity.clone(),
+        operation_revision: 1,
+        started_at_ms: 1,
+        pause_confirmed_at_ms: 2,
+        reserved_floor: Some(Default::default()),
+        phase: DrainPhase::Releasing as i32,
+        cloud_intent_at_ms: NOW - 4,
+        removal_batch: "batch".into(),
+        ..Default::default()
+    });
+    pool.install(facts.clone(), NOW).unwrap();
+    assert!(!pool.need_full);
+    facts.cloud_revision += 1;
+    let ops = facts.operations.as_mut().unwrap();
+    ops.up[0].operation_revision += 1;
+    ops.up[0].withdrawn_before_send = true;
+    let d = &mut ops.down[0];
+    d.operation_revision += 1;
+    d.phase = DrainPhase::Marked as i32;
+    d.withdrawn_before_send = true;
+    for invalid in [
+        "wrong batch",
+        "stale evidence",
+        "confirmed",
+        "lost sequence",
+    ] {
+        let mut bad = facts.clone();
+        let ops = bad.operations.as_mut().unwrap();
+        match invalid {
+            "wrong batch" => ops.down[0].removal_batch = "other".into(),
+            "stale evidence" => ops.down[0].empty = Some(Default::default()),
+            "confirmed" => ops.up[0].cloud_rejected = true,
+            _ => bad.accepted_plan_seq -= 1,
+        }
+        pool.install(bad, NOW).unwrap();
+        assert!(pool.need_full, "{invalid}");
+    }
+    pool.install(facts.clone(), NOW).unwrap();
+    assert!(!pool.need_full);
+    assert_eq!(
+        pool.allowed_until(facts.members[0].identity.as_ref().unwrap(), NOW),
+        0
+    );
+    assert!(!submitted(&facts.operations.as_ref().unwrap().down[0]));
+    facts.cloud_revision += 1;
+    pool.empty.insert("down".into(), Default::default());
+    pool.install(facts.clone(), NOW).unwrap();
+    assert!(pool.empty.contains_key("down"));
+    facts.cloud_revision += 1;
+    let op = &mut facts.operations.as_mut().unwrap().up[0];
+    op.operation_revision += 1;
+    op.withdrawn_before_send = false;
+    pool.install(facts, NOW).unwrap();
+    assert!(pool.need_full);
+}
+
+#[test]
+fn recovery_ranks_by_resume_peak_without_image_history() {
+    for shards in [1, 2] {
+        let mut view = input(2, 1);
+        let spec = view.requests.remove(0).spec;
+        assert!(!spec.scheduling.recovering);
+        let mut config = mock_pool();
+        config.prediction = Some(Prediction {
+            budget: point(100, 100),
+            safety_limit: point(100, 100),
+            baseline: Default::default(),
+            create_peak: point(10, 10),
+            resume_peak: point(40, 40),
+            margin: Default::default(),
+        });
+        let mut scaling = Scaling::new(vec![config], Duration::from_secs(30)).unwrap();
+        let mut c = crate::Coordinator::new(shards, Placement::Pack).unwrap();
+        c.scaling.runtimes = Some(Arc::new(scaling.managed_runtimes()));
+        let pool = scaling.pools.get_mut("p").unwrap();
+        let now = now_millis().unwrap();
+        view.facts.observed_at_ms = now;
+        view.facts.valid_until_ms = now + 45000;
+        pool.install(view.facts, now).unwrap();
+        for (w, used) in view.workers.into_iter().zip([50, 10]) {
+            let mut usage = sample(now, used);
+            usage.node_cpu.as_mut().unwrap().node_uid = w.id.node_uid.clone();
+            usage.node_memory.as_mut().unwrap().node_uid = w.id.node_uid.clone();
+            pool.observe(
+                &w.id.node_id,
+                &w.id.session_id,
+                &w.id.node_uid,
+                Some(&usage),
+                now,
+            );
+            let gate = pool.gate(
+                Some(&w.id),
+                Some(Default::default()),
+                Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+                now,
+                None,
+            );
+            assert_eq!(gate.hot(true), used == 50);
+            c.register(w.node).unwrap();
+            c.set_scale_gate(&w.id.node_id, Some(gate));
+        }
+        assert_eq!(c.recovery_candidate(&spec).unwrap().as_deref(), Some("n1"));
+        let shard = c.submit_recovery(spec).unwrap();
+        let output = c.schedule_round(shard).unwrap();
+        assert_eq!(output.assignments[0].node_id, "n1");
+    }
+}
+
+#[test]
+fn stale_sample_never_owns_a_relabelled_worker() {
+    let mut a = mock_pool();
+    a.pool_id = "a".into();
+    let mut scaling = Scaling::new(vec![a, mock_pool()], Duration::from_secs(30)).unwrap();
+    let mut node = mock_pool().node("n0".into());
+    scaling
+        .pools
+        .get_mut("a")
+        .unwrap()
+        .observe("n0", "old", "uid", Some(&sample(NOW, 5)), NOW);
+    assert_eq!(scaling.placement_pool(&node).unwrap().config.pool_id, "p");
+    // A conflicting cloud membership must continue to fence this node.
+    let mut facts = input(1, 0).facts;
+    facts.scope.as_mut().unwrap().pool_id = "a".into();
+    scaling
+        .pools
+        .get_mut("a")
+        .unwrap()
+        .install(facts, NOW)
+        .unwrap();
+    assert_eq!(scaling.placement_pool(&node).unwrap().config.pool_id, "a");
+    node.labels.remove("ADX_SCALING_POOL");
+    assert!(scaling.placement_pool(&node).is_some());
+}
+
+#[test]
+fn only_the_contributing_ticket_must_survive_queue_churn() {
+    let mut c = crate::Coordinator::new(2, Placement::Pack).unwrap();
+    let mut demand = request(1);
+    c.submit(demand.spec.clone()).unwrap();
+    demand.at = c.pending_requests()[0].enqueue_time_millis;
+    c.submit(request(2).spec).unwrap();
+    assert!(c.cancel_pending("e2"));
+    assert!(c.demand_current(&demand));
+    assert!(c.cancel_pending("e1"));
+    assert!(!c.demand_current(&demand));
+    c.submit(demand.spec.clone()).unwrap();
+    demand.at -= 1;
+    assert!(!c.demand_current(&demand));
+}
+
+#[test]
+fn grace_churn_preserves_an_expansion_proof() {
+    let mut scaling = Scaling::new(vec![mock_pool()], Duration::from_secs(30)).unwrap();
+    let pool = scaling.pools.get_mut("p").unwrap();
+    pool.install(input(0, 0).facts, NOW).unwrap();
+    let mut first = input(0, 1).run().unwrap();
+    pool.finish(&mut first, pool.revision, NOW, None, true)
+        .unwrap();
+    let mut view = input(0, 2);
+    view.requests[1].at = NOW;
+    Arc::make_mut(&mut view.config).limits.pending_grace_seconds = 1;
+    let mut next = view.run().unwrap();
+    assert_ne!(first.plan.reason, next.plan.reason);
+    assert_eq!(next.queued.len(), 1);
+    pool.finish(&mut next, pool.revision, NOW, None, true)
+        .unwrap();
+    assert_eq!(first.plan, next.plan);
+}
+
+#[test]
+fn full_worker_keepalive_sleeps_until_capacity_returns() {
+    let mut view = input(1, 2);
+    let mut node = view.workers.remove(0).node;
+    node.capacity = view.requests[0].spec.resources;
+    let mut c = crate::Coordinator::new(2, Placement::Pack).unwrap();
+    let mut scaling = Scaling::new(vec![mock_pool()], Duration::from_secs(30)).unwrap();
+    c.scaling.runtimes = Some(Arc::new(scaling.managed_runtimes()));
+    c.register(node.clone()).unwrap();
+    let shard = c.submit(view.requests.remove(0).spec).unwrap();
+    let assigned = c.schedule_round(shard).unwrap().assignments.remove(0);
+    let pool = scaling.pools.get_mut("p").unwrap();
+    let id = view.facts.members[0].identity.clone();
+    let now = now_millis().unwrap();
+    view.facts.observed_at_ms = now;
+    view.facts.valid_until_ms = now + 45_000;
+    pool.install(view.facts, now).unwrap();
+    let gate = pool.gate(
+        id.as_ref(),
+        Some(node.capacity),
+        Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+        now,
+        None,
+    );
+    assert!(gate.open());
+    c.set_scale_gate(&node.id, Some(gate));
+    c.submit(view.requests.remove(0).spec).unwrap();
+    while let Some(shard) = c.take_ready_shard() {
+        assert!(c.schedule_round(shard).unwrap().assignments.is_empty());
+    }
+    c.register(node.clone()).unwrap();
+    c.reconsider_node(&node.id);
+    assert_eq!(c.take_ready_shard(), None);
+    c.release(&assigned).unwrap();
+    while let Some(shard) = c.take_ready_shard() {
+        c.schedule_round(shard).unwrap();
+    }
+    assert!(c.snapshot().environments().contains_key("e1"));
 }

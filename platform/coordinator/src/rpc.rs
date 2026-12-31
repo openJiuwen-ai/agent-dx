@@ -1669,12 +1669,13 @@ impl CoordinatorRpc {
         let schedule_timeout = scheduling_timeout(r.schedule_timeout_seconds)
             .ok_or_else(|| Status::invalid_argument("schedule timeout must not exceed 24 hours"))?;
         let deadline = create_deadline(&r)?;
-        let schedule_timeout = if self.0.scaling_runtimes.get().is_some_and(|classes| {
-            r.spec
-                .as_ref()
-                .is_some_and(|s| classes.contains(&s.runtime_class))
-        }) {
-            QueueBudget::from_request(&r, schedule_timeout, deadline)
+        let schedule_timeout = if self
+            .0
+            .scaling_runtimes
+            .get()
+            .is_some_and(|classes| !classes.is_empty())
+        {
+            QueueBudget::from_request(&r, schedule_timeout)
         } else {
             schedule_timeout.into()
         };
@@ -1966,6 +1967,16 @@ impl CoordinatorRpc {
             creation = previous;
         }
         spec.validate().map_err(status)?;
+        // Snapshot requests may inherit both runtime and initialization time.
+        let schedule_timeout = match self.0.scaling_runtimes.get() {
+            Some(classes) if schedule_timeout.limit.is_some() => schedule_timeout.for_runtime(
+                classes,
+                &spec.runtime_class,
+                spec.execution.effective_init_timeout(),
+                create_deadline,
+            ),
+            _ => schedule_timeout,
+        };
         if missing && spec.access.is_some() {
             let state = self.0.state.lock().await;
             if !state.nodes.values().any(|node| {
@@ -2307,26 +2318,17 @@ impl CoordinatorRpc {
             let retry = state.scheduler.scaling.retry_at;
             drop(state);
             let deadline = schedule_deadline.expect("submitted request has a queue deadline");
+            let until = deadline.min(create_deadline.instant());
             if progress {
                 tokio::task::yield_now().await;
             } else {
-                if tokio::time::timeout_at(
-                    retry
-                        .unwrap_or(deadline)
-                        .min(deadline)
-                        .min(create_deadline.instant()),
-                    changed,
-                )
-                .await
-                .is_ok()
-                {
-                    continue;
-                }
-                if retry.is_some()
-                    && tokio::time::Instant::now() < deadline.min(create_deadline.instant())
-                {
-                    continue;
-                }
+                let wake = retry.unwrap_or(until).min(until);
+                let _ = tokio::time::timeout_at(wake, changed).await;
+            }
+            // A ready notification can win timeout_at even after the deadline.
+            // Recheck the clock after either wake. expire_pending verifies the
+            // ticket again under the same lock as assignments and extensions.
+            if tokio::time::Instant::now() >= until {
                 if let Some(failure) = self.expire_pending(&spec, deadline).await? {
                     return Err(adx_protocol::scheduling_deadline(failure));
                 }

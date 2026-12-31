@@ -12,10 +12,31 @@ pub(super) struct Capture {
     claims: BTreeSet<String>,
     seen: BTreeSet<String>,
     intent_start: BTreeMap<WakeKey, u64>,
-    versions: Vec<(String, lifecycle::node_index::NodeVersion, u64)>,
+    versions: Vec<WorkerVersion>,
 }
 
 impl State {
+    pub(super) fn scaling_queue_current(&self, rev: u64, decision: &planner::Decision) -> bool {
+        let changed = self.scheduler.scaling.queue_revision != rev;
+        if decision.plan.action() != pb::PlanAction::Expand {
+            return !changed
+                || (decision.plan.action() == pb::PlanAction::Hold
+                    && decision.matched.is_empty()
+                    && decision.observations.is_empty());
+        }
+        // Do not authorize a purchase for expired, cancelled or replaced work.
+        // Durable resume intents are covered by owner and catalog versions.
+        let now = tokio::time::Instant::now();
+        decision.queued.iter().all(|d| {
+            let id = &d.spec.id;
+            self.scheduling_deadlines
+                .get(id)
+                .is_none_or(|ticket| ticket.at > now)
+                && !self.claims_in_flight.contains_key(id)
+                && (!changed || d.durable || self.scheduler.demand_current(d))
+        })
+    }
+
     pub(super) fn capture_scaling(
         &self,
         key: &str,
@@ -39,7 +60,7 @@ impl State {
             observations: pool.empty.clone(),
             incomplete: false,
             pending: false,
-            catalog_revision: self.session.publication_revision()?,
+            catalog_revision: self.session.ownership_revision()?,
         };
         let mut seen = BTreeSet::new();
         let mut turns: std::collections::VecDeque<_> = self
@@ -65,17 +86,19 @@ impl State {
             if !seen.insert(spec.id.clone()) {
                 continue;
             }
-            input.pending = true;
             if self.claims_in_flight.contains_key(&spec.id)
                 || input.snapshot.environments().contains_key(&spec.id)
             {
+                input.pending |= cfg.matches(spec);
                 continue;
             }
             let volumes = self.scheduler.volume_placement.get(&spec.id).cloned();
             if has_volumes(spec) && volumes.is_none() {
+                input.pending |= cfg.matches(spec);
                 continue;
             }
             input.requests.push(Demand {
+                durable: false,
                 spec: spec.clone(),
                 recovery: entry.recovery,
                 at: entry.enqueue_time_millis,
@@ -203,9 +226,8 @@ impl Capture {
             let target = &mut w.target;
             let local = self.lifecycle.environments.node_records(node_id);
             let catalog = session.node_publication(node_id, &local.records)?;
-            if input.catalog_revision != catalog.revision {
-                return Err(Error::Conflict);
-            }
+            // The final ownership revision check covers the entire walk.
+            // Individual publication cursors also advance on keepalives.
             let mut owners = catalog.environments;
             let mut known = true;
             for record in local.records {
@@ -278,6 +300,7 @@ impl Capture {
                     let at = self.intent_start.get(&key).copied().unwrap_or(now);
                     active.insert(key, at);
                     input.requests.push(Demand {
+                        durable: true,
                         spec,
                         recovery: true,
                         at,
@@ -287,8 +310,14 @@ impl Capture {
                 }
             }
 
-            self.versions
-                .push((node_id.clone(), local.version, target.claims));
+            self.versions.push(WorkerVersion {
+                node_id: node_id.clone(),
+                session: w.id.session_id.clone(),
+                owners: local.version,
+                claims: target.claims,
+                healthy: w.healthy,
+                open: w.base_open,
+            });
             w.failed_only = failed_only && target.owners > 0;
             w.source_demand = source_demand;
             w.running = running;
@@ -309,15 +338,38 @@ impl Capture {
         )
     }
 }
+struct WorkerVersion {
+    node_id: String,
+    session: String,
+    owners: lifecycle::node_index::NodeVersion,
+    claims: u64,
+    healthy: bool,
+    open: bool,
+}
 pub(super) struct Versions {
-    owners: Vec<(String, lifecycle::node_index::NodeVersion, u64)>,
+    owners: Vec<WorkerVersion>,
     pub intent_start: BTreeMap<WakeKey, u64>,
 }
 impl Versions {
     pub(super) fn current(&self, state: &State) -> bool {
-        self.owners.iter().all(|(id, version, claims)| {
-            state.lifecycle.environments.node_is_current(id, version)
-                && state.claims_by_node.get(id).copied().unwrap_or(0) as u64 == *claims
+        let timeout = state.scaling.heartbeat_timeout;
+        self.owners.iter().all(|w| {
+            let id = &w.node_id;
+            let Some(node) = state.nodes.get(id) else {
+                return false;
+            };
+            let live = state.live.get(id);
+            let healthy = live.is_some_and(|l| {
+                l.matches_registration(node)
+                    && l.inspected
+                    && !l.report.reconciling
+                    && l.fresh_heartbeat_age(timeout).is_some()
+            });
+            healthy == w.healthy
+                && node.session.as_ref().is_some_and(|s| s.id == w.session)
+                && autoscaling::node_admission(node, live, timeout).accepting_allocations == w.open
+                && state.lifecycle.environments.node_is_current(id, &w.owners)
+                && state.claims_by_node.get(id).copied().unwrap_or(0) as u64 == w.claims
         })
     }
 }

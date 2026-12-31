@@ -260,6 +260,7 @@ impl MockSc {
             .unwrap()
             .into_inner();
         assert!(ack.need_full);
+        assert!(ack.supports_withdrawal);
         scope.leader_epoch = ack.leader_epoch;
         Self { rpc, scope }
     }
@@ -520,6 +521,13 @@ impl MockSc {
         assert!(self.check(store, plan, id, false).await);
         let competing_version = store.version;
         let losing_writer = store.journal.clone();
+        self.record_intent(store, plan, id).await;
+        assert!(!store.cas(competing_version, losing_writer));
+        assert!(!self.check(store, plan, "wrong", true).await);
+        assert!(self.check(store, plan, id, true).await);
+        assert!(store.orders.insert(id.into()));
+    }
+    async fn record_intent(&mut self, store: &mut MockCloud, plan: &pb::ScalingPlan, id: &str) {
         self.update(store, |f| {
             f.last_add_ms = now();
             f.accepted_plan_seq = plan.plan_seq;
@@ -532,10 +540,6 @@ impl MockSc {
             });
         })
         .await;
-        assert!(!store.cas(competing_version, losing_writer));
-        assert!(!self.check(store, plan, "wrong", true).await);
-        assert!(self.check(store, plan, id, true).await);
-        assert!(store.orders.insert(id.into()));
     }
     async fn confirm(&mut self, store: &mut MockCloud) {
         self.update(store, |f| {
@@ -640,6 +644,21 @@ async fn scale_up_delivers_exactly_once_and_wakes_real_queue() {
         .unwrap()
         .into_inner();
     assert_eq!(second.record.unwrap().assignment.unwrap().node_id, "b");
+    // Lose the terminal report after the worker accepted. A compacted full
+    // frame still carries the membership and the accepted sequence.
+    let mut terminal = store.journal.clone();
+    let op = &mut terminal.operations.as_mut().unwrap().up[0];
+    op.operation_revision += 1;
+    op.slots[0].state = pb::DeliveryState::Accepting as i32;
+    op.slots[0].ever_ready = true;
+    assert!(store.cas(store.version, terminal));
+    let ack = sc
+        .update(&mut store, |f| {
+            f.full = true;
+            f.operations.as_mut().unwrap().up.clear();
+        })
+        .await;
+    assert_eq!(ack.accepting.len(), 2);
     let ack = sc
         .rpc
         .report_operation(store.journal.clone())
@@ -1202,4 +1221,54 @@ async fn subscription_rechecks_grace_and_preserves_the_final_proof() {
     assert_eq!(hold.action(), PlanAction::Hold);
     assert_eq!(hold.reason.unwrap().future_nodes, 1);
     waiting.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "dedicated real Redis"]
+async fn expired_demand_withdraws_only_an_unsent_intent() {
+    let redis = common::Redis::new().await;
+    let leader = Leader::start(&redis, 1).await;
+    let (_worker, member) = leader.join("full").await;
+    let mut sc = MockSc::connect(&leader, 1).await;
+    let mut store = sc.bootstrap(vec![member]).await;
+    let mut api = leader.api().await;
+    api.create_environment(request("first")).await.unwrap();
+    let mut pending = request("expires");
+    pending.schedule_timeout_seconds = 2;
+    let waiting = tokio::spawn(async move { api.create_environment(pending).await });
+    let plan = sc.wait_for_pending().await;
+    let id = "never-sent";
+    assert!(sc.check(&store, &plan, id, false).await);
+    sc.record_intent(&mut store, &plan, id).await;
+    let stale = store.journal.clone();
+    let version = store.version;
+    let status = timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+    assert!(!sc.check(&store, &plan, id, true).await);
+    // Only the CAS winner that has not called the cloud may do this.
+    sc.update(&mut store, |facts| {
+        let intent = &mut facts.operations.as_mut().unwrap().up[0];
+        intent.operation_revision += 1;
+        intent.withdrawn_before_send = true;
+        facts.last_add_ms = 0;
+    })
+    .await;
+    assert!(!store.cas(version, stale));
+    assert!(!sc.check(&store, &plan, id, true).await);
+    assert_eq!(store.journal.accepted_plan_seq, plan.plan_seq);
+    assert!(store.orders.is_empty());
+    assert_ne!(sc.plan().await.reason.unwrap().code, "Uncertain");
+    sc.update(&mut store, |f| f.operations.as_mut().unwrap().up.clear())
+        .await;
+    let mut api = leader.api().await;
+    let next = tokio::spawn(async move { api.create_environment(request("next")).await });
+    let fresh = sc.wait_for_pending().await;
+    assert!(fresh.plan_seq > plan.plan_seq);
+    sc.buy(&mut store, &fresh).await;
+    assert_eq!(store.orders.len(), 1);
+    next.abort();
 }

@@ -51,6 +51,14 @@ fn complete(frame: &CloudUpdate, now: u64) -> bool {
             || d.started_at_ms > now
             || d.pause_confirmed_at_ms > now
             || d.cloud_intent_at_ms > now
+            || (d.withdrawn_before_send
+                && (d.cloud_rejected
+                    || d.cloud_intent_at_ms == 0
+                    || d.removal_batch.is_empty()
+                    || d.empty.is_some()
+                    || d.phase() != DrainPhase::Marked
+                    || d.pause_confirmed_at_ms == 0
+                    || d.cloud_intent_at_ms < d.pause_confirmed_at_ms))
             || (d.pause_confirmed_at_ms != 0 && d.pause_confirmed_at_ms < d.started_at_ms)
             || (submitted(d)
                 && (d.pause_confirmed_at_ms == 0 || d.cloud_intent_at_ms < d.pause_confirmed_at_ms))
@@ -68,6 +76,7 @@ fn complete(frame: &CloudUpdate, now: u64) -> bool {
             || u.requested == 0
             || u.cloud_intent_at_ms == 0
             || u.cloud_intent_at_ms > now
+            || (u.withdrawn_before_send && (u.cloud_confirmed || u.cloud_rejected))
             || (u.cloud_confirmed && (u.cloud_rejected || u.slots.len() != u.requested as usize))
             || (!u.cloud_confirmed && !u.slots.is_empty())
         {
@@ -103,13 +112,17 @@ fn complete(frame: &CloudUpdate, now: u64) -> bool {
     count >= instances.len()
         && count <= instances.len() + initial
         && ops.retired.iter().all(valid_id)
-        && ops
-            .up
-            .iter()
-            .all(|o| o.cloud_rejected || frame.last_add_ms >= o.cloud_intent_at_ms)
+        && ops.up.iter().all(|o| {
+            o.cloud_rejected || o.withdrawn_before_send || frame.last_add_ms >= o.cloud_intent_at_ms
+        })
 }
 
-fn forward(old: &CloudUpdate, new: &CloudUpdate, resumed: &BTreeSet<(String, u64)>) -> bool {
+fn forward(
+    old: &CloudUpdate,
+    new: &CloudUpdate,
+    resumed: &BTreeSet<(String, u64)>,
+    ready: &BTreeSet<String>,
+) -> bool {
     let Some((previous, next)) = old.operations.as_ref().zip(new.operations.as_ref()) else {
         return false;
     };
@@ -125,12 +138,13 @@ fn forward(old: &CloudUpdate, new: &CloudUpdate, resumed: &BTreeSet<(String, u64
             if d.identity != n.identity
                 || d.started_at_ms != n.started_at_ms
                 || (submitted(d)
-                    && submitted(n)
+                    && (submitted(n) || n.withdrawn_before_send)
                     && (d.removal_batch != n.removal_batch
                         || d.cloud_intent_at_ms != n.cloud_intent_at_ms))
                 || n.operation_revision < d.operation_revision
                 || (d.operation_revision == n.operation_revision && d != n)
-                || (submitted(d) && !submitted(n) && !n.cloud_rejected)
+                || (submitted(d) && !submitted(n) && !n.cloud_rejected && !n.withdrawn_before_send)
+                || (d.withdrawn_before_send && submitted(n) && n.removal_batch == d.removal_batch)
             {
                 return false;
             }
@@ -155,6 +169,7 @@ fn forward(old: &CloudUpdate, new: &CloudUpdate, resumed: &BTreeSet<(String, u64
                 || (n.operation_revision == u.operation_revision && n != u)
                 || u.cloud_intent_at_ms != n.cloud_intent_at_ms
                 || (u.cloud_rejected && !n.cloud_rejected)
+                || (u.withdrawn_before_send && !n.withdrawn_before_send)
                 || (u.cloud_confirmed && !n.cloud_confirmed)
             {
                 return false;
@@ -179,15 +194,33 @@ fn forward(old: &CloudUpdate, new: &CloudUpdate, resumed: &BTreeSet<(String, u64
                 }
             }
         } else if !u.cloud_rejected
+            && !u.withdrawn_before_send
             && (!u.cloud_confirmed
                 || u.slots.iter().any(|s| {
-                    !matches!(
-                        s.state(),
-                        DeliveryState::Accepting
-                            | DeliveryState::Deferred
-                            | DeliveryState::Failed
-                            | DeliveryState::Removed
-                    )
+                    // A compacted full frame can bridge a lost Accepting
+                    // update only with local delivery and current membership.
+                    let delivered = new.full
+                        && verified(new)
+                        && s.state() == DeliveryState::Bound
+                        && ready.contains(&s.instance_id)
+                        && new.members.iter().any(|m| {
+                            !m.isolated
+                                && m.identity.as_ref().is_some_and(|id| {
+                                    id.instance_id == s.instance_id
+                                        && old
+                                            .members
+                                            .iter()
+                                            .any(|prior| prior.identity.as_ref() == Some(id))
+                                })
+                        });
+                    !delivered
+                        && !matches!(
+                            s.state(),
+                            DeliveryState::Accepting
+                                | DeliveryState::Deferred
+                                | DeliveryState::Failed
+                                | DeliveryState::Removed
+                        )
                 }))
         {
             return false;
@@ -215,7 +248,7 @@ impl Pool {
         }
         let takeover = previous.and_then(|f| f.scope.as_ref()) != Some(s);
         if let Some(old) = previous {
-            if !forward(old, &update, &self.resumed)
+            if !forward(old, &update, &self.resumed, &self.ready)
                 && (takeover || update.cloud_revision > old.cloud_revision)
             {
                 self.need_full = true;
@@ -286,6 +319,17 @@ impl Pool {
                     d.drain_id == *id
                         && matches!(d.phase(), DrainPhase::Marked | DrainPhase::Releasing)
                         && !submitted(d)
+                        && (!d.withdrawn_before_send
+                            || previous
+                                .and_then(|f| f.operations.as_ref())
+                                .is_some_and(|ops| {
+                                    ops.down.iter().any(|prior| {
+                                        prior.drain_id == *id
+                                            && prior.withdrawn_before_send
+                                            && prior.removal_batch == d.removal_batch
+                                            && prior.cloud_intent_at_ms == d.cloud_intent_at_ms
+                                    })
+                                }))
                 })
             });
         }
@@ -314,7 +358,7 @@ impl Pool {
             PlanAction::Expand => ops
                 .up
                 .iter()
-                .any(|op| !op.cloud_confirmed && !op.cloud_rejected),
+                .any(|op| !op.cloud_confirmed && !op.cloud_rejected && !op.withdrawn_before_send),
             PlanAction::Remove => ops.down.iter().any(submitted),
             _ => false,
         }
@@ -356,6 +400,7 @@ impl Pool {
                             && u.requested == plan.delta
                             && !u.cloud_confirmed
                             && !u.cloud_rejected
+                            && !u.withdrawn_before_send
                     })
                     .ok_or(Error::Conflict)?;
                 let intent = ops.up.remove(index);
@@ -405,6 +450,24 @@ impl Pool {
         }
         Ok(normalized)
     }
+}
+
+// A short-lived enqueue during grace changes the diagnostic counts but
+// cannot change a pending-based purchase. Keep the proof stable until expiry.
+fn stable_reason(old: &ScalingPlan, new: &ScalingPlan) -> bool {
+    if old.reason == new.reason {
+        return true;
+    }
+    let Some((a, b)) = old.reason.as_ref().zip(new.reason.as_ref()) else {
+        return false;
+    };
+    if old.action() != PlanAction::Expand || a.high_water_nodes != 0 {
+        return false;
+    }
+    let mut normalized = a.clone();
+    normalized.eligible = b.eligible;
+    normalized.before_grace_nodes = b.before_grace_nodes;
+    normalized == *b
 }
 
 pub(crate) fn same_decision(old: &ScalingPlan, new: &ScalingPlan) -> bool {
@@ -460,7 +523,7 @@ impl Pool {
                 old.valid_until_ms > now
                     && old.valid_until_ms <= plan.valid_until_ms
                     && old.cloud_revision == plan.cloud_revision
-                    && old.reason == plan.reason
+                    && stable_reason(old, plan)
                     && same_decision(old, plan)
             }) {
                 *plan = old.clone();

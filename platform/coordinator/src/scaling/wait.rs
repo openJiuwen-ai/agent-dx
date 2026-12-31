@@ -20,26 +20,31 @@ impl From<Duration> for QueueBudget {
 }
 
 impl QueueBudget {
-    pub fn from_request(
-        r: &pb::CreateEnvironmentRequest,
-        timeout: Duration,
-        total: Deadline,
-    ) -> Self {
-        let init = r
-            .spec
-            .as_ref()
-            .and_then(|s| s.execution.as_ref())
-            .map_or(0, |e| e.init_timeout_seconds);
-        let reserve = Duration::from_secs(if init == 0 { 30 } else { init });
+    pub fn from_request(r: &pb::CreateEnvironmentRequest, timeout: Duration) -> Self {
         let limit = (r.schedule_timeout_source == "default"
             && timeout == Duration::from_secs(30)
             && r.expected_assignment.is_none())
         .then(|| {
             let outer = Deadline::from_unix_millis(r.schedule_limit_unix_ms).ok()?;
-            Some(outer.instant().min(total.instant().checked_sub(reserve)?))
+            Some(outer.instant())
         })
         .flatten();
         Self { timeout, limit }
+    }
+    pub fn for_runtime(
+        mut self,
+        classes: &BTreeSet<String>,
+        runtime: &str,
+        init: u64,
+        total: Deadline,
+    ) -> Self {
+        self.limit = self
+            .limit
+            .filter(|_| classes.contains(runtime))
+            .and_then(|limit| {
+                Some(limit.min(total.instant().checked_sub(Duration::from_secs(init))?))
+            });
+        self
     }
 }
 
@@ -107,7 +112,12 @@ fn only_default_tickets_with_spare_time_can_extend_once() {
             schedule_limit_unix_ms: total.unix_millis() - 90_000 + limit * 1000,
             ..Default::default()
         };
-        let budget = QueueBudget::from_request(&r, seconds(30), total);
+        let budget = QueueBudget::from_request(&r, seconds(30)).for_runtime(
+            &BTreeSet::from(["runsc".into()]),
+            "runsc",
+            30,
+            total,
+        );
         let start = total.instant() - seconds(90);
         let mut ticket = QueueDeadline::new(start + seconds(30), budget.limit);
         ticket.extend(start + seconds(eta), seconds(120), start + seconds(elapsed));
@@ -116,5 +126,28 @@ fn only_default_tickets_with_spare_time_can_extend_once() {
         if expected != 30 {
             assert!(!ticket.extend(start + seconds(50), seconds(120), start + seconds(15)));
         }
+    }
+}
+
+#[test]
+fn snapshot_eligibility_uses_inherited_class_and_init_reserve() {
+    let total = Deadline::after(Duration::from_secs(120)).unwrap();
+    let request = pb::CreateEnvironmentRequest {
+        spec: Some(Default::default()),
+        schedule_timeout_source: "default".into(),
+        schedule_limit_unix_ms: total.unix_millis(),
+        ..Default::default()
+    };
+    let budget = QueueBudget::from_request(&request, Duration::from_secs(30));
+    let managed = BTreeSet::from(["runsc".to_owned()]);
+    for (runtime, expected) in [
+        ("", None),
+        ("runc", None),
+        ("runsc", Some(total.instant() - Duration::from_secs(65))),
+    ] {
+        assert_eq!(
+            budget.for_runtime(&managed, runtime, 65, total).limit,
+            expected
+        );
     }
 }

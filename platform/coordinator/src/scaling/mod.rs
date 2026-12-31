@@ -76,6 +76,7 @@ pub(crate) struct Pool {
     pub(crate) need_full: bool,
     pub(crate) last_full: u64,
     pub(crate) revision: u64,
+    pub(crate) sample_revision: u64,
     executor_epoch: u64,
     sequence: u64,
     last: Option<ScalingPlan>,
@@ -89,7 +90,7 @@ pub(crate) struct Pool {
 }
 
 fn submitted(d: &Drain) -> bool {
-    d.cloud_intent_at_ms != 0 && !d.cloud_rejected
+    d.cloud_intent_at_ms != 0 && !d.cloud_rejected && !d.withdrawn_before_send
 }
 fn valid_id(id: &NodeIdentity) -> bool {
     [
@@ -104,6 +105,38 @@ fn valid_id(id: &NodeIdentity) -> bool {
 }
 
 impl Scaling {
+    /// Only membership or the current binding can select a pool. Return any
+    /// conflicting owner first so binding validation keeps admission closed.
+    pub(crate) fn placement_pool(&self, node: &Node) -> Option<&Pool> {
+        let label = node.labels.get("ADX_SCALING_POOL");
+        let same_machine = |id: &NodeIdentity| {
+            node.labels.get("ADX_INSTANCE_ID") == Some(&id.instance_id)
+                || node.labels.get("ADX_NODE_UID") == Some(&id.node_uid)
+        };
+        self.pools
+            .values()
+            .find(|p| {
+                p.config.mode == Mode::Coordinator
+                    && Some(&p.config.pool_id) != label
+                    && (p.member(&node.id).is_some()
+                        || p.facts
+                            .as_ref()
+                            .and_then(|f| f.operations.as_ref())
+                            .is_some_and(|ops| {
+                                ops.down
+                                    .iter()
+                                    .filter_map(|d| d.identity.as_ref())
+                                    .any(|id| id.node_id == node.id || same_machine(id))
+                                    || ops.retired.iter().any(same_machine)
+                            }))
+            })
+            .or_else(|| {
+                self.pools
+                    .get(label?)
+                    .filter(|p| p.config.mode == Mode::Coordinator)
+            })
+    }
+
     pub(crate) fn new(configs: Vec<PoolConfig>, heartbeat_timeout: Duration) -> Result<Self> {
         let mut pools = BTreeMap::new();
         for config in configs {
@@ -122,6 +155,7 @@ impl Scaling {
                     need_full: true,
                     last_full: 0,
                     revision: 0,
+                    sample_revision: 0,
                     executor_epoch: 0,
                     sequence: 0,
                     last: None,

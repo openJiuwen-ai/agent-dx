@@ -198,10 +198,17 @@ impl Pool {
     ) {
         let h = self.history.entry(id.to_owned()).or_default();
         if h.session != session || h.uid != uid {
+            // Initial population after a full sync is a sample. Only a
+            // replacement invalidates existing identity and empty evidence.
+            if !h.session.is_empty() {
+                self.empty.clear();
+                self.revision += 1;
+            }
             *h = Default::default();
             h.session = session.to_owned();
             h.uid = uid.to_owned();
-            self.empty.clear();
+        } else if usage.is_some() && h.usage.as_ref() == usage {
+            return;
         }
         let source = if self.config.parent_memory {
             "sandbox_parent"
@@ -209,7 +216,7 @@ impl Pool {
             "kubelet"
         };
         h.observe(usage, now, uid, source, self.config.period());
-        self.revision += 1;
+        self.sample_revision += 1;
     }
     pub(crate) fn gate(
         &self,

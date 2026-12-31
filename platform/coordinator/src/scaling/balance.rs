@@ -272,7 +272,7 @@ impl crate::Coordinator {
         let mut best: Option<(CandidateRank, String, usize)> = None;
         for (owner, ids) in owners {
             if let Some((score, id)) = self.shards[owner].best_candidate(
-                spec,
+                (spec, false),
                 &self.snapshot,
                 excluded,
                 self.volume_placement.get(&spec.id),

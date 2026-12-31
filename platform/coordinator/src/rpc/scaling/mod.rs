@@ -1,7 +1,7 @@
 //! Adapters between Coordinator state, worker observations and ScalingService.
 //! All placement simulation and policy decisions live in crate::scaling.
 use super::*;
-use crate::scaling::{planner, same_decision, Gate, Mode, Pool, PoolConfig, Scaling};
+use crate::scaling::{planner, same_decision, Gate, Mode, PoolConfig, Scaling};
 use adx_core::observation::now_millis;
 use pb::{CloudUpdate, NodeIdentity, ScalingPlan, ScalingScope, ScalingTarget};
 
@@ -19,16 +19,6 @@ fn identity(node: &StoredNode) -> Option<NodeIdentity> {
 }
 
 impl State {
-    fn scale_pool(&self, node: &Node) -> Option<&Pool> {
-        let label = node.labels.get("ADX_SCALING_POOL");
-        self.scaling.pools.values().find(|p| {
-            p.config.mode == Mode::Coordinator
-                && (Some(&p.config.pool_id) == label
-                    || p.history.contains_key(&node.id)
-                    || p.member(&node.id).is_some())
-        })
-    }
-
     pub(super) fn scale_open(&self, id: &str) -> bool {
         self.scheduler.scale_gate(id).is_none_or(Gate::open)
     }
@@ -71,7 +61,7 @@ impl State {
         let Some(node) = self.nodes.get(id) else {
             return;
         };
-        let Some(pool) = self.scale_pool(&node.node) else {
+        let Some(pool) = self.scaling.placement_pool(&node.node) else {
             self.scheduler.set_scale_gate(id, None);
             return;
         };

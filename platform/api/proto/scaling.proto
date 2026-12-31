@@ -99,6 +99,8 @@ message Expansion {
   bool cloud_rejected = 5;
   repeated DeliverySlot slots = 6;
   uint64 operation_revision = 7;
+  // Original writer durably cancelled this intent before any cloud call.
+  bool withdrawn_before_send = 8;
 }
 enum DrainPhase {
   DRAIN_PHASE_UNSPECIFIED = 0;
@@ -120,6 +122,8 @@ message Drain {
   bool cloud_rejected = 10;
   bool uncordon_confirmed = 11;
   string removal_batch = 12;
+  // Preserve batch and intent time. Return to Marked and collect new evidence.
+  bool withdrawn_before_send = 13;
 }
 message EmptyEvidence {
   uint64 leader_epoch = 1;
@@ -169,6 +173,7 @@ message CloudAck {
   bool need_full = 3;
   repeated NodeIdentity accepting = 4;
   repeated ScalingTarget observations = 5;
+  bool supports_withdrawal = 6;
 }
 enum PlanAction {
   HOLD = 0;

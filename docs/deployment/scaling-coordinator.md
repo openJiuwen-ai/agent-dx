@@ -141,6 +141,9 @@ queue ticket matches a confirmed arrival, the Coordinator can move its
 deadline once, up to ETA plus five seconds. The pool limit and the create
 deadline less initialization time stay in force. An explicit 30-second
 ticket and a ticket from an older client retain the original expiry.
+For snapshot creates the effective runtime class and initialization timeout
+come from the normalized request, including inherited values. Recovery
+ranking uses the resume peak within and across shards.
 
 A drain needs 30 minutes of node age and 30 minutes since the last addition,
 with a one-minute interval after a removal. The remaining accepting nodes
@@ -230,6 +233,31 @@ internal Coordinator gRPC port. All calls originate at SC.
    `RESUME_CHECK`, uncordon, report its confirmation and call `RESUME`.
    Administrative and upgrade pauses retain their own ownership.
 
+### Recovering operations
+
+Retain terminal results in the SC journal until the Coordinator acknowledges
+the installed revision. Replay them in a full frame after a gap. If a completed
+expansion was already compacted, a verified full frame can also close a
+previously bound slot when the Coordinator observed it accepting and the same
+identity is still a non-isolated member. Missing proof requires replay.
+Keep unresolved submissions and retired identities across executor changes.
+
+If final validation fails before any cloud call, only the original writer
+that can exclude a concurrent send may conditionally withdraw the intent.
+Require `CloudAck.supports_withdrawal` from the current leader and a journal
+writer that understands the flag. Increment the operation revision, set
+`withdrawn_before_send`, keep the intent timestamp and accepted plan sequence,
+then report and wait for acknowledgement. An expansion keeps its ID and
+quantity, has no slots and can restore the previous last-add time. A removal
+keeps its batch and pause, returns to Marked, discards empty evidence and
+needs a fresh empty window before a new removal batch. Use the ordinary
+Restoring sequence to reopen admission.
+
+When a request may have reached the cloud, keep it fenced and reconcile by
+ID. Reserve `cloud_rejected` for a definitive cloud rejection. Without
+withdrawal support, keep unresolved intents fenced until reconciled.
+Reconcile outstanding withdrawals before rolling back either writer.
+
 ### Subscription behavior
 
 The SC initiates the stream. A subscription observes the queue for its
@@ -241,6 +269,20 @@ A slow reader does not hold a scheduler lock. Repeated results with the
 same plan sequence are suppressed. Each published plan has a short lifetime.
 Discard expired plans and query again if needed.
 
+Repeated heartbeats refresh liveness. When a managed worker has no free
+CPU or memory, an identical registration need not restart placement across
+shards. Capacity changes and releases still wake pending shards. A scheduling
+notification cannot postpone expiry of an unassigned ticket. The Coordinator
+rechecks the ticket under the assignment lock before cancelling it.
+
+An expansion tolerates a newer sample
+while computing, then repeats the simulation at each validation. Changes to
+admission, session, reservations or ownership invalidate the read. Queue
+churn triggers a lookup of the captured demand by request ID. A cancelled,
+expired or replaced contributing request invalidates the purchase. When high
+water does not contribute, short-lived entries still in grace do not rotate
+an otherwise unchanged expansion plan. Drain evidence requires a stable sample.
+
 The stream carries recommendations only. Keep the SC journal, intent
 report, both validation steps, periodic facts refresh and reconciliation.
 A pending final proof retains its original comparison baseline during
@@ -250,7 +292,11 @@ and resume unary queries. No persisted state or new listener is required.
 High water uses 5-minute CPU and memory windows independently at 70% and 80%.
 Low water requires both 15-minute means strictly below 20% and 30%. Empty
 evidence must span at least 60 seconds within one session and both epochs.
-A queue entry blocks new drains even during grace. No timer forcibly removes
+A queue entry blocks new drains in matching pools even during grace. When
+templates overlap, the first matching pool by ID in the same mode buys the
+capacity. An old sample alone cannot bind a relabeled worker to its former
+pool. Conflicting live membership or removal evidence keeps admission closed.
+No timer forcibly removes
 a running environment. A missing or incompatible controller log must freeze
 execution. For rollback, stop new intents, reconcile outstanding operations,
 transfer the journal and holds explicitly, and rebuild the original controller's
@@ -279,6 +325,8 @@ with `scaling::balance_deliveries`. It prints per-request gRPC create times
 in milliseconds including queue time, in ascending order, for both settings.
 Use `scaling::subscription_rechecks_grace_and_preserves_the_final_proof`
 to exercise authenticated subscription, grace, reconnection and final
-validation with a live Redis instance.
+validation with a live Redis instance. The
+`scaling::expired_demand_withdraws_only_an_unsent_intent` case exercises
+queue expiry between the two proofs and the next purchase after withdrawal.
 These tests do not establish cloud API behavior, production resource
 calibration or multi-host rollout readiness.

@@ -141,6 +141,10 @@ impl TenantQueue {
     pub fn pop(&mut self) -> Option<EnvironmentSpec> {
         self.pop_entry().map(|e| e.spec)
     }
+    pub(crate) fn get(&self, id: &str) -> Option<&Entry> {
+        let (tenant, key) = self.locations.get(id)?.first()?;
+        self.queues.get(tenant)?.get(key)
+    }
     pub(crate) fn mark_recovery(&mut self, id: &str) {
         if let Some(locations) = self.locations.get(id) {
             for (tenant, key) in locations {

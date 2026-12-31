@@ -58,6 +58,8 @@ pub(super) struct Catalog {
     pub(super) epoch: u64,
     transport_generation: u64,
     revision: u64,
+    // Planning reads Environment owners, not the cursor of every live heartbeat.
+    ownership_revision: u64,
     pub(super) nodes: BTreeMap<String, Arc<StoredNode>>,
     environments: BTreeMap<String, Arc<StoredEnvironment>>,
     node_owners: NodeOwners,
@@ -316,6 +318,14 @@ impl RedisStore {
         fields: Vec<String>,
     ) {
         catalog.revision += 1;
+        // observe_node publishes a volatile overlay without durable fields.
+        // Repairs, ambiguous writes and owner mutations always fence readers.
+        if dirty
+            || !fields.is_empty()
+            || !matches!(values.as_slice(), [PublicationValue::Node(_, Some(_))])
+        {
+            catalog.ownership_revision = catalog.revision;
+        }
         self.connection
             .publication_sequence
             .store(catalog.revision, Ordering::Release);
@@ -473,6 +483,7 @@ impl RedisStore {
                 epoch,
                 transport_generation: self.connection.transport_generation.load(Ordering::Acquire),
                 revision,
+                ownership_revision: revision,
                 nodes,
                 environments,
                 node_owners,
@@ -1078,8 +1089,8 @@ impl Session {
         ))
     }
 
-    pub(crate) fn publication_revision(&self) -> Result<u64> {
-        Ok(self.ready_publication()?.revision)
+    pub(crate) fn ownership_revision(&self) -> Result<u64> {
+        Ok(self.ready_publication()?.ownership_revision)
     }
 
     pub(crate) fn publication_snapshot(

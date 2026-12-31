@@ -30,6 +30,7 @@ impl Input {
             };
             if !matches!(d.phase(), DrainPhase::Marked | DrainPhase::Releasing)
                 || submitted(d)
+                || (d.withdrawn_before_send && u.ledger_observed_at_unix_ms <= d.cloud_intent_at_ms)
                 || d.pause_confirmed_at_ms == 0
                 || u.ledger_observed_at_unix_ms <= d.pause_confirmed_at_ms
                 || !worker.inventory_known

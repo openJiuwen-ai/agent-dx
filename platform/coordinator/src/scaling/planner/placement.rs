@@ -167,7 +167,11 @@ impl Input {
                 inv.pressure = true;
             }
         }
-        for op in ops.up.iter().filter(|o| !o.cloud_rejected) {
+        for op in ops
+            .up
+            .iter()
+            .filter(|o| !o.cloud_rejected && !o.withdrawn_before_send)
+        {
             if !op.cloud_confirmed {
                 inv.uncertain = true;
                 continue;

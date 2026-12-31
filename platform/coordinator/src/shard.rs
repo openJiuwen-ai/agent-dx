@@ -56,6 +56,7 @@ struct NodeState {
 // Per-query state shared by ordinary and delivery scans. Keep the evaluator
 // inline so a scan with no gates has no per-node admission or balance work.
 struct CandidateScan<'a> {
+    recovery: bool,
     request: &'a EnvironmentSpec,
     snapshot: &'a Snapshot,
     framework: &'a Framework,
@@ -98,7 +99,7 @@ impl CandidateScan<'_> {
             prepared: Some(&self.prepared),
         };
         if let Some(score) = self.framework.evaluate(request, &candidate)? {
-            let score = crate::scaling::Gate::rank(gate, request.scheduling.recovering, score);
+            let score = crate::scaling::Gate::rank(gate, self.recovery, score);
             if self
                 .best
                 .as_ref()
@@ -712,6 +713,9 @@ impl ShardScheduler {
     pub(crate) fn held_resources(&self, id: &str) -> Option<Resources> {
         self.nodes.get(id).map(|n| n.resources().scalar.used())
     }
+    pub(crate) fn pending_request(&self, id: &str) -> Option<&Entry> {
+        self.queue.get(id).or_else(|| self.deferred.get(id))
+    }
     pub(crate) fn pending_requests(&self) -> impl Iterator<Item = &Entry> {
         self.queue.entries().chain(self.deferred.entries())
     }
@@ -736,7 +740,7 @@ impl ShardScheduler {
     /// shard selection and rechecked by the owning shard at assignment time.
     pub fn best_candidate(
         &mut self,
-        request: &EnvironmentSpec,
+        (request, recovery): (&EnvironmentSpec, bool),
         snapshot: &Snapshot,
         excluded: &BTreeSet<String>,
         placement: Option<&VolumePlacement>,
@@ -750,6 +754,7 @@ impl ShardScheduler {
         let mut prepared = Prepared::new(request, snapshot);
         prepared.preferred_peers = image_peers.cloned();
         let mut scan = CandidateScan {
+            recovery,
             request,
             snapshot,
             framework: &self.framework,
@@ -813,7 +818,7 @@ impl ShardScheduler {
             .flatten();
         let full_scan = |shard: &mut Self| {
             let best = shard.best_candidate(
-                request,
+                (request, entry.recovery),
                 snapshot,
                 &shard.exclusions(&request.id),
                 placement,

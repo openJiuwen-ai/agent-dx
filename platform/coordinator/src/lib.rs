@@ -349,9 +349,17 @@ impl Coordinator {
             shard
         };
         self.shards[shard].register(node.clone())?;
-        Arc::make_mut(&mut self.snapshot).update_node(node.clone());
+        // Keep speculative reads valid on identical heartbeats. Preserve the
+        // original registration path when there is no scaling reader.
+        let refresh =
+            self.scaling.runtimes.is_none() || self.snapshot.node(&node.id) != Some(&node);
+        if refresh {
+            Arc::make_mut(&mut self.snapshot).update_node(node.clone());
+        }
         self.journal.record(&node.id);
-        self.wake_pending(None);
+        if refresh || !self.exhausted_managed_node(&node.id) {
+            self.wake_pending(None);
+        }
         Ok(shard)
     }
 
@@ -374,7 +382,7 @@ impl Coordinator {
         spec.validate()?;
         self.retired.remove(&spec.id);
         if !self.requests.contains_key(&spec.id) {
-            if let Some(shard) = self.candidate_shard(&spec, &BTreeSet::new(), None)? {
+            if let Some(shard) = self.candidate_shard(&spec, true, &BTreeSet::new(), None)? {
                 self.next_shard = shard;
             }
         }
@@ -444,7 +452,7 @@ impl Coordinator {
             return Ok(shard);
         }
         let preferred = if spec.snapshot_id.is_some() || self.scaling.manages(&spec.runtime_class) {
-            self.candidate_shard(&spec, &BTreeSet::new(), None)?
+            self.candidate_shard(&spec, recovery, &BTreeSet::new(), None)?
         } else {
             None
         };
@@ -466,11 +474,12 @@ impl Coordinator {
     fn candidate_shard(
         &mut self,
         spec: &EnvironmentSpec,
+        recovery: bool,
         excluded: &BTreeSet<String>,
         skip: Option<usize>,
     ) -> Result<Option<usize>> {
         Ok(self
-            .best_candidate(spec, excluded, skip)?
+            .best_candidate(spec, recovery, excluded, skip)?
             .map(|(_, shard)| shard))
     }
 
@@ -479,13 +488,14 @@ impl Coordinator {
     pub(crate) fn recovery_candidate(&mut self, spec: &EnvironmentSpec) -> Result<Option<String>> {
         spec.validate()?;
         Ok(self
-            .best_candidate(spec, &BTreeSet::new(), None)?
+            .best_candidate(spec, true, &BTreeSet::new(), None)?
             .map(|(node, _)| node))
     }
 
     fn best_candidate(
         &mut self,
         spec: &EnvironmentSpec,
+        recovery: bool,
         excluded: &BTreeSet<String>,
         skip: Option<usize>,
     ) -> Result<Option<(String, usize)>> {
@@ -495,7 +505,7 @@ impl Coordinator {
                 continue;
             }
             if let Some((score, node)) = shard.best_candidate(
-                spec,
+                (spec, recovery),
                 &self.snapshot,
                 excluded,
                 self.volume_placement.get(&spec.id),
@@ -522,7 +532,8 @@ impl Coordinator {
             return Ok(());
         }
         let excluded = self.shards[shard].exclusions(&entry.spec.id);
-        let target = match self.candidate_shard(&entry.spec, &excluded, Some(shard)) {
+        let target = match self.candidate_shard(&entry.spec, entry.recovery, &excluded, Some(shard))
+        {
             Ok(target) => target,
             Err(error) => {
                 self.shards[shard].defer(entry);
@@ -896,7 +907,9 @@ impl Coordinator {
         for shard in &mut self.shards {
             shard.reconsider_node(node);
         }
-        self.wake_pending(None);
+        if !self.exhausted_managed_node(node) {
+            self.wake_pending(None);
+        }
     }
     /// Only after the owning node rejects before execution or confirms cleanup.
     /// Retains request identity, rolls back the old reservation and excludes

@@ -42,6 +42,7 @@ impl CoordinatorRpc {
         if s.leader_epoch == 0 && !report && update.operations.is_none() {
             return Ok(Response::new(CloudAck {
                 leader_epoch: epoch,
+                supports_withdrawal: true,
                 need_full: true,
                 ..Default::default()
             }));
@@ -58,6 +59,7 @@ impl CoordinatorRpc {
             .insert(s.pool_id.clone(), pool.gauges(Default::default()));
         let mut ack = CloudAck {
             leader_epoch: epoch,
+            supports_withdrawal: true,
             installed_revision: pool.facts.as_ref().map_or(0, |f| f.cloud_revision),
             need_full: pool.need_full,
             ..Default::default()
@@ -114,7 +116,7 @@ impl CoordinatorRpc {
             _ => None,
         };
         let publish = matches!(read, Read::Pull | Read::Subscription);
-        let (capture, revision, version, queue, generation) = {
+        let (capture, revision, samples, version, queue, generation) = {
             let state = self.0.state.lock().await;
             let pool = state.scaling.pools.get(&s.pool_id).ok_or(Error::NotFound)?;
             let now = now_millis()?;
@@ -136,6 +138,7 @@ impl CoordinatorRpc {
             (
                 state.capture_scaling(&s.pool_id, facts, now, self.0.heartbeat_timeout)?,
                 pool.revision,
+                pool.sample_revision,
                 state.scheduler.snapshot().revision,
                 state.scheduler.scaling.queue_revision,
                 state.recovery_generation,
@@ -174,8 +177,8 @@ impl CoordinatorRpc {
             || (inventory.is_some() && inventory != state.session.quiescent_inventory_revision())
             || generation != state.recovery_generation
             || version != state.scheduler.snapshot().revision
-            || queue != state.scheduler.scaling.queue_revision
-            || catalog != state.session.publication_revision()?
+            || !state.scaling_queue_current(queue, &decision)
+            || catalog != state.session.ownership_revision()?
         {
             return Err(Error::Conflict);
         }
@@ -184,6 +187,17 @@ impl CoordinatorRpc {
             .pools
             .get_mut(&s.pool_id)
             .ok_or(Error::NotFound)?;
+        // Expansion uses bounded samples, with a fresh trial at both checks.
+        // Drain decisions and empty evidence require an unchanged sample.
+        if pool.sample_revision != samples
+            && (!decision.observations.is_empty()
+                || !matches!(
+                    decision.plan.action(),
+                    pb::PlanAction::Expand | pb::PlanAction::Hold
+                ))
+        {
+            return Err(Error::Conflict);
+        }
         pool.finish(&mut decision, revision, now, check, publish)?;
         pool.intent_start = versions.intent_start;
         self.0.metrics.scaling.insert(

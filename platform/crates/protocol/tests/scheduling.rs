@@ -13,9 +13,15 @@ fn node_heartbeat_preserves_admission_blockers_and_accepts_legacy_reports() {
     let decoded = wire::RegisterNodeRequest::decode(legacy.encode_to_vec().as_slice()).unwrap();
     assert!(!decoded.accepting_allocations);
     assert!(decoded.admission_blockers.is_empty());
+    assert!(decoded.resource_usage.is_none());
+    assert!(decoded.capabilities.is_empty());
 
     let report = wire::RegisterNodeRequest {
-        resource_usage: None,
+        capabilities: vec!["example-v1".into()],
+        resource_usage: Some(wire::NodeResourceUsage {
+            sample_seq: 42,
+            ..Default::default()
+        }),
         admission_blockers: vec![
             wire::NodeAdmissionBlocker::MemoryPressure.into(),
             wire::NodeAdmissionBlocker::DiskOvercommit.into(),
@@ -23,6 +29,17 @@ fn node_heartbeat_preserves_admission_blockers_and_accepts_legacy_reports() {
         ..legacy
     };
     let decoded = wire::RegisterNodeRequest::decode(report.encode_to_vec().as_slice()).unwrap();
+    #[derive(Clone, PartialEq, Message)]
+    struct PreviousHeartbeat {
+        #[prost(string, repeated, tag = "17")]
+        capabilities: Vec<String>,
+    }
+    let old = PreviousHeartbeat::decode(report.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(old.capabilities, report.capabilities);
+    let upgraded = wire::RegisterNodeRequest::decode(old.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(upgraded.capabilities, report.capabilities);
+    assert!(upgraded.resource_usage.is_none());
+    assert_eq!(decoded.resource_usage, report.resource_usage);
     assert_eq!(decoded.admission_blockers, report.admission_blockers);
     assert_eq!(decoded.session_id, "session");
     assert_eq!(decoded.heartbeat_sequence, 1);

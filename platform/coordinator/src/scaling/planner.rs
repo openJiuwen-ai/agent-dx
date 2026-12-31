@@ -28,6 +28,7 @@ pub(crate) struct Input {
 }
 
 pub(crate) struct Demand {
+    pub durable: bool,
     pub spec: EnvironmentSpec,
     pub recovery: bool,
     pub at: u64,
@@ -62,6 +63,7 @@ pub(crate) struct Decision {
     pub plan: ScalingPlan,
     pub observations: Vec<ScalingTarget>,
     pub metrics: Gauges,
+    pub queued: Vec<Demand>,
 }
 
 pub(super) fn within(used: u64, capacity: u64, percent: u64) -> bool {
@@ -77,6 +79,10 @@ impl Input {
     // Count each queued create or recovery in one matching pool. Shadow
     // evaluates its own copy without consuming live demand.
     pub(crate) fn retain_owned_queue(&mut self, pools: &[Arc<PoolConfig>]) {
+        self.requests.retain(|d| self.config.matches(&d.spec));
+        // Overlapping pools can both place the work. Protect both against
+        // drain but let only one purchase capacity. Keep unresolved claims.
+        self.pending |= !self.requests.is_empty();
         for pool in pools {
             if pool.mode == self.config.mode
                 && pool.runtime_class == self.config.runtime_class
@@ -284,7 +290,19 @@ impl Input {
             .filter(|t| *t > self.now)
             .min()
             .unwrap_or(self.facts.valid_until_ms);
+        // A purchase based on grace-qualified demand must survive churn
+        // among younger tickets. High-water decisions also use young work.
+        if action == PlanAction::Expand
+            && plan
+                .reason
+                .as_ref()
+                .is_some_and(|r| r.high_water_nodes == 0)
+        {
+            self.requests
+                .retain(|d| self.now.saturating_sub(d.at) >= grace);
+        }
         Ok(Decision {
+            queued: self.requests,
             recheck_ms,
             batch,
             matched,

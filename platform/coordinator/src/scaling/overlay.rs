@@ -47,6 +47,31 @@ impl Overlay {
 }
 
 impl crate::Coordinator {
+    // Every valid request needs positive CPU and memory. A repeated
+    // heartbeat on an exhausted managed node cannot enable a placement.
+    // Capacity changes and releases still wake pending shards directly.
+    pub(crate) fn exhausted_managed_node(&self, id: &str) -> bool {
+        self.scale_gate(id).is_some()
+            && self
+                .node_resources(id)
+                .is_some_and(|(_, free)| free.cpu_millis == 0 || free.memory_bytes == 0)
+    }
+
+    pub(crate) fn demand_current(&self, demand: &planner::Demand) -> bool {
+        let id = &demand.spec.id;
+        let Some((index, _)) = self.requests.get(id) else {
+            return false;
+        };
+        let shard = &self.shards[*index];
+        shard.pending_request(id).is_some_and(|entry| {
+            entry.enqueue_time_millis == demand.at
+                && entry.spec == demand.spec
+                && entry.recovery == demand.recovery
+                && shard.exclusions(id) == demand.excluded
+                && self.volume_placement.get(id) == demand.volumes.as_ref()
+        })
+    }
+
     // Preserve the ordinary and batched entry points for legacy and shadow.
     pub(crate) fn schedule_pending_round(
         &mut self,
@@ -84,7 +109,7 @@ impl crate::Coordinator {
         // by the receiving shard and transfer preserves the original ticket.
         if at > tokio::time::Instant::now() {
             let excluded = self.shards[shard].exclusions(&entry.spec.id);
-            match self.best_candidate(&entry.spec, &excluded, Some(shard)) {
+            match self.best_candidate(&entry.spec, entry.recovery, &excluded, Some(shard)) {
                 Ok(Some((node, target)))
                     if self
                         .scale_gate(&node)
