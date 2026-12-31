@@ -32,9 +32,9 @@ class PythonImageTests(unittest.TestCase):
             for dependency in metadata['build-system']['requires'] + metadata['project']['dependencies']:
                 with self.subTest(package=package, dependency=dependency):
                     required = Requirement(dependency)
-                    name = canonicalize_name(required.name)
-                    self.assertIn(name, pins, 'Pin the dependency in build/images/python-requirements.txt')
-                    self.assertIn(pins[name], required.specifier)
+                    pin = pins.get(canonicalize_name(required.name))
+                    self.assertIsNotNone(pin, 'Pin the dependency in build/images/python-requirements.txt')
+                    self.assertIn(pin, required.specifier)
 
     def test_package_and_publish_jobs_share_verified_wheelhouse_digest(self):
         import yaml
