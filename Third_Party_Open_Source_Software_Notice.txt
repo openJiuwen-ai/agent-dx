@@ -285,7 +285,7 @@ License: MIT License
 Copyright (c) 2008-2020 Andrey Petrov and contributors.
 Please see above for the full MIT License text.
 
-Software: certifi 2026.7.22
+Software: certifi 2026.11.20
 
 License: Mozilla Public License Version 2.0
 

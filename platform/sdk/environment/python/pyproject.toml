@@ -11,6 +11,7 @@ requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
+    "certifi>=2026.10.18",
     "httpx>=0.24",
     "idna>=3,<4",
     "websockets>=13.0",
