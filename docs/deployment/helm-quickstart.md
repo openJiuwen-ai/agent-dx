@@ -111,7 +111,7 @@ Execd 就绪时返回 `{"status":"ok"}`。创建响应丢失时，用同一个 `
 
 在与 Worker 同架构的 Linux 构建机上，从仓库根目录用同一个 Bash 会话执行。下例使用 Ubuntu 24.04 运行镜像，构建机的 glibc 需与其兼容。准备 Docker、仓库指定的 Rust 工具链及对应架构的 musl target、musl-gcc、protoc、Python 构建环境、erofs-utils 和 Redis 7.2.5 的两个可执行文件。完整工具版本可参考 [CI 构建镜像](../../build/images/Dockerfile.ci)。构建时需要下载 [sandboxd](../../third_party/sandboxd/source.json)、runsc 和 RootFS 依赖。
 
-将 `registry` 改为可推送的仓库路径，先用 `docker login` 登录。确认 `redis-server` 和 `redis-cli` 均在 PATH 中。每次构建使用新的发布目录，Cargo 缓存与日常开发隔离。
+将 `registry` 改为可推送的仓库路径，先用 `docker login` 登录。确认 `redis-server` 和 `redis-cli` 均在 PATH 中。打包器会拒绝软链接，因此先用 `realpath` 解析实际文件路径。每次构建使用新的发布目录，Cargo 缓存与日常开发隔离。
 
 ```bash
 set -euo pipefail
@@ -120,12 +120,15 @@ tag=$(git rev-parse --short HEAD)
 mkdir -p out/helm-quickstart
 work=$(mktemp -d "$PWD/out/helm-quickstart/build.XXXXXXXX")
 package="$work/package"
-ADX_REDIS_SERVER="$(command -v redis-server)" \
-ADX_REDIS_CLI="$(command -v redis-cli)" \
+redis_server=$(realpath -e "$(command -v redis-server)")
+redis_cli=$(realpath -e "$(command -v redis-cli)")
+ADX_REDIS_SERVER="$redis_server" ADX_REDIS_CLI="$redis_cli" \
 ADX_RELEASE_TARGET="$(rustc -vV | sed -n 's/^host: //p')" \
 ADX_RELEASE_OUTPUT="$package" ADX_WITH_SANDBOXD=1 \
 CARGO_TARGET_DIR="$PWD/out/helm-quickstart/cargo" make platform-release JOBS=4
 python3 build/release/package.py verify "$package"
+# API Server 以 UID 10001 运行，确保它能读取镜像中由 root 持有的发布清单。
+chmod 0644 "$package/manifest.json"
 ```
 
 Control 运行控制面和通用 Ingress。Node 使用发布包的安装工具按摘要安装 RootFS 和 Execd，保留配套的初始化程序和后端工具。[运行环境](runtime-environment.md) · [Chart 镜像要求](../../deploy/helm/README.md)
