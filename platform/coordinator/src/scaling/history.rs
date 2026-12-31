@@ -260,6 +260,13 @@ pub(crate) struct Water {
     pub memory: Dimension,
 }
 impl Water {
+    pub(super) fn high_water_nodes(&self) -> u32 {
+        self.cpu
+            .high
+            .map_or(0, |m| m.extra(70))
+            .max(self.memory.high.map_or(0, |m| m.extra(80)))
+    }
+
     pub fn low(&self) -> bool {
         self.cpu.low.is_some_and(|m| m.below(20)) && self.memory.low.is_some_and(|m| m.below(30))
     }

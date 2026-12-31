@@ -94,7 +94,7 @@ fn request(i: u32) -> Demand {
     }
 }
 
-fn input(nodes: u32, requests: u32) -> Input {
+pub(super) fn input(nodes: u32, requests: u32) -> Input {
     let config = mock_pool();
     let mut facts = CloudUpdate {
         scope: Some(ScalingScope {
@@ -147,7 +147,7 @@ fn input(nodes: u32, requests: u32) -> Input {
                     ..Default::default()
                 },
                 id,
-                node,
+                node: Arc::new(node),
                 shard: 0,
                 free: config.template,
                 reserved: Resources::default(),
@@ -190,7 +190,7 @@ fn load(w: &mut Worker, units: u64, percent: u64) {
         let t = NOW - n * 15_000;
         let mut u = sample(t, percent);
         u.local_reserved = Some(w.reserved.into());
-        w.history.observe(Some(&u), t, "uid", "kubelet", 15_000);
+        Arc::make_mut(&mut w.history).observe(Some(&u), t, "uid", "kubelet", 15_000);
     }
 }
 fn order(view: &mut Input, slots: &[(DeliveryState, &str)]) {
@@ -262,6 +262,21 @@ fn mixed_demand_excludes_source_only_and_deducts_one_future_once() {
         assert!(snapshot.environments().is_empty());
     }
 }
+#[test]
+fn only_grace_bound_demand_can_wait_for_queue_coalescing() {
+    for (grace, usage, coalesce) in [(0, 20, false), (10, 84, false), (10, 20, true)] {
+        let mut view = input(1, 1);
+        Arc::make_mut(&mut view.config).limits.pending_grace_seconds = grace;
+        // The first request still fits. The next one may need a node
+        // immediately even when the previous decision was Hold.
+        load(&mut view.workers[0], 3, usage);
+        view.requests[0].at = NOW;
+        let decision = view.run().unwrap();
+        assert_eq!(decision.plan.action(), PlanAction::Hold);
+        assert_eq!(decision.coalesce_queue, coalesce, "{grace}s, {usage}%");
+    }
+}
+
 #[test]
 fn short_wait_84_percent_uses_high_water_only_without_delivery_or_cooldown() {
     for (requests, cooldown, add) in [(8, false, 2), (8, true, 0), (0, false, 0)] {
@@ -478,8 +493,13 @@ fn stale_or_incomplete_runtime_samples_never_allow_down() {
                 } else {
                     u.node_cpu.as_mut().unwrap().source_revision += 1;
                 }
-                w.history
-                    .observe(Some(&u), NOW + 1000, "uid", "kubelet", 15_000);
+                Arc::make_mut(&mut w.history).observe(
+                    Some(&u),
+                    NOW + 1000,
+                    "uid",
+                    "kubelet",
+                    15_000,
+                );
                 view.now += 1000;
             }
             "memory-equality" => {
@@ -488,7 +508,7 @@ fn stale_or_incomplete_runtime_samples_never_allow_down() {
                     let t = NOW - n * 15_000;
                     let mut u = sample(t, 10);
                     u.node_memory.as_mut().unwrap().used = Some(30);
-                    w.history.observe(Some(&u), t, "uid", "kubelet", 15_000);
+                    Arc::make_mut(&mut w.history).observe(Some(&u), t, "uid", "kubelet", 15_000);
                 }
             }
             "mismatched-ledger" => w.reserved = point(1, 1),
@@ -496,8 +516,13 @@ fn stale_or_incomplete_runtime_samples_never_allow_down() {
             "same-sequence-different-sample" => {
                 let mut u = sample(NOW + 1000, 10);
                 u.sample_seq = NOW;
-                w.history
-                    .observe(Some(&u), NOW + 1000, "uid", "kubelet", 15_000);
+                Arc::make_mut(&mut w.history).observe(
+                    Some(&u),
+                    NOW + 1000,
+                    "uid",
+                    "kubelet",
+                    15_000,
+                );
                 view.now += 1000;
             }
             "failed-only" => {
@@ -538,8 +563,12 @@ fn original_snapshot_and_tenant_turns_survive_repeated_simulation() {
 
 #[test]
 fn phase_peaks_and_missing_coverage_use_different_trials() {
-    for (missing, add) in [(false, 1), (true, 0)] {
-        let mut view = input(1, 2);
+    // A missing sample on a full worker also makes coverage partial.
+    for (missing, full, add) in [(false, false, 1), (true, false, 0), (false, true, 0)] {
+        let mut view = input(1 + u32::from(full), 2);
+        if full {
+            view.workers[1].free = Resources::default();
+        }
         let w = &mut view.workers[0];
         load(w, 1, 10);
         if missing {
@@ -797,7 +826,7 @@ fn delivery_probe_reads_only_its_bound_nodes_across_shards() {
     c.scaling.runtimes = Some(Arc::new(BTreeSet::from(["runsc".into()])));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     for w in view.workers {
-        c.register(w.node).unwrap();
+        c.register(Arc::unwrap_or_clone(w.node)).unwrap();
         c.set_scale_gate(
             &w.id.node_id,
             Some(pool.gate(Some(&w.id), None, Some(deadline), now, None)),
@@ -883,11 +912,17 @@ fn keepalive_preserves_plan_and_snapshot() {
     let revision = pool.revision;
     pool.observe("n0", "s", "uid", Some(&u), NOW);
     assert_eq!(pool.revision, revision);
+    let captured = pool.history["n0"].clone();
     pool.observe("n0", "s", "uid", Some(&u), NOW + 1);
+    assert!(Arc::ptr_eq(&captured, &pool.history["n0"]));
     assert_eq!(pool.revision, revision);
     c.register(node).unwrap();
     assert_eq!(c.snapshot().revision, version);
-    pool.observe("n0", "other", "uid", Some(&u), NOW + 2);
+    let next = sample(NOW + 2, 30);
+    pool.observe("n0", "s", "uid", Some(&next), NOW + 2);
+    assert_eq!(captured.usage.as_ref(), Some(&u));
+    assert_eq!(pool.history["n0"].usage.as_ref(), Some(&next));
+    pool.observe("n0", "other", "uid", Some(&u), NOW + 3);
     assert!(pool.revision > revision);
 }
 
@@ -933,6 +968,27 @@ fn unrelated_pool_demand_does_not_prevent_drain() {
 }
 
 #[test]
+fn observation_requires_drain_or_confirmed_delivery_with_a_queue() {
+    let mut scaling = Scaling::new(vec![mock_pool()], Duration::from_secs(30)).unwrap();
+    let pool = scaling.pools.get_mut("p").unwrap();
+    let mut view = input(1, 0);
+    order(&mut view, &[(DeliveryState::ConfirmedFuture, "")]);
+    let mut intent = view.facts.clone();
+    let up = &mut intent.operations.as_mut().unwrap().up[0];
+    up.cloud_confirmed = false;
+    up.slots.clear();
+    pool.install(intent, NOW).unwrap();
+    assert!(!pool.need_full);
+    assert!(!pool.needs_observation(NOW, true));
+
+    view.facts.cloud_revision += 1;
+    view.facts.operations.as_mut().unwrap().up[0].operation_revision += 1;
+    pool.install(view.facts, NOW).unwrap();
+    assert!(!pool.needs_observation(NOW, false));
+    assert!(pool.needs_observation(NOW, true));
+}
+
+#[test]
 fn withdrawal_requires_the_same_intent_and_fresh_empty_evidence() {
     let mut scaling = Scaling::new(vec![mock_pool()], Duration::from_secs(30)).unwrap();
     let pool = scaling.pools.get_mut("p").unwrap();
@@ -960,6 +1016,7 @@ fn withdrawal_requires_the_same_intent_and_fresh_empty_evidence() {
         ..Default::default()
     });
     pool.install(facts.clone(), NOW).unwrap();
+    assert!(pool.needs_observation(NOW, false));
     assert!(!pool.need_full);
     facts.cloud_revision += 1;
     let ops = facts.operations.as_mut().unwrap();
@@ -1047,7 +1104,7 @@ fn recovery_ranks_by_resume_peak_without_image_history() {
                 None,
             );
             assert_eq!(gate.hot(true), used == 50);
-            c.register(w.node).unwrap();
+            c.register(Arc::unwrap_or_clone(w.node)).unwrap();
             c.set_scale_gate(&w.id.node_id, Some(gate));
         }
         assert_eq!(c.recovery_candidate(&spec).unwrap().as_deref(), Some("n1"));
@@ -1121,7 +1178,7 @@ fn grace_churn_preserves_an_expansion_proof() {
 #[test]
 fn full_worker_keepalive_sleeps_until_capacity_returns() {
     let mut view = input(1, 2);
-    let mut node = view.workers.remove(0).node;
+    let mut node = Arc::unwrap_or_clone(view.workers.remove(0).node);
     node.capacity = view.requests[0].spec.resources;
     let mut c = crate::Coordinator::new(2, Placement::Pack).unwrap();
     let mut scaling = Scaling::new(vec![mock_pool()], Duration::from_secs(30)).unwrap();

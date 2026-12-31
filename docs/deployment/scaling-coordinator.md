@@ -119,6 +119,9 @@ then confirmed deliveries, then new template nodes. Required labels, devices,
 volume locality, hard reservations and prior rejections still apply. A bound
 worker contributes only the smaller of its real free capacity and its
 remaining template capacity. A failed slot contributes nothing.
+With prediction disabled, existing workers with no free CPU or memory
+still count toward capacity and utilization, but skip both placement trials.
+With prediction enabled, they remain in the trials to detect missing samples.
 
 | Plan reason field | Interpretation |
 | --- | --- |
@@ -262,9 +265,14 @@ Reconcile outstanding withdrawals before rolling back either writer.
 
 The SC initiates the stream. A subscription observes the queue for its
 runtime class and cloud, admission and first-ready changes for its pool.
-The Coordinator coalesces bursts for up to 10 ms and recomputes on grace
-or cloud retry expiry. A periodic check at the configured sample interval
-covers changes such as water windows, even without another enqueue.
+The Coordinator coalesces bursts for up to 10 ms. For nonzero grace, if
+the last evaluation had queued demand, no high-water pressure and no drain,
+queue notifications can wait an additional four times that evaluation's
+duration (at most 100 ms). Further arrivals do not restart the timer.
+Zero grace and the first enqueue after an empty evaluation incur no extra
+delay. Pool changes, grace expiry and cloud retry expiry bypass the extra
+wait. A periodic check at the configured sample interval covers water
+windows even without another enqueue.
 A slow reader does not hold a scheduler lock. Repeated results with the
 same plan sequence are suppressed. Each published plan has a short lifetime.
 Discard expired plans and query again if needed.
@@ -282,6 +290,11 @@ churn triggers a lookup of the captured demand by request ID. A cancelled,
 expired or replaced contributing request invalidates the purchase. When high
 water does not contribute, short-lived entries still in grace do not rotate
 an otherwise unchanged expansion plan. Drain evidence requires a stable sample.
+
+Reporting an unconfirmed expansion alone installs the new facts without
+running another placement trial. Decision gauges refresh on the next
+evaluation. A drain still requires fresh evidence, and a confirmed
+delivery can trigger a deadline extension for queued requests.
 
 The stream carries recommendations only. Keep the SC journal, intent
 report, both validation steps, periodic facts refresh and reconciliation.

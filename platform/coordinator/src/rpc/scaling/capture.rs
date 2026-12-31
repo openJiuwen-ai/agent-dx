@@ -49,12 +49,12 @@ impl State {
         let cfg = &pool.config;
         let mut input = Input {
             config: cfg.clone(),
-            facts,
             now,
             epoch: self.session.epoch(),
             snapshot: self.scheduler.snapshot(),
             placement: self.placement,
-            workers: vec![],
+            workers: Vec::with_capacity(facts.members.len()),
+            facts,
             requests: vec![],
             ready: pool.ready.clone(),
             observations: pool.empty.clone(),
@@ -154,7 +154,6 @@ impl State {
                 .ok_or(Error::Conflict)?;
             let claims = self.claims_by_node.get(node_id).copied().unwrap_or(0);
             let target = ScalingTarget {
-                identity: Some(id.clone()),
                 claims: claims as u64,
                 reserved: Some(reserved.into()),
                 ..Default::default()
@@ -172,7 +171,13 @@ impl State {
                 .1;
             input.workers.push(Worker {
                 id,
-                node: node.node.clone(),
+                // Use the same immutable registration as the placement trial.
+                node: input
+                    .snapshot
+                    .nodes()
+                    .get(node_id)
+                    .cloned()
+                    .ok_or(Error::Conflict)?,
                 shard: node.shard_id,
                 free,
                 reserved,
@@ -224,6 +229,7 @@ impl Capture {
         for w in &mut input.workers {
             let node_id = &w.id.node_id;
             let target = &mut w.target;
+            target.identity = Some(w.id.clone());
             let local = self.lifecycle.environments.node_records(node_id);
             let catalog = session.node_publication(node_id, &local.records)?;
             // The final ownership revision check covers the entire walk.

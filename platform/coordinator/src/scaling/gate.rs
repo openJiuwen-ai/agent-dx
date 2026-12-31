@@ -205,8 +205,9 @@ impl Pool {
                 self.revision += 1;
             }
             *h = Default::default();
-            h.session = session.to_owned();
-            h.uid = uid.to_owned();
+            let fresh = Arc::make_mut(h);
+            fresh.session = session.to_owned();
+            fresh.uid = uid.to_owned();
         } else if usage.is_some() && h.usage.as_ref() == usage {
             return;
         }
@@ -215,7 +216,8 @@ impl Pool {
         } else {
             "kubelet"
         };
-        h.observe(usage, now, uid, source, self.config.period());
+        // A running plan keeps the previous sample and windows immutable.
+        Arc::make_mut(h).observe(usage, now, uid, source, self.config.period());
         self.sample_revision += 1;
     }
     pub(crate) fn gate(

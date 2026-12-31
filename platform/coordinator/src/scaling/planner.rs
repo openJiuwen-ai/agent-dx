@@ -38,7 +38,7 @@ pub(crate) struct Demand {
 
 pub(crate) struct Worker {
     pub id: NodeIdentity,
-    pub node: Node,
+    pub node: Arc<Node>,
     pub shard: usize,
     pub free: Resources,
     pub reserved: Resources,
@@ -46,7 +46,7 @@ pub(crate) struct Worker {
     pub accepting: bool,
     pub base_open: bool,
     pub healthy: bool,
-    pub history: History,
+    pub history: Arc<History>,
     pub target: ScalingTarget,
     pub failed_only: bool,
     pub source_demand: bool,
@@ -59,6 +59,7 @@ pub(crate) struct Worker {
 pub(crate) struct Decision {
     pub(super) batch: Option<balance::Batch>,
     pub(crate) recheck_ms: u64,
+    pub(crate) coalesce_queue: bool,
     pub matched: BTreeMap<String, u64>,
     pub plan: ScalingPlan,
     pub observations: Vec<ScalingTarget>,
@@ -110,13 +111,7 @@ impl Input {
         let p = self.simulate(&inv.bins, grace)?;
         let all = self.simulate(&inv.bins, 0)?;
         let h = if inv.future == 0 {
-            all.added.min(
-                water
-                    .cpu
-                    .high
-                    .map_or(0, |m| m.extra(70))
-                    .max(water.memory.high.map_or(0, |m| m.extra(80))),
-            )
+            all.added.min(water.high_water_nodes())
         } else {
             0
         };
@@ -233,7 +228,7 @@ impl Input {
             self.workers
                 .iter()
                 .filter(|w| w.healthy)
-                .map(|w| &w.history),
+                .map(|w| w.history.as_ref()),
             self.now,
             self.config.period(),
         );
@@ -302,6 +297,13 @@ impl Input {
                 .retain(|d| self.now.saturating_sub(d.at) >= grace);
         }
         Ok(Decision {
+            // New requests can trigger immediate action without grace under
+            // high pressure or when a drain can be reversed. Check pressure
+            // before capping it by the current queue's deficit.
+            coalesce_queue: grace != 0
+                && !self.requests.is_empty()
+                && ops.down.is_empty()
+                && water.high_water_nodes() == 0,
             queued: self.requests,
             recheck_ms,
             batch,

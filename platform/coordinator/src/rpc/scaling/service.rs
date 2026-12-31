@@ -90,12 +90,7 @@ impl CoordinatorRpc {
             }
         }
         let observing = state.scaling.pools[&s.pool_id]
-            .current(now)
-            .and_then(|f| f.operations.as_ref())
-            .is_some_and(|ops| {
-                !ops.down.is_empty()
-                    || (!ops.up.is_empty() && !state.scheduling_deadlines.is_empty())
-            });
+            .needs_observation(now, !state.scheduling_deadlines.is_empty());
         drop(state);
         if refresh {
             self.0.changed.notify_waiters();

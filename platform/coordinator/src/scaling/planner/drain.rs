@@ -137,7 +137,7 @@ impl Input {
             {
                 return Ok(hold("InventoryUnknown"));
             }
-            let window = history::water([&w.history], self.now, self.config.period());
+            let window = history::water([w.history.as_ref()], self.now, self.config.period());
             if let Some(d) = ops.down.iter().find(|d| d.identity.as_ref() == Some(&w.id)) {
                 if w.history.usage.as_ref().is_none_or(|u| {
                     d.pause_confirmed_at_ms == 0

@@ -38,7 +38,7 @@ impl Worker {
                 self.extra(p),
             ))
         });
-        let mut node = self.node.clone();
+        let mut node = self.node.as_ref().clone();
         node.available = true;
         let mut free = self.free;
         if kind == Kind::Future {
@@ -162,7 +162,14 @@ impl Input {
         for w in &self.workers {
             if w.accepting {
                 inv.accepting += 1;
-                inv.bins.push(w.bin(&self.config, self.now, Kind::Existing));
+                // A request needs positive CPU and memory. Keep the worker in
+                // capacity and water calculations. Prediction also needs full
+                // bins to detect incomplete sample coverage.
+                if self.config.prediction.is_some()
+                    || (w.free.cpu_millis != 0 && w.free.memory_bytes != 0)
+                {
+                    inv.bins.push(w.bin(&self.config, self.now, Kind::Existing));
+                }
             } else if !ops.down.iter().any(|d| d.identity.as_ref() == Some(&w.id)) {
                 inv.pressure = true;
             }
@@ -322,4 +329,17 @@ impl Input {
         }
         Ok(result)
     }
+}
+
+#[test]
+fn exhausted_workers_count_toward_capacity_without_becoming_trial_candidates() {
+    let mut view = crate::scaling::tests::input(3, 5);
+    view.workers[0].free.cpu_millis = 0;
+    view.workers[1].free.memory_bytes = 0;
+    let inv = view.inventory(view.facts.operations.as_ref().unwrap());
+    assert_eq!(inv.accepting, 3);
+    assert_eq!(inv.bins.len(), 1);
+    let plan = view.run().unwrap().plan;
+    assert_eq!(plan.reason.unwrap().placed_existing, 4);
+    assert_eq!(plan.delta, 1);
 }

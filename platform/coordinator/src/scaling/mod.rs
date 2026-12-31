@@ -81,7 +81,7 @@ pub(crate) struct Pool {
     sequence: u64,
     last: Option<ScalingPlan>,
     baseline: Option<Arc<CloudUpdate>>,
-    pub(crate) history: BTreeMap<String, history::History>,
+    pub(crate) history: BTreeMap<String, Arc<history::History>>,
     pub(crate) resumed: BTreeSet<(String, u64)>,
     pub(crate) ready: BTreeSet<String>,
     // A durable wake may predate its scheduling ticket. Age it only while it remains actionable.

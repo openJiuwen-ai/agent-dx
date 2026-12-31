@@ -343,6 +343,16 @@ impl Pool {
         Ok(())
     }
 
+    pub(crate) fn needs_observation(&self, now: u64, queued: bool) -> bool {
+        self.current(now)
+            .and_then(|f| f.operations.as_ref())
+            .is_some_and(|ops| {
+                // Drains need fresh evidence. An unconfirmed intent cannot
+                // extend a queue deadline, even when requests are pending.
+                !ops.down.is_empty() || (queued && ops.up.iter().any(|op| op.cloud_confirmed))
+            })
+    }
+
     pub(crate) fn proving(&self, frame: &CloudUpdate, now: u64) -> bool {
         let Some(plan) = self
             .last
