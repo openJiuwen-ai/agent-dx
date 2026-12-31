@@ -996,6 +996,13 @@ then verifies a clean, network-free installation before and after registry push.
 The package and publish jobs use the verified digest recorded as `ci_image` in
 that JSON. Update it and the pipeline pins together after rebuilding the image.
 
+Pin every direct build and runtime dependency of the Environment SDK and
+adxadmin in `python-requirements.txt`, even if another package also installs it.
+The `source-gate` tests check these versions against both packages' `pyproject.toml`
+requirements. In a Python environment with the builder's `build` and `PyYAML`
+dependencies, run
+`python3 -m unittest discover -s build/e2e/tests -p test_python_image.py`.
+
 When the wheelhouse is present, `python-env.sh` checks its recipe against the
 checkout and sets `PIP_NO_INDEX=1` and `PIP_FIND_LINKS`; a stale recipe fails with a
 rebuild instruction. Package and install-smoke virtualenvs remain isolated.
