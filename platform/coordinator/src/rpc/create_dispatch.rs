@@ -1,6 +1,36 @@
 //! Dispatch an already validated central reservation without reacquiring scheduler state.
 use super::*;
 
+/// Recovery and resume also launch a runtime. Use the stored spec for every attempt.
+pub(super) fn restore_request<T>(message: T, inline_access: bool) -> Result<Request<T>> {
+    adx_protocol::capabilities::require(
+        Request::new(message),
+        adx_protocol::capabilities::execution_requirements(inline_access),
+    )
+    .map_err(adx_protocol::dependency_status)
+}
+
+fn is_backend_failure(error: &Status) -> bool {
+    error
+        .metadata()
+        .get("adx-backend-failure")
+        .is_some_and(|value| value == "true")
+}
+
+/// Unimplemented alone identifies neither the backend nor the execution stage.
+pub(super) fn restore_error(error: Status) -> Error {
+    if error.code() != tonic::Code::Unimplemented {
+        return adx_protocol::dependency_status(error);
+    }
+    if is_backend_failure(&error) {
+        return Error::BackendFailure {
+            code: adx_core::BackendFailureCode::Unimplemented,
+            message: "runtime backend does not support the requested restore".into(),
+        };
+    }
+    Error::ControlUnimplemented
+}
+
 pub(super) struct Plan {
     pub(super) stored: Arc<StoredEnvironment>,
     pub(super) node: StoredNode,
@@ -109,7 +139,10 @@ impl CoordinatorRpc {
             assignment: Some(stored.assignment.clone().try_into().map_err(status)?),
             coordinator_epoch,
         };
-        let mut request = adx_observability::trace::inject(request);
+        let mut request = adx_protocol::capabilities::require(
+            adx_observability::trace::inject(request),
+            adx_protocol::capabilities::execution_requirements(spec.access.is_some()),
+        )?;
         let response_timeout =
             adx_transport::deadline::create_response_timeout(create_deadline.remaining()?);
         request.set_timeout(response_timeout);
@@ -128,10 +161,7 @@ impl CoordinatorRpc {
             Ok(result) => result.into_inner(),
             Err(error)
                 if error.code() == tonic::Code::ResourceExhausted
-                    && error
-                        .metadata()
-                        .get("adx-backend-failure")
-                        .is_none_or(|value| value != "true") =>
+                    && !is_backend_failure(&error) =>
             {
                 // A node can hold an as-yet unconfirmed local attempt.
                 // Keep this confirmed owner; retry admission after that
@@ -211,6 +241,36 @@ impl CoordinatorRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_preserves_capability_rejection_and_transport_ambiguity() {
+        let rejection =
+            adx_protocol::capabilities::check([b"inline-access-v1".as_slice()], &[]).unwrap_err();
+        let backend = status(Error::BackendFailure {
+            code: adx_core::BackendFailureCode::Unimplemented,
+            message: "private backend detail".into(),
+        });
+        for (error, expected, from_backend) in [
+            (rejection, tonic::Code::Unimplemented, false),
+            (backend, tonic::Code::Unimplemented, true),
+            (
+                Status::unavailable("offline"),
+                tonic::Code::Unavailable,
+                false,
+            ),
+        ] {
+            let result = status(restore_error(error));
+            assert_eq!(result.code(), expected);
+            assert_eq!(
+                result
+                    .metadata()
+                    .get("adx-backend-failure")
+                    .map(|v| v.to_str().unwrap()),
+                from_backend.then_some("true"),
+            );
+            assert!(!result.message().contains("private backend detail"));
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated Redis; run control-rpc suite"]

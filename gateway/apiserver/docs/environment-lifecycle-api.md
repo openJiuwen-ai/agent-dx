@@ -21,6 +21,24 @@ Commands/files use Ingress → Relay → EXECD. See
 [placement](../../../docs/testing/http-node-placement.md) and
 [node lifecycle](../../../docs/testing/node-lifecycle.md).
 
+### Required control-plane capabilities
+
+For native requests under `/api/environment/`, including legacy aliases, send the optional HTTP header
+`x-adx-required-capabilities: inline-access-v1,workload-probes-v1` when both
+semantics are essential. Omit it for ordinary calls. Each name matches
+`[a-z][a-z0-9-]*`. Repeated headers and comma-separated lists form one set.
+Spaces and tabs around names are ignored. Empty items and invalid names return
+400 (`INVALID_ARGUMENT`). A valid set with any unsupported name returns 501
+(`UNSUPPORTED`). The API Server checks this before dispatch or SSE acceptance.
+Capabilities grant no permissions and do not enable options absent from the body.
+
+`GET /api/environment/v1/capabilities` describes the responding API Server.
+Another replica can handle the write. Keep the same requirements, body and
+request ID on retry. The SDK derives create requirements from explicit access,
+probes, lifecycle hooks, termination grace period, tunnel HTTP timeout and tunnel concurrency settings. Only control
+requests carry this header. See the [control-plane integration rules](../../../docs/architecture/repository-layout.md#控制面能力校验)
+for rollout, gRPC metadata and node placement.
+
 The API Server ignores optional extensions on ordinary request objects,
 including nested process, probe and pause settings. It logs rate-limited
 warnings with sanitized field paths and drops the extensions when building
@@ -326,7 +344,11 @@ matchers. Only supported selectors restrict the match.
 
 Configuring `access` requires an administrator API key. Callers without that
 permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the
-node must advertise the requested runtime in `ADX_INLINE_ACCESS` (for example `v1:runc,runsc`). Legacy `v1` covers runsc only. Use a stateful network policy.
+node session must advertise the same static protocol capability. For placement,
+the node must also list the requested runtime in its current `ADX_INLINE_ACCESS`
+label (for example `v1:runc,runsc`). Legacy `v1` covers runsc only. Temporary
+loss of egress readiness changes the label while protocol support stays fixed.
+Use a stateful network policy.
 Access selects a domain and TCP port, not a node alias. The sandbox must resolve
 the name through sandboxd. New connections follow the IPv4 answers learned for
 that sandbox until replaced or expired. Without a live match the original ACL

@@ -779,6 +779,11 @@ serialization and capability check. When `access` is not `None`, the SDK first
 queries `/api/environment/v1/capabilities`; if the server lacks
 `inline-access-v1` (or returns 404/405/501), create fails before sending with
 `EnvironmentError(code="UNSUPPORTED", retry="never", outcome="not_started")`.
+Each create attempt also sends `x-adx-required-capabilities` for the selected
+access, workload probes, lifecycle hooks, termination grace period, tunnel HTTP
+timeout and concurrency options. The API
+Server checks all names before accepting creation. Ordinary creates omit the
+header. This adds no requirements to direct or Tunnel traffic.
 Configuring access requires an administrator API key; the server returns
 `PERMISSION_DENIED` otherwise. Omitting `access` never sends the field.
 

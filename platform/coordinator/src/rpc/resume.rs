@@ -831,24 +831,38 @@ impl CoordinatorRpc {
             let restore_purpose = super::recovery::recovery_restore_purpose(&stored, &record);
             let result = if transferred {
                 client
-                    .recover_environment(pb::RecoverEnvironmentRequest {
-                        run_timeout_seconds: intent.run_timeout_seconds,
-                        record: Some(record.try_into().map_err(status)?),
-                        node_session_id: session.clone(),
-                        coordinator_epoch,
-                        restore_purpose: pb::RestorePurpose::from(restore_purpose) as i32,
-                    })
+                    .recover_environment(
+                        create_dispatch::restore_request(
+                            pb::RecoverEnvironmentRequest {
+                                run_timeout_seconds: intent.run_timeout_seconds,
+                                record: Some(record.try_into().map_err(status)?),
+                                node_session_id: session.clone(),
+                                coordinator_epoch,
+                                restore_purpose: pb::RestorePurpose::from(restore_purpose) as i32,
+                            },
+                            stored.spec.access.is_some(),
+                        )
+                        .map_err(status)?,
+                    )
                     .await
             } else {
                 client
-                    .ensure_environment_running(pb::EnsureEnvironmentRunningRequest {
-                        run_timeout_seconds: intent.run_timeout_seconds,
-                        assignment: Some(stored.assignment.clone().try_into().map_err(status)?),
-                        operation_id: intent.operation_id.clone(),
-                        node_session_id: session.clone(),
-                        expected_revision: None,
-                        coordinator_epoch,
-                    })
+                    .ensure_environment_running(
+                        create_dispatch::restore_request(
+                            pb::EnsureEnvironmentRunningRequest {
+                                run_timeout_seconds: intent.run_timeout_seconds,
+                                assignment: Some(
+                                    stored.assignment.clone().try_into().map_err(status)?,
+                                ),
+                                operation_id: intent.operation_id.clone(),
+                                node_session_id: session.clone(),
+                                expected_revision: None,
+                                coordinator_epoch,
+                            },
+                            stored.spec.access.is_some(),
+                        )
+                        .map_err(status)?,
+                    )
                     .await
             };
             match result {

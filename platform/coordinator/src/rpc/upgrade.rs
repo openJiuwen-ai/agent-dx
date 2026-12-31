@@ -1520,16 +1520,19 @@ impl CoordinatorRpc {
             }
             if restore_source {
                 let result = client
-                    .ensure_environment_running(pb::EnsureEnvironmentRunningRequest {
-                        assignment: Some(stored.assignment.clone().try_into()?),
-                        operation_id: restore_id.clone(),
-                        node_session_id: op.source_session_id.clone(),
-                        run_timeout_seconds: None,
-                        expected_revision: None,
-                        coordinator_epoch: session.epoch(),
-                    })
+                    .ensure_environment_running(create_dispatch::restore_request(
+                        pb::EnsureEnvironmentRunningRequest {
+                            assignment: Some(stored.assignment.clone().try_into()?),
+                            operation_id: restore_id.clone(),
+                            node_session_id: op.source_session_id.clone(),
+                            run_timeout_seconds: None,
+                            expected_revision: None,
+                            coordinator_epoch: session.epoch(),
+                        },
+                        stored.spec.access.is_some(),
+                    )?)
                     .await
-                    .map_err(adx_protocol::dependency_status)?
+                    .map_err(create_dispatch::restore_error)?
                     .into_inner();
                 let restored = result.record.ok_or(Error::Conflict)?.try_into()?;
                 if result.durability != pb::Durability::Published as i32 || !resumed_here(&restored)
@@ -2769,16 +2772,19 @@ impl CoordinatorRpc {
                 local.revision
             };
             let result = client
-                .ensure_environment_running(pb::EnsureEnvironmentRunningRequest {
-                    assignment: Some(stored.assignment.clone().try_into()?),
-                    operation_id: operation_id.clone(),
-                    node_session_id: source.id.clone(),
-                    run_timeout_seconds: None,
-                    expected_revision: Some(expected_revision),
-                    coordinator_epoch: session.epoch(),
-                })
+                .ensure_environment_running(create_dispatch::restore_request(
+                    pb::EnsureEnvironmentRunningRequest {
+                        assignment: Some(stored.assignment.clone().try_into()?),
+                        operation_id: operation_id.clone(),
+                        node_session_id: source.id.clone(),
+                        run_timeout_seconds: None,
+                        expected_revision: Some(expected_revision),
+                        coordinator_epoch: session.epoch(),
+                    },
+                    stored.spec.access.is_some(),
+                )?)
                 .await
-                .map_err(adx_protocol::dependency_status)?
+                .map_err(create_dispatch::restore_error)?
                 .into_inner();
             let restored = result.record.ok_or(Error::Conflict)?.try_into()?;
             if result.durability != pb::Durability::Published as i32 || !resumed(&restored) {

@@ -4,7 +4,7 @@ use pb::coordinator_service_server::CoordinatorService;
 #[path = "../../tests/common/redis_proxy.rs"]
 pub mod redis_proxy;
 
-fn request<T>(id: &str, value: T) -> Request<T> {
+pub(super) fn request<T>(id: &str, value: T) -> Request<T> {
     let mut request = Request::new(value);
     request
         .metadata_mut()

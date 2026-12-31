@@ -200,3 +200,44 @@ pub async fn serve<E>(
         result = observations => result,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::service::Interceptor;
+
+    #[test]
+    fn inline_capability_survives_egress_readiness_changes() {
+        use adx_protocol::capabilities::{self, ADXLET};
+        let mut snapshot = Snapshot::new(Observation {
+            capacity: Default::default(),
+            devices: vec![],
+        });
+        let mut guard = capabilities::interceptor(ADXLET);
+        let names = capabilities::execution_requirements(true);
+        let mut report = pb::RegisterNodeRequest {
+            capabilities: capabilities::advertised(ADXLET),
+            ..Default::default()
+        };
+        for (runtime, egress, ready) in [
+            ("runc", Some("runsc"), false),
+            ("runsc", Some("runsc"), true),
+            ("runsc", None, false),
+            ("runsc", Some("runsc"), true),
+        ] {
+            snapshot.runtime_classes = vec![runtime.into()];
+            snapshot.selective_egress = egress.into_iter().map(String::from).collect();
+            snapshot.apply(&mut report);
+            assert_eq!(report.capabilities, ADXLET);
+            assert_eq!(
+                report
+                    .labels
+                    .contains_key(adx_core::scheduling::NODE_INLINE_ACCESS_LABEL),
+                ready
+            );
+            let request = capabilities::require(tonic::Request::new(()), names).unwrap();
+            assert!(guard.call(request).is_ok());
+            assert!(guard.call(tonic::Request::new(())).is_ok());
+        }
+    }
+}

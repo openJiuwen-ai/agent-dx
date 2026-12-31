@@ -281,6 +281,7 @@ paths:
                   - host-path-lookup-v1
                   - workspace-quota-termination-v1
                   - inline-access-v1
+                  - lifecycle-hooks-v1
         default: {$ref: "#/components/responses/Error"}
   /global-scheduler/resources:
     get:
@@ -383,6 +384,18 @@ paths:
         event.
       parameters:
         - $ref: "#/components/parameters/RequestId"
+        - name: x-adx-required-capabilities
+          in: header
+          required: false
+          description: >-
+            All names must be supported by this API Server. Each name matches
+            [a-z][a-z0-9-]*. Commas separate names and surrounding spaces or
+            tabs are ignored. Invalid lists return 400 and unsupported names
+            return 501 before SSE acceptance. Omit when no capability is required.
+          schema:
+            type: string
+            minLength: 1
+          example: inline-access-v1,workload-probes-v1
         - name: Accept
           in: header
           required: false

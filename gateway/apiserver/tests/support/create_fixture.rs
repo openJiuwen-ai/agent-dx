@@ -3,6 +3,7 @@ const BUILD_ID: &str = "550e8400-e29b-41d4-a716-446655440011";
 
 #[derive(Default)]
 struct State {
+    required: Mutex<Vec<Vec<String>>>,
     entry_node: Mutex<Option<pb::NodeEndpoint>>,
     pauses: Mutex<Vec<pb::PauseEnvironmentRequest>>,
     local_persistence: Mutex<Vec<bool>>,
@@ -50,6 +51,14 @@ struct State {
     native_initial_lookups: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     native_starts: Mutex<Vec<pb::StartSnapshotPreparationRequest>>,
     release: Notify,
+}
+impl State {
+    fn record_requirements<T>(&self, request: &Request<T>) {
+        self.required.lock().unwrap().push(
+            request.metadata().get_all("x-adx-required-capabilities").iter()
+                .map(|value| value.to_str().unwrap().to_string()).collect()
+        );
+    }
 }
 fn fixture_control(
     state: &State,
@@ -154,6 +163,7 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
         Ok(Response::new(owner))
     }
     async fn create_environment(&self, request: Request<pb::CreateEnvironmentRequest>) -> Result<Response<pb::EnvironmentResult>, Status> {
+        self.0.record_requirements(&request);
         let _trace = adx_observability::trace::Trace::rpc("test.coordinator.create_environment", &request);
         let deadline = request.get_ref().create_deadline_unix_millis;
         self.0.deadlines.lock().unwrap().push(request.get_ref().create_deadline_unix_millis);
@@ -704,6 +714,8 @@ impl Fixture {
         *state.resolved_snapshot_id.lock().unwrap() = "base-snapshot".into();
         if local_first {
             *state.entry_node.lock().unwrap() = Some(pb::NodeEndpoint {
+                capabilities: vec!["inline-access-v1".into()],
+                labels: [("ADX_INLINE_ACCESS".into(), "v1:runsc".into())].into(),
                 node_id: "arbitrary-entry".into(),
                 address: address.clone(),
                 relay_address: address.clone(),
@@ -722,7 +734,10 @@ impl Fixture {
             tonic::transport::Server::builder()
                 .add_service(pb::auth_service_server::AuthServiceServer::new(endpoint.clone()))
                 .add_service(pb::node_service_server::NodeServiceServer::new(endpoint.clone()))
-                .add_service(pb::coordinator_service_server::CoordinatorServiceServer::new(endpoint.clone()))
+                .add_service(pb::coordinator_service_server::CoordinatorServiceServer::with_interceptor(
+                    endpoint.clone(),
+                    adx_protocol::capabilities::interceptor(adx_protocol::capabilities::COORDINATOR),
+                ))
                 .add_service(pb::volume_service_server::VolumeServiceServer::new(endpoint.clone()))
                 .add_service(pb::environment_directory_service_server::EnvironmentDirectoryServiceServer::new(endpoint))
                 .add_service(pb::snapshot_service_server::SnapshotServiceServer::new(snapshots.clone()))
@@ -928,6 +943,7 @@ service_impl!(pb::node_service_server::NodeService, {
         }))
     }
     async fn create_local_environment(&self, request: Request<pb::LocalEnvironmentCreateRequest>) -> Result<Response<pb::EnvironmentResult>, Status> {
+        self.0.record_requirements(&request);
         let trace = adx_observability::trace::Trace::rpc("test.node.create_local_environment", &request);
         trace.run_result(async {
             let request = request.into_inner();

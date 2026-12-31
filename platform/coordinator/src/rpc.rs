@@ -2529,7 +2529,8 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         {
             return Err(Status::permission_denied("API Server required"));
         }
-        let capabilities = vec![adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1.into()];
+        let capabilities =
+            adx_protocol::capabilities::advertised(adx_protocol::capabilities::COORDINATOR);
         Ok(Response::new(pb::GetCapabilitiesResponse { capabilities }))
     }
     async fn retire_dormant(

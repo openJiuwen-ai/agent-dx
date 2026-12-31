@@ -26,6 +26,8 @@
 
 SSE 创建的 `final` 事件保留 `errorCode` 数值字段，并携带同一个 `error` 对象。HTTP 连接中断且没有收到 `final` 时，SDK 按 `OUTCOME_UNKNOWN` 处理，并用原 Request ID 查询或重试。
 
+原生 `/api/environment/` 请求（含旧版别名）可用 `x-adx-required-capabilities` 声明本跳的全部必需能力。空项或格式错误返回 HTTP 400 / `INVALID_ARGUMENT`，缺少任一能力返回 HTTP 501 / `UNSUPPORTED`。两者在入口拒绝时均为 `never` 和 `not_started`，在 SSE 的 `accepted` 之前返回。内部 gRPC 使用同名 Metadata 和 `InvalidArgument`、`Unimplemented`。本跳的拒绝不能证明此前尝试未执行，已有不确定结果仍按原请求身份查询。
+
 ## 重试和结果语义
 
 `retry` 只有以下取值：

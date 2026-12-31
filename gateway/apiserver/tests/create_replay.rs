@@ -104,6 +104,89 @@ async fn workspace_lookup_consumes_the_http_create_budget() {
 }
 
 #[tokio::test]
+async fn grpc_rejects_the_second_requirement_before_create() {
+    let fixture = Fixture::new().await;
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        fixture.clients.coordinator().await.unwrap(),
+    );
+    for (value, code) in [
+        ("unknown-v1", tonic::Code::Unimplemented),
+        ("bad name", tonic::Code::InvalidArgument),
+    ] {
+        let mut request = Request::new(pb::CreateEnvironmentRequest {
+            spec: Some(spec("rejected")),
+            ..Default::default()
+        });
+        for name in ["inline-access-v1", value] {
+            request
+                .metadata_mut()
+                .append("x-adx-required-capabilities", name.parse().unwrap());
+        }
+        let error = client.create_environment(request).await.unwrap_err();
+        assert_eq!(error.code(), code);
+        assert!(!error.message().contains(value));
+    }
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn required_capabilities_gate_create_before_dispatch() {
+    for path in [
+        "/api/environment/v1/environments",
+        "/api/environment/create",
+    ] {
+        let fixture = Fixture::new().await;
+        for (value, status) in [
+            ("inline-access-v1,missing-v1", 501),
+            ("inline-access-v1,,workload-probes-v1", 400),
+            (
+                "inline-access-v1, workload-probes-v1, lifecycle-hooks-v1",
+                200,
+            ),
+        ] {
+            let response = http::request(
+                fixture.api.clone(),
+                "POST",
+                path,
+                &[
+                    (
+                        "Authorization",
+                        "Bearer admin-detail-key-00000000000000000000".into(),
+                    ),
+                    ("Content-Type", "application/json".into()),
+                    ("X-ADX-Required-Capabilities", value.into()),
+                ],
+                r#"{"image":"tools:1"}"#,
+            )
+            .await;
+            assert_eq!(response.status().as_u16(), status, "{:?}", response.body());
+            if status != 200 {
+                let error = &serde_json::from_slice::<Value>(response.body()).unwrap()["error"];
+                assert_eq!(error["retry"], "never");
+                assert_eq!(error["outcome"], "not_started");
+                assert_eq!(
+                    error["code"],
+                    if status == 501 {
+                        "UNSUPPORTED"
+                    } else {
+                        "INVALID_ARGUMENT"
+                    }
+                );
+            }
+            assert_eq!(
+                fixture.state.create_calls.load(Ordering::SeqCst),
+                usize::from(status == 200)
+            );
+        }
+        // Requirements for this HTTP hop do not leak into an ordinary central create.
+        assert_eq!(
+            *fixture.state.required.lock().unwrap(),
+            [Vec::<String>::new()]
+        );
+    }
+}
+
+#[tokio::test]
 async fn inline_access_rejects_duplicate_exact_header_keys_at_http_boundary() {
     let fixture = Fixture::new().await;
     let headers = [
@@ -162,6 +245,43 @@ async fn empty_access_is_rejected_and_valid_access_uses_existing_transport() {
         assert!(!error.to_string().contains("sample-value"));
     }
     assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *fixture.state.required.lock().unwrap(),
+        [vec!["inline-access-v1"]]
+    );
+}
+
+impl Fixture {
+    async fn wait_for_node(&self) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while self.clients.nodes().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn local_first_derives_requirements_from_access() {
+    let fixture = Fixture::with_mode(600, true).await;
+    fixture.wait_for_node().await;
+    let response = http::request(
+        fixture.api.clone(), "POST", "/api/environment/v1/environments",
+        &[
+            ("Authorization", "Bearer admin-detail-key-00000000000000000000".into()),
+            ("Content-Type", "application/json".into()),
+            ("X-ADX-Required-Capabilities", "workload-probes-v1".into()),
+        ],
+        r#"{"image":"tools:1","runtime":"runsc","access":{"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]}}}"#,
+    ).await;
+    assert_eq!(response.status().as_u16(), 200, "{:?}", response.body());
+    assert_eq!(fixture.state.local_requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        fixture.state.required.lock().unwrap()[0],
+        ["inline-access-v1"]
+    );
 }
 
 #[tokio::test]
@@ -660,13 +780,7 @@ async fn check_seed_replay(rootfs: Option<&str>, string_first: Option<bool>) {
 #[tokio::test]
 async fn snapshot_create_uses_coordinator_even_with_a_live_local_first_entry() {
     let fixture = Fixture::with_mode(600, true).await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while fixture.clients.nodes().await.is_err() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    fixture.wait_for_node().await;
     assert_eq!(
         fixture.clients.nodes().await.unwrap()[0].node_id,
         "arbitrary-entry"

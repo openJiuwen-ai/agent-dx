@@ -189,6 +189,7 @@ async fn inspection_reports_latest_authorized_volume_execution() {
         .await
         .unwrap();
     let report = pb::RegisterNodeRequest {
+        capabilities: vec![],
         pressure: None,
         pressure_disposition: Default::default(),
         admission_blockers: vec![],
@@ -529,6 +530,7 @@ async fn drained_coordinator_still_grants_volume_authorization_for_an_admitted_c
         .await
         .unwrap();
     let report = pb::RegisterNodeRequest {
+        capabilities: vec![],
         pressure: None,
         pressure_disposition: Default::default(),
         admission_blockers: vec![],

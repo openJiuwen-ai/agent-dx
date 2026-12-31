@@ -40,6 +40,7 @@ struct SourceNode {
     pause_entered: Arc<tokio::sync::Notify>,
     pause_release: Arc<tokio::sync::Notify>,
     restores: Arc<Mutex<usize>>,
+    restore_requirements: Arc<Mutex<Vec<Option<String>>>>,
 }
 impl SourceNode {
     fn inspection(&self, environment: bool) -> pb::NodeUpgradeInspection {
@@ -171,6 +172,10 @@ impl pb::node_service_server::NodeService for SourceNode {
         &self,
         request: Request<pb::EnsureEnvironmentRunningRequest>,
     ) -> Result<Response<pb::EnvironmentResult>, Status> {
+        let required = request
+            .metadata()
+            .get(adx_protocol::capabilities::REQUIRED)
+            .map(|value| value.to_str().unwrap().to_owned());
         let request = request.into_inner();
         let mut record = self.record.lock().unwrap();
         let record = record.as_mut().unwrap();
@@ -186,6 +191,11 @@ impl pb::node_service_server::NodeService for SourceNode {
             .any(|g| {
                 g.environment_id == record.spec.id && g.actions.iter().any(|a| a == "resume")
             }));
+        let mut attempts = self.restore_requirements.lock().unwrap();
+        attempts.push(required);
+        if record.spec.access.is_some() && attempts.len() == 1 {
+            return Err(Status::unavailable("retry the source restore"));
+        }
         record.state = EnvironmentState::Running;
         record.resources_held = true;
         record.runtime.ip = Some("10.0.0.2".parse().unwrap());
@@ -612,11 +622,24 @@ fn running_record() -> EnvironmentRecord {
 
 #[tokio::test]
 async fn abort_freeze_revokes_inflight_gentle_pause_and_restores_racing_checkpoint() {
-    for (paused_before_abort, disconnect_client) in [(false, false), (true, false), (false, true)] {
+    for (paused_before_abort, disconnect_client, inline) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
         let redis = common::Redis::new().await;
         let session = redis.store().await.begin(1).await.unwrap();
         let (address, _servers, source) = fixture(session.clone()).await;
-        let running = running_record();
+        let mut running = running_record();
+        if inline {
+            running.spec.access = Some(
+                serde_json::from_value(json!({
+                    "inlinePolicy": {"rules": [{"match": {"host": "api.example.com"}}]}
+                }))
+                .unwrap(),
+            );
+        }
         session
             .reserve(running.spec.clone(), running.assignment.clone())
             .await
@@ -683,18 +706,23 @@ async fn abort_freeze_revokes_inflight_gentle_pause_and_restores_racing_checkpoi
         if disconnect_client {
             migrating.abort();
         }
-        let started = tokio::time::Instant::now();
-        let (status, frozen) = tokio::time::timeout(
-            Duration::from_secs(1),
+        let freeze = || {
             http(
                 address,
                 "POST",
                 "/v1/node-upgrades/tasks/task/abort",
                 json!({"task_id":"task","epoch":1,"operation_id":"freeze","stage":"freeze"}),
-            ),
-        )
-        .await
-        .expect("freeze must revoke pause without waiting for its 300s timeout");
+            )
+        };
+        if inline {
+            let rejected = freeze().await;
+            assert_eq!(rejected.0, 503, "{rejected:?}");
+            assert_eq!(*source.restores.lock().unwrap(), 0);
+        }
+        let started = tokio::time::Instant::now();
+        let (status, frozen) = tokio::time::timeout(Duration::from_secs(1), freeze())
+            .await
+            .expect("freeze must revoke pause without waiting for its 300s timeout");
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(
             status, 200,
@@ -724,6 +752,11 @@ async fn abort_freeze_revokes_inflight_gentle_pause_and_restores_racing_checkpoi
         assert_eq!(
             *source.restores.lock().unwrap(),
             usize::from(paused_before_abort)
+        );
+        let attempts = usize::from(paused_before_abort) + usize::from(inline);
+        assert_eq!(
+            *source.restore_requirements.lock().unwrap(),
+            vec![inline.then(|| "inline-access-v1".to_owned()); attempts]
         );
         for (operation, body) in [
             (
