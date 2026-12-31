@@ -333,8 +333,13 @@ application-generated Location/Cookie paths. Grafana Live uses the same route
 at `/grafana/api/live/`. See the
 [Grafana reverse proxy guide](https://grafana.com/tutorials/run-grafana-behind-a-proxy/).
 
-Connections are reused per upstream origin. Transport failures return to the
-caller without automatically replaying requests. Pool defaults and overrides:
+Connections are reused per upstream origin. If a reused connection fails
+before dispatch, Hyper can select another connection only when it gets the
+original request back unsent. It may reuse another idle connection or open
+a new one. A sent POST is never replayed if its response is lost. WebSocket
+upgrades use a separate client with pooling disabled.
+
+Pool defaults and overrides:
 
 ```text
 ADX_DATA_PLANE_INGRESS_PROXY_MAX_IDLE_CONNECTIONS=512

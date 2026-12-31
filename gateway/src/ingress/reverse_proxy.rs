@@ -267,7 +267,8 @@ impl ReverseProxy {
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(config.idle_timeout)
             .pool_max_idle_per_host(config.max_idle_connections)
-            // Only a request returned unstarted by Hyper can retry on a fresh connection.
+            // Hyper can select another connection only if a reused connection
+            // fails before dispatch and Hyper recovers the original unsent request.
             .retry_canceled_requests(true);
         builder
     }

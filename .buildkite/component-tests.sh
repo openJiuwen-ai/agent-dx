@@ -14,6 +14,15 @@ case "$component" in
     ;;
   gateway)
     packages=(adx-apiserver data-plane-gateway adx-egress)
+    if [[ $(uname -s) == Linux ]]; then
+      # The Ingress burst regression must run on the Gateway builder.
+      limit=$(cat /proc/sys/net/core/somaxconn) || limit=unavailable
+      echo "Ingress burst: net.core.somaxconn=${limit:-empty} (required >= 160)"
+      if ! [[ $limit =~ ^[0-9]+$ ]] || (( 10#$limit < 160 )); then
+        echo "Cannot verify the 160-connection accept queue on this builder" >&2
+        exit 1
+      fi
+    fi
     ;;
   execd)
     packages=(adx-execd)

@@ -415,12 +415,25 @@ mod tests {
         (config, control)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "requires Linux net.core.somaxconn >= 160"
+    )]
     #[tokio::test]
     async fn public_listener_buffers_bursts_while_accept_is_busy() {
+        use std::io::Write;
+
         const BURST: usize = 160;
-        let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
-        if limit.trim().parse::<usize>().unwrap() < BURST {
+        // Bypass libtest capture and write each record as a single line.
+        let report = |line: String| std::io::stderr().write_all(line.as_bytes()).unwrap();
+        let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .unwrap_or_else(|err| format!("unavailable ({err})"));
+        let limit = limit.trim();
+        if !limit.parse::<usize>().is_ok_and(|n| n >= BURST) {
+            report(format!(
+                "SKIP Ingress burst: net.core.somaxconn={limit:?} (required >= {BURST}), \
+                 cannot verify queue capacity, no connections attempted\n"
+            ));
             return;
         }
         let (config, control) = settings();
@@ -435,6 +448,10 @@ mod tests {
         })
         .await
         .expect("public listener exhausted its pending connection queue");
+        report(format!(
+            "Ingress burst: net.core.somaxconn={limit}, connected {}/{BURST} before accept\n",
+            clients.len()
+        ));
     }
 
     #[tokio::test]
