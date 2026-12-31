@@ -466,7 +466,12 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
     // its environment section becomes bwrap --setenv arguments visible in the
     // host process list, so control credentials must reach execd only through
     // the exec request (daemon IPC env), never through the policy.
-    for class in ["supervisor", "conch"] {
+    for (class, source) in [
+        ("supervisor", false),
+        ("conch", false),
+        ("supervisor", true),
+        ("conch", true),
+    ] {
         let fixture = Fixture::new();
         let launch = LaunchConfig {
             runtime_profile: Some(profile("supervisor")),
@@ -484,11 +489,18 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
         environment
             .env
             .insert("JIUWENSWARM_ADX_API_TOKEN".into(), "platform-secret".into());
+        environment
+            .env
+            .insert("ADX_RUNTIME_CONTROL_TOKEN".into(), "user-token".into());
         let router = adxlet::runtime_router::RuntimeRouter::new(None, Some(driver)).unwrap();
         let token = "ab".repeat(32);
         let launch = adxlet::RuntimeLaunch {
             spec: &environment,
-            control_token: Some(&token),
+            control: if source {
+                adxlet::LaunchControl::SourceIp
+            } else {
+                adxlet::LaunchControl::Token(&token)
+            },
         };
         let ip = router
             .start(launch, "tenant-agent-1", 1, &[])
@@ -524,7 +536,11 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
             .get("JIUWENSWARM_ADX_API_TOKEN")
             .is_none());
         assert!(policy_environment["ADX_ENVIRONMENT_ID"].is_string());
-        assert_eq!(exec["env"]["ADX_RUNTIME_CONTROL_TOKEN"], token);
+        if source {
+            assert!(exec["env"].get("ADX_RUNTIME_CONTROL_TOKEN").is_none());
+        } else {
+            assert_eq!(exec["env"]["ADX_RUNTIME_CONTROL_TOKEN"], token);
+        }
         assert_eq!(
             exec["env"]["JIUWENSWARM_ADX_API_TOKEN"],
             json!("platform-secret")
@@ -1616,6 +1632,7 @@ fn running_record(class: &str) -> EnvironmentRecord {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "tenant-agent-1".into(),
             ip: Some("192.0.2.2".parse().unwrap()),

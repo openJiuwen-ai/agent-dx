@@ -67,6 +67,7 @@ async fn pause_restored(session: &Session, stored: StoredEnvironment, suffix: &s
     record.runtime.ip = None;
     record.checkpoint = Some(adx_core::RestorePoint {
         origin: None,
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         id: format!("checkpoint-{suffix}"),
         artifact: CheckpointArtifact {

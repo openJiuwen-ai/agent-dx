@@ -31,6 +31,18 @@ AFS（Agent FS）是可选文件系统组件，源码、整体文档、构建、
 
 OwnerFs 的读窗口、预读与目录批量由读会话管理。Node 公共数据面负责批量拉取与槽校验，`afs/crates/transport` 负责 native runtime 与槽池。`AFS_WITH_HIXL=1` 构建支持 HIXL 的进程和独立原生模块。进程根据 `data_mode` 按需加载模块，默认走 gRPC。A2 RoCE 与故障恢复尚待验收。详见 [AFS 部署](../deployment/afs.md) 与 [测试门禁](../testing/afs.md)。
 
+## 控制面能力校验
+
+先升级全部 Coordinator、adxlet 和 API Server，再让调用方依赖新能力。旧接收端可能忽略请求头或 Metadata，预查也不能保证下一次请求命中同一个进程。回滚到基线之前应先停用依赖新能力的操作并处理完在途请求、重试和待恢复实例。无必需能力时省略声明。Ingress、Relay、Execd 数据转发与 Tunnel 帧保持原协议。
+
+SDK 通过 `GET /api/environment/v1/capabilities` 预查 API Server。API Server 复用 `Coordinator.GetCapabilities` 检查带 inline access 的创建请求。HTTP 头与 gRPC Metadata 统一使用 `x-adx-required-capabilities`。每一跳只校验本服务的能力，接收方在进入业务处理前拒绝非法声明或缺失的能力。授权、归属、会话、版本及目标运行时校验继续生效。见 [HTTP 契约](../../gateway/apiserver/docs/environment-lifecycle-api.md#required-control-plane-capabilities)。
+
+Cap 表示该组件版本理解并支持的协议语义。组件启动后能力集合保持不变。adxlet 在每次 `RegisterNode` 心跳中携带本进程的完整静态集合。Coordinator 只从有效会话的报告生成 `WatchNodes` 目录，不把能力集合写入 Redis。
+
+以 `inline-access-v1` 为例，Relay 重启或 sandboxd 暂时不可用时，adxlet 保留协议声明，用 `ADX_INLINE_ACCESS` 标签动态报告已就绪的运行时范围。Coordinator 和 LocalFirst 只将同时声明该能力且标签匹配目标运行时的节点用于受管创建，缺少能力列表的旧节点需要先升级。既有环境沿用 Owner 查询。目标节点仍需检查运行时支持并在环境就绪前完成出口策略安装。
+
+接入新语义时，定义稳定的版本化名字，让发现结果和入口校验共用同一张静态能力表。将运行时状态和依赖健康度留给调度及执行检查。发送方用 `adx_protocol::capabilities::require` 在新请求上声明本跳所需集合。根据业务字段逐跳生成，禁止透传上游声明。例如 API Server 依据 access 配置向 Coordinator 或本地 adxlet 声明要求，重试、转发、调度后下发和恢复从请求或已保存的规格重建。若执行语义需要跨进程恢复，必须能从业务记录还原。能力本身不替代业务参数，也不授权降级执行。
+
 ## 可选 E2B 兼容链路
 
 E2B 管理协议适配属于 `gateway/apiserver/src/e2b`，直接调用平台镜像准备和快照能力，不经过 Agent Template/Activator。首版支持公开 OCI 镜像的 `fromImage` 构建：平台创建 seed、生成 Golden Snapshot 并清理 seed；适配层将 E2B templateID/标签解析为 snapshotID，创建复用 EnvironmentService 的快照创建路径。准备状态与恢复归 Coordinator，Golden 通过原生 Snapshot 查询和创建入口复用；部署 RuntimeProfile 提供受信任的 bootstrap/envd 配置，Pause/Snapshot 不回查当前模板别名；可选运行期限由平台 `EnvironmentSpec.run_policy` 配置默认时长和到期动作，当前 owner adxlet 使用单调内存 timer，仅在 crash 后满足原生同节点未过期会话接管条件时按默认时长重建，不持久化动态 deadline；内部不依赖 E2B 身份，复用原生 Pause/Delete 和操作重放，当前仅 E2B 公共入口启用；E2B metadata 直接映射到 `EnvironmentSpec.scheduling.labels`，复用原生校验、调度选择、快照继承和 LabelSelector 查询；创建时覆盖同名标签，不保留独立 metadata 存储。Ingress 读取平台发布的凭据摘要、envd Ready 与当前执行身份，经 Relay 将 commands/files/PTY 请求发往 guest envd 49983。Execd 管理固定 envd 的初始化和健康，adxlet 的 Ready 同时要求 Execd 与 envd 成功；原生 ADX 沙箱不启动 envd。E2B 入口由 Ingress 校验 SDK token 和文件签名，guest envd 不配置 token，跨沙箱隔离依赖后端入站 ACL；克隆时换发独立的网关凭据。profile 只配置受信任 rootfs/bootstrap，不成为第二个生命周期状态机。接口、配置、请求图与验证入口见 [E2B 能力文档](../deployment/e2b-compatibility.md)。

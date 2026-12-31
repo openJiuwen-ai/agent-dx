@@ -42,18 +42,20 @@ class JsonCodec:
         return cls._JSON_LABEL or (cls._JSON_FIELDS[0][1] if cls._JSON_FIELDS else cls.__name__.lower())
 
     @classmethod
-    def from_json(cls, data: Any) -> Any:
+    def from_json(cls, data: Any, *, ignore_unknown: bool = False) -> Any:
+        """Validate declared fields. Only response readers may ignore extra keys."""
         if not isinstance(data, dict):
             raise PlanValidationError(f"{cls._label()} must be a JSON object")
         label = cls._label()
         kwargs: dict[str, Any] = {}
-        known = {item.name for item in dataclasses.fields(cls)}
         for field_name, json_key, spec in cls._JSON_FIELDS:
             parser, _skip, _serialize_mode = spec
             kwargs[field_name] = parser(data, json_key, label)
-        unknown = sorted(set(data) - known)
-        if unknown:
-            raise PlanValidationError(f"{label} has unknown field(s): {', '.join(unknown)}")
+        if not ignore_unknown:
+            known = {item.name for item in dataclasses.fields(cls)}
+            unknown = sorted(set(data) - known)
+            if unknown:
+                raise PlanValidationError(f"{label} has unknown field(s): {', '.join(unknown)}")
         return cls(**kwargs)
 
     def to_json(self) -> dict[str, Any]:

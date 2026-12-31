@@ -66,6 +66,7 @@ fn running() -> EnvironmentRecord {
             devices: vec![],
         },
         runtime: Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: "review-env-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
@@ -97,6 +98,7 @@ async fn receipt_recovery_scenario() {
     registered(&session, "target").await;
     let mut first = running();
     first.checkpoint = Some(adx_core::RestorePoint {
+        supports_source_ip_control: false,
         recovery_profile: recovery_profile::qualify(&mut first.spec.clone()),
         id: "pause".into(),
         origin: None,

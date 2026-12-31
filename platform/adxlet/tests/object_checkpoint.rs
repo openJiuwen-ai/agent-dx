@@ -159,7 +159,7 @@ async fn scoped_capture_references_and_reclaimer_refuse_wrong_backend() {
     )
     .unwrap();
     let staged = source.begin_capture().await.unwrap();
-    let references = source.capture_references(&staged).unwrap();
+    let references = source.capture_references(&staged).await.unwrap();
     let reserved = references.iter().find(|a| a.storage == "shared").unwrap();
     assert_eq!(reserved.scope, "scope-a");
     assert_eq!(reserved.size_bytes, 0);

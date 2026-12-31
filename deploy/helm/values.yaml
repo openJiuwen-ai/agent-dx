@@ -89,6 +89,9 @@ node:
   sandbox_gateway_cidr: 10.233.16.1/20
   sandbox_target_cidr: 10.233.16.0/20
   runtime_control_port: 17002
+  # Set runtime_control_auth_modes from the target package manifest before opting in.
+  runtime_control_auth_mode: token
+  runtime_control_auth_modes: []
   sfs:
     claim_size: 1Gi
     export_path: /

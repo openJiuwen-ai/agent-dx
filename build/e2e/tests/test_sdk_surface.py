@@ -48,7 +48,7 @@ class PublicSdkSurfaceTests(unittest.TestCase):
                 exports = ast.literal_eval(node.value)
                 break
         self.assertIsNotNone(exports, '__all__ assignment is missing')
-        self.assertEqual(len(exports), 56)
+        self.assertEqual(len(exports), 58)
         self.assertTrue({'Access', 'Rule'}.issubset(exports))
         self.assertTrue(
             {
@@ -56,6 +56,7 @@ class PublicSdkSurfaceTests(unittest.TestCase):
             }.issubset(exports)
         )
         self.assertTrue({'ReadinessProbe', 'HealthcheckProbe', 'LocalRootfs', 'ProcessUser'}.issubset(exports))
+        self.assertTrue({'LifecycleHook', 'LifecycleHooks'}.issubset(exports))
         self.assertIn('resources', exports)
         self.assertEqual(surface.SURFACE['<module>'], {'resources': 'standalone'})
 

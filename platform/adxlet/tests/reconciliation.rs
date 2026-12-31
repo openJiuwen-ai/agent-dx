@@ -321,6 +321,7 @@ fn record(id: &str, state: EnvironmentState) -> EnvironmentRecord {
             2
         },
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: (state != EnvironmentState::Pending).then_some([1; 32]),
             id: format!("{id}-7"),
             ip: Some("10.0.0.2".parse().unwrap()),
@@ -1512,6 +1513,7 @@ async fn failed_capture_reservation_does_not_block_node_reconciliation() {
     failed.resources_held = false;
     failed.runtime.ip = None;
     failed.snapshot_source = Some(adx_core::RestorePoint {
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         origin: Some(adx_core::runtime::RuntimeIdentity {
             environment_id: "source".into(),

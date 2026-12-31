@@ -115,6 +115,7 @@ fn running(spec: EnvironmentSpec, assignment: Assignment) -> EnvironmentRecord {
         restart_attempts: 0,
         restart_pending: false,
         runtime: adx_core::Runtime {
+            control_auth: Default::default(),
             control_token_hash: Some([1; 32]),
             id: format!("{}-{}", spec.id, assignment.generation),
             ip: Some("10.0.0.2".parse().unwrap()),
@@ -385,6 +386,7 @@ async fn invalidated_failed_collection_retains_an_expired_checkpoint_for_owner_c
         .unwrap();
     let mut record = running(spec("invalid-gc-checkpoint"), assignment);
     record.checkpoint = Some(RestorePoint {
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         origin: None,
         id: "expired-checkpoint".into(),
@@ -627,6 +629,7 @@ async fn deleted_checkpoint_cleanup_survives_catalog_retirement_and_redis_crash(
         .unwrap();
     let mut record = running(spec("cleanup-crash"), assignment);
     record.checkpoint = Some(adx_core::RestorePoint {
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         origin: None,
         id: "checkpoint".into(),
@@ -1182,6 +1185,7 @@ async fn pause_resume_persists_recovery_point_fences_old_results_and_restores_ca
     paused.resources_held = false;
     paused.runtime.ip = None;
     paused.checkpoint = Some(RestorePoint {
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         origin: None,
         id: "pause".into(),
@@ -1276,6 +1280,7 @@ async fn sqlite_replays_pause_and_resume_after_redis_and_node_sink_restart() {
     paused.resources_held = false;
     paused.runtime.ip = None;
     paused.checkpoint = Some(RestorePoint {
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         origin: None,
         id: "cp".into(),
@@ -1561,6 +1566,7 @@ async fn recovery_assignment_is_durable_and_old_generation_cannot_publish() {
         .unwrap();
     let mut r = running(definition, previous.clone());
     r.checkpoint = Some(adx_core::RestorePoint {
+        supports_source_ip_control: false,
         recovery_profile: profile,
         id: "pause".into(),
         origin: None,
@@ -1672,6 +1678,7 @@ async fn recovery_never_uses_missing_local_or_expired_checkpoint() {
         let mut r = running(spec("held"), previous.clone());
         if kind != "missing" {
             r.checkpoint = Some(adx_core::RestorePoint {
+                supports_source_ip_control: false,
                 recovery_profile: Default::default(),
                 id: "pause".into(),
                 origin: None,
@@ -1722,4 +1729,51 @@ async fn inspection_inventory_remains_available_without_redis() {
     let (snapshots, holds) = session.inspection_inventory().await.unwrap();
     assert!(snapshots.is_empty());
     assert!(holds.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires real Redis; build/ci/run.py storage"]
+async fn source_ip_survives_takeover_and_rejects_inconsistent_results() {
+    use adx_core::ControlAuthMode;
+    let rig = common::Redis::new().await;
+    let s = rig.store().await.begin(1).await.unwrap();
+    register(&s, "n").await;
+    let a = Assignment {
+        environment_id: "i".into(),
+        node_id: "n".into(),
+        shard_id: 0,
+        generation: 1,
+        devices: vec![],
+    };
+    s.reserve(spec("i"), a.clone()).await.unwrap();
+    let mut r = running(spec("i"), a);
+    r.runtime.control_auth = ControlAuthMode::SourceIp;
+    assert!(s.commit(r.clone()).await.is_err());
+    r.runtime.control_token_hash = None;
+    for ip in [
+        "::1",
+        "127.0.0.1",
+        "0.0.0.0",
+        "224.1.1.1",
+        "255.255.255.255",
+    ] {
+        let mut invalid = r.clone();
+        invalid.runtime.ip = Some(ip.parse().unwrap());
+        assert!(s.commit(invalid).await.is_err());
+    }
+    s.commit(r.clone()).await.unwrap();
+    let restarted = rig.store().await.begin(1).await.unwrap();
+    assert_eq!(
+        restarted.snapshot().await.unwrap().environments["i"]
+            .result
+            .as_ref(),
+        Some(&r)
+    );
+    r.revision += 1;
+    let mut changed = r.clone();
+    changed.runtime.ip = Some("10.0.0.3".parse().unwrap());
+    assert_eq!(restarted.commit(changed).await, Err(Error::Conflict));
+    r.runtime.control_auth = ControlAuthMode::Token;
+    r.runtime.control_token_hash = Some([3; 32]);
+    assert_eq!(restarted.commit(r).await, Err(Error::Conflict));
 }

@@ -423,7 +423,9 @@ impl DeletedReceipt {
 impl StoredEnvironment {
     fn fail_legacy_running(&mut self) -> Result<bool> {
         let Some(record) = self.result.as_mut().filter(|r| {
-            r.state == EnvironmentState::Running && r.runtime.control_token_hash.is_none()
+            r.state == EnvironmentState::Running
+                && r.runtime.control_auth.is_token()
+                && r.runtime.control_token_hash.is_none()
         }) else {
             return Ok(false);
         };
@@ -510,6 +512,7 @@ impl StoredEnvironment {
             restart_attempts: 0,
             restart_pending: false,
             runtime: adx_core::Runtime {
+                control_auth: Default::default(),
                 control_token_hash: None,
                 id: adx_core::runtime_id(&self.spec.id, self.assignment.generation),
                 ip: None,
@@ -526,6 +529,7 @@ impl StoredEnvironment {
             if !self.invalidated && !execution.released && record.runtime.id != execution.runtime_id
             {
                 record.runtime.id = execution.runtime_id.clone();
+                record.runtime.control_auth = Default::default();
                 record.runtime.control_token_hash = None;
                 record.runtime.ip = None;
                 record.state = EnvironmentState::Pending;
@@ -667,7 +671,10 @@ pub(crate) fn decode<T: for<'a> Deserialize<'a>>(v: &str) -> Result<T> {
     serde_json::from_str(v).map_err(|_| Error::Unavailable("corrupt control record".into()))
 }
 fn validate_result(r: &EnvironmentRecord) -> Result<()> {
-    if r.state == EnvironmentState::Running && r.runtime.control_token_hash.is_none() {
+    if r.state == EnvironmentState::Running
+        && r.runtime.control_auth.is_token()
+        && r.runtime.control_token_hash.is_none()
+    {
         return Err(Error::Invalid(
             "running execution has no control token hash".into(),
         ));
@@ -676,6 +683,16 @@ fn validate_result(r: &EnvironmentRecord) -> Result<()> {
 }
 
 fn validate_result_shape(r: &EnvironmentRecord) -> Result<()> {
+    if r.runtime.control_auth == adx_core::ControlAuthMode::SourceIp {
+        if r.runtime.control_token_hash.is_some() {
+            return Err(Error::Invalid(
+                "source_ip execution cannot carry a token hash".into(),
+            ));
+        }
+        if r.state == EnvironmentState::Running {
+            r.runtime.source_ipv4()?;
+        }
+    }
     if r.restart_attempts
         > r.spec
             .lifecycle
@@ -785,6 +802,15 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
     if let Some(previous) = &old.result {
         if previous == r {
             return Ok(false);
+        }
+        if previous.runtime.id == r.runtime.id
+            && (previous.runtime.control_auth != r.runtime.control_auth
+                || (!r.runtime.control_auth.is_token()
+                    && previous.runtime.ip.is_some()
+                    && r.runtime.ip.is_some()
+                    && previous.runtime.ip != r.runtime.ip))
+        {
+            return Err(Error::Conflict);
         }
         if previous.runtime.id == r.runtime.id
             && previous.runtime.control_token_hash != r.runtime.control_token_hash

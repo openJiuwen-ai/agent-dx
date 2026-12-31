@@ -460,3 +460,97 @@ async fn failed_workload_command_kills_sibling_process_tree() {
         std::fs::read_to_string(log_path).unwrap()
     );
 }
+
+#[tokio::test]
+async fn unconfigured_grace_reports_entrypoint_failure_without_waiting_for_descendant() {
+    let directory = tempfile::tempdir().unwrap();
+    let descendant_pid = directory.path().join("descendant.pid");
+    let config = directory.path().join("process.json");
+    std::fs::write(
+        &config,
+        serde_json::json!({
+            "version":1,"args":["/bin/sh","-c",format!("sleep 5 & echo $! > {}", descendant_pid.display())],"cwd":"/","user":""
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reserved.local_addr().unwrap().port();
+    drop(reserved);
+    let override_spec = serde_json::json!({
+        "commands":[[
+            "/bin/sh",
+            "-c",
+            format!(
+                "sleep 5 & echo $! > {}; sleep 0.2; exit 42",
+                descendant_pid.display()
+            )
+        ]]
+    });
+    let log_path = directory.path().join("execd.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut child = ProcessGroup(
+        Command::new(env!("CARGO_BIN_EXE_adx-execd"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("ADX_IMAGE_PROCESS_CONFIG", config)
+            .env("ADX_WORKLOAD_PROCESS", override_spec.to_string())
+            .env("ADX_ENVIRONMENT_ID", "ordinary-exit-test")
+            .env("ADX_RUNTIME_ID", "ordinary-exit-test-1")
+            .env("ADX_OWNERSHIP_GENERATION", "1")
+            .env("EXECD_HTTP_PORT", port.to_string())
+            .env("EXECD_HTTP_TOKEN", "ordinary-exit-regression-token")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    );
+    let started = std::time::Instant::now();
+    let exited = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "Execd exited during ordinary failure reporting"
+            );
+            if let Some(result) = entrypoint_poll(port, "ordinary-exit-regression-token").await {
+                if result.get("status").and_then(serde_json::Value::as_str) == Some("exited") {
+                    return result;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "ordinary entrypoint failure was blocked by its descendant; log: {}",
+            std::fs::read_to_string(&log_path).unwrap()
+        )
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "ordinary failure reporting must not wait for the descendant"
+    );
+    assert_eq!(
+        exited.get("exit_code").and_then(serde_json::Value::as_i64),
+        Some(42)
+    );
+    let pid = std::fs::read_to_string(&descendant_pid)
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    let cleaned = tokio::time::timeout(Duration::from_secs(3), async {
+        while process_is_running(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        cleaned.is_ok(),
+        "failed workload cleanup must kill descendants; log: {}",
+        std::fs::read_to_string(log_path).unwrap()
+    );
+}

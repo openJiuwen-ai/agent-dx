@@ -243,12 +243,43 @@ _CREATE_RETRYABLE_ERRORS = (
 _RETRYABLE_GATEWAY_STATUS_CODES = frozenset((502, 503, 504))
 _DELETE_MAX_ATTEMPTS = 3
 _DELETE_RETRY_BACKOFF_SECONDS = 0.1
+_DELETE_WAIT_BASE_SECONDS = 120.0
+_DELETE_MAX_GRACE_SECONDS = 3600
+_DELETE_MAX_GRACE_ATTEMPTS = 6
+_DELETE_MAX_BACKOFF_SECONDS = 2.0
+_DELETE_RETRYABLE_ERRORS = _CREATE_RETRYABLE_ERRORS + (httpx.PoolTimeout,)
 _LIFECYCLE_MAX_ATTEMPTS = 3
 _LIFECYCLE_RETRY_BACKOFF_SECONDS = 0.1
 _CONTROL_READ_MAX_ATTEMPTS = 12
 _CONTROL_READ_RETRY_BUDGET_SECONDS = 10.0
 _CONTROL_READ_STATUS_CODES = frozenset((429, 502, 503, 504))
 _CONTROL_READ_ERRORS = _DIRECT_SAFE_FALLBACK_ERRORS + _DIRECT_UNKNOWN_OUTCOME_ERRORS
+
+
+def _create_headers(body: Dict[str, Any], request_id: str) -> Dict[str, str]:
+    """Derive this hop's requirements from the logical request on each attempt."""
+    headers = {"Accept": "text/event-stream", "X-Request-Id": request_id}
+    tunnel = body.get("tunnel")
+    probes = "readinessProbe" in body or "healthcheckProbe" in body
+    lifecycle = "lifecycleHooks" in body or "terminationGracePeriodSeconds" in body
+    workload_options = probes or lifecycle
+    if "access" not in body and not workload_options and not tunnel:
+        return headers
+    required = []
+    if "access" in body:
+        required.append("inline-access-v1")
+    if probes:
+        required.append("workload-probes-v1")
+    if lifecycle:
+        required.append("lifecycle-hooks-v1")
+    if isinstance(tunnel, dict):
+        if "httpTimeoutSeconds" in tunnel:
+            required.append("tunnel-http-timeout-v1")
+        if "maxInflight" in tunnel:
+            required.append("tunnel-concurrency-v1")
+    if required:
+        headers["x-adx-required-capabilities"] = ",".join(required)
+    return headers
 
 
 class EnvironmentClient:
@@ -384,6 +415,10 @@ class EnvironmentClient:
     def require_inline_access(self) -> None:
         """Reject unsupported servers before sending an access-managed create."""
         self._require_capability("inline-access-v1", "inline egress access configuration")
+
+    def require_lifecycle_hooks(self) -> None:
+        """Reject unsupported servers before sending hooks or termination grace."""
+        self._require_capability("lifecycle-hooks-v1", "lifecycle hooks and termination grace")
 
     def _require_capability(self, name: str, description: str) -> None:
         response = self._control_read_get(f"{self._base}/capabilities", headers={"X-Auth": self._token}, timeout=10)
@@ -534,10 +569,7 @@ class EnvironmentClient:
             "POST",
             f"{self._base}/environments",
             json=body,
-            headers={
-                "Accept": "text/event-stream",
-                "X-Request-Id": request_id,
-            },
+            headers=_create_headers(body, request_id),
             timeout=request_timeout,
         ) as resp:
             if resp.status_code in _RETRYABLE_GATEWAY_STATUS_CODES:
@@ -625,18 +657,43 @@ class EnvironmentClient:
         """Full decoded response from the most recent create call."""
         return self._last_create
 
-    def delete(self, environment_id: str) -> None:
-        """DELETE /environments/{id}."""
+    def delete(self, environment_id: str, *, grace_period_seconds: int = 0) -> None:
+        """DELETE /environments/{id}, waiting through the configured grace period."""
+        if (
+            isinstance(grace_period_seconds, bool)
+            or not isinstance(grace_period_seconds, int)
+            or not 0 <= grace_period_seconds <= _DELETE_MAX_GRACE_SECONDS
+        ):
+            raise ValueError("grace_period_seconds must be an integer from 0 through 3600")
         request_id = f"delete-{uuid.uuid4()}"
         last_error: Optional[BaseException] = None
-        for attempt in range(1, _DELETE_MAX_ATTEMPTS + 1):
+        if grace_period_seconds == 0:
+            deadline = None
+            max_attempts = _DELETE_MAX_ATTEMPTS
+        else:
+            deadline = (
+                time.monotonic()
+                + _DELETE_WAIT_BASE_SECONDS
+                + grace_period_seconds
+                + self._connection.communication_margin_seconds
+            )
+            max_attempts = _DELETE_MAX_GRACE_ATTEMPTS
+        attempts = 0
+        while attempts < max_attempts:
+            if deadline is None:
+                request_timeout: float = 60.0
+            else:
+                request_timeout = deadline - time.monotonic()
+                if request_timeout <= 0:
+                    break
+            attempts += 1
             try:
                 resp = self._http.delete(
                     f"{self._base}/environments/{environment_id}",
                     headers={"X-Request-Id": request_id},
-                    timeout=60,
+                    timeout=request_timeout,
                 )
-            except _CREATE_RETRYABLE_ERRORS as exc:
+            except _DELETE_RETRYABLE_ERRORS as exc:
                 last_error = exc
             else:
                 # Treat 404 as a successful idempotent teardown.
@@ -651,27 +708,37 @@ class EnvironmentClient:
                     raise error
                 last_error = _RetryableHTTPStatus(error)
 
-            if attempt >= _DELETE_MAX_ATTEMPTS:
+            if attempts >= max_attempts:
+                break
+            backoff = _DELETE_RETRY_BACKOFF_SECONDS * (2 ** min(attempts - 1, 5))
+            if deadline is None:
+                backoff = min(backoff, _DELETE_MAX_BACKOFF_SECONDS)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                backoff = min(backoff, _DELETE_MAX_BACKOFF_SECONDS, remaining)
+            if backoff <= 0:
                 break
             logger.warning(
-                "environment delete transport error; retrying request_id=%s environment_id=%s attempt=%d/%d error=%s",
+                "environment delete transport error; retrying request_id=%s environment_id=%s attempt=%d error=%s",
                 request_id,
                 environment_id,
-                attempt,
-                _DELETE_MAX_ATTEMPTS,
+                attempts,
                 last_error,
             )
-            time.sleep(_DELETE_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+            time.sleep(backoff)
 
+        if grace_period_seconds == 0:
+            summary = f"delete {environment_id} failed after {attempts} attempts"
+        else:
+            summary = (
+                f"delete {environment_id} result uncertain after {attempts} attempts "
+                "within the delete wait budget"
+            )
         raise EnvironmentError(
             (
-                f"delete "
-                f"{environment_id}"
-                f" failed after "
-                f"{_DELETE_MAX_ATTEMPTS}"
-                f" attempts (requestId="
-                f"{request_id}"
-                f"): "
+                f"{summary} (requestId={request_id}): "
                 f"{last_error}"
             ),
             request_id=request_id,

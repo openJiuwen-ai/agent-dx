@@ -1,6 +1,6 @@
 use adx_core::scheduling::{NODE_HOST_UUID_LABEL, NODE_INLINE_ACCESS_LABEL};
 use adx_process::{read_config, shutdown};
-use adx_protocol::control as pb;
+use adx_protocol::{capabilities, control as pb};
 use adx_transport::rpc::{RpcChannel, RpcClient};
 use adx_transport::tls::TlsFiles;
 use adxlet::resources::{PressureGate, PressurePolicy, PressureResources, ResourceSource};
@@ -544,7 +544,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         control = control.with_token(token)?;
     }
     if let Some((_, hub)) = &stream_setup {
-        control = control.with_stream(hub.clone());
+        let mode = config
+            .runtime_control
+            .as_ref()
+            .ok_or("runtime_control required")?
+            .auth_mode;
+        control = control.with_stream(hub.clone()).with_auth_mode(mode);
+        adx_observability::info!(
+            event = "runtime_control_configured",
+            auth_mode = mode.as_str(),
+            "effective runtime control authentication for new executions"
+        );
     }
     let readiness = ExecdReadiness::with_client(
         runtime.clone(),
@@ -677,6 +687,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .transpose()?;
     let registration = pb::RegisterNodeRequest {
+        capabilities: capabilities::advertised(capabilities::ADXLET),
         storage_mounts: Default::default(),
         node_id: config.node_id.clone(),
         node_address: config.advertised_address,
@@ -711,9 +722,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder = builder.tls_config(tls)?;
     }
     let server = builder
-        .add_service(pb::node_service_server::NodeServiceServer::new(
-            node_rpc.clone(),
-        ))
+        .add_service(
+            pb::node_service_server::NodeServiceServer::with_interceptor(
+                node_rpc.clone(),
+                capabilities::interceptor(capabilities::ADXLET),
+            ),
+        )
         .serve_with_incoming(adx_transport::rpc::server_tcp_incoming(listener)?);
     tokio::pin!(server);
     let admin = async {
@@ -792,7 +806,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut previous = None;
         loop {
             // sandboxd periodically probes Relay, so readiness may arrive after
-            // the first node report. Only advertise Access after both agree.
+            // the first node report. Only publish the runtime label after both agree.
             let classes = runtime.selective_egress_classes().await;
             let ready = match control.listener().await {
                 Ok(state) if !classes.is_empty() => {

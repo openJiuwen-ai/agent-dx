@@ -1,4 +1,5 @@
 //! Lifecycle work is driven by control observations, backend exits and owned deadlines.
+use super::snapshots::SnapshotRollback;
 use super::*;
 use adx_core::runtime::{RuntimeIdentity, RuntimePhase, RuntimeStatus};
 use std::{future::Future, pin::Pin};
@@ -17,6 +18,7 @@ pub(super) struct LifecycleEvents {
     pub(super) reactivate_route: bool,
     pub(super) runtime_fence: RuntimeFence,
     workload: Option<PendingWorkload>,
+    pub(super) snapshot_rollback: Option<SnapshotRollback>,
 }
 #[derive(Clone, Copy)]
 enum Disconnect {
@@ -162,7 +164,10 @@ impl Controller {
                 .map(|check| self.events.retry.map_or(check, |retry| check.max(retry)));
         }
         let reopen_idle = self.record.state == EnvironmentState::Running && self.events.reopen_idle;
-        if self.services.runtime_control.is_none() && !reopen_idle {
+        if self.services.runtime_control.is_none()
+            && !reopen_idle
+            && self.events.snapshot_rollback.is_none()
+        {
             return runtime_check
                 .map(|check| self.events.retry.map_or(check, |retry| check.min(retry)));
         }
@@ -300,6 +305,9 @@ impl Controller {
     }
 
     pub(super) async fn control_observed(&mut self, status: Option<RuntimeStatus>) -> Result<()> {
+        if self.planned_termination.is_some() {
+            return Ok(());
+        }
         let Some(status) = status else {
             self.control_disconnected();
             return Ok(());
@@ -322,7 +330,15 @@ impl Controller {
             return self.unexpected_exit().await;
         }
         self.remember_workload(&status);
+        let revision = status.revision;
         self.events.runtime = Some(status);
+        // Status replies also wake this observer. Only a new session or revision
+        // can bypass the normal lifecycle backoff.
+        if matches!(self.events.snapshot_rollback, Some(SnapshotRollback::Confirm(previous))
+            if self.connected_control_session().map(|session| (session, revision)) != previous)
+        {
+            self.reconcile_snapshot_rollback().await?;
+        }
         self.continue_workload().await?;
         self.update_idle();
         Ok(())
@@ -572,6 +588,7 @@ impl Controller {
             self.expire_checkpoint(now).await?;
         }
         if self.record.state == EnvironmentState::Running {
+            self.reconcile_snapshot_rollback().await?;
             self.continue_workload().await?;
             if self.record.state != EnvironmentState::Running {
                 return Ok(());
@@ -589,35 +606,7 @@ impl Controller {
                     let demand = self.observed_demand;
                     match self.record.spec.lifecycle.idle_action {
                         adx_core::lifecycle::IdleAction::Delete => {
-                            if self
-                                .services
-                                .routes
-                                .quiesce(&self.record, &stamp.0, stamp.1)
-                                .await?
-                            {
-                                let control =
-                                    self.services.runtime_control.clone().ok_or_else(|| {
-                                        Error::Unavailable(
-                                            "idle barrier requires runtime control".into(),
-                                        )
-                                    })?;
-                                let barrier = control.quiesce_idle(&self.record, stamp.2).await;
-                                match barrier {
-                                    Ok(()) => {
-                                        self.operation_intent(
-                                            adx_core::observation::OperationIntent::Idle,
-                                        );
-                                        self.delete(false, None).await?;
-                                    }
-                                    Err(error) => {
-                                        self.events.reopen_idle = true;
-                                        self.recover_idle_admission().await?;
-                                        if error != Error::Conflict {
-                                            return Err(error);
-                                        }
-                                    }
-                                }
-                            }
+                            self.idle_delete(&stamp).await?;
                         }
                         adx_core::lifecycle::IdleAction::Pause => {
                             let policy =
@@ -756,16 +745,17 @@ impl Controller {
                 crate::EscalationMode::All => true,
             }
         };
-        let escalation = if eligible(options.escalate_checkpoint_storage, policy.storage)
-            && self.services.checkpoint.as_ref().is_some_and(|services| {
+        let shared = adx_core::lifecycle::CheckpointStorage::Shared;
+        let escalation = match &self.services.checkpoint {
+            Some(services) if eligible(options.escalate_checkpoint_storage, policy.storage) => {
                 services
                     .store
-                    .validate_policy(adx_core::lifecycle::CheckpointStorage::Shared)
-                    .is_ok()
-            }) {
-            Some(adx_core::lifecycle::CheckpointStorage::Shared)
-        } else {
-            None
+                    .validate_capture_policy(shared)
+                    .await
+                    .ok()
+                    .map(|()| shared)
+            }
+            _ => None,
         };
         let result = self
             .auto_pause(
@@ -800,8 +790,89 @@ impl Controller {
     /// Re-arms the idle admission after a quiesced route could not be
     /// reopened in line: the idle Delete path (quiesce barrier rejected)
     /// and the pressure pause path (reopen failed) share this recovery.
+    pub(super) async fn idle_delete(&mut self, stamp: &(String, u64, u64)) -> Result<()> {
+        // Both event-driven and tick-driven idle deletion must close Relay
+        // admission and the Execd idle gate before a graceful signal. A
+        // rejected or unconfirmed close leaves the runtime running.
+        let closed = match self
+            .services
+            .routes
+            .quiesce(&self.record, &stamp.0, stamp.1)
+            .await
+        {
+            Ok(closed) => closed,
+            Err(error) => {
+                if let Err(recovery) = self.reopen_idle_after_delete_failure().await {
+                    return Err(Error::Unavailable(format!(
+                        "{error}; idle admission recovery failed: {recovery}"
+                    )));
+                }
+                return Err(error);
+            }
+        };
+        if !closed {
+            return Ok(());
+        }
+        let Some(control) = self.services.runtime_control.clone() else {
+            if self.record.spec.lifecycle.termination_grace_period_seconds == 0 {
+                return self.accept_idle_delete().await;
+            }
+            let error = Error::Unavailable("idle barrier requires runtime control".into());
+            if let Err(recovery) = self.reopen_idle_after_delete_failure().await {
+                return Err(Error::Unavailable(format!(
+                    "{error}; idle admission recovery failed: {recovery}"
+                )));
+            }
+            return Err(error);
+        };
+        match control.quiesce_idle(&self.record, stamp.2).await {
+            Ok(()) => self.accept_idle_delete().await,
+            Err(error) => {
+                let cancelled = error == Error::Conflict;
+                if let Err(recovery) = self.reopen_idle_after_delete_failure().await {
+                    return Err(Error::Unavailable(format!(
+                        "{error}; idle admission recovery failed: {recovery}"
+                    )));
+                }
+                if cancelled {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn accept_idle_delete(&mut self) -> Result<()> {
+        self.operation_intent(adx_core::observation::OperationIntent::Idle);
+        match self.delete(DeleteMode::Idle).await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                if let Err(recovery) = self.reopen_idle_after_delete_failure().await {
+                    return Err(Error::Unavailable(format!(
+                        "{error}; idle admission recovery failed: {recovery}"
+                    )));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn reopen_idle_after_delete_failure(&mut self) -> Result<()> {
+        self.events.reopen_idle = true;
+        self.recover_idle_admission().await
+    }
+
     pub(super) async fn recover_idle_admission(&mut self) -> Result<()> {
         self.idle = None;
+        if self.record.state != EnvironmentState::Running
+            || self.planned_termination.is_some()
+            || self.retired
+            || self.authority_fenced
+        {
+            self.events.reopen_idle = false;
+            return Ok(());
+        }
         let _lease = self.services.execution(&self.record, "route").await?;
         // Without runtime control there is no idle barrier to reopen;
         // the routes admission alone restores.
@@ -820,6 +891,9 @@ impl Controller {
         &mut self,
         result: Result<adx_core::RuntimeFailure>,
     ) -> Result<()> {
+        if self.planned_termination.is_some() {
+            return Ok(());
+        }
         match result {
             Ok(failure) => {
                 self.record.failure = Some(failure);

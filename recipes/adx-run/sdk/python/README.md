@@ -101,9 +101,11 @@ here: its `ssh_address` / `ssh_identity` fields are accepted and unused.
    An established stream is never cut.
 4. **Nothing is auto-replayed.** `CreationDeferredError.retry_after_unix_ms`
    is the server's authoritative wait hint; retrying is explicit.
-5. **Fail-closed everywhere.** `plan()` replays the server's validation
+5. **Strict local validation.** `plan()` replays the server's validation
    rules locally, so an invalid configuration never produces a request;
-   unsupported capabilities raise instead of degrading.
+   unsupported capabilities raise instead of degrading. For `get_alias()` and
+   `put_alias()` responses, the SDK validates the revision and known version
+   and rule fields, and drops extra fields before a subsequent write.
 
 ## Security notes
 
@@ -112,11 +114,22 @@ inside the binding metadata (platform status quo). Business credentials
 belong in the per-request `Authorization` header, which the transport
 forwards untouched — never in instance parameters.
 
+## Template lifecycle hooks and deletion waits
+
+`TemplateDraft.lifecycle` mirrors the Template lifecycle fields, including
+`hooks` (`LifecycleHooks` with `LifecycleHook` pre-pause/post-resume entries)
+and `termination_grace_period_seconds`; `templates.publish()` validates and
+forwards them unchanged. Management writes, including `bindings.delete()`, are
+bounded by `ConnectionConfig.timeout_seconds` (default 60 seconds). A template
+termination grace period can be longer than that budget; an unconfirmed delete
+raises `OutcomeUnknownError` and leaves the binding in `Deleting`, so increase
+the request timeout and retry the same binding rather than creating a new one.
+
 ## Test scope
 
 `make -C recipes/adx-run sdk-test` (or `python -m unittest discover -s
 tests -v` from this directory on an interpreter that already has the
-dependencies) runs 371 tests, all local. The target is part of the recipe's
+dependencies) runs 377 tests, all local. The target is part of the recipe's
 `make check`; its `build/ci/sdk-deps.sh` builds a venv from the pinned set
 in `build/ci/sdk-requirements.txt` — offline from an `ADX_SDK_WHEELHOUSE`
 directory when one is configured, from the index otherwise. The

@@ -1,6 +1,9 @@
 //! Runtime cooperation and lifecycle requests. Storage is shared with Coordinator.
 pub use adx_checkpoint_storage::*;
-use adx_core::{EnvironmentRecord, Error, Result};
+use adx_core::{
+    runtime::{CheckpointPhase, RuntimePhase},
+    EnvironmentRecord, Error, Result,
+};
 use async_trait::async_trait;
 use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +47,21 @@ pub struct ResumeRequest {
     pub run_timeout_seconds: Option<u64>,
     pub operation_id: String,
     pub expected_revision: u64,
+}
+
+/// Capabilities confirmed by this Prepare reply survive a later disconnect.
+#[derive(Default)]
+pub struct PreparedCheckpoint {
+    pub supports_source_ip_control: bool,
+}
+
+#[derive(Clone)]
+pub struct PreparePlan {
+    pub operation_id: String,
+    pub idle_revision: Option<u64>,
+    pub hooks: Option<adx_core::lifecycle::LifecycleHooks>,
+    pub preparation_deadline_unix_millis: Option<u64>,
+    pub deadline: tokio::time::Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,31 +127,64 @@ pub trait CheckpointCooperation: Send + Sync {
             "checkpoint handoff observation unsupported".into(),
         ))
     }
-    async fn prepare(&self, record: &EnvironmentRecord, operation_id: &str) -> Result<()>;
-    async fn prepare_idle(
+    /// Single checkpoint preparation entry with its fixed phase deadline.
+    async fn prepare_plan(
         &self,
         record: &EnvironmentRecord,
-        operation_id: &str,
-        _revision: u64,
-    ) -> Result<()> {
-        self.prepare(record, operation_id).await
-    }
-    /// Caller guarantees the backend never started capture, either locally
-    /// or via an explicit rejection from the backend before dispatch.
-    async fn abort_unstarted(&self, record: &EnvironmentRecord, operation_id: &str) -> Result<()>;
-}
-#[async_trait]
-impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
-    async fn prepare_idle(
+        plan: PreparePlan,
+    ) -> Result<PreparedCheckpoint>;
+    /// Resolve a failed snapshot prepare before any backend dispatch. An error
+    /// leaves the outcome unknown and the original reservation in place.
+    async fn rollback_snapshot_prepare(
         &self,
         record: &EnvironmentRecord,
         id: &str,
-        revision: u64,
-    ) -> Result<()> {
-        let status = self.status(record).await?;
-        self.prepare_with_idle(record, id, status.revision, Some(revision))
+        deadline: tokio::time::Instant,
+    ) -> Result<RuntimePhase> {
+        self.abort_unstarted_until(record, id, deadline).await?;
+        Ok(RuntimePhase::Running)
+    }
+    /// Caller guarantees the backend never started capture, either locally
+    /// or via an explicit rejection from the backend before dispatch. Wait
+    /// until the original execution is Running again, bounded by deadline.
+    async fn abort_unstarted_until(
+        &self,
+        record: &EnvironmentRecord,
+        operation_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<()>;
+}
+
+/// Abort runs after the preparation budget may already have elapsed; keep a
+/// short independent recovery budget so an unstarted execution is not failed
+/// solely because preparation reached its deadline.
+pub(crate) fn abort_deadline(operation_timeout: std::time::Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now()
+        + operation_timeout.min(std::time::Duration::from_millis(
+            adx_core::runtime::MAX_ABORT_RECOVERY_BUDGET_MILLIS,
+        ))
+}
+#[async_trait]
+impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
+    async fn prepare_plan(
+        &self,
+        record: &EnvironmentRecord,
+        plan: PreparePlan,
+    ) -> Result<PreparedCheckpoint> {
+        let status = self.status_until(record, plan.deadline).await?;
+        let request = adx_core::runtime::PrepareCheckpoint {
+            idle_revision: plan.idle_revision,
+            hooks: plan.hooks,
+            preparation_deadline_unix_millis: plan.preparation_deadline_unix_millis,
+            identity: Self::identity(record),
+            operation_id: plan.operation_id,
+            expected_revision: status.revision,
+        };
+        self.prepare_request_until(record, request, plan.deadline)
             .await
-            .map(|_| ())
+            .map(|status| PreparedCheckpoint {
+                supports_source_ip_control: status.supports_source_ip_control,
+            })
     }
     async fn workload_status(
         &self,
@@ -164,7 +215,6 @@ impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
         self.finish_checkpoint(record, id, error).await.map(|_| ())
     }
     async fn resumed(&self, record: &EnvironmentRecord, id: &str) -> Result<()> {
-        use adx_core::runtime::{CheckpointPhase, RuntimePhase};
         if self.wait_resume_notification(record, id).await? {
             return Ok(());
         }
@@ -186,15 +236,50 @@ impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
-    async fn prepare(&self, record: &EnvironmentRecord, id: &str) -> Result<()> {
-        let status = self.status(record).await?;
-        self.prepare(record, id, status.revision).await.map(|_| ())
+    async fn rollback_snapshot_prepare(
+        &self,
+        record: &EnvironmentRecord,
+        id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<RuntimePhase> {
+        // Status is a fresh, identity-checked request. A rejected prepare or a
+        // successful guest-side rollback leaves no barrier for Abort to undo.
+        let mut status = self.status_until(record, deadline).await?;
+        if status.phase == RuntimePhase::Prepared
+            && status
+                .checkpoint
+                .as_ref()
+                .is_some_and(|cp| cp.operation_id == id && cp.phase == CheckpointPhase::Prepared)
+        {
+            // The abort reply itself may be lost after Execd released the guest.
+            status = match self
+                .abort_request_until(record, id, status.revision, Some(deadline))
+                .await
+            {
+                Ok(aborted) => aborted,
+                Err(_) => self.status_until(record, deadline).await?,
+            };
+        }
+        if status.phase == RuntimePhase::Running
+            && (status.failure.is_some()
+                || status.checkpoint.as_ref().is_some_and(|cp| {
+                    matches!(
+                        cp.phase,
+                        CheckpointPhase::Preparing | CheckpointPhase::Prepared
+                    )
+                }))
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(status.phase)
     }
-    async fn abort_unstarted(&self, record: &EnvironmentRecord, id: &str) -> Result<()> {
-        let status = self.status(record).await?;
-        self.abort_unstarted(record, id, status.revision)
-            .await
-            .map(|_| ())
+    async fn abort_unstarted_until(
+        &self,
+        record: &EnvironmentRecord,
+        id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.abort_unstarted_before(record, id, deadline).await
     }
 }
 
@@ -207,6 +292,19 @@ pub(crate) struct CheckpointServices {
 mod pause_request_storage_tests {
     use super::*;
     use adx_core::lifecycle::{CheckpointStorage, RetentionPolicy};
+
+    #[test]
+    fn abort_deadline_is_bounded_for_sufficient_and_expired_preparation_budgets() {
+        let now = tokio::time::Instant::now();
+        let long = abort_deadline(std::time::Duration::from_secs(30));
+        let after = tokio::time::Instant::now();
+        assert!(long > now);
+        assert!(long <= after + std::time::Duration::from_secs(5));
+        let short = abort_deadline(std::time::Duration::from_millis(800));
+        let after = tokio::time::Instant::now();
+        assert!(short > now);
+        assert!(short <= after + std::time::Duration::from_millis(800));
+    }
 
     fn request(storage: Option<CheckpointStorage>) -> PauseRequest {
         PauseRequest {

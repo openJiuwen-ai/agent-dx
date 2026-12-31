@@ -33,6 +33,7 @@ fn build(
                 let (capacity_devices, allocatable_devices) =
                     state.scheduler.node_devices(&node.node.id)?;
                 Some(pb::NodeEndpoint {
+                    capabilities: state.live.get(&node.node.id)?.report.capabilities.clone(),
                     node_id: node.node.id.clone(),
                     address: node.address.clone(),
                     relay_address: node.proxy_address.clone(),
@@ -137,6 +138,38 @@ pub(super) fn subscribe(
 mod tests {
     use super::*;
     use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn capabilities_follow_only_the_current_live_report() {
+        use pb::coordinator_service_server::CoordinatorService;
+        let (_redis, rpc) = crate::rpc::inspect_node_tests::fixture(false).await;
+        rpc.0
+            .state
+            .lock()
+            .await
+            .live
+            .get_mut("node")
+            .unwrap()
+            .inspected = true;
+        for (sequence, advertised) in [(2, vec!["inline-access-v1".to_owned()]), (3, vec![])] {
+            let mut heartbeat = node_failure_tests::report("node");
+            heartbeat.heartbeat_sequence = sequence;
+            heartbeat.capabilities.clone_from(&advertised);
+            rpc.register_node(node_failure_tests::request("node", heartbeat))
+                .await
+                .unwrap();
+            let mut state = rpc.0.state.lock().await;
+            let frame = build(&state, rpc.0.heartbeat_timeout).unwrap();
+            assert_eq!(frame.nodes[0].capabilities, advertised);
+            state.live.get_mut("node").unwrap().session = "replacement".into();
+            assert!(build(&state, rpc.0.heartbeat_timeout)
+                .unwrap()
+                .nodes
+                .is_empty());
+            state.live.get_mut("node").unwrap().session = "boot".into();
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated Redis; run control-rpc suite"]

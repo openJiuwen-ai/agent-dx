@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "src"))
@@ -23,7 +24,18 @@ from adx_run.errors import (  # noqa: E402
     TransportError,
     UnavailableError,
 )
-from adx_run.models import AliasRule, Resources, Service, TemplateDraft, TemplateRef  # noqa: E402
+from adx_run.models import (  # noqa: E402
+    AliasRule,
+    AliasSnapshot,
+    LifecycleHook,
+    LifecycleHooks,
+    LifecyclePolicy,
+    Resources,
+    Service,
+    TemplateDraft,
+    TemplateRef,
+    VersionWeight,
+)
 
 TOKEN = "tenant-token-abcdef0123456789"
 ENDPOINT = "https://gateway.example:8443"
@@ -93,6 +105,31 @@ class RequestShapeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.headers["x-trace-id"], "trace-req")
         self.assertEqual(json.loads(request.content), draft.to_json())
         self.assertEqual(template["version"], "1")
+
+    async def test_publish_template_preserves_lifecycle_hooks_and_grace(self):
+        gateway = MockGateway()
+        draft = replace(
+            make_draft(),
+            lifecycle=LifecyclePolicy(
+                hooks=LifecycleHooks(
+                    pre_pause=LifecycleHook(command=("/app/pre.sh",), timeout_seconds=10),
+                    post_resume=LifecycleHook(command=("/app/post.sh",), timeout_seconds=5),
+                ),
+                termination_grace_period_seconds=30,
+            ),
+        )
+        gateway.queue(
+            httpx.Response(200, json={"template": {**draft.to_json(), "version": "1"}})
+        )
+        client = make_client(gateway)
+        await client.publish_template(draft)
+        await client.close()
+        body = json.loads(gateway.requests[0].content)
+        self.assertEqual(body["lifecycle"], draft.lifecycle.to_json())
+        self.assertEqual(
+            body["lifecycle"]["hooks"]["pre_pause"]["exec"]["command"], ["/app/pre.sh"]
+        )
+        self.assertEqual(body["lifecycle"]["termination_grace_period_seconds"], 30)
 
     async def test_invalid_draft_never_reaches_the_network(self):
         gateway = MockGateway()
@@ -197,6 +234,47 @@ class AliasTests(unittest.IsolatedAsyncioTestCase):
         await client.close()
         self.assertEqual(snapshot.rules, (AliasRule(pattern="^vip-.*$", version="1"),))
         self.assertEqual(snapshot.to_json()["config"]["rules"], [{"pattern": "^vip-.*$", "version": "1"}])
+
+    async def test_alias_read_modify_write_across_gateway_versions(self):
+        version = {"version": "1", "weight": 1}
+        rule = {"pattern": "^vip-.*$", "version": "1"}
+        for get_extra, put_extra in [({"futureHint": 1}, {}), ({}, {"futureHint": 1})]:
+            with self.subTest(get_extra=get_extra):
+                gateway = MockGateway()
+                for revision, extra in [("5", get_extra), ("6", put_extra)]:
+                    config = {"seed": "s", "versions": [{**version, **extra}], "rules": [{**rule, **extra}], **extra}
+                    gateway.queue(httpx.Response(200, json={"alias": {"config": config, "revision": revision}}))
+                client = make_client(gateway)
+                try:
+                    current = await client.get_alias("assistant", "production")
+                    updated = await client.put_alias(
+                        "assistant", "production", seed=current.seed, versions=current.versions,
+                        rules=current.rules, expected_revision=current.revision,
+                    )
+                finally:
+                    await client.close()
+                self.assertEqual([r.method for r in gateway.requests], ["GET", "PUT"])
+                self.assertEqual(json.loads(gateway.requests[1].content), {
+                    "seed": "s", "versions": [version], "rules": [rule], "expected_revision": "5",
+                })
+                self.assertEqual(updated.revision, "6")
+                self.assertEqual(updated.to_json()["config"], current.to_json()["config"])
+                self.assertNotIn("futureHint", json.dumps(updated.to_json()))
+
+    def test_alias_snapshot_extensions_do_not_relax_known_fields_or_local_input(self):
+        for entry, key, valid, invalid in [
+            (VersionWeight, "versions", {"version": "1", "weight": 2}, {"weight": True}),
+            (AliasRule, "rules", {"pattern": "^vip-.*$", "version": "1"}, {"pattern": 2}),
+        ]:
+            extended = {**valid, "futureHint": 1}
+            with self.subTest(key=key):
+                with self.assertRaises(PlanValidationError):
+                    entry.from_json(extended)
+                for item in [None, {"futureHint": 1}, {**extended, **invalid}]:
+                    with self.assertRaises(PlanValidationError):
+                        AliasSnapshot.from_json({"revision": "5", "config": {key: [item]}})
+                with self.assertRaises(PlanValidationError):
+                    AliasSnapshot.from_json({"config": {key: [extended]}})
 
     async def test_put_alias_rules_are_omitted_cleared_or_replaced(self):
         gateway = MockGateway()

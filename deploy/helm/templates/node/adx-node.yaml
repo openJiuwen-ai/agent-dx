@@ -61,6 +61,9 @@ spec:
               not line.startswith('#') and len(line.split())==2);
               assert metrics.get('adx_node_ready',metrics.get('adx_node_accepting_allocations'))=='1';
               assert all(metrics.get(name)=='1' for name in ('adx_node_resource_observation_fresh','adx_node_device_observation_fresh'));
+              {{- if eq .Values.node.runtime_control_auth_mode "source_ip" }}
+              assert metrics.get('adxlet_runtime_control_auth_mode{mode="source_ip"}')=='1';
+              {{- end }}
               socket.create_connection(('127.0.0.1',17001),timeout=1).close()
           failureThreshold: 3
           initialDelaySeconds: 15

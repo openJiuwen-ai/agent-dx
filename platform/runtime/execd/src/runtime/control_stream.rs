@@ -24,16 +24,21 @@ impl ControlStreamConfig {
         else {
             return Ok(None);
         };
-        let token = std::env::var("ADX_RUNTIME_CONTROL_TOKEN")
-            .map_err(|_| Error::Invalid("runtime control token required".into()))?;
+        let token = match std::env::var("ADX_RUNTIME_CONTROL_TOKEN") {
+            Ok(token) => token,
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(_) => return Err(Error::Invalid("invalid runtime control token".into())),
+        };
         let config = Self { address, token };
         config.validate()?;
         Ok(Some(config))
     }
     fn validate(&self) -> Result<()> {
-        if !self.address.starts_with("http://") || self.token.len() != 64 {
+        if !self.address.starts_with("http://")
+            || (!self.token.is_empty() && self.token.len() != 64)
+        {
             return Err(Error::Invalid(
-                "node-local runtime control requires http address and execution credential".into(),
+                "invalid node-local runtime control address or credential".into(),
             ));
         }
         Endpoint::from_shared(self.address.clone())
@@ -137,8 +142,9 @@ async fn session(controller: Arc<Controller>, config: ControlStreamConfig) -> Re
                     Ok(ControlOperation::Quiesce { identity, activity_revision }) => controller.quiesce_idle(&identity, activity_revision),
                     Ok(ControlOperation::ReopenIdle { identity }) => controller.reopen_idle(&identity),
                     Ok(ControlOperation::Prepare(request)) => controller.prepare(request).await,
-                    Ok(ControlOperation::Abort(request)) => controller.abort_unstarted(&request.operation_id, &request.identity, request.expected_revision).await,
+                    Ok(ControlOperation::Abort(request)) => controller.abort_unstarted_with_deadline(&request.operation_id, &request.identity, request.expected_revision, request.abort_deadline_unix_millis).await,
                     Ok(ControlOperation::Finish(request)) => controller.finish_checkpoint(request),
+                    Ok(ControlOperation::BeginTermination(request)) => controller.begin_termination(request).await,
                     Err(_) => Err(Error::Invalid("invalid runtime control operation".into())),
                 };
                 let mut reply = pb::RuntimeReply { request_id: command.request_id, ..Default::default() };
@@ -317,5 +323,24 @@ mod tests {
         controller.reopen_idle(&identity).unwrap();
         controller.reopen_idle(&identity).unwrap();
         assert!(activity::try_enter(activity::ActivitySource::DirectHttp).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    #[test]
+    fn optional_control_token() {
+        for (token, valid) in [
+            (String::new(), true),
+            ("01".repeat(32), true),
+            ("short".into(), false),
+        ] {
+            let config = ControlStreamConfig {
+                address: "http://10.1.1.1:19003".into(),
+                token,
+            };
+            assert_eq!(config.validate().is_ok(), valid);
+        }
     }
 }

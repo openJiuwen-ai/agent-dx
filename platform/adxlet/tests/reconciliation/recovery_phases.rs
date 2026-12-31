@@ -438,6 +438,7 @@ async fn running_journal_restores_cpu_and_device_reservations_before_publication
     paused.runtime.ip = None;
     paused.checkpoint = Some(RestorePoint {
         origin: None,
+        supports_source_ip_control: false,
         recovery_profile: Default::default(),
         id: "checkpoint".into(),
         artifact: artifact.clone(),

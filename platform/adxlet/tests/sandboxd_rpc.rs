@@ -53,6 +53,7 @@ struct Server {
     list_unavailable: Arc<std::sync::atomic::AtomicBool>,
     wait_pending: bool,
     retry_reserved: Arc<Mutex<Vec<String>>>,
+    gate_checkpoint: bool,
     reject_capture: Arc<Mutex<Option<Status>>>,
 }
 impl Default for Server {
@@ -88,6 +89,7 @@ impl Default for Server {
             list_unavailable: Arc::default(),
             wait_pending: false,
             retry_reserved: Arc::default(),
+            gate_checkpoint: false,
             reject_capture: Arc::default(),
         }
     }
@@ -250,6 +252,10 @@ impl sandbox_service_server::SandboxService for Server {
             .lock()
             .unwrap()
             .push(format!("checkpoint:leave_running={}", r.leave_running));
+        if self.gate_checkpoint {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+        }
         if let Some(status) = self.reject_capture.lock().unwrap().take() {
             return Err(status);
         }
@@ -2180,6 +2186,76 @@ async fn node_startup_waits_when_sandboxd_socket_appears_late() {
 }
 
 #[tokio::test]
+async fn cancelled_capture_waiter_can_only_recover_its_own_wire_reply() {
+    for code in [
+        None,
+        Some(tonic::Code::FailedPrecondition),
+        Some(tonic::Code::DeadlineExceeded),
+    ] {
+        let server = Server {
+            gate_checkpoint: true,
+            ..Server::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        let adapter = adxlet::runtime_router::RuntimeRouter::new(Some(adapter), None).unwrap();
+        adapter
+            .start((&spec()).into(), "i-1", 1, &[])
+            .await
+            .unwrap();
+        server.entered.acquire().await.unwrap().forget();
+        if let Some(code) = code {
+            let mut status = Status::new(code, "preflight rejected");
+            status
+                .metadata_mut()
+                .insert("x-checkpoint-outcome", "not-started-v1".parse().unwrap());
+            *server.reject_capture.lock().unwrap() = Some(status);
+        }
+        let output = tempfile::tempdir().unwrap();
+        {
+            let capture = adapter.checkpoint_running("i-1", output.path(), Duration::from_secs(60));
+            tokio::pin!(capture);
+            tokio::select! {
+                result = &mut capture => panic!("returned before release: {result:?}"),
+                entered = server.entered.acquire() => entered.unwrap().forget(),
+            }
+        }
+        server.release.add_permits(1);
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            adapter.running_capture_reply("i-1", output.path()),
+        )
+        .await
+        .unwrap();
+        match code {
+            None => assert!(matches!(reply, Some(Ok(())))),
+            Some(tonic::Code::FailedPrecondition) => assert!(matches!(
+                reply,
+                Some(Err(adxlet::CaptureFailure::NotStarted(_)))
+            )),
+            _ => assert!(reply.is_none()),
+        }
+        assert!(adapter
+            .running_capture_reply("i-2", output.path())
+            .await
+            .is_none());
+        assert!(adapter
+            .running_capture_reply("i-1", &output.path().join("other"))
+            .await
+            .is_none());
+        assert_eq!(
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("checkpoint:"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn checkpoint_abort_requires_a_definitive_preflight_rejection() {
     use tonic::Code;
 
@@ -2323,7 +2399,7 @@ async fn assert_blocked_control_endpoint(mode: adx_core::execution::TrafficMode)
     let token = "12".repeat(32);
     let launch = adxlet::RuntimeLaunch {
         spec: &spec,
-        control_token: Some(&token),
+        control: adxlet::LaunchControl::Token(&token),
     };
     let request = start_request(
         launch,
@@ -2434,14 +2510,14 @@ async fn router_forwards_control_tokens_on_direct_start_and_restore() {
     let second = "ab".repeat(32);
     let launch = adxlet::RuntimeLaunch {
         spec: &spec,
-        control_token: Some(&first),
+        control: adxlet::LaunchControl::Token(&first),
     };
     let ip = router.start(launch, "i-1", 1, &[]).await.unwrap();
     assert_eq!(router.start(launch, "i-1", 1, &[]).await.unwrap(), ip);
     let checkpoint = tempfile::tempdir().unwrap();
     let restored = adxlet::RuntimeLaunch {
         spec: &spec,
-        control_token: Some(&second),
+        control: adxlet::LaunchControl::Token(&second),
     };
     let restored_ip = router
         .restore(restored, "i-2", 2, &[], checkpoint.path())
@@ -2454,8 +2530,20 @@ async fn router_forwards_control_tokens_on_direct_start_and_restore() {
             .unwrap(),
         restored_ip
     );
+    server.release.add_permits(2);
+    let source = adxlet::RuntimeLaunch {
+        spec: &spec,
+        control: adxlet::LaunchControl::SourceIp,
+    };
+    router.start(source, "i-3", 3, &[]).await.unwrap();
+    router
+        .restore(source, "i-4", 4, &[], checkpoint.path())
+        .await
+        .unwrap();
     let requests = server.starts.lock().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 4);
+    assert!(!requests[2].envs.contains_key("ADX_RUNTIME_CONTROL_TOKEN"));
+    assert_eq!(requests[3].envs["ADX_RUNTIME_CONTROL_TOKEN"], "");
     assert_eq!(requests[0].envs["ADX_RUNTIME_CONTROL_TOKEN"], first);
     assert_eq!(requests[1].envs["ADX_RUNTIME_CONTROL_TOKEN"], second);
 }
@@ -2507,7 +2595,7 @@ async fn blocked_restore_uses_target_node_control_endpoint_and_credential() {
         .restore_from(
             adxlet::RuntimeLaunch {
                 spec: &spec,
-                control_token: Some(&target_token),
+                control: adxlet::LaunchControl::Token(&target_token),
             },
             &target.runtime_id,
             target.ownership_generation,
@@ -2530,6 +2618,14 @@ async fn blocked_restore_uses_target_node_control_endpoint_and_credential() {
         serde_json::from_str::<RuntimeIdentity>(&request.envs["ADX_RESTORE_ORIGIN"]).unwrap(),
         source
     );
+    assert!(
+        request.envs["ADX_RESTORE_DEADLINE_UNIX_MILLIS"]
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    assert!(!request.envs.contains_key("ADX_RESTORE_POST_RESUME"));
+    assert!(!request.envs.contains_key("ADX_RESTORE_OPERATION_ID"));
     let traffic = request
         .network_policy
         .as_ref()
@@ -2562,6 +2658,68 @@ async fn blocked_restore_uses_target_node_control_endpoint_and_credential() {
     assert_eq!(peer.port_range.as_ref().unwrap().first, 19004);
     assert_eq!(peer.port_range.as_ref().unwrap().last, 19004);
     assert_eq!(traffic.rules.len(), 2);
+}
+
+#[tokio::test]
+async fn pause_restore_purpose_budget_and_post_hook_override_user_environment() {
+    let mut spec = spec();
+    let post_hook: adx_core::lifecycle::LifecycleHook = serde_json::from_value(serde_json::json!({
+        "exec": {"command": ["/app/post-resume.sh", "--ready"]},
+        "timeout_seconds": 5
+    }))
+    .unwrap();
+    spec.lifecycle.hooks = Some(adx_core::lifecycle::LifecycleHooks {
+        pre_pause: None,
+        post_resume: Some(post_hook.clone()),
+    });
+    for key in [
+        adx_core::runtime::RESTORE_DEADLINE_UNIX_MILLIS_ENV,
+        adx_core::runtime::RESTORE_OPERATION_ID_ENV,
+        adx_core::runtime::RESTORE_POST_RESUME_ENV,
+    ] {
+        spec.env.insert(key.into(), "spoofed".into());
+    }
+    let server = Server::default();
+    let (adapter, _harness) = connect(server.clone()).await;
+    let checkpoint = tempfile::tempdir().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    adapter
+        .restore_from_with_deadline(
+            (&spec).into(),
+            "i-2",
+            2,
+            &[],
+            adxlet::RestoreSource {
+                path: checkpoint.path(),
+                origin: None,
+                purpose: adx_core::runtime::RestorePurpose::Pause,
+                operation_id: Some("resume-1"),
+            },
+            deadline,
+        )
+        .await
+        .unwrap();
+    let starts = server.starts.lock().unwrap();
+    let request = &starts[0];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let deadline_unix = request.envs["ADX_RESTORE_DEADLINE_UNIX_MILLIS"]
+        .parse::<u64>()
+        .unwrap();
+    assert!(
+        deadline_unix > now && deadline_unix <= now + 15_000,
+        "{deadline_unix} {now}"
+    );
+    assert_eq!(request.envs["ADX_RESTORE_OPERATION_ID"], "resume-1");
+    assert_eq!(
+        serde_json::from_str::<adx_core::lifecycle::LifecycleHook>(
+            &request.envs["ADX_RESTORE_POST_RESUME"]
+        )
+        .unwrap(),
+        post_hook
+    );
 }
 
 #[tokio::test]
@@ -3516,6 +3674,23 @@ async fn execd_bind_create_restore_and_session_measurements() {
 #[tokio::test]
 #[ignore = "requires root and ADX_EXECD_FIXTURE"]
 async fn historical_execd_survives_restore_recapture_and_restart() {
+    use adx_core::ControlAuthMode::{SourceIp, Token};
+    for (previous, target, expected) in [
+        (Token, Token, Token),
+        (Token, SourceIp, Token),
+        (SourceIp, SourceIp, SourceIp),
+        (SourceIp, Token, Token),
+    ] {
+        historical_execd_restart(previous, target, expected).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn historical_execd_restart(
+    previous: adx_core::ControlAuthMode,
+    target: adx_core::ControlAuthMode,
+    expected: adx_core::ControlAuthMode,
+) {
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
     let fixture = PathBuf::from(std::env::var("ADX_EXECD_FIXTURE").unwrap());
     let root = fixture.join("B");
@@ -3535,6 +3710,10 @@ async fn historical_execd_survives_restore_recapture_and_restart() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
     }
     let config = Config {
+        env: HashMap::from([(
+            "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+            "http://10.0.0.1:19003".into(),
+        )]),
         execd_cache_bytes: 512 * 1024 * 1024,
         runtime_profile: Some(serde_json::from_value(serde_json::json!({
             "rootfs":{"runtime_class":"runsc","type":"local","path":rootfs},
@@ -3555,23 +3734,29 @@ async fn historical_execd_survives_restore_recapture_and_restart() {
     let mut old = current.clone();
     old.runtime_profile.as_mut().unwrap().bootstrap.root = history.display().to_string();
     assert_eq!(adapter.recovery_labels()["ADX_RECOVERY_EXECD_SHA256"], b);
-    assert!(adapter
-        .start((&old).into(), "reject", 1, &[])
-        .await
-        .is_err());
-    adapter
-        .start((&current).into(), "new", 1, &[])
-        .await
-        .unwrap();
-    adapter.remove("new").await.unwrap();
-    server.release.add_permits(1);
     old.lifecycle.restart = Some(adx_core::lifecycle::RestartPolicy {
         max_attempts: 1,
         initial_backoff_seconds: 1,
         max_backoff_seconds: 1,
     });
+    let token = "07".repeat(32);
+    let launch = |spec| adxlet::RuntimeLaunch {
+        spec,
+        control: if previous.is_token() {
+            adxlet::LaunchControl::Token(&token)
+        } else {
+            adxlet::LaunchControl::SourceIp
+        },
+    };
+    assert!(adapter.start(launch(&old), "reject", 1, &[]).await.is_err());
+    adapter
+        .start(launch(&current), "new", 1, &[])
+        .await
+        .unwrap();
+    adapter.remove("new").await.unwrap();
+    server.release.add_permits(1);
     let ip = adapter
-        .restore((&old).into(), "i-2", 2, &[], &root)
+        .restore(launch(&old), "i-2", 2, &[], &root)
         .await
         .unwrap();
     let measured = adapter.recovery_profile(&old, None).unwrap();
@@ -3587,7 +3772,16 @@ async fn historical_execd_survives_restore_recapture_and_restart() {
     // Lose the restored execution before reconciliation. The policy must
     // start a fresh runtime with A, without replaying the checkpoint.
     *server.running.lock().unwrap() = false;
-    let node = lifecycle_node(adapter, &Arc::new(LifecycleHooks::default()));
+    let node = lifecycle_node(adapter, &Arc::new(LifecycleHooks::default()))
+        .with_runtime_control(
+            adxlet::runtime_control::RuntimeControlClient::new(1, Duration::from_secs(2))
+                .unwrap()
+                .with_stream(
+                    adxlet::control_stream::RuntimeControlHub::new(Duration::from_secs(2)).unwrap(),
+                )
+                .with_auth_mode(target),
+        )
+        .unwrap();
     let assignment = Assignment {
         generation: 2,
         ..lifecycle_assignment()
@@ -3596,7 +3790,10 @@ async fn historical_execd_survives_restore_recapture_and_restart() {
         spec: old.clone(),
         assignment: assignment.clone(),
         runtime: adx_core::Runtime {
-            control_token_hash: Some([1; 32]),
+            control_auth: previous,
+            control_token_hash: previous
+                .is_token()
+                .then(|| adx_protocol::runtime_stream::token_hash(&token)),
             id: "i-2".into(),
             ip: Some(ip),
         },
@@ -3624,11 +3821,23 @@ async fn historical_execd_survives_restore_recapture_and_restart() {
     let restarted = handle.sync().await.unwrap().record;
     assert_eq!(restarted.state, EnvironmentState::Running);
     assert_eq!(restarted.restart_attempts, 1);
+    assert_eq!(restarted.runtime.control_auth, expected);
     assert_ne!(restarted.runtime.id, "i-2");
     let starts = server.starts.lock().unwrap();
     assert_eq!(starts.len(), 3);
     assert!(starts[1].checkpoint_info.is_some());
     assert!(starts[2].checkpoint_info.is_none());
+    if expected.is_token() {
+        let fresh = &starts[2].envs["ADX_RUNTIME_CONTROL_TOKEN"];
+        assert!(fresh.len() == 64 && fresh != &token);
+        assert_eq!(
+            restarted.runtime.control_token_hash,
+            Some(adx_protocol::runtime_stream::token_hash(fresh))
+        );
+    } else {
+        assert!(!starts[2].envs.contains_key("ADX_RUNTIME_CONTROL_TOKEN"));
+        assert!(restarted.runtime.control_token_hash.is_none());
+    }
     for (request, path) in starts.iter().zip([&tree, &history, &history]) {
         assert_eq!(request.mounts.len(), 2);
         assert_eq!(

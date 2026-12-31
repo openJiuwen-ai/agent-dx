@@ -10,7 +10,7 @@ use crate::{
     workspace_affinity::WorkspaceAffinityResolver,
 };
 use adx_observability::trace;
-use adx_protocol::control as pb;
+use adx_protocol::{capabilities, control as pb};
 use adx_transport::rpc::{RpcChannel, RpcClient, SecurityMode};
 use adx_transport::tls::grpc_client_config;
 use auth_cache::AuthCache;
@@ -356,12 +356,14 @@ impl Clients {
         budget: Duration,
     ) -> Result<(pb::EnvironmentResult, &'static str), Status> {
         let budget = adx_transport::deadline::create_response_timeout(budget);
-        if request
-            .spec
-            .as_ref()
-            .is_some_and(|spec| spec.access.is_some())
-        {
-            self.require_inline_access(budget).await?;
+        let required = capabilities::execution_requirements(
+            request
+                .spec
+                .as_ref()
+                .is_some_and(|spec| spec.access.is_some()),
+        );
+        if !required.is_empty() {
+            self.require_capabilities(required, budget).await?;
         }
         if request.expected_assignment.is_none()
             && self.config.create_mode == crate::config::CreateMode::LocalFirst
@@ -395,11 +397,12 @@ impl Clients {
                 let mut client = pb::node_service_client::NodeServiceClient::new(
                     self.channel(&node.address).await?,
                 );
-                let mut request = trace::inject(pb::LocalEnvironmentCreateRequest {
+                let request = trace::inject(pb::LocalEnvironmentCreateRequest {
                     persist_claim: self.config.persist_local_claim,
                     create: Some(request),
                     node_session_id: node.session_id.clone(),
                 });
+                let mut request = capabilities::require(request, required)?;
                 request.set_timeout(budget);
                 let mut result = self
                     .rpc_with_timeout(
@@ -426,7 +429,11 @@ impl Clients {
     /// A create carrying inline access must not be sent to a Coordinator that
     /// would ignore the field or schedule it onto an old node. Unimplemented
     /// means the peer predates the capability query.
-    async fn require_inline_access(&self, budget: Duration) -> Result<(), Status> {
+    async fn require_capabilities(
+        &self,
+        required: &[&str],
+        budget: Duration,
+    ) -> Result<(), Status> {
         let response = self
             .with_primary_retry(budget, false, |timeout| async move {
                 let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
@@ -444,22 +451,19 @@ impl Clients {
             .await
             .map_err(|error| {
                 if error.code() == Code::Unimplemented {
-                    Status::failed_precondition(
-                        "Coordinator does not support inline access configuration",
-                    )
+                    Status::unimplemented("Coordinator does not support required capabilities")
                 } else {
                     error
                 }
             })?;
-        if response
-            .capabilities
+        if required
             .iter()
-            .any(|name| name == adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1)
+            .all(|name| response.capabilities.iter().any(|cap| cap == name))
         {
             Ok(())
         } else {
-            Err(Status::failed_precondition(
-                "Coordinator does not support inline access configuration",
+            Err(Status::unimplemented(
+                "Coordinator does not support required capabilities",
             ))
         }
     }
@@ -480,7 +484,13 @@ impl Clients {
                 let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
                     self.coordinator().await?,
                 );
-                let mut request = trace::inject(request);
+                let required = capabilities::execution_requirements(
+                    request
+                        .spec
+                        .as_ref()
+                        .is_some_and(|spec| spec.access.is_some()),
+                );
+                let mut request = capabilities::require(trace::inject(request), required)?;
                 request.set_timeout(timeout);
                 self.rpc_with_timeout(
                     "apiserver.create",

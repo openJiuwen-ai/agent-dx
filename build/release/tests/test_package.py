@@ -350,6 +350,7 @@ class PackageTests(unittest.TestCase):
             )
             self.assertEqual({p.name for p in (output / "bin").iterdir()}, shipped | {"redis-server", "redis-cli"})
             self.assertEqual(manifest["runtime_control"], "execution_token")
+            self.assertIn("source_ip", manifest["runtime_control_auth_modes"])
             self.assertNotIn("bin/adx-data-plane-forward", manifest["files"])
             self.assertNotIn("bin/afs-meta", manifest["files"])
             # The deployed worker consumes this packaged file, not a separate

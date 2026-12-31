@@ -280,7 +280,7 @@ Environment directory snapshot and large-delta transfer semantics are defined in
 
 ## Optional scaling controller
 
-[scaling.proto](scaling.proto) defines the optional field 17 of
+[scaling.proto](scaling.proto) defines the optional field 18 of
 `RegisterNodeRequest` and the controller-initiated `ScalingService`.
 The worker sends an immutable per-scan summary. Missing samples mean unknown.
 `CreateEnvironmentRequest` fields 9 and 10 carry the queue timeout source

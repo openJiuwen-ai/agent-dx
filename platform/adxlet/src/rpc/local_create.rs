@@ -1,4 +1,5 @@
 use super::*;
+use adx_protocol::capabilities;
 use adx_transport::deadline::remaining;
 use pb::claim_environment_response::Outcome;
 #[derive(Clone)]
@@ -168,16 +169,14 @@ impl NodeRpc {
                     Status::deadline_exceeded("create deadline exceeded during ownership claim")
                 })?,
                 async {
+                    let claim = capabilities::require(
+                        adx_observability::trace::inject(claim.clone()),
+                        capabilities::execution_requirements(spec.access.is_some()),
+                    )?;
                     if request.persist_claim {
-                        client
-                            .claim_environment(adx_observability::trace::inject(claim.clone()))
-                            .await
+                        client.claim_environment(claim).await
                     } else {
-                        client
-                            .reserve_local_environment(adx_observability::trace::inject(
-                                claim.clone(),
-                            ))
-                            .await
+                        client.reserve_local_environment(claim).await
                     }
                 },
             )
@@ -324,7 +323,15 @@ impl NodeRpc {
             Status::deadline_exceeded("create deadline exceeded before central scheduling")
         })?;
         let timeout = adx_transport::deadline::create_response_timeout(timeout);
-        let mut request = adx_observability::trace::inject(request);
+        let required = capabilities::execution_requirements(
+            request
+                .create
+                .as_ref()
+                .and_then(|c| c.spec.as_ref())
+                .is_some_and(|s| s.access.is_some()),
+        );
+        let mut request =
+            capabilities::require(adx_observability::trace::inject(request), required)?;
         request.set_timeout(timeout);
         tokio::time::timeout(timeout, client.forward_create(request))
             .await

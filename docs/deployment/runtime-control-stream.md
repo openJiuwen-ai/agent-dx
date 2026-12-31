@@ -4,19 +4,33 @@
 
 ```yaml
 runtime_control:
+  auth_mode: token
   listen: 10.231.16.1:19003
   advertised_address: http://10.231.16.1:19003
 ```
 
 上述地址是示例，应替换为**运行环境内可以访问的本节点 IPv4 地址**。当前固定 sandboxd 的网络策略使用 IPv4 CIDR，控制地址不接受域名或 IPv6，配置校验会直接拒绝。`127.0.0.1` 在独立网络命名空间的运行环境内指向运行环境本身，不能用作普通 Runtime 的回连地址。Kubernetes 可使用节点 Pod IP 或实际可达的宿主地址；网络策略、路由和防火墙需要允许 Runtime 到该节点的 TCP 19003。端口可改，但 advertised_address 必须与实际监听和转发一致。
 
-adxlet 为每次新执行生成独立的随机 Token，在调用后端前登记摘要，允许 Execd 在 Start 返回前完成认证并上报 Ready。节点无需配置或保存控制流主密钥。控制流凭证独立于管理员 API Key、Execd HTTP Token 和组件 mTLS 证书。
+## 执行认证
+
+默认使用 `token`。adxlet 为每次新执行生成独立的随机 Token，在调用后端前登记摘要，允许 Execd 在 Start 返回前完成认证并上报 Ready。节点无需配置或保存控制流主密钥。控制流凭证独立于管理员 API Key、Execd HTTP Token 和组件 mTLS 证书。
 
 adxlet 自动注入 `ADX_RUNTIME_CONTROL_ADDRESS` 和 `ADX_RUNTIME_CONTROL_TOKEN`，忽略普通请求中的同名值。恢复和冷重启使用新凭证。已发布的 Running 执行在 adxlet 重启时通过 Coordinator 权威记录中的 SHA-256 摘要接管。仅写入本地降级日志的执行仍按原有日志恢复流程处理。
 
-升级前应排空旧执行，Coordinator 与 adxlet 需同步升级。Coordinator 启动恢复时将缺少摘要的旧 Running 记录标为 Failed，不发布路由，保留原执行的资源占用直至清理确认。仅启动恢复允许处理这种记录，正常上报 Running 必须携带摘要。此处理不会删除旧 Environment 或创建同名环境。
+Token 模式下，Coordinator 启动恢复时将缺少摘要的旧 Running 记录标为 Failed，不发布路由，保留原执行的资源占用直至清理确认。仅启动恢复允许处理这种记录，正常上报 Running 必须携带摘要。此处理不会删除旧 Environment 或创建同名环境。
 
 发布包在 `manifest.json` 中通过 `runtime_control: execution_token` 声明执行级凭证。配套的 AgentOS 部署脚本据此清理托管的旧节点密钥。adxlet 接受并忽略旧配置中的 `runtime_control.key_file`，不读取或创建该文件。新部署可以省略该字段。
+
+### 可选的来源 IP 认证
+
+仅在平台确认每次执行独占一个可信 IPv4、其他沙箱无法使用该地址、执行停止前不会提前释放、控制连接直达本节点且源地址保持不变时，才可设置 `auth_mode: source_ip`。代理、SNAT、共享网络身份或需要进程级身份的部署应保持 Token。该模式信任整个沙箱，不能区分其中的进程，也不提供传输加密。Conch 使用宿主可见的 CNI 地址，Supervisor 使用隔离网络地址。
+
+新执行只注入控制地址，不注入控制 Token。节点等待后端返回地址，再验证已建立连接的对端。失败不会改用其他方式认证。接管沿用执行记录的模式。冷重启通常按节点配置选择，若继续使用历史版本的 Execd，只有上一执行已用来源 IP 且节点仍启用该模式时才免 Token。恢复和克隆重新分配身份、地址与凭证。仅在目标为 `source_ip` 且快照或恢复点记录了 Execd 的 `supports_source_ip_control` 能力时才使用来源 IP。旧快照或经旧写端重写而丢失能力的快照继续使用 Token。切换时更新 Execd 生效环境，历史快照内容不会被擦除。
+
+1. 先升级全部 Coordinator 和可能接管的备机，再更新 adxlet 和运行时镜像中的 Execd。保留 Token 配置完成第一轮部署。旧 Coordinator 会把没有摘要的来源 IP 执行当作异常记录。
+2. 确认发布包的 `manifest.json` 中 `runtime_control_auth_modes` 包含 `source_ip`，并核对实际镜像。旧包、缺失声明和旧 Execd 不满足新建执行的启用条件。旧版配置读取端可能忽略新字段。
+3. 逐节点启用，检查启动日志和指标 `adxlet_runtime_control_auth_mode{mode="source_ip"} 1`。创建一个新环境，确认 Running 记录有合法 IP、`control_auth=source_ip` 且无 `control_token_hash`，检查 Execd 环境中没有控制 Token，并通过 SDK 执行命令和删除。该指标仅描述节点对新执行的配置。
+4. 回退时先改回 Token，核对指标，排空或重新创建仍用来源 IP 的执行，再降级节点和 Coordinator。切换配置不会改写已有执行。严格禁用 Token 的部署须先清理缺少能力位的旧快照和恢复点，并排空仍绑定历史 Execd 的 Token 执行。
 
 使用 Local rootfs 的旧 checkpoint 可能没有恢复校验信息。sandboxd 恢复时若 runsc 明确报告 EROFS superblock 不匹配，ADX 返回快照不兼容，保留原环境供调用方处理。普通超时和传输失败仍按原有错误语义处理。
 
@@ -39,7 +53,7 @@ Execd 在阻塞线程池打开 checkpoint handoff 文件，通过本次 prepare 
 
 正常权威核对从 Coordinator 缓存取得目录，只比较记录归属和版本。运行时清单接管在节点启动或会话恢复时执行。活动、退出、健康失败和 checkpoint 请求由事件及实例截止时间推进，资源采样不推进生命周期。
 
-用户配置 deny-by-default 网络策略时，adxlet 保留到此节点 IPv4／控制 TCP 端口的系统规则，优先级为平台保留的最大值。创建和运行期策略更新均使用同一转换；stateless 策略也允许该端点的应答。其他目标、其他端口和用户 DNS 策略保持原限制。该例外不能由 SDK env 改写，仍需执行身份凭证认证。
+用户配置 deny-by-default 网络策略时，adxlet 保留到此节点 IPv4／控制 TCP 端口的系统规则，优先级为平台保留的最大值。创建和运行期策略更新均使用同一转换；stateless 策略也允许该端点的应答。其他目标、其他端口和用户 DNS 策略保持原限制。该例外不能由 SDK env 改写，仍需通过本次执行的控制流认证。
 
 SDK 所需的 Execd HTTP 端口（50090）及用户声明的公开 TCP 端口也保留系统规则。Execd HTTP 端口在 stateful 和 stateless 模式均按运行环境本地端口匹配双向流量，避免运行期策略更新切换连接状态的 generation 后丢弃既有控制连接的回包。用户声明的公开端口在 stateful 模式放行入站并由连接跟踪处理应答；stateless 模式匹配双向流量。系统规则不移除用户的全网段拒绝规则。全封禁模式仍允许这些平台必需通路，因此它的含义是限制普通网络流量，而非关闭所有管理访问。
 
@@ -78,4 +92,4 @@ The adxlet JSON configuration accepts optional `network_baseline: {"policy": ...
 
 `network_baseline.peer_aliases` optionally maps traffic-domain selectors to node-local IPv4 CIDRs, for example `{"ingress.node.invalid":"10.88.4.1/32"}`. An explicit request can use that logical domain as its traffic peer while its application connects to a separately supplied node address. The node resolves the alias before checking the same permission ceiling; direction, protocol, ports and priority remain constrained. Stored requests retain the logical peer, so restore uses the target node's mapping. Both alias maps compare DNS names case-insensitively and ignore a trailing dot. Equivalent keys must select the same CIDR; conflicting mappings fail validation. Alias resolution grants no DNS permission and an omitted request still grants no user traffic.
 
-`platform_ingress_sources` optionally restricts Execd, probe and workload-port ingress exceptions to IPv4 CIDRs. It requires stateful traffic. The Execd control port has a bidirectional exception bounded by the configured CIDRs, so in-flight control replies survive policy replacement and conntrack cleanup. Published workload ports retain ingress-only exceptions and use connection state for replies. Runtime-control keeps its exact destination exception and separate execution credentials. These settings apply to sandboxd only and leave generic defaults unchanged when absent. Sandboxd receives no host port publications. They do not install host firewall rules or establish an IPv6 or layer-2 isolation boundary.
+`platform_ingress_sources` optionally restricts Execd, probe and workload-port ingress exceptions to IPv4 CIDRs. It requires stateful traffic. The Execd control port has a bidirectional exception bounded by the configured CIDRs, so in-flight control replies survive policy replacement and conntrack cleanup. Published workload ports retain ingress-only exceptions and use connection state for replies. Runtime-control keeps its exact destination exception and per-execution authentication. These settings apply to sandboxd only and leave generic defaults unchanged when absent. Sandboxd receives no host port publications. They do not install host firewall rules or establish an IPv6 or layer-2 isolation boundary.
