@@ -1,14 +1,41 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+from packaging.version import Version
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
 class PythonImageTests(unittest.TestCase):
+    def test_wheelhouse_pins_satisfy_package_requirements(self):
+        pins = {}
+        for raw in (ROOT / 'build/images/python-requirements.txt').read_text().splitlines():
+            line = raw.partition('#')[0].strip()
+            if line:
+                name, version = line.split('==')
+                pins[canonicalize_name(name.strip())] = Version(version)
+
+        for package in ('platform/sdk/environment/python', 'tools/admin'):
+            metadata = tomllib.loads((ROOT / package / 'pyproject.toml').read_text())
+            for dependency in metadata['build-system']['requires'] + metadata['project']['dependencies']:
+                with self.subTest(package=package, dependency=dependency):
+                    required = Requirement(dependency)
+                    pin = pins.get(canonicalize_name(required.name))
+                    self.assertIsNotNone(pin, 'Pin the dependency in build/images/python-requirements.txt')
+                    self.assertIn(pin, required.specifier)
+
     def test_package_and_publish_jobs_share_verified_wheelhouse_digest(self):
         import yaml
 
@@ -29,15 +56,18 @@ class PythonImageTests(unittest.TestCase):
             wheels = Path(tmp)
             required = ROOT / 'build/images/python-requirements.txt'
             (wheels / 'requirements.txt').write_bytes(required.read_bytes())
-            command = (
-                'source .buildkite/python-env.sh; test "$PIP_NO_INDEX" = 1; t'
-                'est "$PIP_FIND_LINKS" = "$ADX_PYTHON_WHEELHOUSE"'
-            )
+            bash = shutil.which('bash')
+            self.assertIsNotNone(bash)
+            command = [
+                str(Path(bash).resolve()), '-c',
+                'source .buildkite/python-env.sh; test "$PIP_NO_INDEX" = 1; '
+                'test "$PIP_FIND_LINKS" = "$ADX_PYTHON_WHEELHOUSE"',
+            ]
             env = dict(os.environ, ADX_PYTHON_WHEELHOUSE=tmp)
-            run = subprocess.run(['bash', '-c', command], cwd=ROOT, env=env, capture_output=True, text=True)
+            run = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
             (wheels / 'requirements.txt').write_text('stale')
-            run = subprocess.run(['bash', '-c', command], cwd=ROOT, env=env, capture_output=True, text=True)
+            run = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
             self.assertNotEqual(run.returncode, 0)
             self.assertIn('rebuild', run.stderr)
 

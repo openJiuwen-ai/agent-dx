@@ -339,7 +339,7 @@ steps:
   - out/buildkite/logs/sdk-dockerd.log
   env:
     BUILDKITE_AGENT_NAME: agent-stack-k8s
-    ADX_SDK_TEST_IMAGE: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-python-build@sha256:12afbd81cde9ec5931c9db8aaf955720fdfd1e1e267545a44430ce79a4d81854
+    ADX_SDK_TEST_IMAGE: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-python-build@sha256:e5f46f049ff4468b202ec47e6dad9056663fa98c01158cb0202f5dddc6b8b67e
   plugins:
   - kubernetes:
       podSpec:
@@ -402,7 +402,7 @@ steps:
   - out/buildkite/logs/sdk-*.log
   env:
     BUILDKITE_AGENT_NAME: agent-stack-k8s
-    ADX_SDK_TEST_IMAGE: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-python-build@sha256:12afbd81cde9ec5931c9db8aaf955720fdfd1e1e267545a44430ce79a4d81854
+    ADX_SDK_TEST_IMAGE: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-python-build@sha256:e5f46f049ff4468b202ec47e6dad9056663fa98c01158cb0202f5dddc6b8b67e
   plugins:
   - kubernetes:
       podSpec:
@@ -756,7 +756,7 @@ steps:
         imagePullSecrets:
         - name: swr-pull-secret
         containers:
-        - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-python-build@sha256:12afbd81cde9ec5931c9db8aaf955720fdfd1e1e267545a44430ce79a4d81854
+        - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-python-build@sha256:e5f46f049ff4468b202ec47e6dad9056663fa98c01158cb0202f5dddc6b8b67e
           volumeMounts:
           - name: build-cache
             mountPath: /mnt/paas
@@ -809,7 +809,7 @@ steps:
         imagePullSecrets:
         - name: swr-pull-secret
         containers:
-        - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-python-build@sha256:12afbd81cde9ec5931c9db8aaf955720fdfd1e1e267545a44430ce79a4d81854
+        - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-python-build@sha256:e5f46f049ff4468b202ec47e6dad9056663fa98c01158cb0202f5dddc6b8b67e
           volumeMounts:
           - name: build-cache
             mountPath: /mnt/paas
