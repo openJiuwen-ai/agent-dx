@@ -261,6 +261,20 @@ class PipelineContracts(unittest.TestCase):
         self.assertIn("afs-build:\n\t$(CARGO) build --locked -p afs --bins", makefile)
         self.assertNotIn("--bins --examples", makefile)
 
+    def test_afs_build_jobs_default_and_override(self):
+        env = dict(_without_afs_environment(), ADX_BUILD_CACHE_ROOT="/tmp", ADX_CARGO_CACHE_KEY="fixture")
+        for key in ("JOBS", "MAKEFLAGS", "MAKEOVERRIDES", "CARGO"):
+            env.pop(key, None)
+        for options, core, afs in (([], "2", "1"), (["JOBS=3"], "3", "3")):
+            with self.subTest(options=options):
+                result = subprocess.run(
+                    [_executable("make"), "-n", "build", "afs-test", "ADX_WITH_AFS=1", *options],
+                    cwd=ROOT, env=env, capture_output=True, text=True, check=True,
+                )
+                builds = [line.split() for line in result.stdout.splitlines() if line.startswith("cargo build ")]
+                self.assertEqual([cmd[cmd.index("-j") + 1] for cmd in builds], [core, afs])
+                self.assertIn(f"-j {afs} -- --test-threads={core}", result.stdout)
+
     def test_platform_release_passes_make_afs_mode_to_release_builder(self):
         makefile = (ROOT / "Makefile").read_text()
         release_recipes = [
@@ -471,6 +485,8 @@ class PipelineContracts(unittest.TestCase):
         self.assertIn("build-afs", steps)
         self.assertEqual(steps["build-afs"]["if"], 'build.env("ADX_WITH_AFS") == "1"')
         self.assertEqual(steps["build-afs"]["env"]["ADX_WITH_AFS"], "1")
+        for key in ("build-afs", "build-afs-arm64"):
+            self.assertNotIn("JOBS", steps[key]["env"])
         self.assertIn("sdk-package", steps)
         self.assertIn("sdk-package", steps["platform-build"]["depends_on"])
         self.assertNotIn("afs-gate", steps["platform-build"]["depends_on"])

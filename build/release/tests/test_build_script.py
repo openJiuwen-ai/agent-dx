@@ -14,7 +14,7 @@ SCRIPT = ROOT / "build/release/build.sh"
 
 class AfsBuildBoundaryTests(unittest.TestCase):
     def run_build(self, flag, host="x86_64-unknown-linux-gnu", legacy=None,
-                  hixl="0", stop_at_afs=False):
+                  hixl="0", stop_at_afs=False, jobs=None):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             tools = root / "tools"
@@ -50,6 +50,9 @@ class AfsBuildBoundaryTests(unittest.TestCase):
                 ADX_WITH_AFS=flag,
                 AFS_WITH_HIXL=hixl,
             )
+            env.pop("JOBS", None)
+            if jobs is not None:
+                env["JOBS"] = jobs
             if legacy is not None:
                 env[legacy] = "1"
             bash = shutil.which("bash", path=env["PATH"])
@@ -83,6 +86,13 @@ class AfsBuildBoundaryTests(unittest.TestCase):
                 self.assertEqual("--features" in arguments, enabled == "1")
                 if enabled == "1":
                     self.assertEqual(arguments[arguments.index("--features") + 1], "hixl")
+
+    def test_afs_release_build_jobs(self):
+        for jobs, expected in ((None, "1"), ("3", "3")):
+            with self.subTest(jobs=jobs):
+                result, _ = self.run_build("1", stop_at_afs=True, jobs=jobs)
+                self.assertEqual(result.returncode, 88, result.stderr)
+                self.assertIn(f" -j {expected} -p afs ", result.stdout)
 
     def test_invalid_component_flag_stops_before_build(self):
         result, built = self.run_build("yes")

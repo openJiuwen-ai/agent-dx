@@ -75,6 +75,8 @@ make rust-test
 make platform-release
 ```
 
+AFS 的 Cargo 编译默认使用 1 个并发任务。可用 `make afs-build JOBS=4` 或 `python3 build/ci/run.py afs --jobs 4` 覆盖默认值。
+
 显式文件系统入口：
 
 ```sh

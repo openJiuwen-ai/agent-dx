@@ -26,6 +26,11 @@ host=$(rustc -vV | sed -n 's/^host: //p')
 output="out/buildkite/components/$component"
 rm -rf "$output"
 mkdir -p "$output"
+if [[ $component == afs ]]; then
+  export JOBS=${JOBS:-1}
+  # The FUSE contract build invokes Cargo without an explicit -j.
+  export CARGO_BUILD_JOBS="$JOBS"
+fi
 jobs=${JOBS:-4}
 component_args=()
 rootfs_metadata=""

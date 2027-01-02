@@ -44,5 +44,5 @@ python3 -u -m unittest discover -s build/e2b -p 'test_*.py' -v \
   2>&1 | tee out/buildkite/logs/e2b-tooling-tests.log
 echo "--- :rust: Rust guideline gate"
 ADX_WITH_AFS="$ADX_WITH_AFS" ADX_AFS_ALL_FEATURES="$ADX_AFS_ALL_FEATURES" \
-  make rust-check JOBS="${JOBS:-4}" \
+  make rust-check JOBS="${JOBS:-4}" AFS_BUILD_JOBS="${JOBS:-1}" \
   2>&1 | tee out/buildkite/logs/rust-check.log
