@@ -11,11 +11,20 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 
+#[cfg(all(
+    feature = "apiserver-jemalloc",
+    target_os = "linux",
+    target_env = "gnu"
+))]
+#[global_allocator]
+static API_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     adx_transport::install_crypto_provider();
     let _logging_guard = adx_observability::logging::init("adx-apiserver", true)
         .map_err(|_| "logging initialization failed")?;
+    adx_apiserver::allocator::initialize()?;
     let config: Config = read_config()?;
     config.validate()?;
     let clients = Clients::new(config.clone())?;
