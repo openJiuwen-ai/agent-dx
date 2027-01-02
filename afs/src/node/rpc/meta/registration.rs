@@ -156,6 +156,56 @@ pub(super) fn checked_registration_readiness(
     Ok(registration)
 }
 
+/// Tells Meta that this session is leaving on purpose, so the node is offline
+/// at once instead of when its lease runs out.
+///
+/// Best effort: by the time it is called the node has already stopped serving
+/// and released what it held, so a Meta that cannot be reached is only a
+/// slower offline detection, which the lease still provides. The caller bounds
+/// the wait. A reply that the session was already offline is a success.
+pub async fn unregister_node(
+    endpoint: &str,
+    node_id: &str,
+    session_id: &str,
+    timeout: Duration,
+    tls: TlsConfig,
+) -> Result<()> {
+    static UNREGISTER_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    let config = GrpcConfig {
+        connect_timeout: timeout,
+        request_timeout: timeout,
+        ..Default::default()
+    };
+    let security = SecurityManager::new(tls)
+        .map_err(|e| Error::coded(CLIENT_ARGUMENT_INVALID, e.to_string()))?;
+    let endpoint = config.configure_client(
+        Endpoint::from_shared(security.endpoint_uri(endpoint))
+            .map_err(|e| Error::coded(CLIENT_ARGUMENT_INVALID, e.to_string()))?,
+    );
+    let channel = security
+        .connect(endpoint)
+        .await
+        .map_err(|error| match error {
+            afs_transport::GrpcError::Transport(source) => map_registration_connect_error(source),
+            other => Error::coded(CLIENT_ARGUMENT_INVALID, other.to_string()),
+        })?;
+    let mut client = MetaClient::new(afs_tracing::traced_channel(channel));
+    client
+        .unregister_node(UnregisterNodeRequest {
+            request_id: crate::clock::timed_request_id(format!(
+                "unregister-{}-{}",
+                session_id,
+                UNREGISTER_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+            )),
+            node_id: node_id.to_owned(),
+            session_id: session_id.to_owned(),
+            protocol_version: crate::format::version::NODE_META_PROTOCOL,
+        })
+        .await
+        .map_err(afs_transport::grpc::error_status::status_to_error)?;
+    Ok(())
+}
+
 /// 新 Node 会话注册完成之前不能挂载或服务 OwnerFs 根。
 pub async fn register_node(
     endpoint: &str,

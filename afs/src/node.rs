@@ -43,6 +43,7 @@ pub mod vfs;
 
 pub(crate) use readiness::current_visible_afs_mount_id_in_mountinfo;
 pub use readiness::{AfsMountIdentity, NodeReadiness, ReadinessObservation, sample_rdma_sysfs_at};
+pub use registration::SessionLiveness;
 // Only the OwnerFs outlet reads mountinfo lines outside `readiness`.
 #[cfg(feature = "ownerfs")]
 pub(crate) use readiness::parse_exact_mountinfo_line;
@@ -101,6 +102,9 @@ pub struct Node {
     pub observability: Observability,
     /// 每次进程启动生成的新会话，旧远端句柄不能跨此边界复用。
     pub session_id: String,
+    /// Whether the Meta session is still valid, by this Node's own clock.
+    /// Renewed by each successful heartbeat; a restarted Meta asks for it.
+    pub session_liveness: Arc<SessionLiveness>,
     pub readiness: Arc<NodeReadiness>,
     #[cfg(feature = "dfs")]
     pub read_work_metrics: metrics::work::ReadWorkMetrics,

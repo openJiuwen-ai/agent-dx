@@ -18,6 +18,11 @@ service NodeControl {
   rpc NegotiateData(NegotiateDataRequest) returns (NegotiateDataReply);
   rpc CloseData(CloseDataRequest) returns (CloseDataReply);
   rpc Ping(PingRequest) returns (PingReply);
+  // Meta asks a Node which session it is running, after a Meta restart lost
+  // the deadlines its heartbeats renewed in memory. Only a reply that names
+  // the session Meta has recorded for the Node, and echoes the challenge
+  // Meta made for this very enquiry, lets Meta restore the Node as live.
+  rpc ConfirmSession(ConfirmSessionRequest) returns (ConfirmSessionReply);
 }
 
 // OwnerFs only; registered in `ownerfs` builds.
@@ -168,6 +173,26 @@ message PingRequest {
 
 message PingReply {
   string payload = 1;
+}
+
+message ConfirmSessionRequest {
+  // Fresh for every enquiry, so an old reply cannot be replayed as a new one.
+  string challenge = 1;
+ }
+
+message ConfirmSessionReply {
+  string challenge = 1;
+  string node_id = 2;
+  // Empty when the Node is not registered with any Meta: it is then no
+  // session Meta should restore.
+  string session_id = 3;
+  uint64 lease_epoch = 4;
+  // How much longer the Node itself holds this session valid, judged on the
+  // Node's own clock from the heartbeats that succeeded so far. Zero when the
+  // Node has given the session up: its lease ran out without a heartbeat, or
+  // Meta refused it. Meta decides from this whether the session may be live
+  // again; the Node does not decide it.
+  uint64 session_valid_ms = 5;
 }
 
 message DfsOwnerOpenRequest {

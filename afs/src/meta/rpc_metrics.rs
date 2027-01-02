@@ -11,6 +11,7 @@ use tower::{Layer, Service};
 const META_RPCS: &[&str] = &[
     "afs.meta.v1.Meta/Ping",
     "afs.meta.v1.Meta/RegisterNode",
+    "afs.meta.v1.Meta/UnregisterNode",
     "afs.meta.v1.Meta/LookupNode",
     "afs.meta.v1.OwnerRoots/ReserveRoot",
     "afs.meta.v1.OwnerRoots/ActivateRoot",

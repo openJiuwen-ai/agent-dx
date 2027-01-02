@@ -11,6 +11,7 @@
 //! 集成测试链接产品库时没有 `cfg(test)`，所以留在产品代码里。
 
 pub mod dfs;
+mod node_recovery;
 pub mod owner_roots;
 pub mod rest;
 pub mod rpc;
@@ -34,6 +35,9 @@ pub struct Meta {
     #[doc(hidden)]
     pub test_peer_nodes_by_der: Arc<HashMap<Vec<u8>, String>>,
     pub enforce_peer_identity: bool,
+    /// How to connect to nodes, for the recovery enquiry made when Meta
+    /// starts. The same transport identity Meta uses to serve.
+    node_tls: Arc<afs_transport::grpc::TlsConfig>,
     watch_budget: Arc<watch::Budget>,
     management_nodes: Arc<std::sync::RwLock<HashMap<String, AdvertisedSession>>>,
 }
@@ -55,6 +59,7 @@ impl Meta {
             management_nodes: Default::default(),
             test_peer_nodes_by_der: Arc::new(HashMap::new()),
             enforce_peer_identity: false,
+            node_tls: Arc::new(afs_transport::grpc::TlsConfig::Disabled),
         }
     }
 
@@ -75,6 +80,7 @@ impl Meta {
             management_nodes: Default::default(),
             test_peer_nodes_by_der: Arc::new(HashMap::new()),
             enforce_peer_identity: false,
+            node_tls: Arc::new(afs_transport::grpc::TlsConfig::Disabled),
         }
     }
 
@@ -97,7 +103,15 @@ impl Meta {
             management_nodes: Default::default(),
             test_peer_nodes_by_der: Arc::new(test_peer_nodes_by_der),
             enforce_peer_identity,
+            node_tls: Arc::new(afs_transport::grpc::TlsConfig::Disabled),
         }
+    }
+
+    /// Sets how to reach nodes for the recovery enquiry, from the config Meta
+    /// serves with. Called once by `run` before the enquiry is made.
+    pub(crate) fn with_node_tls(mut self, tls: afs_transport::grpc::TlsConfig) -> Self {
+        self.node_tls = Arc::new(tls);
+        self
     }
 
     pub fn ping(&self, node_id: &str) -> Result<String, afs_error::Error> {
@@ -171,6 +185,53 @@ impl Meta {
             _ => None,
         })
     }
+
+    /// A Node's own clean departure. The session must still be the node's
+    /// current one; the transaction checks that itself, so a late or replayed
+    /// request cannot take a newer session of the same node offline.
+    ///
+    /// The node's current-session entry is then removed, which is what a
+    /// session expiring does, so the node is offline at once instead of after
+    /// the lease. The session's own record stays, as a departed session's
+    /// always does. This is a real state change and is persisted like any
+    /// other: after a Meta restart the node is offline without waiting again.
+    ///
+    /// Returns whether this request took the session offline. A session that
+    /// was already offline or superseded returns `false`, which is not an
+    /// error for the departing Node.
+    pub async fn unregister_node(
+        &self,
+        request: store::RequestKey,
+        node_id: &str,
+        session_id: &str,
+    ) -> afs_error::Result<bool> {
+        let store = self
+            .store
+            .as_deref()
+            .ok_or_else(store::unavailable_meta_store)?;
+        let mut leave = store::MetaTxn::new(request.clone(), store::StoreOperation::RegisterNode);
+        leave.conditions.extend([
+            store::TxnCondition::RequestAbsent(request.clone()),
+            store::TxnCondition::NodeSessionCurrent {
+                node_id: node_id.to_owned(),
+                session_id: session_id.to_owned(),
+            },
+        ]);
+        leave.mutations.extend([
+            store::TxnMutation::Delete(store::MetaKey::CurrentNodeSession {
+                node_id: node_id.to_owned(),
+            }),
+            store::TxnMutation::RecordRequestOutcome(store::RequestOutcome {
+                request,
+                operation: store::StoreOperation::RegisterNode,
+                result: store::OperationResult::Empty,
+            }),
+        ]);
+        match store.compare_and_commit(leave).await? {
+            store::TxnOutcome::Committed { .. } => Ok(true),
+            store::TxnOutcome::ConditionFailed { .. } => Ok(false),
+        }
+    }
 }
 /// 先恢复权威并初始化，再绑定两个端口并启动共享 Meta 的 gRPC 和 REST。
 pub async fn run(cfg: Config, obs: Observability) -> Result<(), BoxError> {
@@ -229,17 +290,25 @@ pub async fn run(cfg: Config, obs: Observability) -> Result<(), BoxError> {
     } else {
         None
     };
-    let state = Arc::new(Meta {
-        id: cfg.id.clone(),
-        observability: obs,
-        store,
-        owner_roots,
-        dfs,
-        watch_budget: watch::Budget::standard(),
-        management_nodes: Default::default(),
-        test_peer_nodes_by_der: Arc::new(HashMap::new()),
-        enforce_peer_identity,
-    });
+    let state = Arc::new(
+        Meta {
+            id: cfg.id.clone(),
+            observability: obs,
+            store,
+            owner_roots,
+            dfs,
+            watch_budget: watch::Budget::standard(),
+            management_nodes: Default::default(),
+            test_peer_nodes_by_der: Arc::new(HashMap::new()),
+            enforce_peer_identity,
+            node_tls: Arc::new(afs_transport::grpc::TlsConfig::Disabled),
+        }
+        .with_node_tls(cfg.tls_config()),
+    );
+    // The store is recovered and nothing is served yet: ask the nodes on
+    // record which session each runs, so a node that kept running through the
+    // restart is live again before it needs Meta.
+    state.recover_node_sessions().await;
     let grpc = tokio::net::TcpListener::bind(cfg.grpc_listen).await?;
     let rest = tokio::net::TcpListener::bind(cfg.rest_listen).await?;
     let admin_token = cfg
@@ -455,8 +524,13 @@ mod tests {
             let store = open_configured_store(&cfg).await.unwrap().unwrap();
             let first = store::RequestKey::new("settings", "first");
             let second = store::RequestKey::new("settings", "second");
-            for key in [first.clone(), second.clone()] {
-                store.register_node_session(key, p3_lease()).await.unwrap();
+            // Two real registrations, so two request outcomes are recorded.
+            // Re-registering one session is a pure heartbeat and records none.
+            for (index, key) in [first.clone(), second.clone()].into_iter().enumerate() {
+                store
+                    .register_node_session(key, p3_lease_n(index))
+                    .await
+                    .unwrap();
             }
             assert!(
                 store
@@ -554,7 +628,10 @@ mod tests {
         // An empty log needs no CURRENT until its first checkpoint/rotation.
         let initial_current = read_current(&root);
         store
-            .register_node_session(store::RequestKey::new("settings", "checkpoint"), p3_lease())
+            .register_node_session(
+                store::RequestKey::new("settings", "checkpoint"),
+                p3_lease_n(0),
+            )
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -582,7 +659,7 @@ mod tests {
             store
                 .register_node_session(
                     store::RequestKey::new("settings", format!("rotate-{id}")),
-                    p3_lease(),
+                    p3_lease_n(id + 1),
                 )
                 .await
                 .unwrap();
@@ -646,6 +723,17 @@ mod tests {
         }
     }
 
+    /// A registration that is a real change, so it is always recorded: each
+    /// call is a new session of the same node. Tests that need a series of
+    /// persisted registrations use it, because re-registering one session is
+    /// a pure heartbeat and is served from memory.
+    fn p3_lease_n(n: usize) -> store::NodeSessionLease {
+        store::NodeSessionLease {
+            session_id: format!("session-{n}"),
+            ..p3_lease()
+        }
+    }
+
     async fn p3_reopen_after_drop(cfg: &Config) -> Arc<dyn store::MetaStore> {
         // Store's existing commit task owns the log until it observes channel close.
         // Retry only that known lock-release race; never hide recovery failures.
@@ -704,6 +792,130 @@ mod tests {
             std::fs::read(wal).unwrap(),
             bytes,
             "retry must not append or renew"
+        );
+    }
+
+    /// A node that leaves on purpose is offline at once, and that is
+    /// persisted: a restarted Meta finds it offline without waiting for the
+    /// lease. A repeated or late request for a session that is no longer
+    /// current changes nothing.
+    #[tokio::test]
+    async fn unregister_takes_the_current_session_offline_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = p3_config(dir.path(), MetaStoreBackend::LocalFile);
+        let store = open_configured_store(&cfg).await.unwrap().unwrap();
+        let meta = Meta::with_store(
+            "unregister".into(),
+            Observability::new().unwrap(),
+            store.clone(),
+        );
+        meta.register_node(store::RequestKey::new("node-a", "register-a"), p3_lease())
+            .await
+            .unwrap();
+        assert!(meta.lookup_node("node-a").await.unwrap().is_some());
+
+        assert!(
+            meta.unregister_node(
+                store::RequestKey::new("node-a/session-a", "leave-a"),
+                "node-a",
+                "session-a",
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            meta.lookup_node("node-a").await.unwrap().is_none(),
+            "the node must be offline at once"
+        );
+
+        // The same request again, and one for a session that is not the
+        // node's current one, write nothing.
+        let records = store
+            .read(store::MetaRead::CurrentNodeSession {
+                node_id: "node-a".into(),
+            })
+            .await
+            .unwrap()
+            .revision;
+        assert!(
+            !meta
+                .unregister_node(
+                    store::RequestKey::new("node-a/session-a", "leave-a"),
+                    "node-a",
+                    "session-a",
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !meta
+                .unregister_node(
+                    store::RequestKey::new("node-a/session-z", "leave-z"),
+                    "node-a",
+                    "session-z",
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .read(store::MetaRead::CurrentNodeSession {
+                    node_id: "node-a".into(),
+                })
+                .await
+                .unwrap()
+                .revision,
+            records
+        );
+        drop(meta);
+        drop(store);
+
+        let reopened = p3_reopen_after_drop(&cfg).await;
+        let meta = Meta::with_store("unregister".into(), Observability::new().unwrap(), reopened);
+        assert!(
+            meta.lookup_node("node-a").await.unwrap().is_none(),
+            "a restarted Meta must still find the node offline"
+        );
+    }
+
+    /// A late departure of an old session cannot take the node's newer
+    /// session offline.
+    #[tokio::test]
+    async fn a_late_unregister_cannot_take_a_newer_session_offline() {
+        // Kept alive for the test: the directory goes when this is dropped.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_configured_store(&p3_config(dir.path(), MetaStoreBackend::LocalFile))
+            .await
+            .unwrap()
+            .unwrap();
+        let meta = Meta::with_store("late".into(), Observability::new().unwrap(), store);
+        for (index, session) in ["session-a", "session-b"].into_iter().enumerate() {
+            meta.register_node(
+                store::RequestKey::new("node-a", format!("register-{index}")),
+                store::NodeSessionLease {
+                    session_id: session.into(),
+                    ..p3_lease()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert!(
+            !meta
+                .unregister_node(
+                    store::RequestKey::new("node-a/session-a", "leave-too-late"),
+                    "node-a",
+                    "session-a",
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            matches!(
+                meta.lookup_node("node-a").await.unwrap(),
+                Some(session) if session.session_id == "session-b"
+            ),
+            "the newer session must stay online"
         );
     }
 

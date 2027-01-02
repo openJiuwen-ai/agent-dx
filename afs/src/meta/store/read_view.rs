@@ -322,6 +322,7 @@ impl MetaReadView {
             let value = state.entities.get(key);
             Ok(MetaSnapshot {
                 revision: value.map_or(state.revision, |entry| entry.revision),
+                // As persisted: callers use the record in `EntityEquals`.
                 entity: value.map(|entry| entry.entity.clone()),
                 request_outcome: None,
                 entities: Vec::new(),
@@ -336,6 +337,7 @@ impl MetaReadView {
                 state
                     .entities
                     .values()
+                    // As persisted: callers use the records in `EntityEquals`.
                     .map(|entry| entry.entity.clone())
                     .collect(),
             ))

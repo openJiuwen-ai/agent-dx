@@ -31,7 +31,7 @@ use crate::node::fuse;
 use crate::node::{background, vfs};
 use crate::{
     config::Config,
-    node::{Node, api},
+    node::{Node, api, rpc},
     runtime::{BoxError, Services},
 };
 #[cfg(feature = "dfs")]
@@ -66,6 +66,12 @@ pub(super) async fn serve_until_shutdown(
     } = resources;
     let pre_stop = async {
         let deadline = on_shutdown();
+        // The node is leaving: its session is over, so a restarted Meta must
+        // never restore it from a heartbeat's renewal, even if this unregister
+        // cannot be reached.
+        state.session_liveness.end();
+        #[cfg(test)]
+        record_shutdown_stage("session_ended");
         close_admission(state, &backends);
         // Leave Services its existing graceful and abort waits. A late signal
         // observation may leave no time to wait for exports before quarantine.
@@ -144,6 +150,26 @@ pub(super) async fn serve_until_shutdown(
         #[cfg(test)]
         record_shutdown_stage("dfs_drained");
     }
+    // The node has stopped serving and released what it held: give up its
+    // session, so Meta records it offline now rather than when the lease
+    // runs out. Heartbeats stopped with Services, so the lease still covers a
+    // Meta that cannot be reached; that only makes detection slower.
+    if let Err(error) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        rpc::meta::unregister_node(
+            cfg.meta_endpoint.as_deref().unwrap_or_default(),
+            &state.config.id,
+            &state.session_id,
+            std::time::Duration::from_millis(cfg.timeout_ms.min(5_000)),
+            cfg.tls_config(),
+        ),
+    )
+    .await
+    {
+        afs_logging::warn!("node.unregister_failed"; "error" => error.to_string());
+    }
+    #[cfg(test)]
+    record_shutdown_stage("unregistered");
     #[cfg(feature = "dfs")]
     let mut backends = backends;
     #[cfg(feature = "dfs")]

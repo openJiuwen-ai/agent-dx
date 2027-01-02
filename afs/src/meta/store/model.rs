@@ -125,6 +125,14 @@ impl NodeSession {
     pub fn is_live_at_unix_ms(&self, now_unix_ms: u64) -> bool {
         self.expires_at_unix_ms > now_unix_ms
     }
+
+    /// This session with its deadline zeroed, so two sessions compare equal
+    /// exactly when they agree on identity, epoch and every attribute and
+    /// differ, at most, in when they expire.
+    pub fn into_attributes(mut self) -> Self {
+        self.expires_at_unix_ms = 0;
+        self
+    }
 }
 
 /// Input used to create or renew a node session.

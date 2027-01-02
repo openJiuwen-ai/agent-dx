@@ -7,7 +7,7 @@ use std::{
 use afs::{
     config::{Cli, Config, DataMode, HixlDeviceConfig, Role},
     node::{
-        Node, NodeReadiness,
+        Node, NodeReadiness, SessionLiveness,
         api::rest,
         rpc::meta::{MetaPersistenceCapability, NodeRegistrationReadiness},
     },
@@ -43,6 +43,7 @@ fn node_with_readiness(config: Config, readiness: Arc<NodeReadiness>) -> Arc<Nod
         config,
         observability: Observability::new().unwrap(),
         session_id: "session-health-test".into(),
+        session_liveness: Arc::new(SessionLiveness::new()),
         readiness,
         #[cfg(feature = "ownerfs")]
         ownerfs: None,

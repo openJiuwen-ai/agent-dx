@@ -57,6 +57,7 @@ mod log_contract_tests;
 mod profile;
 #[cfg(feature = "meta-redis")]
 pub mod redis_log;
+mod renewals;
 mod state;
 use state::State;
 #[cfg(test)]
@@ -147,6 +148,24 @@ pub trait MetaStore: Send + Sync {
         request: RequestKey,
         lease: NodeSessionLease,
     ) -> MetaFuture<'_, TxnOutcome>;
+
+    /// Restores a node as live after a Meta restart, for `remaining` longer.
+    ///
+    /// `remaining` is what the node reported it still holds the session valid
+    /// for, so nothing is granted beyond what the node had before the
+    /// restart; a node that reported nothing is not passed here. Records
+    /// nothing: the session was recorded when the node registered, and this
+    /// only puts back the deadline the restart lost. Stores that keep no
+    /// renewals in memory do nothing.
+    fn confirm_node_session(
+        &self,
+        node_id: &str,
+        session_id: &str,
+        lease_epoch: u64,
+        remaining: Duration,
+    ) {
+        let _ = (node_id, session_id, lease_epoch, remaining);
+    }
 
     /// Scans durable roots for a restarted Home node. The result is only an
     /// input to OwnerFs local-catalog reconciliation; it does not by itself

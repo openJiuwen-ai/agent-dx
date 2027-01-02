@@ -35,9 +35,10 @@ use afs_protocol::meta::{
     RootCommand, RootCommandBatchCompacted, RootCommandBatchEvents, RootCommandBatchReply,
     RootCommandBatchUnsupported, RootCommandRecoveryCursor, RootCommandRecoveryReason,
     RootCommandType, RootLocation, RootReservation, RootRight as PbRootRight,
-    SyncDfsInodeMetadataReply, SyncDfsInodeMetadataRequest, UpdateRootQuotaReply,
-    UpdateRootQuotaRequest, ValidateDfsReplicaWriteReply, ValidateDfsReplicaWriteRequest,
-    ValidateRootAccessReply, ValidateRootAccessRequest, WatchRootCommandsRequest,
+    SyncDfsInodeMetadataReply, SyncDfsInodeMetadataRequest, UnregisterNodeReply,
+    UnregisterNodeRequest, UpdateRootQuotaReply, UpdateRootQuotaRequest,
+    ValidateDfsReplicaWriteReply, ValidateDfsReplicaWriteRequest, ValidateRootAccessReply,
+    ValidateRootAccessRequest, WatchRootCommandsRequest,
     dfs_meta_server::DfsMeta as DfsMetaService, meta_server::Meta as MetaService,
     owner_roots_server::OwnerRoots as OwnerRootsService,
 };

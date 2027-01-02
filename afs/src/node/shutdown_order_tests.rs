@@ -29,14 +29,20 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The sequence the test pins:
-/// 1. admission closes before Services stops;
+/// 1. the session ends and admission closes before Services stops;
 /// 2. the OwnerFs mount manager stops, then FUSE sessions are joined, so no new
 ///    kernel request can dirty a file;
-/// 3. DFS drains while its stores are still open;
+/// 3. DFS drains while its stores are still open, then the node gives up its
+///    Meta session;
 /// 4. ChunkStore background workers exit, then fetcher, Peer cache, external
 ///    verifier and write buffers; the local API goes last.
 fn expected_stages(ownerfs: bool, fuse: bool) -> Vec<&'static str> {
-    let mut stages = vec!["serving", "admission_closed", "services_stopped"];
+    let mut stages = vec![
+        "serving",
+        "session_ended",
+        "admission_closed",
+        "services_stopped",
+    ];
     if ownerfs {
         stages.push("ownerfs_mounts_stopped");
     }
@@ -48,6 +54,7 @@ fn expected_stages(ownerfs: bool, fuse: bool) -> Vec<&'static str> {
     }
     stages.extend([
         "dfs_drained",
+        "unregistered",
         "chunk_store_exited",
         "fetcher_stopping",
         "peer_cache_exited",

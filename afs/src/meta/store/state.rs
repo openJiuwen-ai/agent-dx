@@ -179,6 +179,11 @@ fn account_command_result(
 
 #[derive(Clone, Default)]
 pub(super) struct State {
+    /// Deadlines granted by pure heartbeats. Shared, never cloned with the
+    /// state's content and never serialized, so it is neither logged nor
+    /// checkpointed; a restored or replayed state starts with an empty one.
+    /// Conditions and reads both consult it, so they agree on liveness.
+    pub(super) renewals: Arc<super::renewals::Renewals>,
     /// Runtime recovery anchor (tip and writer term) paired with this
     /// immutable published state. It is framed by the backend, not duplicated
     /// in the business image.

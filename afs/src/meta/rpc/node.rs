@@ -161,6 +161,45 @@ impl MetaService for MetaRpc {
         )))
     }
 
+    async fn unregister_node(
+        &self,
+        request: Request<UnregisterNodeRequest>,
+    ) -> Result<Response<UnregisterNodeReply>, Status> {
+        let authenticated = authenticated_node_id(&self.0, &request)?;
+        let request = request.into_inner();
+        // The same admission as registration, before anything is read.
+        crate::format::check(
+            crate::format::FormatKind::NodeMetaProtocol,
+            format_args!("from node {:?}", request.node_id),
+            u64::from(request.protocol_version),
+        )
+        .map_err(afs_transport::grpc::error_status::error_to_status)?;
+        require_text(&request.request_id, "request_id")?;
+        require_text(&request.node_id, "node_id")?;
+        require_text(&request.session_id, "session_id")?;
+        if let Some(authenticated) = authenticated
+            && authenticated != request.node_id
+        {
+            return Err(permission_denied(format!(
+                "authenticated node {authenticated} does not match node_id {}",
+                request.node_id
+            )));
+        }
+        let offline = self
+            .0
+            .unregister_node(
+                request_key(
+                    format!("{}/{}", request.node_id, request.session_id),
+                    request.request_id,
+                ),
+                &request.node_id,
+                &request.session_id,
+            )
+            .await
+            .map_err(afs_transport::grpc::error_status::error_to_status)?;
+        Ok(Response::new(UnregisterNodeReply { offline }))
+    }
+
     async fn lookup_node(
         &self,
         request: Request<LookupNodeRequest>,

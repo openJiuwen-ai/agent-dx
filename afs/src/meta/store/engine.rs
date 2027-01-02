@@ -859,6 +859,93 @@ pub(super) fn unavailable(message: impl Into<String>) -> Error {
     Error::coded(afs_error::IO_UNAVAILABLE, message)
 }
 
+/// The node's current session when `lease` only renews it.
+///
+/// The durable path would record the session built from `lease` with the
+/// epoch the node already holds and the deadline `now + lease_ttl`. The
+/// registration is a pure heartbeat when that recorded session differs from
+/// the current one in its deadline only and the deadline is not shorter:
+/// every attribute is then unchanged, and no rule of the durable path would
+/// decide anything differently. Comparing the whole result, not a list of
+/// attributes, means an attribute this function does not name cannot be
+/// mistaken for a renewal.
+///
+/// Anything else is a real change and returns `None`, so it takes the durable
+/// path, where a new session, a changed attribute, a shorter lease and an
+/// expired session are handled by the existing rules.
+fn pure_heartbeat(
+    committed: &State,
+    request: &RequestKey,
+    lease: &NodeSessionLease,
+    now_ms: u64,
+) -> Option<NodeSession> {
+    // A request that was already decided is a retry of that decision, not a
+    // heartbeat. It takes the durable path unchanged, where it is answered
+    // with its recorded outcome and renews nothing.
+    if committed.requests.contains_key(request) {
+        return None;
+    }
+    let MetaEntity::NodeSession(current) = &committed
+        .entities
+        .get(&MetaKey::CurrentNodeSession {
+            node_id: lease.node_id.clone(),
+        })?
+        .entity
+    else {
+        return None;
+    };
+    let ttl_ms = u64::try_from(lease.lease_ttl.as_millis()).unwrap_or(u64::MAX);
+    let would_record = NodeSession {
+        node_id: lease.node_id.clone(),
+        session_id: lease.session_id.clone(),
+        grpc_addr: lease.grpc_addr.clone(),
+        data_addr: lease.data_addr.clone(),
+        rest_addr: lease.rest_addr.clone(),
+        nfs_addr: lease.nfs_addr.clone(),
+        ownerfs_enabled: lease.ownerfs_enabled,
+        storage_devices: lease.storage_devices.clone(),
+        // The epoch the durable path keeps for the same live session.
+        lease_epoch: current.lease_epoch,
+        expires_at_unix_ms: now_ms.saturating_add(ttl_ms),
+    };
+    let same_session = would_record.clone().into_attributes() == current.clone().into_attributes();
+    if !same_session {
+        return None;
+    }
+    // A pure heartbeat renews in memory and never brings a deadline forward,
+    // so a lease shorter than the deadline the session already holds is a real
+    // change, not a heartbeat: it takes the durable path, where the shorter
+    // deadline is recorded and the session expires as the node asked. This is
+    // the same "changed attribute persists" rule applied to the lease.
+    if now_ms.saturating_add(ttl_ms) < committed.renewals.deadline_for(current) {
+        return None;
+    }
+    // The deadline is what a renewal sets, so it is not compared: the renewal
+    // table never brings a deadline forward.
+    //
+    // A session that is not live cannot be renewed in memory. Whether it may
+    // be re-registered at all is the durable path's decision, which refuses
+    // an expired session id as it always has. Right after a Meta restart the
+    // renewals are gone and only the registration-time deadline is left, so a
+    // node registered more than a lease ago is not live until the recovery
+    // enquiry puts its session back (`node_recovery`); the node's next
+    // heartbeat then renews it as before.
+    let live = conditions::session_is_live(committed, current, now_ms);
+    live.then_some(current.clone())
+}
+
+/// How far a pure renewal extends the deadline: the requested lease. The
+/// renewal table keeps the later of this and the persisted deadline, so a
+/// shorter request can never shorten a session.
+fn session_deadline_extension(lease: &NodeSessionLease) -> u64 {
+    u64::try_from(lease.lease_ttl.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A lease as milliseconds, for a renewal granted without a request.
+fn session_deadline_extension_ttl(lease_ttl: &Duration) -> u64 {
+    u64::try_from(lease_ttl.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The error each request of a failed log group receives. A fencing refusal
 /// keeps `META_LOG_FENCED` (nothing was written; a newer writer owns the
 /// log); every other failure stays unavailable, as before.
@@ -920,6 +1007,10 @@ impl MetaStore for Store {
     }
 
     fn read(&self, read: MetaRead) -> MetaFuture<'_, MetaSnapshot> {
+        // The record is returned as persisted. Callers put it into
+        // `EntityEquals` conditions, which compare it with the persisted one,
+        // so the deadline a heartbeat renewed in memory must not be merged in
+        // here. Liveness is decided by `conditions::session_is_live`.
         Box::pin(async move { self.committed().await?.read(read) })
     }
 
@@ -945,17 +1036,136 @@ impl MetaStore for Store {
         self.visible.committed.load().log_cursor.term
     }
 
+    /// Restores a node as live after a Meta restart, for `remaining` longer.
+    ///
+    /// `remaining` is what the node reported it still holds the session valid
+    /// for, capped at one lease by the caller, so a node gets back no more
+    /// than it had before the restart. A node with nothing left to report is
+    /// not passed here. It writes nothing: the session was recorded when the
+    /// node registered, and this only puts back the deadline the restart lost.
+    fn confirm_node_session(
+        &self,
+        node_id: &str,
+        session_id: &str,
+        lease_epoch: u64,
+        remaining: Duration,
+    ) {
+        if remaining.is_zero() {
+            return;
+        }
+        if self.visible.poisoned.load(Ordering::Acquire) {
+            // A failed write may mean another Meta owns the log: this one
+            // must not keep nodes alive.
+            return;
+        }
+        let committed = self.visible.committed.load();
+        // The record is read here and must be the session that answered: a
+        // newer session registered in the meantime is not touched.
+        let Some(MetaEntity::NodeSession(session)) = committed
+            .entities
+            .get(&MetaKey::CurrentNodeSession {
+                node_id: node_id.to_owned(),
+            })
+            .map(|versioned| &versioned.entity)
+        else {
+            return;
+        };
+        if session.session_id != session_id || session.lease_epoch != lease_epoch {
+            return;
+        }
+        committed.renewals.renew(
+            node_id,
+            session_id,
+            lease_epoch,
+            now_unix_ms().saturating_add(session_deadline_extension_ttl(&remaining)),
+        );
+    }
+
     fn register_node_session(
         &self,
         request: RequestKey,
         lease: NodeSessionLease,
     ) -> MetaFuture<'_, TxnOutcome> {
         Box::pin(async move {
-            self.mutate(
-                Mutation::RegisterNode(request, lease),
-                InputPriority::Foreground,
-            )
-            .await
+            self.ensure_available()?;
+            // A pure heartbeat renews the same live session with unchanged
+            // attributes. It is served from memory before it reaches the
+            // commit queue, so it is never logged.
+            //
+            // Before it is answered, the log must still be held by this
+            // writer: a pure heartbeat writes nothing, so only an explicit
+            // probe can tell whether another Meta has taken the log over. If
+            // the backend refuses the probe, this Meta withdraws the renewal
+            // it was about to grant and does not answer, so an old Meta that
+            // lost etcd can never keep a node alive past its last durable
+            // write.
+            let committed = self.committed().await?;
+            let now_ms = now_unix_ms();
+            if let Some(session) = pure_heartbeat(&committed, &request, &lease, now_ms) {
+                if let Err(error) = self.backend.health().await {
+                    let _ = self.ensure_available();
+                    return Err(error);
+                }
+                committed.renewals.renew(
+                    &session.node_id,
+                    &session.session_id,
+                    session.lease_epoch,
+                    now_ms.saturating_add(session_deadline_extension(&lease)),
+                );
+                // The log may have been lost, or taken over by another Meta,
+                // while this heartbeat was being served. Such a Meta must not
+                // keep nodes alive, so the renewal is withdrawn again and the
+                // node learns that it has to re-register.
+                if let Err(error) = self.ensure_available() {
+                    committed.renewals.forget(&session.node_id);
+                    return Err(error);
+                }
+                return Ok(TxnOutcome::Committed {
+                    revision: committed.revision,
+                    outcome: RequestOutcome {
+                        request,
+                        operation: StoreOperation::RegisterNode,
+                        result: OperationResult::NodeSession(renewals::effective(
+                            &session,
+                            &committed.renewals,
+                        )),
+                    },
+                });
+            }
+            // Any other registration is a real change and takes the durable
+            // path. The node's memory renewal is left alone until that path
+            // has committed: a registration that fails, or turns out to be a
+            // retry of one already recorded, changes nothing about the
+            // session, and must not take its renewal away.
+            let lease_ms = session_deadline_extension(&lease);
+            let outcome = self
+                .mutate(
+                    Mutation::RegisterNode(request, lease),
+                    InputPriority::Foreground,
+                )
+                .await?;
+            // A committed registration may have put a new session in place,
+            // which the renewal on record must not stand in for. The node's
+            // current session is read back, since the durable path decides
+            // its id and epoch, and its renewal is set afresh: the
+            // registration is that session's first heartbeat.
+            if let TxnOutcome::Committed {
+                outcome:
+                    RequestOutcome {
+                        result: OperationResult::NodeSession(session),
+                        ..
+                    },
+                ..
+            } = &outcome
+            {
+                self.committed().await?.renewals.renew(
+                    &session.node_id,
+                    &session.session_id,
+                    session.lease_epoch,
+                    now_unix_ms().saturating_add(lease_ms),
+                );
+            }
+            Ok(outcome)
         })
     }
 
