@@ -11,6 +11,7 @@ import uuid
 from fixtures.common import Blocked, Case, sha256, write_json
 from fixtures.multivm import Cluster, validate
 from suites.operations import wait_read
+from tools import meta_history
 
 SEED = b"old build: confirmed before switch\n" * 8192
 AFTER = b"new build: written after switch\n" * 8192
@@ -577,10 +578,13 @@ def selected_cases(requested, *, same_commit=False):
         return (("ownerfs", "old_root_command"),)
     if requested == DFS_IN_PLACE_CASE:
         return (("dfs", "in_place_rollback"),)
+    if requested == meta_history.CASE:
+        return (("dfs", "meta_history_recovery"),)
     if requested == CATALOG_CASE:
         return CATALOG_CONTROL if same_commit else CATALOG_CASES
     raise ValueError(
-        f"expected {CATALOG_CASE}, {DFS_IN_PLACE_CASE}, ownerfs.version.old_root_command or an unset selector"
+        f"expected {CATALOG_CASE}, {DFS_IN_PLACE_CASE}, {meta_history.CASE}, "
+        "ownerfs.version.old_root_command or an unset selector"
     )
 
 
@@ -599,14 +603,16 @@ def exercise(config, old_inputs, new_inputs, output, *, selection=DEFAULT_CASES)
         entries.append(result)
         validate(config, [case])
         cluster = Cluster(config, old_inputs, case_output, case, "afs-test-" + uuid.uuid4().hex)
-        signal.alarm(480)
+        signal.alarm(480 + (meta_history.timeout() if case.id == meta_history.CASE else 0))
         try:
             if cluster.meta_store_toml != 'meta_store = "local-file"\n':
                 raise Blocked("version switching requires a private local-file Meta store")
             cluster.prepare(ownerfs_bind=False)
             for role in cluster.roles:
                 running_identity(cluster, role, old)
-            if suffix == "old_root_command":
+            if case.id == meta_history.CASE:
+                meta_history.exercise(cluster, new_inputs, new, result["phases"])
+            elif suffix == "old_root_command":
                 retained_command(cluster, new_inputs, new, result["phases"])
             elif suffix == "catalog_recovery":
                 catalog_recovery(cluster, old_inputs, new_inputs, old, new, result["phases"])
@@ -617,6 +623,8 @@ def exercise(config, old_inputs, new_inputs, output, *, selection=DEFAULT_CASES)
             else:
                 exercise_switch(cluster, old_inputs, new_inputs, old, new, result["phases"])
             if all(phase["status"] == "passed" for phase in result["phases"].values()):
+                if case.id == meta_history.CASE and set(result["phases"]) != set(meta_history.PHASES):
+                    raise AssertionError("incomplete Meta history phases")
                 result["status"] = "passed"
         except (InterruptedError, TimeoutError):
             raise

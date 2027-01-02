@@ -2237,20 +2237,40 @@ fn now_unix_ms() -> u64 {
 mod retention_tests {
     use super::*;
     use crate::meta::store::{HistoryLimits, NodeSessionLease, Store, journal::MemoryLog};
-    #[tokio::test]
-    async fn compacted_watch_resynchronizes_pending_commands_without_losing_new_events() {
-        let store = Arc::new(
-            Store::open_log_with_history(
-                Arc::new(MemoryLog::new(Default::default()).unwrap()),
-                HistoryLimits {
-                    event_count: 8,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap(),
-        );
-        let key = || RequestKey::new("node", crate::clock::timed_request_id(uuid_id()));
+
+    fn key() -> RequestKey {
+        RequestKey::new("node", crate::clock::timed_request_id(uuid_id()))
+    }
+
+    async fn command(store: &Store, key: RequestKey, id: &str) {
+        let mut txn = MetaTxn::new(key.clone(), StoreOperation::BeginRootRevocation);
+        txn.conditions
+            .push(TxnCondition::RequestAbsent(key.clone()));
+        txn.mutations.push(TxnMutation::Put(MetaEntity::RootCommand(
+            RootCommandRecord {
+                command_id: id.into(),
+                home_node_id: "n".into(),
+                home_session_id: "s".into(),
+                root_id: "root".into(),
+                root_epoch: 1,
+                old_access_generation: 1,
+                command_type: RootCommandType::RevokeAccess,
+            },
+        )));
+        txn.mutations.push(TxnMutation::RecordRequestOutcome(
+            super::super::store::RequestOutcome {
+                request: key,
+                operation: StoreOperation::BeginRootRevocation,
+                result: OperationResult::Empty,
+            },
+        ));
+        assert!(matches!(
+            store.compare_and_commit(txn).await.unwrap(),
+            TxnOutcome::Committed { .. }
+        ));
+    }
+
+    async fn seed_compacted_command(store: &Store) {
         store
             .register_node_session(
                 key(),
@@ -2268,34 +2288,7 @@ mod retention_tests {
             )
             .await
             .unwrap();
-        async fn command(store: &Store, key: RequestKey, id: &str) {
-            let mut txn = MetaTxn::new(key.clone(), StoreOperation::BeginRootRevocation);
-            txn.conditions
-                .push(TxnCondition::RequestAbsent(key.clone()));
-            txn.mutations.push(TxnMutation::Put(MetaEntity::RootCommand(
-                RootCommandRecord {
-                    command_id: id.into(),
-                    home_node_id: "n".into(),
-                    home_session_id: "s".into(),
-                    root_id: "root".into(),
-                    root_epoch: 1,
-                    old_access_generation: 1,
-                    command_type: RootCommandType::RevokeAccess,
-                },
-            )));
-            txn.mutations.push(TxnMutation::RecordRequestOutcome(
-                super::super::store::RequestOutcome {
-                    request: key,
-                    operation: StoreOperation::BeginRootRevocation,
-                    result: OperationResult::Empty,
-                },
-            ));
-            assert!(matches!(
-                store.compare_and_commit(txn).await.unwrap(),
-                TxnOutcome::Committed { .. }
-            ));
-        }
-        command(&store, key(), "old-pending").await;
+        command(store, key(), "old-pending").await;
         // Manually seeded commands need the same durable epoch floor that
         // normal root admission establishes before history can be retired.
         let bootstrap_key = key();
@@ -2342,6 +2335,22 @@ mod retention_tests {
             store.watch(StoreRevision(0), 16).await.unwrap(),
             WatchBatch::Compacted { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn compacted_watch_resynchronizes_pending_commands_without_losing_new_events() {
+        let store = Arc::new(
+            Store::open_log_with_history(
+                Arc::new(MemoryLog::new(Default::default()).unwrap()),
+                HistoryLimits {
+                    event_count: 8,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        seed_compacted_command(&store).await;
         let authority = StoreOwnerRootAuthority::new(store.clone());
         let RootCommandBatch::Events {
             commands,
@@ -2385,6 +2394,78 @@ mod retention_tests {
                 .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn compacted_watch_reopens_pending_commands_through_rpc() {
+        use crate::meta::rpc::OwnerRootsRpc;
+        use crate::meta::store::local_log::LocalLog;
+        use afs_protocol::meta::{
+            PollRootCommandBatchRequest, owner_roots_server::OwnerRoots,
+            root_command_batch_reply::Result::Events,
+        };
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let limits = HistoryLimits {
+            event_count: 8,
+            ..Default::default()
+        };
+        let log = Arc::new(LocalLog::open(dir.path(), Default::default()).unwrap());
+        let released = Arc::downgrade(&log);
+        let store = Store::open_log_with_history(log, limits).await.unwrap();
+        seed_compacted_command(&store).await;
+        drop(store);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while released.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("writer must release the original local log before reopen");
+
+        let log = Arc::new(LocalLog::open(dir.path(), Default::default()).unwrap());
+        let store = Arc::new(Store::open_log_with_history(log, limits).await.unwrap());
+        assert!(matches!(
+            store.watch(StoreRevision::ZERO, 16).await.unwrap(),
+            WatchBatch::Compacted { .. }
+        ));
+        let rpc = OwnerRootsRpc(Arc::new(crate::meta::Meta::with_store(
+            "reopened".into(),
+            crate::runtime::Observability::new().unwrap(),
+            store.clone(),
+        )));
+        let poll = |after_revision| {
+            rpc.poll_root_command_batch(tonic::Request::new(PollRootCommandBatchRequest {
+                node_id: "n".into(),
+                session_id: "s".into(),
+                after_revision,
+            }))
+        };
+        let mut cursor = 0;
+        for expected in ["old-pending", "after-reopen"] {
+            if cursor != 0 {
+                command(&store, key(), expected).await;
+            }
+            let Some(Events(batch)) = poll(cursor).await.unwrap().into_inner().result else {
+                panic!("expected command events from the recovered session");
+            };
+            assert_eq!(batch.start_revision, cursor);
+            assert_eq!(batch.commands.len(), 1);
+            let event = &batch.commands[0];
+            assert_eq!(event.command_id, expected);
+            assert!(event.revision > cursor && event.revision < batch.next_revision);
+            let access = event.access.as_ref().unwrap();
+            assert_eq!(access.root_id, "root");
+            assert_eq!(access.root_epoch, 1);
+            assert_eq!(access.home_session_id, "s");
+            cursor = batch.next_revision - 1;
+        }
+        let Some(Events(idle)) = poll(cursor).await.unwrap().into_inner().result else {
+            panic!("expected an idle follow-up");
+        };
+        assert!(idle.commands.is_empty());
+    }
+
     fn uuid_id() -> u64 {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

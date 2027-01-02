@@ -355,20 +355,33 @@ python3 afs/tests/run.py run --case 'ownerfs.basic.*' --case 'dfs.basic.*' \
 - `local-extended`：单VM执行额外OwnerFs对象身份/根创建竞争断言，供多机逻辑的本机定向诊断；不属于默认基础集合。
 - `s0-semantics`：DFS文件语义特征测试（A写，B/C经各自Node与FUSE读），断言**当前**行为：
   提交后新OPEN可见、已打开读者固定在open时的版本（决策4a，S1a-6起），新OPEN才看到新版本、
-  unlink已打开文件后数据仍可读、close后他人stat立即看到新长度和mtime、fsync/fdatasync成功、
+  unlink 并复用原名后旧 FD 仍读到原正文、close 后他人 stat 看到新长度和 mtime、
+  fsync 和 fdatasync 分别在写端关闭前由对端读回、
   文件锁不跨节点互斥（决策11本轮不支持）。按决策改变的断言在对应重构步骤中同步更新；不属于默认基础集合。
 - `posix-boundary`：DFS 的 POSIX 支持边界（R20），每项断言应用经真实内核挂载看到的结果，清单与归类见
   [AFS DFS 的 POSIX 支持边界](../../docs/architecture/afs-posix-boundary.md)；不属于默认基础集合。
-- `local-fault`：DFS 故障场景（28 个）：GC 参与者失联、S3 回收、坏副本上报与不交付、擦盘或第三节点
+- `local-fault`：DFS 故障场景（39 个）：GC 参与者失联、S3 回收、坏副本上报与不交付、擦盘或第三节点
   上的修复、R20 rename/追加、R76 写接纳、R75 长时间直读、R72 大目录、满盘 ENOSPC、R83 关闭后立即 rename、R82 新集群
   owner 读、Q08 巡检中重启、R12 副本被杀或挂起时的降级写、R18 SDK 客户端崩溃、S4-9 S3 删除者失联或卡住、S4-10 潜伏
   坏副本、R81 固定版本读者、S4-16 巡检、R16 Meta 在 Redis／etcd 上被杀、被 fence、后端丢失（判定见
   `faults/meta_backend_judge.py`）、R94 读者跨本机提交与他机提交后在 GC 下仍读到推进后的版本（写者正常关闭；写者未关而写租约
-  失效），以及 R84 的 strict 副本失联和本地暂存盘满，检查截止时间、后台日志上限和原文件恢复。每个用例停掉套件集群，
-  用 `faults/harness.sh` 在本机为 Meta 与至多两个 Node 建立独立网络命名空间，仅对本次临时桥增加 FORWARD 放行并在结束时删除，按节点 IP 生成证书和授权名单，由 `faults/` 中的阶段脚本
+  失效），以及 R84 的 strict 副本失联和本地暂存盘满，检查截止时间、后台日志上限和原文件恢复。套件负责准入和制品校验。
+  每个用例由 `faults/harness.sh` 在本机为 Meta 与各 Node 建立独立网络命名空间，仅对本次临时桥增加 FORWARD 放行并在结束时删除，按节点 IP 生成证书和授权名单，由 `faults/` 中的阶段脚本
   注入故障并判定；这是"复用 `Cluster`"原则的例外，因为 kill -9、擦盘、改坏副本、满盘、冻结 S3 连接不在 `Cluster`
   的能力内。需要 root；S3、Redis、etcd 场景需在环境文件写 `"fault_tools": {"minio", "redis_server", "redis_cli",
   "etcd"}` 的路径，缺失即 BLOCKED。单个用例最长约 25 分钟，运行时加 `--case-timeout 1800`。不属于默认基础集合。
+
+### 按场景选择跨节点和恢复测试
+
+本地组件在一个 worker 的挂载命名空间中共享挂载视图。各角色使用独立的网络命名空间、不同的非回环 IP，REST 保持回环监听。环境需提供 iproute2 的 `ip`、util-linux 的 `nsenter` 和 `unshare`，并支持私有网络命名空间、bridge 和 veth。`local-fault` 由故障脚本管理角色网络。
+
+使用现有 `check-env` 和 `run`，两次传入同一组 `--case` 或 `--suite` 以及相同环境和制品。用例的失败条件见[用例 Prompt](../../docs/testing/afs-case-prompts.md)。
+
+- `cluster-ownerfs-special` 使用独立 M/A/B namespace。工作区代次用例需要角色私有的挂载命名空间和挂载权限；Watch 用例在独占 local-file Meta 上推进历史水位。
+- `cluster-cache` 在 B 上启用有界原生读缓存。 `cluster-sdk` 需要与当前产品一同冻结并在 manifest 中绑定摘要的 `afs-bench`。
+- `cluster-performance` 要求 `--allow-performance` 和环境中的 `performance`，如 `{"bytes":16777216,"request_bytes":1048576}`。比较首读和重复读时，区分首个客户端请求与物理冷盘。耗时是观测值。
+- `dfs.fault.proxy_writer_owner_crash` 由 C 接管。 `dfs.fault.proxy_writer_same_node_reopen` 在 B 仍有旧代理 FD 时尝试重新打开。保留该阶段原始失败，再单列关闭旧 FD 后的诊断结果。
+- `--case 'dfs.fault.recover_*'` 选择 Redis、etcd 各自与双副本和 S3 的组合。沿用 `fault_tools`。S3 还需本机 Python 能导入 boto3，作用域限于故障驱动创建的独立 MinIO 桶。
 
 环境变量 `AFS_E2E_META_STORE_TOML` 让每个 case 的 Meta 改用 Redis／etcd 操作日志：值是 Meta 存储的 TOML 行
 （`\n` 分隔），其中的 `{unique}` 在每个集群生成一次，使每个 case 用自己的空 key 前缀。例如

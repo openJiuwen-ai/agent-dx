@@ -7,19 +7,19 @@
   "roles": {
     "M": {
       "host": "guest",
-      "address": "127.0.0.1"
+      "address": "198.18.0.1"
     },
     "A": {
       "host": "guest",
-      "address": "127.0.0.2"
+      "address": "198.18.0.2"
     },
     "B": {
       "host": "guest",
-      "address": "127.0.0.3"
+      "address": "198.18.0.3"
     },
     "C": {
       "host": "guest",
-      "address": "127.0.0.4"
+      "address": "198.18.0.4"
     }
   },
   "hosts": {

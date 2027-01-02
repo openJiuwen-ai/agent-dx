@@ -1,6 +1,7 @@
 """Validate physical evidence and summarize matched storage benchmark samples."""
 
 import math
+import re
 import statistics
 
 CASES = (
@@ -111,6 +112,65 @@ def _verify_diagnostic(result):
         raise ValueError(message)
 
 
+def _deleted_artifact(calls, location):
+    if not isinstance(calls, list) or not isinstance(location, str) or not location:
+        return False
+    # The traced operation may remove the artifact directory or its sibling JSON manifest.
+    deletion = re.compile(
+        rf'\b(?:unlinkat|unlink|rmdir)\([^"]*"(?:[^"]*/)?{re.escape(location)}(?:\.json)?"[^)]*\)\s*= 0$'
+    )
+    return any(isinstance(line, str) and deletion.search(line) for line in calls)
+
+
+def _confirmed(record, *fields):
+    return all(record.get(field) is True for field in fields)
+
+
+def _verify_afs_lifecycle(result, storage):
+    # _verify_completion has already checked the exact six case names and order.
+    _, _, recovery, release, anonymous, abandoned = result["cases"]
+    alias = storage.get("alias")
+    if storage.get("kind") != "afs" or not alias or any(row["mode"] != "afs" for row in result["samples"]):
+        raise ValueError("AFS lifecycle storage identity differs")
+    before, after = recovery.get("epoch_before"), recovery.get("epoch_after")
+    restarted = type(before) is int and type(after) is int and after > before
+    transfer = (recovery.get("source_node"), recovery.get("target_node"))
+    protected = _confirmed(recovery, "hold_persisted", "protected_after_environment_delete")
+    if not protected or transfer not in (("node1", "node2"), ("node2", "node1")) or not restarted:
+        raise ValueError("missing AFS reference protection across failover and Coordinator restart")
+
+    artifact = recovery.get("artifact")
+    if not isinstance(artifact, dict) or artifact.get("storage") != alias or artifact != release.get("artifact"):
+        raise ValueError("AFS recovery and reclamation must identify the same artifact")
+    location = artifact.get("location")
+    calls = release.get("coordinator_delete_syscalls")
+    reclaimed = _confirmed(release, "source_reconciled", "old_backend_removed", "coordinator_mount", "reclaimed")
+    if not reclaimed or not _deleted_artifact(calls, location):
+        raise ValueError("missing AFS Coordinator deletion after source reconciliation")
+    partial = abandoned.get("artifact")
+    cleanup_error = "incomplete AFS anonymous or abandoned capture cleanup"
+    if (anonymous.get("anonymous_artifacts_collected_after_delete") is not True
+            or abandoned.get("coordinator_reclaimed") is not True):
+        raise ValueError(cleanup_error)
+    if not isinstance(partial, dict) or partial.get("storage") != alias or partial.get("size_bytes") != 0:
+        raise ValueError(cleanup_error)
+    if not partial.get("location") or partial["location"] == location:
+        raise ValueError(cleanup_error)
+
+    # Older receipts predate both the workload profiles and the shared business-mount probe.
+    if "benchmark_only" not in result and "shared_mounts" not in result and not result.get("workload", {}).get("name"):
+        return
+    mounts = result.get("shared_mounts")
+    mount_error = "incomplete AFS shared mount restore and deletion evidence"
+    if (not isinstance(mounts, dict) or mounts.get("status") != "passed"
+            or mounts.get("ro_readers") != ["node1", "node2"]):
+        raise ValueError(mount_error)
+    if not _confirmed(
+        mounts, "private_state_restored", "shared_state_not_rolled_back", "preserved_after_environment_delete"
+    ):
+        raise ValueError(mount_error)
+
+
 def verify(result):
     if result.get("benchmark_only"):
         _verify_completion(result, CASES[:2], "incomplete storage benchmark evidence")
@@ -121,3 +181,8 @@ def verify(result):
         _verify_diagnostic(result)
     else:
         summarize(result["samples"], result["repetitions"])
+        storage = result.get("storage")
+        if not isinstance(storage, dict):
+            storage = {}
+        if storage.get("kind") == "afs" or result["samples"][0]["mode"] == "afs":
+            _verify_afs_lifecycle(result, storage)

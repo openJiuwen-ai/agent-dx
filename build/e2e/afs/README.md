@@ -26,6 +26,7 @@
 
   配置中的 `old`、`new` 各含 `commit`（完整源码 SHA）、`package`（两个节点内均可读取的解包根绝对路径）、
   `manifest_sha256`（从冻结发布制品取得的 `manifest.json` 文件摘要）和 `target`（如 `x86_64-unknown-linux-gnu`）。
+  在使用 NFS 出口时，`old`、`new` 可各自声明 `nfs_version`（如 `"4.1"`），B 在读写前核对内核生效的协议版本。
   两个制品都须标记 `with_afs=true` 和 `dirty=false`，且 `target` 相同。两端在停机前核对候选包 AFS ELF 的
   摘要及架构，架构须与对应运行中的基线 ELF 一致。
   `storage.home_root` 是 A 的 OwnerFs 原生存储根绝对路径，`storage.home_nfs_source` 是 B 应使用的 A 端 NFS 导出，
@@ -160,6 +161,10 @@ python3 build/e2e/afs/acceptance/dfs_multinode_small.py coordinator \
 ```
 
 实际多节点运行由外层 harness 连接三个 worker 的 stdin/stdout。若只需单 writer + 两 reader 的基础同步读辅助，可使用 `dfs_manyread_small.py writer/reader/coordinator`（writer／reader 必须显式传入本轮 `--product-source-commit` 和 `--compiler-input-map`，两端一致）；两者都只产生功能和测量证据，不自动给出性能达标结论。
+
+### 对照固定包的工作区路径
+
+两节点 bind 验收脚本支持 `--verify-quota` 和 `--nfs WORKSPACE SOURCE VERSION`。前者需要本轮专用、已启用 ext4 project quota 的工作卷。后者的三个值依次为实际挂载中的工作区路径、预期导出来源和协议版本。环境负责准备挂载及正常卸载。按实际输出的 UID、Home 目录、挂载身份、重启前后数据与错误码判断通过范围。
 
 ### 测试探针边界
 

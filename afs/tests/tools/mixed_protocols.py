@@ -8,7 +8,7 @@ import traceback
 import uuid
 
 from fixtures.common import Blocked, Case, DfsProfile, write_json
-from fixtures.multivm import Cluster, NAMES, validate
+from fixtures.multivm import Cluster, validate
 from suites.operations import peer_counter, permissions, wait_read
 from tools.protocol_admission import exercise_admission_lane, protocol_versions
 from tools.version_switch import artifact_pair, install, owner_identity, run_phase, running_identity
@@ -80,7 +80,7 @@ def registration_status(cluster, role):
     body = json.loads(cluster.health(role))
     status = body['checks']['node_registration']
     ready = status['required'] and status['ready'] and status['session_id']
-    if body['id'] != NAMES[role] or not ready:
+    if body['id'] != cluster.node_id(role) or not ready:
         raise AssertionError(f'Node-Meta registration not ready for {role}: {body}')
     return status
 
@@ -130,7 +130,7 @@ def owner_payload(cluster, role, side, direction):
 
 def owner_files(cluster):
     home = owner_identity(cluster)
-    if home['home_node_id'] != NAMES['A']:
+    if home['home_node_id'] != cluster.node_id('A'):
         raise AssertionError(f'protocol workspace did not choose A as Home: {home}')
     cluster.record('protocol.ownerfs.home', home)
     cluster.write('A', 'protocol-seed', DATA_A)
@@ -191,6 +191,38 @@ def exercise_lane(cluster, operation, phases):
             run_phase(phases, 'permissions', lambda: permissions(cluster))
 
 
+def required_phases(case, *, admission):
+    if admission:
+        return ('same_protocol_baseline', 'reject_incompatible_b', 'healthy_a_read_write', 'recover_same_protocol_b')
+    mode, operation, (_meta, node_a, node_b) = case
+    required = ['startup', 'registration', operation]
+    if node_a == node_b:
+        required.append('heartbeat')
+    if operation != 'replica':
+        required.append('reconnect')
+        if mode == 'ownerfs':
+            required.append('permissions')
+    return required
+
+
+def check_phases(name, case, phases, *, admission):
+    for key, phase in phases.items():
+        if phase['status'] != 'passed':
+            raise ValueError(f"{name} phase {key} failed: {phase.get('error', phase['status'])}")
+    missing = [key for key in required_phases(case, admission=admission) if key not in phases]
+    if missing:
+        raise ValueError(f"{name} missing required phases: {', '.join(missing)}")
+
+
+def validate_results(selection, entries, *, admission):
+    ids = [entry['id'] for entry in entries]
+    if not selection or sorted(ids) != sorted(selection):
+        raise ValueError(f'mixed protocol cases differ: expected {list(selection)}, got {ids}')
+    for entry in entries:
+        name = entry['id']
+        check_phases(name, selection[name], entry['phases'], admission=admission)
+
+
 def exercise(config, old_inputs, new_inputs, output, selection, *, admission=None, admission_versions=None):
     protocols = protocol_versions(admission_versions) if admission else None
     output.mkdir()
@@ -226,8 +258,8 @@ def exercise(config, old_inputs, new_inputs, output, selection, *, admission=Non
                 exercise_admission_lane(cluster, phases, protocols)
             else:
                 exercise_lane(cluster, operation, phases)
-            if all(p['status'] == 'passed' for p in phases.values()):
-                record['status'] = 'passed'
+            check_phases(name, selection[name], phases, admission=admission)
+            record['status'] = 'passed'
         except (InterruptedError, TimeoutError):
             raise
         except Exception as exc:

@@ -165,9 +165,9 @@ def validate(config, cases):
         raise ValueError("container topology must be local or cluster")
     selected_hosts = [roles[r]["host"] for r in needed]
     if is_single_host(config) and config["kind"] in ("kubernetes", "docker"):
-        loopback = all(ipaddress.ip_address(roles[r]["address"]).is_loopback for r in needed)
-        if len(set(selected_hosts)) != 1 or not loopback:
-            raise Blocked("single-Pod local cases require one Pod and loopback role addresses")
+        addresses = {ipaddress.ip_address(roles[r]["address"]) for r in needed}
+        if len(set(selected_hosts)) != 1 or len(addresses) != len(needed) or any(ip.is_loopback for ip in addresses):
+            raise Blocked("local cases need one worker and distinct non-loopback role addresses")
         if any(any(t.startswith("cluster-") for t in c.tags) for c in cases):
             raise Blocked("single-Pod topology cannot establish cross-Pod evidence")
     elif config["kind"] in ("multivm", "namespaces", "hybrid", "kubernetes", "docker"):
@@ -204,6 +204,7 @@ class Cluster:
             self.roles.append("C")
         if self.mode == "ownerfs":
             self.roles = ["M", "A", "B"]
+        self.local_network = is_single_host(config) and "local-fault" not in case.tags
         self.uid = config["uid"]
         self.gid = config["gid"]
         self.bind = False
@@ -230,7 +231,11 @@ class Cluster:
         return self.root(role) + "/" + NAMES[role]
 
     def address(self, role):
-        return self.config["roles"][role]["address"]
+        address = self.config["roles"][role]["address"]
+        # Pre-IP-identity singlevm inventories used one 127.x address per role.
+        if self.local_network and ipaddress.ip_address(address).is_loopback:
+            return f"198.18.0.{ROLES.index(role) + 1}"
+        return address
 
     def node_id(self, role):
         return "node-" + self.address(role).replace(".", "-")
@@ -243,7 +248,8 @@ class Cluster:
 
     def command(self, role, argv, *, uid=None, gid=None, env=None, timeout=30, stdin=None, check=True):
         value = self.channel(role).call(
-            "command", argv=[str(a) for a in argv], uid=uid, gid=gid, env=env or {}, timeout=timeout, stdin=stdin
+            "command", argv=[str(a) for a in argv], uid=uid, gid=gid, env=env or {}, timeout=timeout, stdin=stdin,
+            net_role=role if self.local_network else None,
         )
         if check and value["returncode"] != 0:
             raise AssertionError(f"{role}: command failed: {value}")
@@ -271,7 +277,7 @@ class Cluster:
             directory, self.uid, self.gid, owner=False,
         )
         value = self.channel(role).call(
-            "helper_start", name=name,
+            "helper_start", name=name, net_role=role if self.local_network else None,
             argv=["python3", "-c", "import os,sys,json,hashlib,errno,stat\n" + code, directory, *map(str, args)],
             log=self.root(role) + "/helper-" + name + ".log", uid=self.uid, gid=self.gid,
         )
@@ -334,13 +340,15 @@ class Cluster:
                     cfg["transport"]
                 ]
                 self.channels[host] = connector(cfg)
-                listeners = [
-                    [self.address(r), port]
-                    for r in self.roles
-                    if self.config["roles"][r]["host"] == host
-                    for port in self.ports(r)
-                ]
-                info = self.channels[host].call("inspect", base=cfg["base"], listeners=listeners)
+                listeners, role_networks = [], {}
+                if self.local_network:
+                    role_networks = {r: [self.address(r), *self.ports(r)] for r in self.roles}
+                elif "local-fault" not in self.case.tags:
+                    for role in self.roles:
+                        if self.config["roles"][role]["host"] == host:
+                            listeners.extend([self.address(role), port] for port in self.ports(role))
+                info = self.channels[host].call("inspect", base=cfg["base"], listeners=listeners,
+                                                role_networks=role_networks)
                 if self.config['kind'] == 'kubernetes':
                     if info.get('pod_uid') != cfg['pod_uid']:
                         raise Blocked('worker Pod identity differs from the frozen Kubernetes role')
@@ -479,6 +487,10 @@ class Cluster:
                 "mode": self.mode,
             },
         )
+        # Local fault phases start their own Meta/Nodes in separate network
+        # namespaces. A second cluster here would share a single TCP source IP.
+        if "local-fault" in self.case.tags:
+            return
         self._tls()
         self._configs()
         self.start("M")

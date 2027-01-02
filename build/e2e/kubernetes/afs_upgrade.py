@@ -157,6 +157,16 @@ def scenarios(component, checks):
             if mixed:
                 raise ValueError('AFS mixed-protocol assertions failed; see afs/result.json and per-case logs')
             raise ValueError('AFS upgrade/rollback assertions failed; see afs/result.json and per-case logs')
+        if mixed:
+            runner.validate_results(selection, entries, admission=admission)
+        elif selection == (("dfs", "meta_history_recovery"),):
+            history = runner.meta_history
+            entry, = entries
+            phases = entry["phases"]
+            if entry["id"] != history.CASE or set(phases) != set(history.PHASES) or any(
+                phases[name]["status"] != "passed" for name in history.PHASES
+            ):
+                raise ValueError("incomplete or failed DFS Meta history recovery")
 
 
 def _timeout(_signum, _frame):

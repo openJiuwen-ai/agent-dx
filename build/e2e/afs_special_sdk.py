@@ -91,6 +91,38 @@ def pressure_worker(connection, instances, worker):
             handle.close()
 
 
+def race_exclusive_create(left, right):
+    """Both workloads announce readiness before competing for one fresh name."""
+    from afs_sdk import command, perl
+
+    path = '/afs/exclusive-race'
+
+    def attempt(handle, role, peer):
+        return command(handle, perl(
+            'use Fcntl qw(O_WRONLY O_CREAT O_EXCL);my ($p,$role,$peer)=@ARGV;'
+            'sysopen(my $ready,"$p.$role",O_WRONLY|O_CREAT|O_EXCL,0600) or die $!;close($ready) or die $!;'
+            'my $end=time()+30;while(!-e "$p.$peer"){die "peer timeout" if time()>$end;select(undef,undef,undef,.05);}'
+            'if(sysopen(my $file,$p,O_WRONLY|O_CREAT|O_EXCL,0600)){'
+            'print $file ($role x 4096) or die $!;$file->flush() or die $!;$file->sync() or die $!;'
+            'close($file) or die $!;print "created";'
+            '}else{die "exclusive create errno $!" unless 0+$! == 17;print "exists";}', path, role, peer,
+        ))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(attempt, left, 'A', 'B')
+        second = pool.submit(attempt, right, 'B', 'A')
+        results = {'A': first.result(), 'B': second.result()}
+    if sorted(results.values()) != ['created', 'exists']:
+        raise AssertionError(('expected one successful exclusive create and one EEXIST', results))
+    winner = 'A' if results['A'] == 'created' else 'B'
+    for handle in (left, right):
+        if handle.files.read(path, format='bytes') != winner.encode() * 4096:
+            raise AssertionError(('exclusive create returned wrong body', handle.id, results))
+    for name in (path, path + '.A', path + '.B'):
+        left.files.remove(name)
+    return results
+
+
 def run_phase(connection, image, config, phase, state_path, output):
     import adx_environment
     from adx_environment import Environment, Mount
@@ -202,13 +234,16 @@ def run_phase(connection, image, config, phase, state_path, output):
                     'die "wrong errno $e" unless $e==17;unlink($p) or die $!;print $e;'))
                 if not (errno.strip() == '17'):
                     raise AssertionError('required test condition failed')
+                peer = Environment.from_id(state['instances']['B'], connection=connection)
+                handles.append(peer)
+                race = race_exclusive_create(handle, peer)
                 passed('exclusive-create-error')
                 verified = sum(v['bytes'] for v in results)
                 if not (verified == 4 * 8 * 65536):
                     raise AssertionError('required test condition failed')
                 report['pressure'] = {'workers': 4, 'operations': len(results), 'payload_bytes': 65536,
                                       'verified_bytes': verified, 'exclusive_errno': int(errno), 'errors': [],
-                                      'files': results, 'capacity_exhaustion_claimed': False,
+                                      'files': results, 'exclusive_race': race, 'capacity_exhaustion_claimed': False,
                                       'performance_acceptance': False}
                 passed('bounded-workload')
             else:

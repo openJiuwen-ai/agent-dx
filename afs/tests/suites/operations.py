@@ -1,6 +1,7 @@
 """Filesystem assertions shared across single-VM and real multi-VM fixtures."""
 
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import hashlib
 import json
 import os
@@ -197,6 +198,27 @@ def uncached_path_visibility(c):
     c.record("uncached_path_visibility", {"limit_s": c.path_visibility_limit("B")})
 
 
+HOME_READ = """
+operation = "open"
+try:
+    with open(sys.argv[1], "rb", buffering=0) as stream:
+        operation = "read"
+        stream.read()
+        operation = "close"
+except OSError as exc:
+    print(json.dumps({"operation": operation, "errno": exc.errno, "error": str(exc)}))
+else:
+    raise AssertionError("uncached read succeeded with the only source offline")
+"""
+
+
+def check_home_error(mode, result):
+    # A stale Home session and an unavailable unique DFS copy have different error paths.
+    allowed = {errno.EHOSTUNREACH, errno.ETIMEDOUT}
+    allowed.add(errno.ESTALE if mode == "ownerfs" else errno.EIO)
+    assert result["operation"] in ("open", "read") and result["errno"] in allowed, (mode, result)
+
+
 def recovery(c):
     data = b"confirmed-before-stop" * 4096
     c.write("A", "durable", data)
@@ -223,11 +245,14 @@ def recovery(c):
         # Verify an unprimed name fails while the one R1 Home is unavailable.
         c.write("A", "uncached", b"uncached")
         c.stop("A")
-        failed = c.python("B", 'open(sys.argv[1],"rb").read()', c.workspace("B") + "/uncached", check=False)
-        assert failed["returncode"] != 0, failed
-        c.record("home_unavailable_error", failed)
+        assert "A" not in c.channel("A").call("status")
+        failed = c.python("B", HOME_READ, posixpath.join(c.workspace("B"), "uncached"))
+        result = c.record("home_unavailable_error", json.loads(failed["stdout"]))
+        check_home_error(c.mode, result)
         c.start("A")
         wait_read(c, "B", "uncached", b"uncached")
+        c.write("A", "after-home-restart", b"post-recovery")
+        c.read("B", "after-home-restart", b"post-recovery")
     c.record("normal_recovery", {"before": before, "after": after})
 
 
@@ -415,7 +440,7 @@ def owner_namespace(c):
         "root_create_race_outcome",
         {"results": winners, "scope": "single Home election; loser errno is observed, not POSIX-certified"},
     )
-    nodes = {"A": "node-a", "B": "node-b"}
+    nodes = {role: c.node_id(role) for role in ("A", "B")}
     location = json.loads(c.health("M", "/v1/roots/root-" + root.encode().hex()))
     assert location["home_node_id"] in nodes.values() and location["status"] == "serving", location
     c.record("single_home", location)
@@ -465,7 +490,7 @@ def rust_contract(c, selectors):
             env = {
                 "AFS_DFS_FUSE_WRITER_MOUNT": c.mount("A"),
                 "AFS_DFS_FUSE_READER_MOUNT": c.mount("B"),
-                "AFS_DFS_FUSE_READER_METRICS": c.address("B") + ":" + str(c.ports("B")[1]),
+                "AFS_DFS_FUSE_READER_METRICS": "127.0.0.1:" + str(c.ports("B")[1]),
             }
             uid = c.uid
             code = (
@@ -476,7 +501,7 @@ def rust_contract(c, selectors):
             before = c.python("B", code, c.mount("B"), owner=False)["stdout"].strip()
         try:
             result = c.command(
-                "A",
+                "B" if uid is not None else "A",
                 [binary, "--ignored", "--exact", selector, "--nocapture", "--test-threads=1"],
                 uid=uid,
                 gid=c.gid if uid else None,

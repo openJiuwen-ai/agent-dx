@@ -23,10 +23,21 @@ def await_signal(directory, name):
 
 
 def main():
-    state, name, action = sys.argv[1:]
+    state, name, action, *args = sys.argv[1:]
     directory, path = Path(state), Path(name)
     fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
     try:
+        if action in ("fsync", "fdatasync"):
+            data = bytes.fromhex(args[0])
+            written = os.write(fd, data)
+            assert written == len(data), (action, written, len(data))
+            if action == "fsync":
+                os.fsync(fd)
+            else:
+                os.fdatasync(fd)
+            emit(directory, "synced", {"operation": action, "bytes": written, "pid": os.getpid()})
+            await_signal(directory, "release")
+            return
         emit(directory, "opened", {"fd": fd, "pid": os.getpid()})
         await_signal(directory, "write")
         body = b"q" * (16 * 1024**2)

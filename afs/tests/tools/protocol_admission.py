@@ -25,10 +25,10 @@ def protocol_versions(value):
     return {'old': old, 'new': new}
 
 
-def rejection_reason(log, incoming, expected):
-    markers = (REJECTION_CODE, 'Node-Meta protocol', 'node-b')
+def rejection_reason(log, incoming, expected, node_id='node-b'):
+    marker = f'Node-Meta protocol from node "{node_id}":'
     for line in log.splitlines():
-        if not all(marker in line for marker in markers):
+        if REJECTION_CODE not in line or marker not in line.replace(r'\"', '"'):
             continue
         versions = REJECTION_VERSIONS.search(line)
         if versions and tuple(map(int, versions.groups())) == (incoming, expected):
@@ -77,7 +77,7 @@ def reject_b(cluster, healthy, incompatible, protocols):
             'B', 'from pathlib import Path\nprint(Path(sys.argv[1]).read_text())',
             remote_join(cluster.root('B'), 'B.log'), owner=False,
         )['stdout']
-        reason = rejection_reason(log, incoming, expected)
+        reason = rejection_reason(log, incoming, expected, cluster.node_id('B'))
         cluster.record('admission.rejection.B', {'exit': state, 'reason': reason, 'mounted': False})
         if not reason:
             raise AssertionError(f'Node B failed without the expected native protocol refusal: {log[-1500:]}') from exc
@@ -140,7 +140,7 @@ def continued_service(cluster, a_pid):
     wait_read(cluster, 'A', 'admission-after-reject', DURING)
     sessions(cluster, 1)
     if cluster.mode == 'dfs':
-        placement(cluster, DURING, ('node-a',))
+        placement(cluster, DURING, (cluster.node_id('A'),))
 
 
 def recover(cluster, healthy, replica_data):
@@ -152,7 +152,7 @@ def recover(cluster, healthy, replica_data):
     if cluster.mode == 'dfs':
         cluster.write('A', 'admission-replica', replica_data)
         for body in (SEED, DURING, replica_data):
-            placement(cluster, body, ('node-a', 'node-b'), timeout=60)
+            placement(cluster, body, (cluster.node_id('A'), cluster.node_id('B')), timeout=60)
         cluster.stop('A')
         if 'A' in cluster.channel('A').call('status'):
             raise AssertionError('DFS replica read requires writer A to be stopped')

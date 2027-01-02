@@ -356,6 +356,77 @@ class StorageFixtureTests(unittest.TestCase):
             ):
                 load(root)
 
+    def test_afs_lifecycle_requires_protected_then_reclaimed_artifact_and_shared_mounts(self):
+        from storage_contract import CASES, verify
+
+        cases = [{"name": name, "passed": True} for name in CASES]
+        artifact = {"storage": "afs", "location": "capture-one", "size_bytes": 8192}
+        cases[2].update(hold_persisted=True, protected_after_environment_delete=True,
+                        source_node="node1", target_node="node2", epoch_before=5, epoch_after=6,
+                        artifact=artifact)
+        cases[3].update(source_reconciled=True, old_backend_removed=True, reclaimed=True, coordinator_mount=True,
+                        coordinator_delete_syscalls=['rmdir("/artifacts/capture-one") = 0'], artifact=artifact.copy())
+        cases[4].update(anonymous_artifacts_collected_after_delete=True)
+        cases[5].update(coordinator_reclaimed=True, artifact={"storage": "afs", "location": "partial", "size_bytes": 0})
+        samples = [
+            dict(mode="afs", cache=cache, request_count=12, restore_count=1, continuity=True,
+                 artifact_bytes=8192, pause_seconds=1.0, first_http_seconds=1.0, touch_seconds=1.0)
+            for cache in ("cold", "warm") for _ in range(3)
+        ]
+        result = dict(status="passed", cleanup_errors=[], inventories={"node1": 0, "node2": 0},
+                      storage={"kind": "afs", "alias": "afs"}, cases=cases, samples=samples, repetitions=3,
+                      benchmark_only=False, workload={"name": "deterministic-512m-v1"},
+                      shared_mounts=dict(status="passed", ro_readers=["node1", "node2"],
+                                         private_state_restored=True,
+                                         shared_state_not_rolled_back=True,
+                                         preserved_after_environment_delete=True))
+        verify(result)
+        for trace in ('unlink("/manifests/capture-one.json") = 0', 'unlinkat(7, "capture-one", AT_REMOVEDIR) = 0'):
+            completed = copy.deepcopy(result)
+            completed["cases"][3]["coordinator_delete_syscalls"] = [trace]
+            verify(completed)
+        for missing in ("shared_mounts", "storage"):
+            bad = copy.deepcopy(result)
+            del bad[missing]
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                verify(bad)
+        with self.assertRaisesRegex(ValueError, "storage identity"):
+            verify(dict(result, storage=None))
+        for index, key in ((2, "hold_persisted"), (2, "protected_after_environment_delete"),
+                           (3, "old_backend_removed"), (3, "coordinator_delete_syscalls"), (3, "artifact"),
+                           (4, "anonymous_artifacts_collected_after_delete"), (5, "coordinator_reclaimed")):
+            bad = copy.deepcopy(result)
+            del bad["cases"][index][key]
+            with self.subTest(index=index, missing=key), self.assertRaises(ValueError):
+                verify(bad)
+        for index, changes in ((2, {"target_node": "node1"}), (2, {"epoch_after": 5}),
+                               (3, {"coordinator_delete_syscalls": ['rmdir("unrelated") = 0']}),
+                               (3, {"coordinator_delete_syscalls": ['rmdir("capture-one-other") = 0']}),
+                               (3, {"coordinator_delete_syscalls": ['stat("capture-one") = 0']}),
+                               (3, {"artifact": dict(artifact, location="other")}),
+                               (5, {"artifact": artifact})):
+            bad = copy.deepcopy(result)
+            bad["cases"][index].update(changes)
+            with self.subTest(index=index, changes=changes), self.assertRaises(ValueError):
+                verify(bad)
+        for key in result["shared_mounts"]:
+            bad = copy.deepcopy(result)
+            del bad["shared_mounts"][key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                verify(bad)
+
+        # The initial full format preceded both the benchmark switch and the shared-mount subtest.
+        legacy = copy.deepcopy(result)
+        del legacy["benchmark_only"], legacy["shared_mounts"]
+        with self.assertRaisesRegex(ValueError, "shared mount"):
+            verify(legacy)
+        legacy["workload"] = {"payload_bytes": 32 * 1024**2}
+        verify(legacy)
+        other = dict(result, storage={"kind": "juicefs"}, samples=[dict(row, mode="juicefs") for row in samples],
+                     cases=[{"name": name, "passed": True} for name in CASES])
+        del other["shared_mounts"]
+        verify(other)
+
     def test_lazy_restore_requires_cow_and_deferred_remote_data(self):
         from storage_contract import CASES, verify
 

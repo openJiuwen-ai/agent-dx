@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import select
 import signal
 import shutil
 import socket
@@ -25,12 +27,105 @@ def digest(path):
     return h.hexdigest()
 
 
+class LocalNetworks:
+    """Test-only netns held by private children. No named namespaces or links in the parent network."""
+
+    def __init__(self):
+        self.keepers = {}
+        self.roles = {}
+        self.nsenter = shutil.which("nsenter")
+
+    def enter(self, role):
+        keeper = self.keepers[role]
+        if keeper.poll() is not None:
+            raise RuntimeError("network namespace exited: " + role)
+        return [self.nsenter, "--net=/proc/%d/ns/net" % keeper.pid, "--"]
+
+    def setup(self, roles):
+        ip = shutil.which("ip")
+        unshare = shutil.which("unshare")
+        if not ip or not unshare or not self.nsenter:
+            raise RuntimeError("local IP identities require ip, unshare and nsenter")
+        addresses = {ipaddress.IPv4Address(spec[0]) for spec in roles.values()}
+        if len(addresses) != len(roles) or any(a.is_loopback or a.is_unspecified for a in addresses):
+            raise ValueError("expected distinct non-loopback local addresses")
+        networks = {os.readlink("/proc/self/ns/net")}
+        identities = {}
+
+        def link(role, *args):
+            subprocess.run(self.enter(role) + [ip, *args], check=True, timeout=10, stdout=subprocess.DEVNULL)
+
+        for role in roles:
+            keeper = subprocess.Popen(
+                [unshare, "--net", "--", sys.executable, "-u", "-c",
+                 r'import sys;sys.stdout.write("ready\n");sys.stdin.buffer.read()'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            )
+            self.keepers[role] = keeper
+            readable, _, _ = select.select([keeper.stdout], [], [], 5)
+            if not readable or keeper.stdout.readline() != b"ready\n":
+                raise RuntimeError("failed to enter private role network: " + role)
+            namespace = Path("/proc") / str(keeper.pid) / "ns"
+            net = os.readlink(namespace / "net")
+            mount = os.readlink(namespace / "mnt")
+            if net in networks or mount != os.readlink("/proc/self/ns/mnt"):
+                raise RuntimeError("role must have a private network and share the worker mount namespace")
+            identities[role] = {"address": roles[role][0], "network_namespace": net, "mount_namespace": mount}
+            networks.add(net)
+
+        # The bridge and its veth ends live inside M, never in the VM or Pod network.
+        link("M", "link", "add", "afsbr", "type", "bridge")
+        for role, (address, _, _) in roles.items():
+            link(role, "link", "set", "lo", "up")
+            interface = "afsbr" if role == "M" else "eth0"
+            if role != "M":
+                port = "port" + role
+                link("M", "link", "add", port, "type", "veth", "peer", "name", "eth0", "netns",
+                     str(self.keepers[role].pid))
+                link("M", "link", "set", port, "master", "afsbr")
+                link("M", "link", "set", port, "up")
+            link(role, "addr", "add", ipaddress.IPv4Interface(address).with_prefixlen, "dev", interface)
+            link(role, "link", "set", interface, "up")
+            link(role, "route", "add", "default", "dev", interface)
+        self.roles = roles
+        self.check_listeners()
+        return identities
+
+    def check_listeners(self):
+        probe = ("import socket,sys\n"
+                 "for ip,port in [(sys.argv[1],sys.argv[2]),('127.0.0.1',sys.argv[3])]:\n"
+                 " with socket.socket() as sock:\n"
+                 "  sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);sock.bind((ip,int(port)))")
+        for role, (ip, grpc, rest) in self.roles.items():
+            subprocess.run(self.enter(role) + [sys.executable, "-c", probe, ip, str(grpc), str(rest)],
+                           check=True, timeout=10)
+
+    def close(self, errors):
+        try:
+            self.check_listeners()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            errors.append("role listener check failed: " + str(exc))
+        for role, process in self.keepers.items():
+            process.stdin.close()
+            process.stdout.close()
+            try:
+                if process.wait(timeout=5) != 0 and role in self.roles:
+                    errors.append("role network exited abnormally: " + role)
+            except subprocess.TimeoutExpired:
+                errors.append("role network did not exit: " + role)
+                process.kill()
+                process.wait()
+        self.keepers.clear()
+        self.roles = {}
+
+
 class Worker:
     def __init__(self):
         self.root = None
         self.processes = {}
         self.receipts = []
         self.listeners = []
+        self.network = LocalNetworks()
         self.allow_meta = True
         self.mounts_before = {line.split()[0] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
 
@@ -62,6 +157,7 @@ class Worker:
             with socket.socket() as sock:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind((address, port))
+        networks = self.network.setup(req["role_networks"]) if req.get("role_networks") else {}
         machine_path = Path('/etc/machine-id')
         machine = machine_path.read_text().strip() if machine_path.exists() else None
         dmi = Path("/sys/class/dmi/id/product_uuid")
@@ -80,12 +176,12 @@ class Worker:
             fuse=Path("/dev/fuse").exists(),
             tools=tools,
             mount_namespace=os.readlink("/proc/self/ns/mnt"),
+            role_networks=networks,
             network_namespace=os.readlink("/proc/self/ns/net"),
             pid_namespace=os.readlink("/proc/self/ns/pid"),
         )
 
-    @staticmethod
-    def command_argv(req):
+    def command_argv(self, req):
         argv = req["argv"]
         if req.get("uid") is not None:
             drop = (
@@ -93,6 +189,9 @@ class Worker:
                 "(int(sys.argv[1]));os.execvpe(sys.argv[3],sys.argv[3:],os.environ)"
             )
             argv = ["python3", "-c", drop, str(req["uid"]), str(req["gid"])] + argv
+        role = req.get("net_role") or req.get("role")
+        if req.get("net_role") or role in self.network.keepers:
+            return self.network.enter(role) + argv
         return argv
 
     def dispatch(self, req):
@@ -120,14 +219,7 @@ class Worker:
         if action == "command":
             env = os.environ.copy()
             env.update(req.get("env", {}))
-            argv = req["argv"]
-            if req.get("uid") is not None:
-                # Drop identities inside a fresh interpreter, never in the threaded controller.
-                drop = (
-                    "import os,sys;os.setgroups([]);os.setgid(int(sys.argv[2]));os.setuid"
-                    "(int(sys.argv[1]));os.execvpe(sys.argv[3],sys.argv[3:],os.environ)"
-                )
-                argv = ["python3", "-c", drop, str(req["uid"]), str(req["gid"])] + argv
+            argv = self.command_argv(req)
             p = subprocess.run(
                 argv,
                 input=req.get("stdin"),
@@ -173,7 +265,8 @@ class Worker:
                     env={**os.environ, **req.get("env", {})}, start_new_session=True,
                 )
             self.processes[role] = proc
-            self.listeners.extend(req.get("listeners", []))
+            if role not in self.network.keepers:
+                self.listeners.extend(req.get("listeners", []))
             return {"pid": proc.pid, "role": role}
         if action in ("stop", "wait"):
             return self.stop(req["role"], req.get("timeout", 30), terminate=action == "stop")
@@ -251,33 +344,34 @@ class Worker:
                     sock.bind((host, port))
             except OSError as exc:
                 errors.append(f"listener remains at {host}:{port}: {exc}")
+        self.network.close(errors)
         return dict(snap, errors=errors, status="FAIL" if errors else "PASS")
+
+
+def reply(record):
+    sys.stdout.writelines((json.dumps(record), "\n"))
+    sys.stdout.flush()
 
 
 def main():
     worker = Worker()
-    print(json.dumps({"ready": True, "protocol": 1}), flush=True)
+    reply({"ready": True, "protocol": 1})
     try:
         for line in sys.stdin:
             request = None
             try:
                 request = json.loads(line)
                 value = worker.dispatch(request)
-                print(json.dumps({"id": request.get("id"), "ok": True, "value": value}), flush=True)
+                reply({"id": request.get("id"), "ok": True, "value": value})
             except Exception as exc:
-                print(
-                    json.dumps(
-                        {
-                            "id": request.get("id") if isinstance(request, dict) else None,
-                            "ok": False,
-                            "error": f"{type(exc).__name__}: {exc}",
-                            "traceback": traceback.format_exc(),
-                        }
-                    ),
-                    flush=True,
-                )
+                reply({
+                    "id": request.get("id") if isinstance(request, dict) else None,
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "traceback": traceback.format_exc(),
+                })
     finally:
-        if worker.processes:
+        if worker.processes or worker.network.keepers:
             worker.cleanup()
 
 

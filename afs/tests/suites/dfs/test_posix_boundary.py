@@ -8,6 +8,7 @@ share one kernel, so "cross-node" here proves cross-mount behavior through two
 Nodes, not cross-VM isolation.
 """
 
+from collections import Counter
 import json
 
 from fixtures.common import Case
@@ -535,78 +536,108 @@ def open_file_survives_replacement(c):
     c.read("B", "px-held", b"newer")
 
 
-EXCLUSIVE_CREATOR = HELPER_IMPORTS + """d=sys.argv[1];target=sys.argv[2];start=float(sys.argv[3]);out={}
-while time.time()<start: time.sleep(0.0005)
-for i in range(int(sys.argv[4])):
+CREATOR = HELPER_IMPORTS + """
+from pathlib import Path
+control, target = map(Path, sys.argv[1:3])
+names = json.loads(sys.argv[3])
+tag = sys.argv[4].encode()
+exclusive = sys.argv[5] == "exclusive"
+flags = os.O_CREAT | os.O_WRONLY | (os.O_EXCL if exclusive else os.O_APPEND)
+outcomes = []
+ready = control / "ready.pending"
+ready.write_text("true")
+ready.replace(control / "ready.json")
+deadline = time.monotonic() + 60
+while not (control / "start.json").exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError("missing create race start")
+    time.sleep(0.01)
+start = json.loads((control / "start.json").read_text())
+time.sleep(max(0, start - time.time()))
+for name in names:
     try:
-        os.close(os.open("%s/x-%04d"%(target,i),os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600));r="created"
-    except FileExistsError: r="EEXIST"
-    except OSError as e: r=errno.errorcode.get(e.errno,str(e.errno))
-    out[r]=out.get(r,0)+1
-open(d+"/done.json","w").write(json.dumps(out))
+        fd = os.open(target / name, flags, 0o600)
+    except OSError as error:
+        outcomes.append(errno.errorcode.get(error.errno, str(error.errno)))
+        continue
+    try:
+        assert os.write(fd, tag) == len(tag), name
+    finally:
+        os.close(fd)
+    outcomes.append("created" if exclusive else "ok")
+pending = control / "done.pending"
+pending.write_text(json.dumps(outcomes))
+pending.replace(control / "done.json")
 """
 
 
+def check_creation_race(names, results, files, *, exclusive):
+    assert set(files) == set(names), ("unexpected names", set(files) ^ set(names))
+    for role in ("A", "B"):
+        assert len(results[role]) == len(names), (role, len(results[role]), len(names))
+    for index, name in enumerate(names):
+        pair = results["A"][index], results["B"][index]
+        if exclusive:
+            assert sorted(pair) == ["EEXIST", "created"], (name, pair)
+            expected = "a" if pair[0] == "created" else "b"
+            assert files[name] == expected, (name, pair, files[name])
+        else:
+            assert pair == ("ok", "ok"), (name, pair)
+            assert files[name] in ("ab", "ba"), (name, files[name])
+
+
+def creation_race(c, *, exclusive):
+    prefix, stem = ("excl", "x") if exclusive else ("creat", "p")
+    directory = f"px-{prefix}-race"
+    names = [f"{stem}-{index:04d}" for index in range(300)]
+    run(c, "A", "os.mkdir(sys.argv[1]);print(json.dumps(0))", path(c, "A", directory))
+    c.poll_python("B", "os.path.isdir(a[0])", path(c, "B", directory), label=directory)
+    helpers = {role: prefix + "-" + role.lower() for role in ("A", "B")}
+    for role, helper in helpers.items():
+        c.spawn_python(role, helper, CREATOR, path(c, role, directory), json.dumps(names), role.lower(),
+                       "exclusive" if exclusive else "append")
+    for helper in helpers.values():
+        c.await_helper_signal(helper, "ready")
+    start = run(c, "A", "print(json.dumps(time.time()+3))")
+    for helper in helpers.values():
+        c.helper_signal(helper, "start", start)
+    results = {}
+    for role, helper in helpers.items():
+        results[role] = c.await_helper_signal(helper, "done")
+        c.wait_helper(helper)
+    counts = {role: dict(Counter(outcomes)) for role, outcomes in results.items()}
+    for role in helpers:
+        root = path(c, role, directory)
+        c.poll_python(role, "sorted(os.listdir(a[0])) == json.loads(a[1])", root, json.dumps(names),
+                      label=directory + "." + role)
+        # Read once after both writers close. A third byte also detects an unexpected extra append.
+        files = run(c, role, """from pathlib import Path
+root = Path(sys.argv[1])
+bodies = {}
+for entry in root.iterdir():
+    with entry.open("rb") as stream:
+        bodies[entry.name] = stream.read(3).decode("ascii")
+print(json.dumps(bodies))""", root)
+        c.record("posix." + prefix + ".readback." + role, files)
+        check_creation_race(names, results, files, exclusive=exclusive)
+    if exclusive:
+        c.record("posix.exclusive_create", counts)
+    else:
+        c.record("posix.plain_create_race", {"results": counts, "names": len(names)})
+
+
 def exclusive_create_of_a_taken_name_is_eexist(c):
-    """
-    #39: `O_CREAT|O_EXCL` over an existing name is EEXIST (`FileExistsError`), also
-    when another node created the name after this node's kernel looked it up: lock
-    files and mkstemp retry on EEXIST and fail on anything else.
-    """
+    """#39: each name has one successful exclusive creator and one EEXIST."""
     c.write("A", "px-excl", b"x")
     seen = run(c, "B", "print(json.dumps(err(os.open,sys.argv[1],os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)))",
                path(c, "B", "px-excl"))
     assert seen == ["err", "EEXIST"], seen
-    run(c, "A", "os.mkdir(sys.argv[1]);print(json.dumps(0))", path(c, "A", "px-excl-race"))
-    count = 300
-    start = run(c, "A", "print(json.dumps(time.time()+3))")
-    for role in ("A", "B"):
-        c.spawn_python(role, "excl-" + role.lower(), EXCLUSIVE_CREATOR, path(c, role, "px-excl-race"), start, count)
-    done = {}
-    for role in ("A", "B"):
-        done[role] = c.await_helper_signal("excl-" + role.lower(), "done")
-        c.wait_helper("excl-" + role.lower())
-    c.record("posix.exclusive_create", done)
-    for value in done.values():
-        assert set(value) <= {"created", "EEXIST"}, done
-    assert sum(value.get("created", 0) for value in done.values()) == count, done
-    assert sum(value.get("EEXIST", 0) for value in done.values()) == count, done
-
-
-PLAIN_CREATOR = HELPER_IMPORTS + (
-    "d=sys.argv[1];target=sys.argv[2];start=float(sys.argv[3]);"
-    """tag=sys.argv[5].encode();out={}
-while time.time()<start: time.sleep(0.0005)
-for i in range(int(sys.argv[4])):
-    try:
-        f=os.open("%s/p-%04d"%(target,i),os.O_CREAT|os.O_WRONLY|os.O_APPEND,0o600);os.write(f,tag);os.close(f);r="ok"
-    except OSError as e: r=errno.errorcode.get(e.errno,str(e.errno))
-    out[r]=out.get(r,0)+1
-open(d+"/done.json","w").write(json.dumps(out))
-"""
-)
+    creation_race(c, exclusive=True)
 
 
 def plain_create_of_a_name_that_just_appeared_opens_it(c):
-    """
-    #39: `open(O_CREAT)` without O_EXCL never fails because the name exists. Two nodes
-    create and append to the same names at the same time; every open succeeds on both,
-    whichever node's create reached Meta first.
-    """
-    run(c, "A", "os.mkdir(sys.argv[1]);print(json.dumps(0))", path(c, "A", "px-creat-race"))
-    count = 300
-    start = run(c, "A", "print(json.dumps(time.time()+3))")
-    for role in ("A", "B"):
-        c.spawn_python(role, "creat-" + role.lower(), PLAIN_CREATOR, path(c, role, "px-creat-race"), start, count,
-                       role.lower())
-    done = {}
-    for role in ("A", "B"):
-        done[role] = c.await_helper_signal("creat-" + role.lower(), "done")
-        c.wait_helper("creat-" + role.lower())
-    listed = run(c, "A", "print(json.dumps(len(os.listdir(sys.argv[1]))))", path(c, "A", "px-creat-race"))
-    c.record("posix.plain_create_race", {"results": done, "names": listed})
-    assert done == {"A": {"ok": count}, "B": {"ok": count}}, done
-    assert listed == count, listed
+    """#39: both creators open each name and append their own byte once."""
+    creation_race(c, exclusive=False)
 
 
 CASES = tuple(

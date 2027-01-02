@@ -1486,6 +1486,10 @@ async fn usrbio_posix_fd_real_fuse_handoff() {
         }
         assert!(status.success(), "phase {phase} failed: {status}");
     }
+    // The Rust test harness also exits successfully when --exact matches zero tests.
+    let written = std::fs::read_to_string(temp.path().join("expected-blake3")).unwrap();
+    let restored = std::fs::read_to_string(temp.path().join("restored-blake3")).unwrap();
+    assert_eq!(written, restored);
 }
 
 /// Real cached FUSE → original fd import → ring → fsync → cached POSIX handoff.
@@ -1521,7 +1525,10 @@ async fn usrbio_posix_fd_write_child() {
     let bridge = api.fd_bridge().unwrap();
     let counters = bridge.clone();
     let fs_backend: Arc<dyn Backend> = backend.clone();
+    // Mount captures this runtime for asynchronous DFS fsync callbacks.
+    let runtime = tokio::runtime::Handle::current();
     let mounted = on_plain_thread(move || {
+        let _guard = runtime.enter();
         crate::node::fuse::mount_dfs_with_fd_bridge(
             fs_backend,
             &mount_path,
@@ -1749,6 +1756,7 @@ async fn usrbio_posix_fd_write_child() {
     // A child exits without Drop: kernel final release must reclaim its import.
     let executable = std::env::current_exe().unwrap();
     let socket = temp.as_path().join("node.sock");
+    let exit_proof = temp.join("exit-registered");
     let child_path = temp.as_path().join("mount/child.tmp");
     tokio::task::spawn_blocking(move || {
         let result = std::process::Command::new(executable)
@@ -1759,6 +1767,7 @@ async fn usrbio_posix_fd_write_child() {
                 "--nocapture",
             ])
             .env("CADX_FD_CHILD_SOCKET", socket)
+            .env("CADX_FD_EXIT_PROOF", exit_proof)
             .env("CADX_FD_CHILD_PATH", child_path)
             .status()
             .unwrap();
@@ -1766,6 +1775,7 @@ async fn usrbio_posix_fd_write_child() {
     })
     .await
     .unwrap();
+    assert!(temp.join("exit-registered").is_file());
     let child_path = temp.as_path().join("mount/child.tmp");
     tokio::task::spawn_blocking(move || {
         let until = std::time::Instant::now() + Duration::from_secs(10);
@@ -1845,9 +1855,13 @@ async fn usrbio_posix_fd_restart_child() {
     let (backend, meta_task) = real_dfs(temp.as_path()).await;
     let mount_path = temp.as_path().join("mount");
     let fs_backend: Arc<dyn Backend> = backend.clone();
-    let mounted = on_plain_thread(move || crate::node::fuse::mount_dfs(fs_backend, &mount_path))
-        .await
-        .unwrap();
+    let runtime = tokio::runtime::Handle::current();
+    let mounted = on_plain_thread(move || {
+        let _guard = runtime.enter();
+        crate::node::fuse::mount_dfs(fs_backend, &mount_path)
+    })
+    .await
+    .unwrap();
     tokio::task::spawn_blocking(move || {
         let f = std::fs::File::open(renamed).unwrap();
         assert_eq!(f.metadata().unwrap().len(), TOTAL as u64);
@@ -1869,6 +1883,11 @@ async fn usrbio_posix_fd_restart_child() {
     drop(backend);
     meta_task.abort();
     let _ = meta_task.await;
+    std::fs::write(
+        temp.join("restored-blake3"),
+        expected_hash.to_hex().as_bytes(),
+    )
+    .unwrap();
     println!("FD_E2E_OK bytes={TOTAL} blake3={expected_hash} cached=true restart=true");
 }
 
@@ -1890,5 +1909,7 @@ async fn usrbio_posix_fd_exit_child() {
         .unwrap();
     let registered = client.register_fd(file.as_fd()).await.unwrap();
     assert_ne!(registered.registration().reg_id, 0);
+    let proof = std::env::var_os("CADX_FD_EXIT_PROOF").expect("parent-owned exit proof");
+    std::fs::write(proof, b"registered").unwrap();
     std::process::exit(0);
 }

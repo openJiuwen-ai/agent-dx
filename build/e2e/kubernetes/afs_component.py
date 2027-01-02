@@ -78,6 +78,13 @@ def resources(namespace, image, architecture, registry_auth=False, node_names=()
     return objects
 
 
+def full_matrix(cluster):
+    """One private network per process, with all local mounts visible in the M worker."""
+    roles = {role: {'host': 'local', 'address': f'198.18.0.{index}'} for index, role in enumerate('MABC', 1)}
+    local = dict(cluster, topology='local', hosts={'local': cluster['hosts']['m']}, roles=roles)
+    return {'kind': 'matrix', 'environments': {'local': local, 'cluster': cluster}}
+
+
 def validate_result(report, cleanup, full=False, case_ids=None):
     expected = case_ids if case_ids is not None else (FULL_CASES if full else CASES)
     records = report.get('cases', [])
@@ -181,13 +188,9 @@ class Component:
                 'pod_uid': item['uid'], 'pod_ip': item['ip'], 'container': 'platform',
             } for item in placement},
         }
-        (run.output / 'afs-environment.json').write_text(json.dumps(self.config, indent=2))
         if self.full:
-            local = dict(self.config, topology='local', roles={
-                role: {'host': 'local', 'address': '127.0.0.' + str(i)} for i, role in enumerate('MABC', 2)},
-                hosts={'local': self.config['hosts']['m']})
-            self.config = {'kind': 'matrix', 'environments': {'local': local, 'cluster': self.config}}
-            (run.output / 'afs-environment.json').write_text(json.dumps(self.config, indent=2))
+            self.config = full_matrix(self.config)
+        (run.output / 'afs-environment.json').write_text(json.dumps(self.config, indent=2))
 
     def copy_from(self, node, source, destination, timeout=120):
         self.run.kube('-n', self.run.id, 'cp', node + ':' + source,
