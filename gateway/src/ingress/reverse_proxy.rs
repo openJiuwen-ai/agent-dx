@@ -250,12 +250,7 @@ impl ReverseProxy {
         // Boxing the timeout future satisfies Hyper's Unpin bound for connectors.
         let connector = ProxyConnector::new(Timeout::new(connector, config.connect_timeout));
         Self {
-            client: Client::builder(TokioExecutor::new())
-                .pool_timer(TokioTimer::new())
-                .pool_idle_timeout(config.idle_timeout)
-                .pool_max_idle_per_host(config.max_idle_connections)
-                .retry_canceled_requests(false)
-                .build(connector.clone()),
+            client: Self::pooled_client(&config).build(connector.clone()),
             // Execd's tunnel port selects HTTP or WebSocket on the first
             // request. A WebSocket must start on a fresh upstream connection,
             // even when its downstream HTTP connection is being reused.
@@ -264,6 +259,18 @@ impl ReverseProxy {
                 .retry_canceled_requests(false)
                 .build(connector),
         }
+    }
+
+    fn pooled_client(config: &ReverseProxyConfig) -> hyper_util::client::legacy::Builder {
+        let mut builder = Client::builder(TokioExecutor::new());
+        builder
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(config.idle_timeout)
+            .pool_max_idle_per_host(config.max_idle_connections)
+            // Hyper can select another connection only if a reused connection
+            // fails before dispatch and Hyper recovers the original unsent request.
+            .retry_canceled_requests(true);
+        builder
     }
 
     pub async fn proxy(
@@ -492,6 +499,114 @@ fn bad_gateway(error: impl std::fmt::Display) -> Response<ProxyBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stale_idle_connection_replaced_only_before_post_dispatch() {
+        use hyper_util::client::legacy::connect::{Connected, Connection};
+        use std::{
+            io,
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        use tokio::io::{
+            AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream,
+            ReadBuf,
+        };
+
+        struct Pipe(DuplexStream);
+        impl Connection for Pipe {
+            fn connected(&self) -> Connected {
+                Connected::new()
+            }
+        }
+        impl AsyncRead for Pipe {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                b: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(cx, b)
+            }
+        }
+        impl AsyncWrite for Pipe {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                b: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, b)
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        let (tx, mut sockets) = tokio::sync::mpsc::unbounded_channel();
+        let connector = tower::service_fn(move |_: Uri| {
+            let (client, peer) = tokio::io::duplex(4096);
+            tx.send(peer).unwrap();
+            std::future::ready(Ok::<_, io::Error>(TokioIo::new(Pipe(client))))
+        });
+        let client = ReverseProxy::pooled_client(&ReverseProxyConfig::default()).build(connector);
+        let post = || {
+            client.request(
+                Request::post("http://upstream/save")
+                    .body(Full::new(Bytes::from_static(b"save")))
+                    .unwrap(),
+            )
+        };
+        async fn receive(socket: DuplexStream) -> DuplexStream {
+            let mut peer = tokio::io::BufReader::new(socket);
+            let mut line = String::new();
+            while !line.ends_with("\r\n\r\n") {
+                assert_ne!(peer.read_line(&mut line).await.unwrap(), 0);
+            }
+            let mut body = [0u8; 4];
+            peer.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"save");
+            peer.into_inner()
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            async fn respond(
+                sockets: &mut tokio::sync::mpsc::UnboundedReceiver<DuplexStream>,
+            ) -> DuplexStream {
+                let mut peer = receive(sockets.recv().await.unwrap()).await;
+                peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .unwrap();
+                peer
+            }
+
+            let (warm, idle) = tokio::join!(post(), respond(&mut sockets));
+            assert_eq!(warm.unwrap().status(), StatusCode::NO_CONTENT);
+            tokio::task::yield_now().await;
+            // Close without yielding: the pool still has the sender when the
+            // next request is queued. The driver sees EOF before writing it.
+            drop(idle);
+            let mut retry = post();
+            let live = tokio::select! {
+                biased;
+                result = &mut retry => panic!("no replacement connection: {result:?}"),
+                live = respond(&mut sockets) => live,
+            };
+            assert_eq!(retry.await.unwrap().status(), StatusCode::NO_CONTENT);
+            // Lose the response after receiving the body on the reused pipe.
+            let (sent, ()) = tokio::join!(post(), async {
+                drop(receive(live).await);
+            });
+            assert!(sent.is_err());
+            assert!(sockets.try_recv().is_err());
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn control_plane_ca_errors_identify_the_file() {

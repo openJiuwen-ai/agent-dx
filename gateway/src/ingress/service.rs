@@ -8,7 +8,7 @@ use super::{
 use crate::config::IngressConfig;
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpSocket},
     sync::{broadcast, watch},
     task::{JoinError, JoinSet},
 };
@@ -59,7 +59,17 @@ impl IngressService {
         let mut public_listeners = Vec::with_capacity(options.len());
         for option in options {
             option.validate()?;
-            public_listeners.push((TcpListener::bind(option.listen).await?, option));
+            let socket = if option.listen.is_ipv4() {
+                TcpSocket::new_v4()?
+            } else {
+                TcpSocket::new_v6()?
+            };
+            #[cfg(not(windows))]
+            socket.set_reuseaddr(true)?;
+            socket.bind(option.listen)?;
+            // Allow a burst of SDK connections while the accept loop is busy.
+            // The kernel caps this at somaxconn. Admission limits still apply.
+            public_listeners.push((socket.listen(4096)?, option));
         }
         let health_listener = TcpListener::bind(config.health_bind).await?;
         let tls_acceptor = if public_listeners.iter().any(|(_, option)| option.tls) {
@@ -403,6 +413,45 @@ mod tests {
         };
 
         (config, control)
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "requires Linux net.core.somaxconn >= 160"
+    )]
+    #[tokio::test]
+    async fn public_listener_buffers_bursts_while_accept_is_busy() {
+        use std::io::Write;
+
+        const BURST: usize = 160;
+        // Bypass libtest capture and write each record as a single line.
+        let report = |line: String| std::io::stderr().write_all(line.as_bytes()).unwrap();
+        let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .unwrap_or_else(|err| format!("unavailable ({err})"));
+        let limit = limit.trim();
+        if !limit.parse::<usize>().is_ok_and(|n| n >= BURST) {
+            report(format!(
+                "SKIP Ingress burst: net.core.somaxconn={limit:?} (required >= {BURST}), \
+                 cannot verify queue capacity, no connections attempted\n"
+            ));
+            return;
+        }
+        let (config, control) = settings();
+        let service = IngressService::bind(config, control).await.unwrap();
+        let addr = service.public_listeners[0].0.local_addr().unwrap();
+        // Hold connections open without scheduling the accept loop.
+        let mut clients = Vec::with_capacity(BURST);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            for _ in 0..BURST {
+                clients.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+            }
+        })
+        .await
+        .expect("public listener exhausted its pending connection queue");
+        report(format!(
+            "Ingress burst: net.core.somaxconn={limit}, connected {}/{BURST} before accept\n",
+            clients.len()
+        ));
     }
 
     #[tokio::test]
