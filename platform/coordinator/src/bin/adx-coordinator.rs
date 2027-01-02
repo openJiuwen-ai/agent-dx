@@ -47,6 +47,8 @@ struct Config {
     #[serde(default)]
     autoscaling_listen: Option<SocketAddr>,
     #[serde(default)]
+    scaling_pools: Vec<adx_coordinator::scaling::PoolConfig>,
+    #[serde(default)]
     readiness_listen: Option<SocketAddr>,
     /// Address clients use to reach this Coordinator, published through
     /// discovery. An explicit URL passes through unchanged; the literal
@@ -485,6 +487,7 @@ async fn run_primary(
         rpc_restore_us = rpc_restore_started.elapsed().as_micros() as u64,
         "Coordinator RPC authoritative snapshot and indexes restored"
     );
+    rpc.configure_scaling(config.scaling_pools.clone()).await?;
     let auth = AuthRpc::with_draining(session.clone(), peers.clone(), rpc.draining_receiver());
     let routes = adx_coordinator::routes::RoutePublisher::new(session.clone(), peers.clone());
     let mut reclaimers = adx_checkpoint_storage::reclaim::Reclaimers::default();
@@ -821,6 +824,10 @@ async fn run_primary(
                 pb::snapshot_preparation_service_server::SnapshotPreparationServiceServer::new(
                     rpc.clone(),
                 ),
+            )
+            .add_optional_service(
+                (!config.scaling_pools.is_empty())
+                    .then(|| pb::scaling_service_server::ScalingServiceServer::new(rpc.clone())),
             )
             .add_service(pb::coordinator_service_server::CoordinatorServiceServer::new(rpc.clone()))
             .add_service(pb::credential_service_server::CredentialServiceServer::new(

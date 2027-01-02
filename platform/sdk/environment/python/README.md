@@ -13,6 +13,12 @@ with Environment(image="python:3.12-slim", cpu=2000, memory=4096) as environment
     print(environment.commands.run("cat /tmp/hello.txt").stdout)
 ```
 
+Omitting `schedule_timeout` sends a 30-second default and
+`scheduleTimeoutSource=default`. An explicit `schedule_timeout=30` sends
+`explicit` and stays fixed. A managed central queue may extend the default
+once for matching confirmed capacity. The original create deadline and
+initialization reserve still apply. Older servers can ignore the source.
+
 `close()` releases local SDK resources and leaves the remote environment alive.
 `kill()` deletes a non-detached remote environment as well.
 The context manager explicitly calls `kill()` on exit; garbage collection does

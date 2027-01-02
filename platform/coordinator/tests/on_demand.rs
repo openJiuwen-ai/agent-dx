@@ -13,6 +13,8 @@ mod recovery_profile;
 pub mod redis_proxy;
 #[path = "on_demand/retarget.rs"]
 mod retarget;
+#[path = "on_demand/scaling.rs"]
+mod scaling;
 #[path = "on_demand/source_session.rs"]
 mod source_session;
 #[path = "on_demand/stream_continuity.rs"]
@@ -662,6 +664,8 @@ impl Rig {
                 request_id: String::new(),
                 spec: Some(specification.into()),
                 caller: caller(),
+                schedule_limit_unix_ms: 0,
+                schedule_timeout_source: String::new(),
                 schedule_timeout_seconds: 3,
                 create_timeout_seconds: 10,
                 create_deadline_unix_millis: 0,
@@ -1267,6 +1271,8 @@ async fn coordinator_autoscaling_http_queries_authoritative_node_ownership_witho
                     request_id: String::new(),
                     spec: Some(queued.into()),
                     caller: caller(),
+                    schedule_limit_unix_ms: 0,
+                    schedule_timeout_source: String::new(),
                     schedule_timeout_seconds: 1,
                     create_timeout_seconds: 10,
                     create_deadline_unix_millis: 0,
@@ -2814,6 +2820,8 @@ async fn quota_terminated_record_is_releasable_by_plain_delete_after_node_loss()
             request_id: String::new(),
             spec: Some(spec().into()),
             caller: caller(),
+            schedule_limit_unix_ms: 0,
+            schedule_timeout_source: String::new(),
             schedule_timeout_seconds: 3,
             create_timeout_seconds: 10,
             create_deadline_unix_millis: 0,
@@ -3131,6 +3139,8 @@ async fn resume_with_volume(lost_owner: bool) {
         request_id: String::new(),
         spec: Some(spec.into()),
         caller: caller(),
+        schedule_limit_unix_ms: 0,
+        schedule_timeout_source: String::new(),
         schedule_timeout_seconds: 3,
         create_timeout_seconds: 10,
         create_deadline_unix_millis: 0,

@@ -605,6 +605,15 @@ class SDKContractTests(unittest.TestCase):
                 )
         self.assertEqual(_FakeClient.created, [])
 
+    def test_schedule_source_distinguishes_default_and_explicit_thirty(self):
+        for args, source in [({}, "default"), ({"schedule_timeout": 30}, "explicit")]:
+            with self.subTest(source=source), patch("adx_environment.environment_api.EnvironmentClient", _FakeClient):
+                Environment(detached=True, **args)
+                body = _FakeClient.created[-1]
+                self.assertEqual(body["scheduleTimeoutSource"], source)
+                self.assertEqual(body["scheduleTimeoutSeconds"], 30)
+                self.assertEqual(body["createTimeoutSeconds"], 90)
+
     def test_schedule_timeout_minus_one_is_rejected_before_create(self):
         with patch("adx_environment.environment_api.EnvironmentClient", _FakeClient):
             with self.assertRaisesRegex(ValueError, "positive integer"):

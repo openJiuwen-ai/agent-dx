@@ -609,6 +609,7 @@ impl CoordinatorRpc {
                     let source_available = stored.invalidated
                         && state.nodes.get(source_id).is_some_and(|node| {
                             node.node.available
+                                && state.scale_open(source_id)
                                 && !node.scheduling_paused
                                 && node.session.as_ref().is_some_and(|session| {
                                     state
@@ -773,7 +774,8 @@ impl CoordinatorRpc {
                 } else {
                     true
                 };
-                let available = resume_allowed
+                let available = state.scale_open(&node.node.id)
+                    && resume_allowed
                     && state.live.get(&node.node.id).is_some_and(|live| {
                         live.inspected
                             && !live.expired

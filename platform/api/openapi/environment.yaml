@@ -1371,6 +1371,11 @@ components:
           minimum: 0
           default: 90
           description: End-to-end create budget.
+        scheduleTimeoutSource:
+          type: string
+          enum: [default, explicit, unknown]
+          default: unknown
+          description: Only an omitted SDK scheduling budget marked default can wait once for matching confirmed capacity within the total create deadline. Explicit and legacy budgets stay fixed.
         scheduleTimeoutSeconds:
           type: integer
           format: int64

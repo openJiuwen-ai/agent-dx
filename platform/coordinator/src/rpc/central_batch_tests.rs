@@ -29,6 +29,7 @@ fn admission(spec: EnvironmentSpec, timeout: Duration) -> Admission {
         spec,
         creation: CreationSummary::new("request").unwrap(),
         queue_timeout: timeout,
+        extend_until: None,
         deadline: adx_transport::deadline::Deadline::after(Duration::from_secs(5)).unwrap(),
         stats: Arc::new(ScheduleStats::default()),
     }
@@ -265,7 +266,7 @@ async fn actor_foreign_pending_path_returns_original_deadline_to_generic_driver(
     assert!(deadline.is_some());
     assert!(plan.is_none());
     let state = rpc.0.state.lock().await;
-    assert_eq!(state.scheduling_deadlines["ordinary"], deadline.unwrap());
+    assert_eq!(state.scheduling_deadlines["ordinary"].at, deadline.unwrap());
     assert_eq!(state.scheduler.pending(0).unwrap(), 2);
 }
 
@@ -317,6 +318,7 @@ async fn actor_multiple_shards_stay_on_generic_path() {
 fn completed(spec: EnvironmentSpec) -> StoredEnvironment {
     let (reply, _result) = oneshot::channel();
     let ticket = Ticket {
+        extend_until: None,
         spec,
         creation: CreationSummary::new("old-request").unwrap(),
         deadline: tokio::time::Instant::now() + Duration::from_secs(4),
@@ -409,6 +411,7 @@ fn queued_ticket(
     let (reply, receiver) = oneshot::channel();
     (
         Ticket {
+            extend_until: None,
             spec: spec(id),
             creation: CreationSummary::new(id).unwrap(),
             deadline,

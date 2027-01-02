@@ -144,6 +144,7 @@ Pod 由 Kubernetes 按既有部署配置启动，发布脚本负责排空、替�
 |---|---|---|
 | Coordinator | `lib.rs`、`shard.rs`、`queue.rs`、`journal.rs` | Global 轮转、Shard 内存队列、预留、增量调度视图；租户间轮转，租户内优先级/FIFO |
 | Coordinator | `storage.rs`、`storage/`、`rpc.rs`、`rpc/` | Redis 条件提交、原子归属、目录、节点失效、快照克隆、共享恢复协调；不执行节点普通生命周期 |
+| Coordinator | `scaling/`、`rpc/scaling/` | 可选的[扩缩容决策](../deployment/scaling-coordinator.md)。前者在内存中维护窗口、模拟放置、核验操作，后者对接现有队列、节点目录、恢复清单和内部 RPC。SC 持有执行日志 |
 | Coordinator | `auth.rs`、`routes.rs`、`metrics.rs` | API Key 摘要、路由发布、集群指标 |
 | adxlet | `controller.rs`、`controller/{lifecycle,monitor,snapshots}.rs` | 每 Environment 串行任务、暂停/恢复/删除、空闲回收、owner 运行 timer 与重启 |
 | adxlet | `runtime_router.rs`、`sandboxd.rs`、`jiuwenbox/` | 按 runtime class 创建、按执行归属分发；Jiuwenbox 从权威目录重建内存关联，复用独立 EROFS 和原生 ACL；后端源码不变 |

@@ -259,6 +259,16 @@ Use the normal create route with a non-empty `snapshotId`. For example:
 }
 ```
 
+
+`scheduleTimeoutSource` is optional. Omission means `unknown` for legacy clients.
+The SDK sends `default` when the caller omits the queue budget and `explicit` for
+a positive user value, including 30. The API accepts `default` only with 30 or
+an omitted/zero budget. Only a managed central pool can extend a default ticket
+once for a confirmed delivery matched by trial placement. The new expiry uses
+the later of the original expiry and the delivery ETA plus five seconds, capped
+by the pool wait limit and the original absolute create deadline less the
+initialization budget. A missed ETA outside that cap gives no extension.
+
 `createTimeoutSeconds` and `scheduleTimeoutSeconds` are separate budgets.
 `createTimeoutSeconds` bounds the complete public create request and is inherited
 by the selected Adxlet and any central fallback. Local-first does not split

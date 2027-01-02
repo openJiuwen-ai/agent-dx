@@ -167,6 +167,11 @@ impl Snapshot {
         self.revision += 1;
     }
     pub fn place(&mut self, placement: PlacedEnvironment) {
+        self.place_shared(Arc::new(placement));
+    }
+
+    /// Index an already allocated placement without moving its spec again.
+    pub fn place_shared(&mut self, placement: Arc<PlacedEnvironment>) {
         let id = placement.spec.id.clone();
         self.remove_indexes(&id);
         let spec = &placement.spec;
@@ -189,7 +194,7 @@ impl Snapshot {
         {
             self.reverse_anti.insert(id.clone());
         }
-        self.environments.insert(id, Arc::new(placement));
+        self.environments.insert(id, placement);
         self.revision += 1;
     }
     fn remove_indexes(&mut self, id: &str) {

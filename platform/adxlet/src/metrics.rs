@@ -1,5 +1,6 @@
 //! Sampled backend usage, exposed by the node for the deployment's collector.
 use crate::Adxlet;
+pub mod scaling;
 use adx_core::{EnvironmentRecord, EnvironmentState};
 use std::{
     collections::BTreeMap,
@@ -26,6 +27,7 @@ pub(crate) struct Registration {
     environment: String,
     owner: Arc<()>,
 }
+#[derive(PartialEq, Eq)]
 struct Execution {
     runtime: String,
     generation: u64,
@@ -37,6 +39,8 @@ struct Registered {
 }
 #[derive(Default)]
 struct Samples {
+    inventory: u64,
+    resets: BTreeMap<&'static str, u64>,
     operations: BTreeMap<(&'static str, &'static str, &'static str), u64>,
     registrations: BTreeMap<String, Registered>,
     samples: BTreeMap<String, Sample>,
@@ -59,7 +63,10 @@ pub mod pressure_skip_reason {
     pub const WINDOW_TOO_YOUNG: &str = "window_too_young";
 }
 #[derive(Default)]
-pub(crate) struct Metrics(Mutex<Samples>);
+pub(crate) struct Metrics(
+    Mutex<Samples>,
+    std::sync::OnceLock<Mutex<Option<adx_protocol::control::NodeResourceUsage>>>,
+);
 pub(crate) struct OperationAttempt<'a> {
     metrics: &'a Metrics,
     operation: &'static str,
@@ -114,7 +121,9 @@ impl Metrics {
             environment: environment.into(),
             owner: Arc::new(()),
         };
-        self.lock().registrations.insert(
+        let mut samples = self.lock();
+        samples.inventory += 1;
+        samples.registrations.insert(
             environment.into(),
             Registered {
                 owner: registration.owner.clone(),
@@ -134,7 +143,7 @@ impl Metrics {
         else {
             return;
         };
-        current.execution = record
+        let next = record
             .filter(|record| {
                 record.state == EnvironmentState::Running
                     && record.spec.id == registration.environment
@@ -149,6 +158,10 @@ impl Metrics {
                     _ => "other",
                 },
             });
+        if current.execution != next {
+            current.execution = next;
+            samples.inventory += 1;
+        }
     }
     pub fn record(
         &self,
@@ -178,6 +191,9 @@ impl Metrics {
                     && sample.runtime_class == runtime_class
             })
             .map_or(0, |sample| sample.usage.cpu_usage_ns);
+        if usage.cpu_usage_ns < previous {
+            *samples.resets.entry(runtime_class).or_default() += 1;
+        }
         let delta = usage
             .cpu_usage_ns
             .checked_sub(previous)
@@ -202,7 +218,9 @@ impl Metrics {
             .get_mut(&registration.environment)
             .filter(|current| Arc::ptr_eq(&current.owner, &registration.owner))
         {
-            current.execution = None;
+            if current.execution.take().is_some() {
+                samples.inventory += 1;
+            }
             samples.samples.remove(&registration.environment);
         }
     }
@@ -213,6 +231,7 @@ impl Metrics {
             .get(&registration.environment)
             .is_some_and(|current| Arc::ptr_eq(&current.owner, &registration.owner))
         {
+            samples.inventory += 1;
             samples.registrations.remove(&registration.environment);
             samples.samples.remove(&registration.environment);
         }
@@ -743,6 +762,40 @@ mod tests {
         metrics.observe(&registration, Some(record));
         registration
     }
+    #[test]
+    fn scaling_sample_tracks_scan_coverage_and_resets() {
+        let metrics = Metrics::default();
+        let record = running("a", "first", "runsc");
+        let registration = register(&metrics, &record);
+        let mut scan = scaling::Sampler::default();
+        for (i, cpu) in [7, 30_000_000_007, 1].into_iter().enumerate() {
+            let begin = scan.start(&metrics);
+            metrics.record(
+                &registration,
+                "first",
+                record.assignment.generation,
+                usage(cpu, 128),
+            );
+            let report = scan.finish(&metrics, begin, 1000 + i as u64 * 15000);
+            let r = &report.runtimes[0];
+            assert_eq!(r.cpu_valid, i == 1);
+            if i == 1 {
+                assert_eq!(r.cpu_time_delta_ns, 30_000_000_000);
+                assert_eq!(r.interval_ns, 15_000_000_000);
+            }
+            assert!(r.memory_valid);
+        }
+        let begin = scan.start(&metrics);
+        let missing = scan.finish(&metrics, begin, 50000);
+        assert_eq!(missing.runtimes[0].missing, 1);
+        assert!(!missing.runtimes[0].memory_valid);
+        let begin = scan.start(&metrics);
+        metrics.unregister(&registration);
+        let changed = scan.finish(&metrics, begin, 65000);
+        assert!(!changed.full_inventory);
+        assert_ne!(changed.covered_revision, changed.inventory_revision);
+    }
+
     #[test]
     fn aggregate_cpu_survives_runtime_removal_and_counter_resets() {
         let metrics = Metrics::default();

@@ -30,7 +30,7 @@ fn creation_future_layouts_leave_room_on_the_default_thread_stack() {
                 rpc.create_attempt(
                     pb::EnvironmentSpec::default(),
                     prepared,
-                    Duration::from_secs(1),
+                    Duration::from_secs(1).into(),
                     deadline,
                     String::new(),
                 )
@@ -42,7 +42,7 @@ fn creation_future_layouts_leave_room_on_the_default_thread_stack() {
                 rpc.create_attempt_inner(
                     pb::EnvironmentSpec::default(),
                     prepared,
-                    Duration::from_secs(1),
+                    Duration::from_secs(1).into(),
                     deadline,
                     String::new(),
                     Arc::new(ScheduleStats::default()),

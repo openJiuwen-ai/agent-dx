@@ -388,6 +388,9 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                     Err(Error::NotFound) => (),
                     Err(error) => return Err(status(error)),
                 }
+                if !self.scale_source_open(&node_id).await {
+                    return Err(Status::failed_precondition("snapshot source is isolated"));
+                }
                 if !source.result.as_ref().is_some_and(|record| {
                     record.runtime.id == snapshot.source_runtime_id
                         && record.execution_artifacts.contains(&snapshot.artifact)
@@ -616,6 +619,13 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
             change,
             ReferenceChange::Retire | ReferenceChange::Release(_) | ReferenceChange::Cancel(..)
         );
+        if !cleanup {
+            if let Some((record, _)) = &snapshot {
+                if !self.scale_source_open(&record.source_node_id).await {
+                    return Err(Status::failed_precondition("snapshot source is isolated"));
+                }
+            }
+        }
         let Some((snapshot, _)) = snapshot else {
             if cleanup {
                 return deletion_ack(r.id, r.caller.as_ref(), tombstone);

@@ -277,3 +277,16 @@ mixed-release binary deployment or Kubernetes upgrade.
 
 Environment directory snapshot and large-delta transfer semantics are defined in
 [directory synchronization](directory-sync.md).
+
+## Optional scaling controller
+
+[scaling.proto](scaling.proto) defines the optional field 18 of
+`RegisterNodeRequest` and the controller-initiated `ScalingService`.
+The worker sends an immutable per-scan summary. Missing samples mean unknown.
+`CreateEnvironmentRequest` fields 9 and 10 carry the queue timeout source
+and absolute extension ceiling. Legacy senders omit both and retain their
+existing deadline. A controller may report `withdrawn_before_send` on an
+expansion or drain only after negotiating `CloudAck.supports_withdrawal` and
+durably excluding a cloud send. An unknown outcome still requires reconciliation.
+These fields leave Redis ownership records and the Execd tunnel unchanged. See [configuration and validation](../../../docs/deployment/scaling-coordinator.md)
+for scope fencing, delivery slots, shadow mode and the mock controller.

@@ -1,5 +1,6 @@
 use adx_core::{scheduling::*, EnvironmentSpec, Resources};
 use adx_scheduling::{PlacedEnvironment, Snapshot};
+use std::sync::Arc;
 fn placed(id: &str, tenant: &str, labels: &[(&str, &str)]) -> PlacedEnvironment {
     PlacedEnvironment {
         node_id: "n".into(),
@@ -52,7 +53,10 @@ fn indexes_match_full_scan_across_replacement_release_and_negative_selectors() {
     for i in 0..100 {
         s.remove(&format!("i{i}"));
     }
-    s.place(placed("i150", "b", &[("app", "other")]));
+    let replacement = Arc::new(placed("i150", "b", &[("app", "other")]));
+    s.place_shared(Arc::clone(&replacement));
+    assert!(Arc::ptr_eq(&s.environments()["i150"], &replacement));
+    assert_eq!(old.environments()["i150"].spec.tenant_id, "a");
     for snapshot in [&old, &s] {
         for tenant in ["a", "b", "missing"] {
             for selector in [

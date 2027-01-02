@@ -53,6 +53,65 @@ struct NodeState {
     resources: Arc<Mutex<NodeResources>>,
 }
 
+// Per-query state shared by ordinary and delivery scans. Keep the evaluator
+// inline so a scan with no gates has no per-node admission or balance work.
+struct CandidateScan<'a> {
+    recovery: bool,
+    request: &'a EnvironmentSpec,
+    snapshot: &'a Snapshot,
+    framework: &'a Framework,
+    prepared: Prepared,
+    excluded: &'a BTreeSet<String>,
+    placement: Option<&'a VolumePlacement>,
+    evaluations: &'a mut u64,
+    best: Option<(crate::scaling::CandidateRank, String)>,
+}
+
+impl CandidateScan<'_> {
+    #[inline(always)]
+    fn consider(
+        &mut self,
+        state: &NodeState,
+        gate: Option<&crate::scaling::Gate>,
+        balance: Option<&crate::scaling::Balance>,
+    ) -> Result<()> {
+        let request = self.request;
+        if gate.is_some_and(|g| !g.open())
+            || self.excluded.contains(&state.node.id)
+            || self
+                .placement
+                .is_some_and(|placement| !placement.allows(&state.node.id))
+        {
+            return Ok(());
+        }
+        *self.evaluations += 1;
+        let (available, devices) = state.available_resources();
+        if balance
+            .is_some_and(|b| !b.preferred(gate, state.node.capacity.saturating_sub(available)))
+        {
+            return Ok(());
+        }
+        let candidate = Candidate {
+            node: &state.node,
+            available,
+            devices: &devices,
+            snapshot: self.snapshot,
+            prepared: Some(&self.prepared),
+        };
+        if let Some(score) = self.framework.evaluate(request, &candidate)? {
+            let score = crate::scaling::Gate::rank(gate, self.recovery, score);
+            if self
+                .best
+                .as_ref()
+                .is_none_or(|(old, id)| score > *old || (score == *old && state.node.id < *id))
+            {
+                self.best = Some((score, state.node.id.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
 struct NodeResources {
     scalar: ResourceLedger,
     devices: DeviceLedger,
@@ -265,16 +324,25 @@ pub struct SchedulingStats {
     pub query_preparations: u64,
     pub attempts: u64,
 }
+pub(crate) struct Reservation {
+    pub assignment: Assignment,
+    pub placement: Arc<adx_scheduling::PlacedEnvironment>,
+}
+
 pub(crate) enum Attempt {
-    Assigned(Assignment, EnvironmentSpec),
+    Assigned(Reservation),
     Deferred(Entry),
+    WaitForCapacity(Entry, tokio::time::Instant),
+    Reconsider(Entry, String),
     Empty,
 }
 pub(crate) struct SelectionScope<'a> {
     pub volumes: &'a BTreeMap<String, VolumePlacement>,
+    pub deadlines: Option<&'a BTreeMap<String, crate::scaling::QueueDeadline>>,
     pub admissible: Option<&'a dyn Fn(&str) -> bool>,
 }
 pub(crate) struct ShardScheduler {
+    pub(crate) gates: BTreeMap<String, crate::scaling::Gate>,
     nodes: BTreeMap<String, NodeState>,
     queue: TenantQueue,
     deferred: TenantQueue,
@@ -381,6 +449,7 @@ impl ShardScheduler {
     pub fn new(framework: Arc<Framework>) -> Self {
         Self {
             nodes: BTreeMap::new(),
+            gates: Default::default(),
             queue: TenantQueue::default(),
             deferred: TenantQueue::default(),
             deferred_arrivals: false,
@@ -400,6 +469,7 @@ impl ShardScheduler {
             return Err(Error::Conflict);
         }
         self.nodes.remove(id);
+        self.gates.remove(id);
         self.published.nodes.remove(id);
         self.cache.clear();
         self.cache_order.clear();
@@ -512,6 +582,9 @@ impl ShardScheduler {
         let Some(state) = self.nodes.get(node) else {
             return Ok(false);
         };
+        if self.gates.get(node).is_some_and(|g| !g.open()) {
+            return Ok(false);
+        }
         let (available, free_devices, existing) = {
             let resources = state.resources();
             (
@@ -636,6 +709,18 @@ impl ShardScheduler {
             .checked_add(1)
             .expect("queue sequence exhausted");
     }
+    pub(crate) fn scaling_requests(&self) -> impl Iterator<Item = &Entry> {
+        self.queue
+            .fair_entries()
+            .into_iter()
+            .chain(self.deferred.fair_entries())
+    }
+    pub(crate) fn held_resources(&self, id: &str) -> Option<Resources> {
+        self.nodes.get(id).map(|n| n.resources().scalar.used())
+    }
+    pub(crate) fn pending_request(&self, id: &str) -> Option<&Entry> {
+        self.queue.get(id).or_else(|| self.deferred.get(id))
+    }
     pub(crate) fn pending_requests(&self) -> impl Iterator<Item = &Entry> {
         self.queue.entries().chain(self.deferred.entries())
     }
@@ -660,50 +745,65 @@ impl ShardScheduler {
     /// shard selection and rechecked by the owning shard at assignment time.
     pub fn best_candidate(
         &mut self,
-        request: &EnvironmentSpec,
+        (request, recovery): (&EnvironmentSpec, bool),
         snapshot: &Snapshot,
         excluded: &BTreeSet<String>,
         placement: Option<&VolumePlacement>,
         image_peers: Option<&LabelPeers>,
-    ) -> Result<Option<(u64, String)>> {
+        delivery: Option<(&crate::scaling::Balance, &[&str])>,
+    ) -> Result<Option<(crate::scaling::CandidateRank, String)>> {
         if placement.is_some_and(|placement| placement.waiting_for.is_some()) {
             return Ok(None);
         }
         self.stats.query_preparations += 1;
         let mut prepared = Prepared::new(request, snapshot);
         prepared.preferred_peers = image_peers.cloned();
-        let mut best: Option<(u64, String)> = None;
-        // Skip negative label matches before taking resource locks. After
-        // the first match, leave the check to the regular NodeAffinity filter.
+        let mut scan = CandidateScan {
+            recovery,
+            request,
+            snapshot,
+            framework: &self.framework,
+            prepared,
+            excluded,
+            placement,
+            evaluations: &mut self.stats.candidate_evaluations,
+            best: None,
+        };
+        if let Some((balance, ids)) = delivery {
+            for id in ids {
+                if let Some(state) = self.nodes.get(*id) {
+                    scan.consider(state, self.gates.get(*id), Some(balance))?;
+                }
+            }
+            return Ok(scan.best);
+        }
+        // Skip initial negative label matches before taking resource locks.
         let nodes = self
             .nodes
             .values()
             .skip_while(|state| !request.scheduling.matches_node(&state.node.labels));
-        for state in nodes {
-            if excluded.contains(&state.node.id)
-                || placement.is_some_and(|placement| !placement.allows(&state.node.id))
-            {
-                continue;
+        if self.gates.is_empty() {
+            for state in nodes {
+                scan.consider(state, None, None)?;
             }
-            self.stats.candidate_evaluations += 1;
-            let (available, devices) = state.available_resources();
-            let candidate = Candidate {
-                node: &state.node,
-                available,
-                devices: &devices,
-                snapshot,
-                prepared: Some(&prepared),
+        } else {
+            // Both maps are ordered by node id. Seek once after the label
+            // prefix, then advance in lockstep even when only some nodes
+            // have gates.
+            let mut nodes = nodes.peekable();
+            let Some(first) = nodes.peek() else {
+                return Ok(None);
             };
-            if let Some(score) = self.framework.evaluate(request, &candidate)? {
-                if best
-                    .as_ref()
-                    .is_none_or(|(old, id)| score > *old || (score == *old && state.node.id < *id))
-                {
-                    best = Some((score, state.node.id.clone()));
-                }
+            let mut gates = self.gates.range::<String, _>(&first.node.id..).peekable();
+            for state in nodes {
+                while gates.next_if(|(id, _)| *id < &state.node.id).is_some() {}
+                let gate = gates
+                    .next_if(|(id, _)| *id == &state.node.id)
+                    .map(|(_, g)| g);
+                scan.consider(state, gate, None)?;
             }
         }
-        Ok(best)
+        Ok(scan.best)
     }
     fn select(
         &mut self,
@@ -723,15 +823,17 @@ impl ShardScheduler {
             .flatten();
         let full_scan = |shard: &mut Self| {
             let best = shard.best_candidate(
-                request,
+                (request, entry.recovery),
                 snapshot,
                 &shard.exclusions(&request.id),
                 placement,
                 image_peers,
+                None,
             )?;
             Ok(best.map(|(_, id)| id))
         };
-        if config.candidate_cache_entries == 0
+        if !self.gates.is_empty()
+            || config.candidate_cache_entries == 0
             || !self.framework.supports_aggregation(request, snapshot)
         {
             return full_scan(self);
@@ -931,6 +1033,36 @@ impl ShardScheduler {
         {
             return Ok(Attempt::Deferred(entry));
         }
+        if let Some(gate) = self.gates.get(&node_id) {
+            if !gate.open() {
+                return Ok(Attempt::Deferred(entry));
+            }
+            if let Some(ticket) = selection.deadlines.and_then(|d| d.get(&entry.spec.id)) {
+                if let Some(at) = gate.defer_until(&entry.spec, entry.recovery, ticket) {
+                    return Ok(Attempt::WaitForCapacity(entry, at));
+                }
+                if ticket
+                    .balance
+                    .as_ref()
+                    .is_some_and(|b| b.reconsider(gate, self.held_resources(&node_id)))
+                {
+                    return Ok(Attempt::Reconsider(entry, node_id));
+                }
+            }
+        }
+        self.reserve(shard_id, generation, entry, node_id)
+            .map(Attempt::Assigned)
+    }
+
+    // Keep the successful reservation in the caller's Attempt result.
+    #[inline(always)]
+    pub(crate) fn reserve(
+        &mut self,
+        shard_id: usize,
+        generation: u64,
+        entry: Entry,
+        node_id: String,
+    ) -> Result<Reservation> {
         let state = self.nodes.get_mut(&node_id).expect("selected node exists");
         let r = &entry.spec;
         let reserved = (|| {
@@ -969,9 +1101,22 @@ impl ShardScheduler {
             generation,
             devices,
         };
+        if let Some(gate) = self.gates.get_mut(&assignment.node_id) {
+            gate.charge(entry.recovery);
+        }
         self.published.queued.remove(&r.id);
         self.assigned.insert(r.id.clone(), assignment.clone());
-        Ok(Attempt::Assigned(assignment, entry.spec))
+        // Allocate the snapshot record once. Both local and balanced
+        // reservations can then return it without copying a large spec.
+        let placement = Arc::new(adx_scheduling::PlacedEnvironment {
+            shard_id,
+            node_id: assignment.node_id.clone(),
+            spec: entry.spec,
+        });
+        Ok(Reservation {
+            assignment,
+            placement,
+        })
     }
     pub fn retry(
         &mut self,

@@ -309,6 +309,8 @@ async fn environment_identity_precedes_new_snapshot_normalization() {
                 tenant_id: "tenant".into(),
                 administrator: false,
             }),
+            schedule_limit_unix_ms: 0,
+            schedule_timeout_source: String::new(),
             schedule_timeout_seconds: 30,
             create_timeout_seconds: 90,
             create_deadline_unix_millis: 0,

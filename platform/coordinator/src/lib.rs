@@ -21,6 +21,7 @@ pub mod readiness;
 mod recovery_tests;
 pub mod routes;
 pub mod rpc;
+pub mod scaling;
 mod shard;
 pub mod standby;
 pub mod storage;
@@ -99,6 +100,7 @@ impl SchedulingFailureView {
 
 pub struct Coordinator {
     shards: Vec<ShardScheduler>,
+    scaling: scaling::Overlay,
     node_shards: BTreeMap<String, usize>,
     requests: BTreeMap<String, (usize, EnvironmentSpec)>,
     recovery_requests: BTreeSet<String>,
@@ -304,6 +306,7 @@ impl Coordinator {
                 .map(|_| ShardScheduler::new(framework.clone()))
                 .collect(),
             node_shards: BTreeMap::new(),
+            scaling: Default::default(),
             requests: BTreeMap::new(),
             recovery_requests: BTreeSet::new(),
             next_shard: 0,
@@ -346,9 +349,17 @@ impl Coordinator {
             shard
         };
         self.shards[shard].register(node.clone())?;
-        Arc::make_mut(&mut self.snapshot).update_node(node.clone());
+        // Keep speculative reads valid on identical heartbeats. Preserve the
+        // original registration path when there is no scaling reader.
+        let refresh =
+            self.scaling.runtimes.is_none() || self.snapshot.node(&node.id) != Some(&node);
+        if refresh {
+            Arc::make_mut(&mut self.snapshot).update_node(node.clone());
+        }
         self.journal.record(&node.id);
-        self.wake_pending(None);
+        if refresh || !self.exhausted_managed_node(&node.id) {
+            self.wake_pending(None);
+        }
         Ok(shard)
     }
 
@@ -371,7 +382,7 @@ impl Coordinator {
         spec.validate()?;
         self.retired.remove(&spec.id);
         if !self.requests.contains_key(&spec.id) {
-            if let Some(shard) = self.candidate_shard(&spec, &BTreeSet::new(), None)? {
+            if let Some(shard) = self.candidate_shard(&spec, true, &BTreeSet::new(), None)? {
                 self.next_shard = shard;
             }
         }
@@ -440,8 +451,8 @@ impl Coordinator {
             }
             return Ok(shard);
         }
-        let preferred = if spec.snapshot_id.is_some() {
-            self.candidate_shard(&spec, &BTreeSet::new(), None)?
+        let preferred = if spec.snapshot_id.is_some() || self.scaling.manages(&spec.runtime_class) {
+            self.candidate_shard(&spec, recovery, &BTreeSet::new(), None)?
         } else {
             None
         };
@@ -452,6 +463,7 @@ impl Coordinator {
             shard
         });
         self.requests.insert(spec.id.clone(), (shard, spec.clone()));
+        self.scaling.queue_changed(&spec.runtime_class);
         self.shards[shard].enqueue(spec, recovery);
         self.wake(shard);
         Ok(shard)
@@ -462,11 +474,12 @@ impl Coordinator {
     fn candidate_shard(
         &mut self,
         spec: &EnvironmentSpec,
+        recovery: bool,
         excluded: &BTreeSet<String>,
         skip: Option<usize>,
     ) -> Result<Option<usize>> {
         Ok(self
-            .best_candidate(spec, excluded, skip)?
+            .best_candidate(spec, recovery, excluded, skip)?
             .map(|(_, shard)| shard))
     }
 
@@ -475,27 +488,29 @@ impl Coordinator {
     pub(crate) fn recovery_candidate(&mut self, spec: &EnvironmentSpec) -> Result<Option<String>> {
         spec.validate()?;
         Ok(self
-            .best_candidate(spec, &BTreeSet::new(), None)?
+            .best_candidate(spec, true, &BTreeSet::new(), None)?
             .map(|(node, _)| node))
     }
 
     fn best_candidate(
         &mut self,
         spec: &EnvironmentSpec,
+        recovery: bool,
         excluded: &BTreeSet<String>,
         skip: Option<usize>,
     ) -> Result<Option<(String, usize)>> {
-        let mut best: Option<(u64, String, usize)> = None;
+        let mut best: Option<(scaling::CandidateRank, String, usize)> = None;
         for (id, shard) in self.shards.iter_mut().enumerate() {
             if skip == Some(id) {
                 continue;
             }
             if let Some((score, node)) = shard.best_candidate(
-                spec,
+                (spec, recovery),
                 &self.snapshot,
                 excluded,
                 self.volume_placement.get(&spec.id),
                 None, // No implicit image preference for global probes or recovery.
+                None,
             )? {
                 if best.as_ref().is_none_or(|(old, old_node, _)| {
                     score > *old || (score == *old && node < *old_node)
@@ -508,7 +523,8 @@ impl Coordinator {
     }
 
     fn defer_or_transfer(&mut self, shard: usize, entry: queue::Entry) -> Result<()> {
-        if entry.spec.snapshot_id.is_none()
+        if !self.scaling.manages(&entry.spec.runtime_class)
+            && entry.spec.snapshot_id.is_none()
             && !self.volume_placement.contains_key(&entry.spec.id)
             && !self.recovery_requests.contains(&entry.spec.id)
         {
@@ -516,7 +532,8 @@ impl Coordinator {
             return Ok(());
         }
         let excluded = self.shards[shard].exclusions(&entry.spec.id);
-        let target = match self.candidate_shard(&entry.spec, &excluded, Some(shard)) {
+        let target = match self.candidate_shard(&entry.spec, entry.recovery, &excluded, Some(shard))
+        {
             Ok(target) => target,
             Err(error) => {
                 self.shards[shard].defer(entry);
@@ -527,12 +544,23 @@ impl Coordinator {
             self.shards[shard].defer(entry);
             return Ok(());
         };
+        self.transfer(shard, target, entry, excluded)
+    }
+
+    fn transfer(
+        &mut self,
+        shard: usize,
+        target: usize,
+        entry: queue::Entry,
+        excluded: BTreeSet<String>,
+    ) -> Result<()> {
         let Some((owner, _)) = self.requests.get_mut(&entry.spec.id) else {
             self.shards[shard].defer(entry);
             return Err(Error::Conflict);
         };
         *owner = target;
         self.shards[shard].forget_queued(&entry.spec.id);
+        self.scaling.queue_changed(&entry.spec.runtime_class);
         self.shards[target].accept_transfer(entry, excluded);
         self.wake(target);
         Ok(())
@@ -540,7 +568,10 @@ impl Coordinator {
 
     pub fn set_volume_placement(&mut self, id: &str, placement: VolumePlacement) {
         self.volume_placement.insert(id.to_owned(), placement);
-        if let Some((shard, _)) = self.requests.get(id) {
+        let request = self.requests.get(id);
+        self.scaling
+            .queue_changed(request.map_or("", |(_, spec)| spec.runtime_class.as_str()));
+        if let Some((shard, _)) = request {
             self.wake(*shard);
         }
     }
@@ -570,7 +601,7 @@ impl Coordinator {
     /// Remove an unassigned request after its central queue deadline.
     /// Once a shard has reserved an Assignment, lifecycle completion owns cleanup.
     pub fn cancel_pending(&mut self, id: &str) -> bool {
-        let Some((shard, _)) = self.requests.get(id) else {
+        let Some((shard, spec)) = self.requests.get(id) else {
             return false;
         };
         if self.shards[*shard].assignment(id).is_some() {
@@ -579,6 +610,7 @@ impl Coordinator {
         for shard in &mut self.shards {
             shard.forget_queued(id);
         }
+        self.scaling.queue_changed(&spec.runtime_class);
         self.requests.remove(id);
         self.recovery_requests.remove(id);
         self.volume_placement.remove(id);
@@ -741,18 +773,19 @@ impl Coordinator {
     /// Coalesced event-loop interface. Every wake observes an already-published
     /// snapshot, including status-only node changes. Empty/stalled queues sleep.
     pub fn take_ready_shard(&mut self) -> Option<usize> {
+        self.retry_hot_nodes();
         self.ready.pop_front()
     }
     /// A returned reservation must be kept until the node confirms cleanup.
     pub fn schedule(&mut self, shard: usize) -> Result<Option<Assignment>> {
-        let mut round = self.run_round(shard, 1, None)?;
+        let mut round = self.run_round(shard, 1, None, None)?;
         if let Some(error) = round.error {
             return Err(error);
         }
         Ok(round.assignments.pop())
     }
     pub fn schedule_round(&mut self, shard: usize) -> Result<RoundOutcome> {
-        self.run_round(shard, usize::MAX, None)
+        self.run_round(shard, usize::MAX, None, None)
     }
     /// Bounded central round; expired or cancelled tickets never reserve capacity.
     pub(crate) fn schedule_batched_round(
@@ -760,13 +793,14 @@ impl Coordinator {
         shard: usize,
         admissible: &dyn Fn(&str) -> bool,
     ) -> Result<RoundOutcome> {
-        self.run_round(shard, usize::MAX, Some(admissible))
+        self.run_round(shard, usize::MAX, Some(admissible), None)
     }
     fn run_round(
         &mut self,
         shard: usize,
         max_assignments: usize,
         admissible: Option<&dyn Fn(&str) -> bool>,
+        deadlines: Option<&BTreeMap<String, scaling::QueueDeadline>>,
     ) -> Result<RoundOutcome> {
         let d = self.shards.get_mut(shard).ok_or(Error::NotFound)?;
         self.ready.retain(|id| *id != shard);
@@ -814,7 +848,7 @@ impl Coordinator {
                     && !self.recovery_requests.contains(id)
                     && !self.volume_placement.contains_key(id)
             };
-            match self.shards[shard].attempt(
+            let attempt = self.shards[shard].attempt(
                 shard,
                 generation,
                 &self.snapshot,
@@ -822,27 +856,35 @@ impl Coordinator {
                 &self.config,
                 &shard::SelectionScope {
                     volumes: &self.volume_placement,
+                    deadlines,
                     admissible: admissible.map(|_| &central_admissible as &dyn Fn(&str) -> bool),
                 },
-            ) {
-                Ok(Attempt::Assigned(assignment, spec)) => {
+            );
+            let reservation = match attempt {
+                Ok(Attempt::Assigned(reservation)) => Ok(Some(reservation)),
+                Ok(Attempt::Reconsider(entry, node)) => {
+                    self.balance_or_reserve(shard, generation, entry, node, deadlines)
+                }
+                Ok(Attempt::WaitForCapacity(entry, at)) => {
+                    self.wait_or_transfer(shard, entry, at).map(|()| None)
+                }
+                Ok(Attempt::Deferred(entry)) => self.defer_or_transfer(shard, entry).map(|()| None),
+                Ok(Attempt::Empty) => Ok(None),
+                Err(error) => Err(error),
+            };
+            match reservation {
+                Ok(Some(shard::Reservation {
+                    assignment,
+                    placement,
+                })) => {
                     self.generation = generation;
-                    Arc::make_mut(&mut self.snapshot).place(PlacedEnvironment {
-                        shard_id: assignment.shard_id,
-                        spec,
-                        node_id: assignment.node_id.clone(),
-                    });
+                    self.scaling.queue_changed(&placement.spec.runtime_class);
+                    Arc::make_mut(&mut self.snapshot).place_shared(placement);
                     self.journal.record(&assignment.node_id);
                     self.wake_pending(Some(shard));
                     outcome.assignments.push(assignment);
                 }
-                Ok(Attempt::Deferred(entry)) => {
-                    if let Err(error) = self.defer_or_transfer(shard, entry) {
-                        outcome.error = Some(error);
-                        break;
-                    }
-                }
-                Ok(Attempt::Empty) => (),
+                Ok(None) => (),
                 Err(error) => {
                     outcome.error = Some(error);
                     break;
@@ -864,26 +906,28 @@ impl Coordinator {
         for shard in &mut self.shards {
             shard.reconsider_node(node);
         }
-        self.wake_pending(None);
+        if !self.exhausted_managed_node(node) {
+            self.wake_pending(None);
+        }
     }
     /// Only after the owning node rejects before execution or confirms cleanup.
     /// Retains request identity, rolls back the old reservation and excludes
     /// rejected nodes for this request. A live Environment must not use this path.
     pub fn retry(&mut self, assignment: &Assignment) -> Result<()> {
-        let spec = self
+        let spec = &self
             .requests
             .get(&assignment.environment_id)
             .ok_or(Error::NotFound)?
-            .1
-            .clone();
+            .1;
         self.shards
             .get_mut(assignment.shard_id)
             .ok_or(Error::NotFound)?
             .retry(
                 assignment,
-                spec,
+                spec.clone(),
                 self.recovery_requests.contains(&assignment.environment_id),
             )?;
+        self.scaling.queue_changed(&spec.runtime_class);
         Arc::make_mut(&mut self.snapshot).remove(&assignment.environment_id);
         self.journal.record(&assignment.node_id);
         self.wake_pending(None);

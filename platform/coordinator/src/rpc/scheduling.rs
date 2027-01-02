@@ -279,7 +279,9 @@ impl State {
         let Some(shard) = self.scheduler.take_ready_shard() else {
             return Ok(None);
         };
-        let round = self.scheduler.schedule_round(shard)?;
+        let round =
+            self.scheduler
+                .schedule_pending_round(shard, None, &self.scheduling_deadlines)?;
         let progress =
             round.yielded || !round.assignments.is_empty() || !self.scheduler.ready.is_empty();
         let reservations = round

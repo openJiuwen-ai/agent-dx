@@ -12,6 +12,8 @@ mod node_failure_process;
 mod node_retirement;
 #[path = "support/recovery_profile.rs"]
 mod recovery_profile;
+#[path = "rpc/scaling.rs"]
+mod scaling;
 #[path = "rpc/snapshot_preparation.rs"]
 mod snapshot_preparation;
 #[path = "rpc/volumes.rs"]
@@ -181,6 +183,8 @@ fn create(id: &str) -> pb::CreateEnvironmentRequest {
         request_id: String::new(),
         spec: Some(spec(id).into()),
         caller: caller(),
+        schedule_limit_unix_ms: 0,
+        schedule_timeout_source: String::new(),
         schedule_timeout_seconds: 30,
         create_timeout_seconds: 90,
         create_deadline_unix_millis: 0,
@@ -567,6 +571,7 @@ async fn lifecycle_rpc_scenario() {
         capabilities: vec![],
         pressure: None,
         pressure_disposition: Default::default(),
+        resource_usage: None,
         admission_blockers: vec![],
         checkpoint_scopes: vec![],
         storage_mounts: Default::default(),
@@ -2583,6 +2588,7 @@ async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion(
         capabilities: vec![],
         pressure: None,
         pressure_disposition: Default::default(),
+        resource_usage: None,
         admission_blockers: vec![],
         checkpoint_scopes: vec![],
         storage_mounts: Default::default(),
@@ -3351,6 +3357,7 @@ async fn snapshot_gc_and_publication_replay() {
         capabilities: vec![],
         pressure: None,
         pressure_disposition: Default::default(),
+        resource_usage: None,
         admission_blockers: vec![],
         checkpoint_scopes: vec![],
         storage_mounts: Default::default(),

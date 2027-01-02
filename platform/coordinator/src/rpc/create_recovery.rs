@@ -48,7 +48,7 @@ impl WorkerEvidence {
             session: node.session.as_ref().map(|s| (s.id.clone(), s.routable)),
             shard_id: node.shard_id,
             retiring: node.retirement.is_some(),
-            available: node.node.available,
+            available: node.node.available && state.scale_open(id),
             gc_fenced: node.checkpoint_gc_fenced,
             live: state.live.get(id).map(|live| LiveEvidence {
                 session: live.session.clone(),

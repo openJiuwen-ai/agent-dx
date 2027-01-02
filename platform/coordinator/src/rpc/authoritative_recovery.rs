@@ -314,6 +314,8 @@ impl Inner {
             std::mem::swap(&mut state.volume_waiters, &mut next.waiters);
             state.live = old.live;
             state.recovering = old.recovering;
+            state.scheduler.scaling.runtimes = self.scaling_runtimes.get().cloned();
+            state.rebuild_scale_gates();
             let old_catalog = lifecycle.environments.install(next.environments);
             metrics_result = state.metrics.install(&next.metrics);
             state.recovery_backoff = claims::RecoveryBackoff::default();
