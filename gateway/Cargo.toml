@@ -92,6 +92,7 @@ tokio-tungstenite = "0.24"
 tokio-stream = { version = "0.1", features = ["net"] }
 
 [dev-dependencies]
+adx-credential-provider = { path = "../platform/crates/credential-provider" }
 socket2 = { version = "0.6", features = ["all"] }
 tonic = "0.12"
 opentelemetry = { version = "0.31", features = ["trace"] }

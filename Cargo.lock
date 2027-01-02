@@ -84,6 +84,7 @@ version = "0.1.0"
 dependencies = [
  "adx-checkpoint-storage",
  "adx-core",
+ "adx-credential-provider",
  "adx-discovery",
  "adx-observability",
  "adx-process",
@@ -139,9 +140,14 @@ name = "adx-credential-provider"
 version = "0.1.0"
 dependencies = [
  "adx-core",
+ "adx-protocol",
+ "adx-transport",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-stream",
+ "tonic 0.12.3",
 ]
 
 [[package]]
@@ -188,6 +194,7 @@ name = "adx-egress"
 version = "0.1.0"
 dependencies = [
  "adx-core",
+ "adx-credential-provider",
  "adx-observability",
  "adx-protocol",
  "adx-transport",
@@ -310,6 +317,7 @@ dependencies = [
  "adx-observability",
  "adx-protocol",
  "http",
+ "hyper-util",
  "rustls",
  "rustls-pemfile",
  "rustls-webpki",
@@ -319,6 +327,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tonic 0.12.3",
+ "tower 0.5.3",
  "uuid",
 ]
 
@@ -1412,6 +1421,7 @@ name = "data-plane-gateway"
 version = "0.1.0"
 dependencies = [
  "adx-core",
+ "adx-credential-provider",
  "adx-discovery",
  "adx-egress",
  "adx-observability",

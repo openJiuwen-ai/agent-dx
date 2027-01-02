@@ -16,6 +16,7 @@
 //! against the lease cache (M6).
 
 pub mod cache;
+pub mod grpc;
 pub mod mock;
 
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
@@ -116,11 +117,26 @@ pub trait CredentialProvider: Send + Sync {
 pub struct ProviderConfig {
     /// Registry name referenced by credential bindings.
     pub name: String,
-    /// Backend kind: "mock".
+    /// Backend kind: "mock" or "grpc" (external credential service process).
     pub backend: String,
+    /// Node-local endpoint of the external credential service: a Unix
+    /// socket path (optionally `unix://`-prefixed) in an owner-only
+    /// (0700) directory with the socket accessible only by its owner
+    /// (0600). `host:port` authorities are rejected because this protocol
+    /// has no caller authentication. Required for "grpc".
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Per-call round-trip deadline for the external service, in
+    /// milliseconds ("grpc").
+    #[serde(default = "default_provider_timeout_ms")]
+    pub timeout_ms: u64,
     /// Inlined secrets (mock).
     #[serde(default)]
     pub secrets: BTreeMap<String, mock::MockSecret>,
+}
+
+fn default_provider_timeout_ms() -> u64 {
+    grpc::DEFAULT_PROVIDER_TIMEOUT_MS
 }
 
 /// Deployment-configured set of credential providers.
@@ -144,7 +160,8 @@ fn mock_backend(config: &ProviderConfig) -> Result<Arc<dyn CredentialProvider>> 
 /// constructor and one entry here — or register a constructor
 /// programmatically through [`BackendTable::with_backend`] before
 /// assembly.
-pub const BUILTIN_BACKENDS: &[(&str, BackendConstructor)] = &[("mock", mock_backend)];
+pub const BUILTIN_BACKENDS: &[(&str, BackendConstructor)] =
+    &[("mock", mock_backend), ("grpc", grpc::grpc_backend)];
 
 /// Backend-kind table: the compile-time registration source that
 /// provider construction resolves through. [`BackendTable::builtins`]
@@ -313,6 +330,8 @@ mod tests {
         let configs = vec![ProviderConfig {
             name: "one".into(),
             backend: "mock".into(),
+            endpoint: None,
+            timeout_ms: grpc::DEFAULT_PROVIDER_TIMEOUT_MS,
             secrets: BTreeMap::new(),
         }];
         assert!(ProviderRegistry::from_config(&configs).is_ok());
@@ -339,7 +358,7 @@ mod tests {
     #[test]
     fn backend_table_exposes_the_builtin_kinds() {
         let table = BackendTable::builtins();
-        assert_eq!(table.kinds().collect::<Vec<_>>(), vec!["mock"]);
+        assert_eq!(table.kinds().collect::<Vec<_>>(), vec!["grpc", "mock"]);
         for (kind, _) in BUILTIN_BACKENDS {
             assert!(table.get(kind).is_some(), "{kind}");
         }
@@ -370,6 +389,8 @@ mod tests {
         let configs = vec![ProviderConfig {
             name: "aliased".into(),
             backend: "mock-alias".into(),
+            endpoint: None,
+            timeout_ms: grpc::DEFAULT_PROVIDER_TIMEOUT_MS,
             secrets: BTreeMap::new(),
         }];
         // The built-in table alone rejects the kind; the extended table
@@ -408,6 +429,21 @@ mod tests {
                 .map(|s| s.value.as_str()),
             Some("token")
         );
+        let grpc_config: Vec<ProviderConfig> = serde_json::from_str(
+            r#"[{"name":"external","backend":"grpc","endpoint":"/run/credential.sock","timeout_ms":750}]"#,
+        )
+        .unwrap();
+        assert_eq!(grpc_config[0].backend, "grpc");
+        assert_eq!(
+            grpc_config[0].endpoint.as_deref(),
+            Some("/run/credential.sock")
+        );
+        assert_eq!(grpc_config[0].timeout_ms, 750);
+        let defaulted: Vec<ProviderConfig> = serde_json::from_str(
+            r#"[{"name":"external","backend":"grpc","endpoint":"/run/credential.sock"}]"#,
+        )
+        .unwrap();
+        assert_eq!(defaulted[0].timeout_ms, grpc::DEFAULT_PROVIDER_TIMEOUT_MS);
         let extended = serde_json::from_str::<Vec<ProviderConfig>>(
             r#"[{"name":"demo","backend":"mock","endpoint":"https://broker.internal","auth_token":"t"}]"#,
         );

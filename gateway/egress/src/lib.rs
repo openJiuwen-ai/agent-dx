@@ -9,6 +9,7 @@
 //! ([`egress_control`]). The module never calls the Coordinator itself.
 
 pub mod egress_control;
+pub mod egress_credential;
 pub mod egress_engine;
 pub mod egress_manager;
 mod egress_pool;
