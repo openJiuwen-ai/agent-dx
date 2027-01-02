@@ -8,9 +8,12 @@
 //! driven by the node control plane over the node-local contract
 //! ([`egress_control`]). The module never calls the Coordinator itself.
 
+pub mod egress_audit;
+pub mod egress_audit_grpc;
 pub mod egress_control;
 pub mod egress_engine;
 pub mod egress_manager;
+pub mod egress_outcome;
 mod egress_pool;
 pub mod egress_proxy;
 pub mod egress_service;
