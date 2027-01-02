@@ -309,7 +309,7 @@ async fn check_https_workspace_affinity(mode: &str) {
         let mut reader = BufReader::new(&mut stream);
         reader.read_line(&mut request).await.unwrap();
         assert_eq!(request, "GET /v1/workspaces/alice HTTP/1.1\r\n");
-        let body = r#"{"state":"ready","node_id":"node-1"}"#;
+        let body = r#"{"state":"ready","node_id":"node-1","node_ip":"10.0.0.8"}"#;
         stream
             .write_all(
                 format!(
