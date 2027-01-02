@@ -1966,8 +1966,12 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.client._iwp_registry), 1)
         ok = await self._wait(lambda: len(self.execd.conns) > conns_before, timeout=20)
         self.assertTrue(ok, "the tunnel never came back")
-        ok = await self._wait(lambda: bool(self.execd.resps("outage")), timeout=15)
-        self.assertTrue(ok, "the pending delivery was lost across the outage")
+        # The begin frame is visible before Execd grants credits for the body.
+        ok = await self._wait(
+            lambda: any(frame["type"] == "http_resp_end" for frame in self.execd.resps("outage")),
+            timeout=15,
+        )
+        self.assertTrue(ok, "the pending delivery did not finish after the outage")
         self.assertEqual(
             self.execd.binary_payload("outage"), _ControllableUpstream.reply,
             "the delivery resumed with missing or extra bytes",
