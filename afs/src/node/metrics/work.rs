@@ -149,6 +149,8 @@ pub struct ReadWorkMetrics {
     pub(crate) activities: super::super::read::activity::Activities,
     #[cfg(feature = "dfs")]
     pub(crate) share: ShareTimingMetrics,
+    #[cfg(feature = "dfs")]
+    pub(crate) meta_calls: afs_metrics::HistogramVec,
     core: ReadCoreMetrics,
     #[cfg(any(feature = "dfs", test))]
     buffers: ReadBufferMetrics,
@@ -1138,6 +1140,9 @@ impl ReadWorkMetrics {
                 peer_disk: PeerDiskCacheMetrics::register(registry)?,
                 #[cfg(feature = "dfs")]
                 share: ShareTimingMetrics::register(registry)?,
+                #[cfg(feature = "dfs")]
+                meta_calls: crate::meta_call_metrics::register(registry, "afs_dfs_meta_call_seconds",
+                    "Elapsed time of one DFS Node unary Meta call, including waiting for the channel and decoding the reply.")?,
                 // Activities register last, after every work collector above.
                 #[cfg(feature = "dfs")]
                 activities: super::super::read::activity::Activities::register(registry)?,

@@ -29,12 +29,15 @@ impl crate::node::replication::PlacementProvider for GrpcDfsMeta {
             crate::node::metrics::read_timing::ReadDiagnosticStage::MetaPlacementSnapshot,
             || {
                 let reply = self
-                    .run(self.client().get_placement_snapshot(
-                        afs_protocol::meta::GetDfsPlacementSnapshotRequest {
-                            caller_id: self.node_id.clone(),
-                            minimum_revision,
-                        },
-                    ))?
+                    .run(
+                        "afs.meta.v1.DfsMeta/GetPlacementSnapshot",
+                        self.client().get_placement_snapshot(
+                            afs_protocol::meta::GetDfsPlacementSnapshotRequest {
+                                caller_id: self.node_id.clone(),
+                                minimum_revision,
+                            },
+                        ),
+                    )?
                     .into_inner();
                 let snapshot = Arc::new(domain_placement_snapshot(required(
                     reply.snapshot,
@@ -85,6 +88,7 @@ impl crate::node::read::engine::ReadSourceProvider for GrpcDfsMeta {
     ) -> crate::node::read::admission::ReadFuture<'_, crate::dfs::CopyRecord> {
         Box::pin(async move {
             let expected = crate::dfs::read_cache_copy(&request.receipt)?;
+            let _duration = self.call_timer("afs.meta.v1.DfsMeta/PublishReadCache");
             let mut client = self.client();
             let reply = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
@@ -160,6 +164,7 @@ impl crate::node::read::engine::ReadSourceProvider for GrpcDfsMeta {
                 persisted_bytes: request.copy.persisted_bytes,
                 verified_digest: request.copy.verified_digest,
             };
+            let _duration = self.call_timer("afs.meta.v1.DfsMeta/RetireReadCache");
             let mut client = self.client();
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
@@ -192,6 +197,7 @@ impl crate::node::read::engine::ReadSourceProvider for GrpcDfsMeta {
     ) -> crate::node::read::admission::ReadFuture<'_, Vec<crate::dfs::VersionHolder>> {
         Box::pin(async move {
             self.record_read_rpc("get_version_holders");
+            let _duration = self.call_timer("afs.meta.v1.DfsMeta/GetVersionHolders");
             let mut client = self.client();
             let reply = tokio::time::timeout(
                 self.timeout,
@@ -242,6 +248,7 @@ impl crate::node::read::engine::ReadSourceProvider for GrpcDfsMeta {
     ) -> crate::node::read::admission::ReadFuture<'_, crate::dfs::DfsChunkSourcesReply> {
         Box::pin(async move {
             self.record_read_rpc("get_chunk_sources");
+            let _duration = self.call_timer("afs.meta.v1.DfsMeta/GetChunkSources");
             let mut client = self.client();
             let reply = tokio::time::timeout(
                 self.timeout,
@@ -284,6 +291,7 @@ impl crate::node::read::engine::ReadSourceProvider for GrpcDfsMeta {
                 self.record_read_rpc("get_chunk_sources");
                 let reply = self
                     .run(
+                        "afs.meta.v1.DfsMeta/GetChunkSources",
                         self.client()
                             .get_chunk_sources(afs_tracing::request_with_current_context(
                                 afs_protocol::meta::GetDfsChunkSourcesRequest {

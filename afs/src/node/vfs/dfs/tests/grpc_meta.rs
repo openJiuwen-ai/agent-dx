@@ -2010,3 +2010,44 @@ async fn real_grpc_meta_reclaims_rejected_write_after_other_node_unlinks() {
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t9_dfs_meta_client_counts_each_unary_attempt() {
+    let (_temp, endpoint, _gate, server, _store, _local, _log) = real_grpc_meta_fixture().await;
+    let registry = afs_metrics::Registry::new();
+    let client = Arc::new(
+        crate::node::rpc::meta::GrpcDfsMeta::new(
+            &endpoint,
+            "node-a".into(),
+            "session-a".into(),
+            NamespaceId::new("default"),
+            Duration::from_secs(2),
+            afs_transport::TlsConfig::Disabled,
+        )
+        .unwrap()
+        .with_read_work_metrics(
+            crate::node::metrics::work::ReadWorkMetrics::register(&registry).unwrap(),
+        ),
+    );
+    let sync_client = client.clone();
+    run_blocking(move || {
+        assert!(sync_client.get_inode(&InodeId::new("1")).is_ok());
+        assert!(sync_client.get_inode(&InodeId::new("missing")).is_err());
+    })
+    .await;
+    // Stop polling at the transport wait. Dropping the caller cancels this attempt.
+    let mut cancelled = client.get_file_version_async(FileVersionId::new("unused"));
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    server.abort();
+    let metrics = afs_metrics::encode_text(&registry).unwrap();
+    for (method, count) in [("GetInode", 2), ("GetFileVersion", 1)] {
+        let expected = format!(
+            r#"afs_dfs_meta_call_seconds_count{{method="afs.meta.v1.DfsMeta/{method}"}} {count}"#
+        );
+        assert!(
+            metrics.lines().any(|line| line == expected),
+            "missing {expected}"
+        );
+    }
+}
