@@ -5,7 +5,12 @@ use adx_core::{
     runtime::{RuntimeIdentity, RuntimePhase},
     Error, Result,
 };
-use std::{os::unix::process::CommandExt, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    os::unix::process::CommandExt,
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -82,19 +87,26 @@ fn failure(message: impl Into<String>) -> ProbeFailure {
         http_status: None,
     }
 }
-async fn attempt(action: &ProbeAction) -> std::result::Result<(), ProbeFailure> {
+async fn attempt(
+    action: &ProbeAction,
+    stage: &mut (&'static str, Instant),
+) -> std::result::Result<(), ProbeFailure> {
     match action {
         ProbeAction::TcpSocket { port } => {
+            *stage = ("tcp_connect", Instant::now());
             TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, *port))
                 .await
                 .map_err(|e| failure(format!("TCP probe: {e}")))?;
             Ok(())
         }
         ProbeAction::HttpGet { port, path } => {
+            *stage = ("tcp_connect", Instant::now());
             let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, *port))
                 .await
                 .map_err(|e| failure(format!("HTTP probe connect: {e}")))?;
+            *stage = ("http_write", Instant::now());
             stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.map_err(|e| failure(format!("HTTP probe write: {e}")))?;
+            *stage = ("http_status", Instant::now());
             let mut line = String::new();
             BufReader::new(stream.take(4096))
                 .read_line(&mut line)
@@ -119,6 +131,7 @@ async fn attempt(action: &ProbeAction) -> std::result::Result<(), ProbeFailure> 
             }
         }
         ProbeAction::Exec { command } => {
+            *stage = ("exec", Instant::now());
             exec_attempt(entrypoint::probe_command(command).map_err(failure)?).await
         }
     }
@@ -196,15 +209,46 @@ async fn exec_attempt(mut command: Command) -> std::result::Result<(), ProbeFail
     Err(result)
 }
 
+#[derive(Debug)]
+struct AttemptFailure {
+    failure: ProbeFailure,
+    stage: &'static str,
+    elapsed: Duration,
+    stage_elapsed: Duration,
+    timed_out: bool,
+}
+
+async fn timed_attempt(
+    action: &ProbeAction,
+    timeout: Duration,
+) -> std::result::Result<(), AttemptFailure> {
+    let started = Instant::now();
+    let mut stage = ("initializing", started);
+    let (failure, timed_out) =
+        match tokio::time::timeout(timeout, attempt(action, &mut stage)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(failure)) => (failure, false),
+            Err(_) => (failure("probe attempt timed out"), true),
+        };
+    let finished = Instant::now();
+    Err(AttemptFailure {
+        failure,
+        stage: stage.0,
+        elapsed: finished.duration_since(started),
+        stage_elapsed: finished.duration_since(stage.1),
+        timed_out,
+    })
+}
+
 async fn checked_attempt(
     controller: &Controller,
     identity: &RuntimeIdentity,
     epoch: u64,
     phase: RuntimePhase,
     probe: &ProbeSpec,
-) -> Option<std::result::Result<(), ProbeFailure>> {
+) -> Option<std::result::Result<(), AttemptFailure>> {
     tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(probe.timeout_seconds), attempt(&probe.action)) => Some(result.unwrap_or_else(|_| Err(failure("probe attempt timed out")))),
+        result = timed_attempt(&probe.action, Duration::from_secs(probe.timeout_seconds)) => Some(result),
         _ = phase_change(controller, identity, epoch, phase) => None,
     }
 }
@@ -244,7 +288,8 @@ async fn initialize(
             };
             match result {
                 Ok(()) => return true,
-                Err(mut result) => {
+                Err(attempt) => {
+                    let mut result = attempt.failure;
                     result.kind = ProbeFailureKind::ReadinessTimeout;
                     result.consecutive_failures = last.consecutive_failures.saturating_add(1);
                     last = result;
@@ -302,10 +347,28 @@ async fn healthcheck(
                 failures = 0;
                 controller.record_healthcheck(identity, epoch, failures)?;
             }
-            Err(mut result) => {
+            Err(attempt) => {
                 failures = failures.saturating_add(1);
                 controller.record_healthcheck(identity, epoch, failures)?;
-                if failures >= probe.failure_threshold {
+                let threshold_reached = failures >= probe.failure_threshold;
+                let mut result = attempt.failure;
+                // The failure message may contain command output. Log only diagnostic fields.
+                adx_observability::warn!(
+                    event = "healthcheck_failed",
+                    environment_id = %identity.environment_id,
+                    runtime_id = %identity.runtime_id,
+                    stage = attempt.stage,
+                    elapsed_ms = attempt.elapsed.as_secs_f64() * 1_000.0,
+                    stage_elapsed_ms = attempt.stage_elapsed.as_secs_f64() * 1_000.0,
+                    timed_out = attempt.timed_out,
+                    consecutive_failures = failures,
+                    failure_threshold = probe.failure_threshold,
+                    threshold_reached,
+                    http_status = result.http_status,
+                    exit_code = result.exit_code,
+                    "workload healthcheck failed"
+                );
+                if threshold_reached {
                     result.consecutive_failures = failures;
                     return controller.probe_failed(identity, epoch, result);
                 }
@@ -360,6 +423,32 @@ async fn supervise(controller: Arc<Controller>, config: ProbeConfig) -> Result<(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn http_timeout_reports_waiting_for_status_line() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            assert!(request.starts_with(b"GET /health HTTP/1.1\r\n"));
+        });
+        let failure = timed_attempt(
+            &ProbeAction::HttpGet {
+                port,
+                path: "/health".into(),
+            },
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(failure.timed_out);
+        assert_eq!(failure.stage, "http_status");
+        assert_eq!(failure.failure.http_status, None);
+        assert!(failure.stage_elapsed <= failure.elapsed);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn http_requires_success_and_does_not_follow_redirects() {
         for status in [200, 302, 503] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -375,14 +464,19 @@ mod tests {
                     .await
                     .unwrap();
             });
-            let result = attempt(&ProbeAction::HttpGet {
-                port,
-                path: "/ready".into(),
-            })
+            let result = timed_attempt(
+                &ProbeAction::HttpGet {
+                    port,
+                    path: "/ready".into(),
+                },
+                Duration::from_secs(1),
+            )
             .await;
             assert_eq!(result.is_ok(), status == 200);
             if let Err(failure) = result {
-                assert_eq!(failure.http_status, Some(status));
+                assert_eq!(failure.failure.http_status, Some(status));
+                assert_eq!(failure.stage, "http_status");
+                assert!(!failure.timed_out);
             }
         }
     }
