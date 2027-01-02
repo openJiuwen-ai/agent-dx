@@ -31,6 +31,14 @@ def _safe_extract_tar(tar: tarfile.TarFile, dest: str) -> None:
         target = os.path.realpath(os.path.join(dest, member.name))
         if target != dest_real and not target.startswith(dest_real + os.sep):
             raise RuntimeError(f"unsafe tar member escapes destination: {member.name!r}")
+        if member.issym() or member.islnk():
+            # ``member.name`` 的光标校验挡不住链接目标：符号链接按链接所在目录解析，
+            # 硬链接按归档根解析，二者都可以指向 dest 之外（如 /etc 或宿主机文件）。
+            link_base = dest if member.islnk() else os.path.dirname(os.path.join(dest, member.name))
+            link_target = os.path.realpath(os.path.join(link_base, member.linkname))
+            if link_target != dest_real and not link_target.startswith(dest_real + os.sep):
+                raise RuntimeError(
+                    f"unsafe tar link target escapes destination: {member.name!r} -> {member.linkname!r}")
         tar.extract(member, dest)
 
 
