@@ -153,15 +153,16 @@ pub struct PauseRequest {
     pub timeout_seconds: Option<u64>,
 }
 
-/// One authoritative Binding snapshot with the Platform-owned state of its current Environment.
+/// One authoritative Binding snapshot and its Platform-owned runtime state.
+/// During non-waiting rebuild activation the runtime state describes the starting replacement.
 /// Runtime state is read from Platform for every response and never stored by the Agent layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindingStatus {
     pub binding: AgentBinding,
-    /// `None` when Platform currently has no record for the current Environment.
+    /// `None` when the selected Environment is absent or pending creation in backoff.
     pub runtime_phase: Option<EnvironmentPhase>,
     pub ready: bool,
-    /// Platform's recorded failure reason for the current Environment, if any.
+    /// Platform's recorded failure reason for the observed Environment, if any.
     pub failure: Option<adx_core::RuntimeFailure>,
 }
 impl BindingStatus {

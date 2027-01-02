@@ -3,6 +3,7 @@ pub mod config;
 mod creation;
 pub mod environment_request;
 mod image_resolution;
+mod paused_rebuild;
 pub mod reconciliation;
 pub mod server;
 pub mod service_pool;
@@ -19,6 +20,7 @@ use adx_agent_core::{
 };
 use adx_agent_store::{AgentState, PreparedTemplate, PublishedTemplate};
 use hashlink::LinkedHashMap;
+use paused_rebuild::DemandFence;
 use reconciliation::{RebuildBackoff, ReconcileFailure, ReconcileStep};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
@@ -83,11 +85,13 @@ enum Selected {
         observed: Option<EnvironmentObservation>,
     },
     /// The Environment is still becoming ready. The Binding is kept for a later request.
-    /// It is the Binding whose current Environment was observed, so both belong together.
+    /// Its current Environment or its saved replacement was observed.
     NotReady {
         binding: Box<AgentBinding>,
         observed: EnvironmentObservation,
     },
+    /// A saved replacement is in backoff and has no Platform observation yet.
+    Deferred(Box<AgentBinding>),
 }
 impl Selected {
     /// A warm cache hit: the Binding is reused without reading Platform.
@@ -104,7 +108,7 @@ impl Selected {
             Self::Active {
                 target, activation, ..
             } => Ok((*target, activation)),
-            Self::NotReady { .. } => Err(not_ready()),
+            Self::NotReady { .. } | Self::Deferred(_) => Err(not_ready()),
         }
     }
 }
@@ -127,6 +131,7 @@ pub struct Activator {
     image_resolver: Option<image_resolution::ImageResolver>,
     environment: Arc<dyn Environment>,
     bindings: Mutex<LinkedHashMap<BindingCacheKey, Binding>>,
+    rebuilds: Mutex<std::collections::BTreeMap<Scope, Arc<Mutex<RebuildBackoff>>>>,
     cache: CacheSettings,
     subscription_ready: std::sync::atomic::AtomicBool,
     // Static deployments have no registry and reconcile locally.
@@ -175,6 +180,7 @@ impl Activator {
             image_resolver: None,
             environment,
             bindings: Mutex::new(LinkedHashMap::new()),
+            rebuilds: Mutex::new(Default::default()),
             cache: CacheSettings::default(),
             subscription_ready: std::sync::atomic::AtomicBool::new(true),
             pool_shards: Default::default(),
@@ -235,9 +241,9 @@ impl Activator {
     /// Advance a single declarative version change. False means more work remains.
     /// Platform owns readiness and deletion; no Environment health recovery runs here.
     pub async fn reconcile_binding(&self, scope: &Scope, deadline: u64) -> Result<bool> {
-        self.reconcile_step(scope, deadline, &mut RebuildBackoff::default())
+        self.reconcile_step(scope, deadline, &mut RebuildBackoff::default(), false, None)
             .await
-            .map(|result| result == ReconcileStep::Complete)
+            .map(|result| matches!(result, ReconcileStep::Complete))
             .map_err(ReconcileFailure::into_agent)
     }
 
@@ -246,6 +252,70 @@ impl Activator {
         scope: &Scope,
         deadline: u64,
         rebuild: &mut RebuildBackoff,
+        only_preparing: bool,
+        demand: Option<DemandFence<'_>>,
+    ) -> std::result::Result<ReconcileStep, ReconcileFailure> {
+        let remaining =
+            Duration::from_millis(deadline.saturating_sub(adx_agent_core::unix_time_millis()));
+        if remaining.is_zero() {
+            return Err(
+                Error::OutcomeUnknown("Binding reconciliation deadline expired".into()).into(),
+            );
+        }
+        let shared = self.rebuild_lane(scope).await;
+        let mut saved = if only_preparing {
+            // A peer may have promoted current while background retirement owns
+            // this scope. Re-read the Binding instead of waiting on old DELETE.
+            match shared.try_lock() {
+                Ok(saved) => saved,
+                Err(_) => return Ok(ReconcileStep::Continue),
+            }
+        } else {
+            tokio::time::timeout(remaining, shared.lock())
+                .await
+                .map_err(|_| {
+                    Error::OutcomeUnknown("Binding reconciliation deadline expired".into())
+                })?
+        };
+        let result = self
+            .reconcile_step_serial(scope, deadline, &mut saved, only_preparing, demand)
+            .await;
+        *rebuild = saved.clone();
+        let retrying = saved.retrying();
+        drop(saved);
+        if !retrying || matches!(result, Ok(ReconcileStep::Complete)) {
+            self.release_rebuild_lane(scope, &shared).await;
+        }
+        result
+    }
+
+    async fn rebuild_lane(&self, scope: &Scope) -> Arc<Mutex<RebuildBackoff>> {
+        self.rebuilds
+            .lock()
+            .await
+            .entry(scope.clone())
+            .or_default()
+            .clone()
+    }
+
+    async fn release_rebuild_lane(&self, scope: &Scope, lane: &Arc<Mutex<RebuildBackoff>>) {
+        let mut entries = self.rebuilds.lock().await;
+        if entries
+            .get(scope)
+            .is_some_and(|current| Arc::ptr_eq(current, lane))
+            && Arc::strong_count(lane) == 2
+        {
+            entries.remove(scope);
+        }
+    }
+
+    async fn reconcile_step_serial(
+        &self,
+        scope: &Scope,
+        deadline: u64,
+        rebuild: &mut RebuildBackoff,
+        only_preparing: bool,
+        demand: Option<DemandFence<'_>>,
     ) -> std::result::Result<ReconcileStep, ReconcileFailure> {
         if adx_agent_store::is_pool_binding(&scope.binding_id) {
             return Ok(ReconcileStep::Complete);
@@ -253,6 +323,28 @@ impl Activator {
         let Some(existing) = self.state.binding(scope).await? else {
             return Ok(ReconcileStep::Complete);
         };
+        rebuild.retain_cleanup(&existing);
+        if let Some(fence) = demand {
+            fence.check(&existing)?;
+        }
+        if demand
+            .and_then(|fence| fence.replacement_id)
+            .is_some_and(|id| existing.current.environment_id == id)
+        {
+            return Ok(ReconcileStep::Continue);
+        }
+        if existing.phase == BindingPhase::Active
+            && existing
+                .secondary
+                .as_ref()
+                .is_some_and(|s| s.intent == SecondaryIntent::Retiring)
+            && (only_preparing
+                || rebuild
+                    .cleanup_retry_at()
+                    .is_some_and(|at| at > Instant::now()))
+        {
+            return Ok(ReconcileStep::Continue);
+        }
         let selected = if existing.phase == BindingPhase::Active && existing.secondary.is_none() {
             let version = self.state.selected_version(scope).await?;
             if rebuild.waiting(&existing.generation, &version) {
@@ -279,15 +371,41 @@ impl Activator {
         } else {
             None
         };
-        let binding = self
-            .state
-            .prepare_binding_with_snapshot(
-                scope,
-                selected
-                    .as_ref()
-                    .map(|(version, snapshot)| (version.as_str(), snapshot.as_deref())),
-            )
-            .await?;
+        let waiting_for_replacement = demand.is_some_and(|fence| fence.replacement_id.is_some());
+        // The waiting request keeps its selected replacement. It does not
+        // run the planner for a different Environment.
+        let binding = if waiting_for_replacement {
+            existing
+        } else {
+            self.state
+                .prepare_binding_with_snapshot(
+                    scope,
+                    selected
+                        .as_ref()
+                        .map(|(version, snapshot)| (version.as_str(), snapshot.as_deref())),
+                    demand.map(|fence| fence.generation),
+                )
+                .await?
+        };
+        if let Some(fence) = demand {
+            fence.check(&binding)?;
+        }
+        if only_preparing
+            && binding
+                .secondary
+                .as_ref()
+                .is_some_and(|s| s.intent == SecondaryIntent::Retiring)
+        {
+            return Ok(ReconcileStep::Continue);
+        }
+        if binding.phase == BindingPhase::Active
+            && binding.secondary.as_ref().is_some_and(|secondary| {
+                secondary.intent == SecondaryIntent::Preparing
+                    && rebuild.waiting(&binding.generation, &secondary.environment.version)
+            })
+        {
+            return Ok(ReconcileStep::Continue);
+        }
         let binding = self.settle_snapshot(binding, true, deadline).await?;
         if binding.phase == BindingPhase::Deleting {
             self.delete_binding(scope).await?;
@@ -297,9 +415,11 @@ impl Activator {
             return Ok(ReconcileStep::Complete);
         };
         if secondary.intent == SecondaryIntent::Retiring {
-            self.cleanup_retiring_candidate(&binding, &secondary.environment)
+            if only_preparing {
+                return Ok(ReconcileStep::Continue);
+            }
+            self.cleanup_retiring_candidate(&binding, &secondary.environment, rebuild)
                 .await?;
-            rebuild.cleaned(&binding.generation, &secondary.environment.version);
             return Ok(ReconcileStep::Continue);
         }
         let published = match self
@@ -317,7 +437,7 @@ impl Activator {
                     environment_id = %secondary.environment.environment_id,
                     "candidate template is missing; retiring the saved candidate");
                 let retired = self.state.retire_secondary(&binding).await?;
-                self.cleanup_retiring_candidate(&retired, &secondary.environment)
+                self.cleanup_retiring_candidate(&retired, &secondary.environment, rebuild)
                     .await?;
                 return Err(Error::Unavailable(format!(
                     "candidate template version {} does not exist",
@@ -336,7 +456,7 @@ impl Activator {
         let observed = self
             .activate_environment(
                 &binding,
-                &secondary.environment,
+                (&secondary.environment, None),
                 execution,
                 &volumes,
                 deadline,
@@ -352,11 +472,42 @@ impl Activator {
                 .await?;
             return Err(Error::Conflict("candidate retired during activation".into()).into());
         }
+        if observed.is_err() {
+            let acknowledged = self.state.binding(scope).await?.is_some_and(|saved| {
+                saved
+                    .creation_attempts
+                    .get(&secondary.environment.environment_id)
+                    .is_some_and(|attempt| attempt.acknowledged)
+            });
+            let terminal = matches!(&observed, Err(Error::Conflict(message)) if message == adx_error::CREATE_TERMINAL_MESSAGE);
+            if (acknowledged || (!waiting_for_replacement && terminal))
+                && self
+                    .environment
+                    .get(&binding.scope.tenant, &secondary.environment.environment_id)
+                    .await
+                    .map_err(Error::from)?
+                    .is_none()
+            {
+                let retired = self.state.reserve_secondary_replacement(&binding).await?;
+                rebuild.failed(&binding.generation, &secondary.environment.version);
+                self.cleanup_retiring_candidate(&retired, &secondary.environment, rebuild)
+                    .await?;
+                if waiting_for_replacement {
+                    let successor = retired
+                        .secondary
+                        .and_then(|secondary| secondary.replacement_environment_id)
+                        .ok_or_else(|| Error::Conflict("replacement was not reserved".into()))?;
+                    return Ok(ReconcileStep::Replaced(successor));
+                }
+                return Ok(ReconcileStep::Continue);
+            }
+        }
         let observed = observed?;
         Self::validate_observation(&binding, &secondary.environment, &observed)?;
         // E1 may have woken while E2 was starting. Recheck before pausing E2.
         let ready = observed.phase == EnvironmentPhase::Running && observed.ready;
         let needs_checkpoint = ready
+            && secondary.environment.version != binding.current.version
             && previous_environment_dormant(
                 &*self.environment,
                 &binding.scope.tenant,
@@ -374,14 +525,22 @@ impl Activator {
             Some(EnvironmentPhase::Paused) => (),
             Some(EnvironmentPhase::Running) if ready && !needs_checkpoint => (),
             Some(EnvironmentPhase::Failed | EnvironmentPhase::Deleted) | None => {
-                let retired = self.state.retire_secondary(&binding).await?;
+                if waiting_for_replacement {
+                    return Err(Error::Conflict(
+                        "Replacement Environment failed or was deleted while waiting".into(),
+                    )
+                    .into());
+                }
+                let retired = self.state.reserve_secondary_replacement(&binding).await?;
                 rebuild.failed(&binding.generation, &secondary.environment.version);
                 tracing::warn!(?scope, ?phase, environment_id = %secondary.environment.environment_id,
                     "Retiring rollout candidate");
-                self.cleanup_retiring_candidate(&retired, &secondary.environment)
+                self.cleanup_retiring_candidate(&retired, &secondary.environment, rebuild)
                     .await?;
-                rebuild.cleaned(&binding.generation, &secondary.environment.version);
                 return Ok(ReconcileStep::Continue);
+            }
+            _ if only_preparing && Self::becoming_ready(&observed) => {
+                return Ok(ReconcileStep::Starting(Box::new(observed)));
             }
             _ => return Ok(ReconcileStep::Continue),
         }
@@ -395,7 +554,97 @@ impl Activator {
         &self,
         binding: &AgentBinding,
         environment: &EnvironmentRef,
+        rebuild: &mut RebuildBackoff,
     ) -> std::result::Result<(), ReconcileFailure> {
+        // Record the attempt before I/O so a cancelled DELETE also backs off.
+        rebuild.cleaning(&binding.generation, &environment.environment_id);
+        let result = self.retire_candidate(binding, environment).await;
+        if result.is_ok() {
+            rebuild.cleaned(&binding.generation, &environment.version);
+        } else {
+            rebuild.defer_cleanup();
+        }
+        result
+    }
+
+    async fn retire_candidate(
+        &self,
+        binding: &AgentBinding,
+        environment: &EnvironmentRef,
+    ) -> std::result::Result<(), ReconcileFailure> {
+        if let Some(secondary) = binding
+            .secondary
+            .as_ref()
+            .filter(|s| s.replacement_environment_id.is_some())
+        {
+            let mut successor = secondary.environment.clone();
+            successor.environment_id = secondary
+                .replacement_environment_id
+                .clone()
+                .ok_or_else(|| Error::Conflict("replacement missing".into()))?;
+            let admission = if let Some(snapshot) = &successor.snapshot_id {
+                match self
+                    .environment
+                    .snapshot_revision(&binding.scope.tenant, snapshot)
+                    .await
+                {
+                    Ok(revision) => {
+                        let saved = self
+                            .state
+                            .binding(&binding.scope)
+                            .await?
+                            .ok_or(Error::NotFound)?;
+                        if saved.phase != BindingPhase::Active
+                            || saved.generation != binding.generation
+                        {
+                            return Err(Error::Conflict(
+                                "Binding lifecycle changed before snapshot admission".into(),
+                            )
+                            .into());
+                        }
+                        if saved.current != binding.current || saved.secondary != binding.secondary
+                        {
+                            return Err(adx_agent_store::Error::Conflict(
+                                "replacement reference changed before snapshot admission".into(),
+                            )
+                            .into());
+                        }
+                        self.environment
+                            .update_snapshot_reference(
+                                &binding.scope.tenant,
+                                snapshot,
+                                &SnapshotChange::AcquireBinding {
+                                    revision,
+                                    owner: Self::snapshot_owner(binding, &successor),
+                                },
+                            )
+                            .await
+                    }
+                    Err(EnvironmentError::NotFound) => Err(EnvironmentError::NotFound),
+                    Err(error) => return Err(Error::from(error).into()),
+                }
+            } else {
+                Ok(())
+            };
+            let can_prepare = match admission {
+                Ok(()) => true,
+                Err(error @ (EnvironmentError::Conflict(_) | EnvironmentError::NotFound)) => {
+                    if secondary.environment.version == binding.current.version
+                        || self.state.selected_version(&binding.scope).await? == environment.version
+                    {
+                        return Err(Error::from(error).into());
+                    }
+                    false
+                }
+                Err(error) => return Err(Error::from(error).into()),
+            };
+            self.cleanup_environment(binding, environment).await?;
+            self.state
+                .finish_secondary_replacement(binding, can_prepare)
+                .await?;
+            self.invalidate(&binding.scope).await;
+            return Ok(());
+        }
         self.cleanup_environment(binding, environment).await?;
         self.state.clear_secondary(binding).await?;
         self.invalidate(&binding.scope).await;
@@ -528,15 +777,24 @@ impl Activator {
         snapshot: &str,
     ) -> Result<AgentBinding> {
         let tenant = &binding.scope.tenant;
+        let fixed_rebuild = binding.secondary.as_ref().is_some_and(|s| {
+            s.environment.version == binding.current.version
+                && s.environment.environment_id == target.environment_id
+        });
         for _ in 0..adx_agent_core::limits::CAS_ATTEMPTS {
             let revision = match self.environment.snapshot_revision(tenant, snapshot).await {
                 Ok(revision) => revision,
                 Err(EnvironmentError::NotFound) => {
+                    if fixed_rebuild {
+                        return Err(Error::Conflict(
+                            "fixed startup snapshot is unavailable".into(),
+                        ));
+                    }
                     return self
                         .state
                         .finish_snapshot_decision(binding, &target.environment_id, snapshot, false)
                         .await
-                        .map_err(Into::into)
+                        .map_err(Into::into);
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -586,6 +844,11 @@ impl Activator {
                 Err(EnvironmentError::SnapshotAdmissionStale) => continue,
                 Err(error) => return Err(error.into()),
             };
+            if fixed_rebuild && !acquired {
+                return Err(Error::Conflict(
+                    "fixed startup snapshot admission rejected".into(),
+                ));
+            }
             return self
                 .state
                 .finish_snapshot_decision(binding, &target.environment_id, snapshot, acquired)
@@ -744,7 +1007,12 @@ impl Activator {
     ) -> Result<adx_agent_core::activator::ResolvedTarget> {
         let activation = &request.activation;
         let (target, start) = self
-            .activate_selected(activation, deadline, Some(request.service))
+            .activate_selected(
+                activation,
+                deadline,
+                Some(request.service),
+                activation.wait_ready.then_some(true),
+            )
             .await?
             .or_not_ready()?;
         let port = request
@@ -837,12 +1105,21 @@ impl Activator {
         &self,
         binding: &AgentBinding,
     ) -> Result<Option<EnvironmentObservation>> {
+        self.environment_observation(binding, &binding.current)
+            .await
+    }
+
+    async fn environment_observation(
+        &self,
+        binding: &AgentBinding,
+        environment: &EnvironmentRef,
+    ) -> Result<Option<EnvironmentObservation>> {
         let observed = self
             .environment
-            .get(&binding.scope.tenant, &binding.current.environment_id)
+            .get(&binding.scope.tenant, &environment.environment_id)
             .await?;
         if let Some(observed) = &observed {
-            Self::validate_observation(binding, &binding.current, observed)?;
+            Self::validate_observation(binding, environment, observed)?;
         }
         Ok(observed)
     }
@@ -1065,7 +1342,14 @@ impl Activator {
                 ..request.clone()
             };
             refresh = false;
-            match self.activate_selected(&attempt, deadline, None).await? {
+            match self
+                .activate_selected(&attempt, deadline, None, Some(attempt.wait_ready))
+                .await?
+            {
+                Selected::Deferred(binding) => {
+                    Self::unchanged(selected.as_ref(), &binding)?;
+                    return Ok(BindingStatus::new(*binding, None));
+                }
                 Selected::Active {
                     target, observed, ..
                 } => {
@@ -1075,7 +1359,15 @@ impl Activator {
                     let observed = match observed {
                         Some(observed) => Some(observed),
                         None => {
-                            match self.poll_observation(&target.binding, deadline).await? {
+                            match self
+                                .poll_observation(
+                                    &target.binding,
+                                    &target.binding.current,
+                                    deadline,
+                                    false,
+                                )
+                                .await?
+                            {
                                 Polled::Observed(observed) => observed.map(|observed| *observed),
                                 // Nothing was written for a cached Binding.
                                 Polled::TooLate if !request.wait_ready => {
@@ -1099,7 +1391,7 @@ impl Activator {
                         }
                         EnvironmentPhase::Deleted => {
                             return Err(Error::Conflict(
-                                "Environment was deleted; create a new AgentBinding lifecycle"
+                                "Environment deletion is not yet confirmed; retry the same AgentBinding"
                                     .into(),
                             ));
                         }
@@ -1109,7 +1401,16 @@ impl Activator {
                         if selected.is_none() {
                             selected = Some(Self::identity(&target.binding));
                         }
-                        if !self.await_creation(&target.binding, deadline).await? {
+                        if matches!(
+                            self.await_creation(
+                                &target.binding,
+                                &target.binding.current,
+                                deadline,
+                                false
+                            )
+                            .await?,
+                            Polled::TooLate
+                        ) {
                             return Err(not_ready());
                         }
                         continue;
@@ -1129,7 +1430,11 @@ impl Activator {
                     if selected.is_none() {
                         selected = Some(Self::identity(&binding));
                     }
-                    if !self.await_creation(&binding, deadline).await? {
+                    if matches!(
+                        self.await_creation(&binding, &binding.current, deadline, false)
+                            .await?,
+                        Polled::TooLate
+                    ) {
                         return Err(not_ready());
                     }
                 }
@@ -1157,44 +1462,107 @@ impl Activator {
         Ok(())
     }
 
+    fn confirms_creation(phase: EnvironmentPhase) -> bool {
+        matches!(
+            phase,
+            EnvironmentPhase::Running
+                | EnvironmentPhase::Paused
+                | EnvironmentPhase::Pausing
+                | EnvironmentPhase::Resuming
+        )
+    }
+
     /// Whether the Environment may still become ready without another request.
     fn becoming_ready(observed: &EnvironmentObservation) -> bool {
         matches!(observed.phase, EnvironmentPhase::Creating)
             || (observed.phase == EnvironmentPhase::Running && !observed.ready)
     }
 
-    /// Read the current Environment of `binding`, ending before the request deadline leaves
+    /// Read the selected Environment of `binding`, ending before the request deadline leaves
     /// its reserve. A Platform read that does not answer in time is `TooLate`: the request
     /// then answers for itself instead of being cut off by the deadline.
-    async fn poll_observation(&self, binding: &AgentBinding, deadline: u64) -> Result<Polled> {
+    async fn poll_observation(
+        &self,
+        binding: &AgentBinding,
+        environment: &EnvironmentRef,
+        deadline: u64,
+        unconfirmed: bool,
+    ) -> Result<Polled> {
         let budget = adx_agent_core::transport::remaining_time(deadline)
             .saturating_sub(ACTIVATION_DEADLINE_RESERVE);
         if budget.is_zero() {
             return Ok(Polled::TooLate);
         }
-        match tokio::time::timeout(budget, self.current_observation(binding)).await {
+        let lane = if unconfirmed {
+            Some(self.rebuild_lane(&binding.scope).await)
+        } else {
+            None
+        };
+        let read = async {
+            // A local reconciliation cannot see absence and replay CREATE
+            // between this poll's success observation and its acknowledgement.
+            let _guard = match &lane {
+                Some(lane) => Some(lane.lock().await),
+                None => None,
+            };
+            let observed = self.environment_observation(binding, environment).await?;
+            if unconfirmed
+                && observed
+                    .as_ref()
+                    .is_some_and(|value| Self::confirms_creation(value.phase))
+            {
+                self.state
+                    .acknowledge_creation(binding, environment)
+                    .await?;
+            }
+            Ok(observed)
+        };
+        let result = tokio::time::timeout(budget, read).await;
+        if let Some(lane) = lane {
+            if lane.try_lock().is_ok_and(|state| !state.retrying()) {
+                self.release_rebuild_lane(&binding.scope, &lane).await;
+            }
+        }
+        match result {
             Ok(Ok(result)) => Ok(Polled::Observed(result.map(Box::new))),
             Ok(Err(error)) => Err(error),
             Err(_) => Ok(Polled::TooLate),
         }
     }
 
-    /// Poll the current Environment of `binding` until it stops becoming ready, or return
-    /// false when the deadline is too close or Platform did not answer in time. The gap
+    /// Poll the selected Environment of `binding` until it stops becoming ready, or return
+    /// TooLate when the deadline is too close or Platform did not answer in time. The gap
     /// between two polls grows with the wait, so a long wait costs few Platform requests.
-    async fn await_creation(&self, binding: &AgentBinding, deadline: u64) -> Result<bool> {
+    async fn await_creation(
+        &self,
+        binding: &AgentBinding,
+        environment: &EnvironmentRef,
+        deadline: u64,
+        confirm_creation: bool,
+    ) -> Result<Polled> {
+        let mut unconfirmed = confirm_creation
+            && !binding
+                .creation_attempts
+                .get(&environment.environment_id)
+                .is_some_and(|attempt| attempt.acknowledged);
         let mut interval = ACTIVATION_POLL_INTERVAL;
         loop {
             let remaining = adx_agent_core::transport::remaining_time(deadline);
             if remaining <= ACTIVATION_DEADLINE_RESERVE {
-                return Ok(false);
+                return Ok(Polled::TooLate);
             }
             tokio::time::sleep(interval.min(remaining - ACTIVATION_DEADLINE_RESERVE)).await;
             interval = interval.saturating_mul(2).min(ACTIVATION_POLL_MAX_INTERVAL);
-            match self.poll_observation(binding, deadline).await? {
+            let result = self
+                .poll_observation(binding, environment, deadline, unconfirmed)
+                .await?;
+            if matches!(&result, Polled::Observed(Some(observed)) if Self::confirms_creation(observed.phase))
+            {
+                unconfirmed = false;
+            }
+            match result {
                 Polled::Observed(Some(observed)) if Self::becoming_ready(&observed) => (),
-                Polled::Observed(_) => return Ok(true),
-                Polled::TooLate => return Ok(false),
+                terminal => return Ok(terminal),
             }
         }
     }
@@ -1259,6 +1627,7 @@ impl Activator {
             },
             deadline_unix_ms,
             None,
+            None,
         )
         .await
         .and_then(Selected::or_not_ready)
@@ -1270,6 +1639,7 @@ impl Activator {
         request: &ActivationRequest,
         deadline_unix_ms: u64,
         service: Option<adx_agent_core::activator::ServiceSelector>,
+        explicit_wait_ready: Option<bool>,
     ) -> Result<Selected> {
         let scope = &request.scope;
         let expected_generation = request.expected_generation.as_deref();
@@ -1291,7 +1661,7 @@ impl Activator {
             {
                 if let Some(binding) = bindings.to_back(&cache_key) {
                     if binding.touched.elapsed() < Duration::from_secs(self.cache.idle_seconds) {
-                        if let Some(target) = &binding.target {
+                        if let Some(target) = binding.target.as_ref() {
                             if let Some(service) = service {
                                 service.select(&target.service).map_err(Error::Invalid)?;
                             }
@@ -1380,7 +1750,6 @@ impl Activator {
         let binding = self
             .settle_snapshot(binding, false, deadline_unix_ms)
             .await?;
-        let scope = &binding.scope;
         if expected_generation.is_some_and(|generation| generation != binding.generation) {
             return Err(Error::Conflict(
                 "selected AgentBinding lifecycle changed".into(),
@@ -1389,11 +1758,57 @@ impl Activator {
         if binding.phase != BindingPhase::Active {
             return Err(Error::Conflict("binding is deleting".into()));
         }
-        let published = self
+        let previous_version = binding.current.version.clone();
+        let previous_published = self
             .state
-            .published_template(&scope.tenant, &scope.template, &binding.current.version)
+            .published_template(
+                &binding.scope.tenant,
+                &binding.scope.template,
+                &previous_version,
+            )
             .await?
             .ok_or(Error::NotFound)?;
+        if let Some(service) = service {
+            service
+                .select(&previous_published.template.service)
+                .map_err(Error::Invalid)?;
+        }
+        let previous_environment_id = binding.current.environment_id.clone();
+        let (binding, demand) = tokio::time::timeout(
+            adx_agent_core::transport::remaining_time(deadline_unix_ms),
+            self.prepare_demand_target(binding, deadline_unix_ms, explicit_wait_ready),
+        )
+        .await
+        .map_err(|_| {
+            Error::OutcomeUnknown(
+                "Binding reconstruction deadline exceeded; retry the same Binding".into(),
+            )
+        })??;
+        let prefetched = match demand {
+            paused_rebuild::DemandTarget::Current(observed) => observed,
+            paused_rebuild::DemandTarget::Deferred => {
+                return Ok(Selected::Deferred(Box::new(binding)));
+            }
+            paused_rebuild::DemandTarget::Starting(observed) => {
+                return Ok(Selected::NotReady {
+                    binding: Box::new(binding),
+                    observed,
+                });
+            }
+        };
+        let rebuilt = binding.current.environment_id != previous_environment_id;
+        let scope = &binding.scope;
+        if binding.phase != BindingPhase::Active {
+            return Err(Error::Conflict("binding is deleting".into()));
+        }
+        let published = if binding.current.version == previous_version {
+            previous_published
+        } else {
+            self.state
+                .published_template(&scope.tenant, &scope.template, &binding.current.version)
+                .await?
+                .ok_or(Error::NotFound)?
+        };
         let template = &published.template;
         if let Some(service) = service {
             service.select(&template.service).map_err(Error::Invalid)?;
@@ -1404,7 +1819,7 @@ impl Activator {
         let observed = self
             .activate_environment(
                 &binding,
-                &binding.current,
+                (&binding.current, prefetched),
                 execution,
                 &volumes,
                 deadline_unix_ms,
@@ -1451,7 +1866,7 @@ impl Activator {
             }
             EnvironmentPhase::Deleted => {
                 return Err(Error::Conflict(
-                    "Environment was deleted; create a new AgentBinding lifecycle".into(),
+                    "Environment deletion is not yet confirmed; retry the same AgentBinding".into(),
                 ))
             }
         }
@@ -1466,9 +1881,9 @@ impl Activator {
                 cached.touched = Instant::now();
             }
         }
-        let activation = if created || pre_phase.is_none() {
-            // A new Binding or a new/recreated Environment is a cold start. A CAS
-            // loser reports `created = false` and falls through to phase inspection.
+        let activation = if created || rebuilt || pre_phase.is_none() {
+            // A replacement is cold even when demand preparation already made it Ready.
+            // Unchanged existing executions retain the phase-based warm/resume classification.
             adx_agent_core::activator::ActivationKind::Cold
         } else if matches!(
             pre_phase,
@@ -1513,17 +1928,64 @@ impl Activator {
         self.invalidate(scope).await;
         self.cleanup_environment(&binding, &binding.current).await?;
         if let Some(secondary) = &binding.secondary {
+            if let Some(id) = &secondary.replacement_environment_id {
+                let mut successor = secondary.environment.clone();
+                successor.environment_id.clone_from(id);
+                self.cleanup_reserved_replacement(&binding, &successor)
+                    .await?;
+            }
             self.cleanup_environment(&binding, &secondary.environment)
                 .await?;
         }
+        self.environment
+            .release_volumes(&binding.scope.tenant, &Self::binding_owner(&binding))
+            .await?;
         self.state.finish_delete(&binding).await?;
+        self.rebuilds.lock().await.remove(scope);
         Ok(())
     }
+    async fn cleanup_reserved_replacement(
+        &self,
+        binding: &AgentBinding,
+        successor: &EnvironmentRef,
+    ) -> Result<()> {
+        let mut pending = successor.clone();
+        pending.pending_snapshot_id = pending.snapshot_id.take().or(pending.pending_snapshot_id);
+        self.cleanup_environment(binding, &pending).await
+    }
+
     async fn cleanup_environment(
         &self,
         binding: &AgentBinding,
         environment: &EnvironmentRef,
     ) -> Result<()> {
+        let current = self.state.binding(&binding.scope).await?;
+        if binding.phase == BindingPhase::Active
+            && !current.as_ref().is_some_and(|saved| {
+                saved.generation == binding.generation && saved.phase == BindingPhase::Active
+            })
+        {
+            self.environment
+                .release_volumes(&binding.scope.tenant, &Self::binding_owner(binding))
+                .await?;
+        }
+        // A stale activation must let the persisted replacement transfer its snapshot owner first.
+        if binding.phase == BindingPhase::Active {
+            if let Some(saved) = current {
+                if saved.generation == binding.generation
+                    && saved.phase == BindingPhase::Active
+                    && saved.secondary.as_ref().is_some_and(|secondary| {
+                        secondary.environment == *environment
+                            && secondary.replacement_environment_id.is_some()
+                    })
+                    && saved.secondary != binding.secondary
+                {
+                    return Err(Error::Conflict(
+                        "candidate replacement cleanup is pending".into(),
+                    ));
+                }
+            }
+        }
         match self
             .environment
             .delete(&binding.scope.tenant, &environment.environment_id)

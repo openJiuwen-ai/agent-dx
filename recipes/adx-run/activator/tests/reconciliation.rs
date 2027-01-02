@@ -23,6 +23,7 @@ struct Platform(
     Mutex<Vec<String>>,
     Mutex<VecDeque<(EnvironmentError, Option<EnvironmentPhase>)>>,
     Mutex<Option<String>>,
+    Mutex<Option<tokio::sync::mpsc::Sender<tokio::time::Instant>>>,
 );
 #[async_trait::async_trait]
 impl Environment for Platform {
@@ -58,6 +59,9 @@ impl Environment for Platform {
         _tenant: &str,
         id: &str,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
+        if let Some(events) = self.4.lock().unwrap().as_ref() {
+            let _ = events.try_send(tokio::time::Instant::now());
+        }
         if self.3.lock().unwrap().as_deref() == Some(id) {
             return Err(EnvironmentError::Unavailable("deletion unavailable".into()));
         }
@@ -285,7 +289,9 @@ async fn candidate_pause_preserves_running_candidate_and_retires_failed_one() {
         .await
         .unwrap());
     let binding = state.binding(&scope).await.unwrap().unwrap();
-    assert!(binding.secondary.is_none());
+    let successor = binding.secondary.unwrap();
+    assert_eq!(successor.intent, SecondaryIntent::Preparing);
+    assert_ne!(successor.environment.environment_id, failed);
     assert_eq!(binding.current.version, "1");
     assert_eq!(
         platform.0.lock().unwrap()[&failed].phase,
@@ -379,13 +385,134 @@ async fn failed_candidate_cleanup_retries_without_delaying_other_bindings() {
     .await
     .unwrap();
     *platform.3.lock().unwrap() = None;
-    converged(&state, &failed, "1").await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let binding = state.binding(&failed).await.unwrap().unwrap();
-    assert_eq!(binding.current, old);
-    assert!(binding.secondary.is_none());
     converged(&state, &failed, "2").await;
     worker.shutdown(Duration::from_secs(5)).await.unwrap();
+}
+
+async fn background_cleanup_backoff(reference: TemplateRef, change_alias: bool) {
+    let (store, registry, state, activator, platform, mut config) = fixture().await;
+    let scope = Scope {
+        template_ref: reference,
+        ..scope("fixed-rebuild")
+    };
+    let original = state.create_binding(scope.clone()).await.unwrap();
+    state
+        .acknowledge_creation(&original, &original.current)
+        .await
+        .unwrap();
+    let candidate = state
+        .prepare_paused_rebuild(&original)
+        .await
+        .unwrap()
+        .secondary
+        .unwrap()
+        .environment;
+    platform.0.lock().unwrap().insert(
+        candidate.environment_id.clone(),
+        EnvironmentObservation {
+            id: candidate.environment_id.clone(),
+            tenant: scope.tenant.clone(),
+            phase: EnvironmentPhase::Failed,
+            ready: false,
+            assignment_generation: None,
+            creation_generation: None,
+            runtime_id: None,
+            message: None,
+            failure: None,
+        },
+    );
+    *platform.3.lock().unwrap() = Some(candidate.environment_id);
+    let (tx, mut deleted) = tokio::sync::mpsc::channel(1);
+    *platform.4.lock().unwrap() = Some(tx);
+    let mut changes = store.subscribe_changes().await.unwrap();
+    let first_demand = if change_alias {
+        None
+    } else {
+        assert!(activator
+            .activate_with_cache(
+                &scope,
+                Some(&original.generation),
+                unix_time_millis() + 1_000,
+                true,
+            )
+            .await
+            .is_err());
+        Some(deleted.try_recv().expect("demand did not attempt cleanup"))
+    };
+    let worker = Reconciliation::start(
+        activator,
+        store,
+        registry,
+        registration("fixed-cleanup"),
+        settings(),
+        true,
+        ready_condition(),
+    )
+    .await
+    .unwrap();
+    let first = match first_demand {
+        Some(first) => first,
+        None => tokio::time::timeout(Duration::from_secs(3), deleted.recv())
+            .await
+            .expect("background worker did not attempt cleanup")
+            .unwrap(),
+    };
+    if change_alias {
+        select(&state, &mut config, "2").await;
+    }
+    // An Alias target change wakes scheduling, but the same retiring
+    // Environment must still observe its shared cleanup deadline.
+    assert!(
+        tokio::time::timeout_at(first + Duration::from_secs(4), deleted.recv())
+            .await
+            .is_err(),
+        "background cleanup retried before its backoff deadline"
+    );
+    *platform.3.lock().unwrap() = None;
+    *platform.4.lock().unwrap() = None;
+    let version = if change_alias { "2" } else { "1" };
+    let mut paused_replacement = false;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let binding = state.binding(&scope).await.unwrap().unwrap();
+            // Finish same-version reconstruction before allowing the v2 upgrade.
+            if change_alias
+                && !paused_replacement
+                && binding.current.version == "1"
+                && binding.current.environment_id != original.current.environment_id
+            {
+                platform
+                    .pause(&scope.tenant, &binding.current.environment_id, 60)
+                    .await
+                    .unwrap();
+                paused_replacement = true;
+            }
+            if binding.secondary.is_none() && binding.current.version == version {
+                assert_ne!(
+                    binding.current.environment_id,
+                    original.current.environment_id
+                );
+                assert_eq!(binding.generation, original.generation);
+                return;
+            }
+            changes.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("background rebuild did not converge after cleanup recovered");
+    worker.shutdown(Duration::from_secs(5)).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis with notify-keyspace-events K$g"]
+async fn fixed_version_background_cleanup_honors_backoff_and_recovers() {
+    background_cleanup_backoff(TemplateRef::Version("1".into()), false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis with notify-keyspace-events K$g"]
+async fn background_cleanup_alias_change_honors_candidate_backoff() {
+    background_cleanup_backoff(TemplateRef::Alias("production".into()), true).await;
 }
 
 #[tokio::test]

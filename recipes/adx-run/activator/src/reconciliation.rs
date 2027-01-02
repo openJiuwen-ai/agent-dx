@@ -3,7 +3,10 @@ use crate::{
     registration::{ConditionSource, RegistrationConfig, RegistrationLease},
     Activator, Error, Result,
 };
-use adx_agent_core::{discovery::ActivatorEndpoint, BindingPhase, Scope, TemplateRef};
+use adx_agent_core::{
+    discovery::ActivatorEndpoint, environment::EnvironmentObservation, AgentBinding, BindingPhase,
+    Scope, SecondaryIntent, TemplateRef,
+};
 use adx_agent_store::{
     discovery::RedisRegistry, Error as StoreError, MetadataChange, RedisRepository,
 };
@@ -186,22 +189,66 @@ mod tests;
 const PENDING_SCAN_THRESHOLD: usize = 10_000;
 const MAX_CREATION_RETRY_DELAY_MS: u64 = 300_000;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+const RECONCILE_FAILURE_RETRY: Duration = Duration::from_secs(5);
+
 pub(super) enum ReconcileStep {
     Complete,
     Continue,
+    Starting(Box<EnvironmentObservation>),
+    Replaced(String),
 }
 
-/// Kept only by the current shard owner, across successive candidate IDs.
-#[derive(Default)]
+/// Shared by request and background convergence within this Activator process.
+#[derive(Clone, Default)]
 pub(super) struct RebuildBackoff {
     generation: String,
     version: String,
     delay: Duration,
     until: Option<Instant>,
+    cleanup: Option<(String, String, Option<Instant>)>,
 }
 
 impl RebuildBackoff {
+    pub(super) fn retrying(&self) -> bool {
+        !self.delay.is_zero() || self.cleanup.is_some()
+    }
+
+    pub(super) fn retry_at(&self) -> Option<Instant> {
+        self.cleanup_retry_at()
+            .or(self.until)
+            .filter(|at| *at > Instant::now())
+    }
+
+    pub(super) fn cleanup_retry_at(&self) -> Option<Instant> {
+        self.cleanup.as_ref().and_then(|(_, _, at)| *at)
+    }
+
+    pub(super) fn retain_cleanup(&mut self, binding: &AgentBinding) {
+        if self.cleanup.as_ref().is_some_and(|(generation, id, _)| {
+            binding.generation != *generation
+                || binding.secondary.as_ref().is_none_or(|secondary| {
+                    secondary.intent != SecondaryIntent::Retiring
+                        || secondary.environment.environment_id != *id
+                })
+        }) {
+            self.cleanup = None;
+        } else {
+            // The shared lock is held here. A timestamp missing after the
+            // previous round means that its cleanup future was cancelled.
+            self.defer_cleanup();
+        }
+    }
+
+    pub(super) fn cleaning(&mut self, generation: &str, id: &str) {
+        self.cleanup = Some((generation.to_owned(), id.to_owned(), None));
+    }
+
+    pub(super) fn defer_cleanup(&mut self) {
+        if let Some((_, _, at)) = &mut self.cleanup {
+            at.get_or_insert_with(|| Instant::now() + RECONCILE_FAILURE_RETRY);
+        }
+    }
+
     pub(super) fn waiting(&mut self, generation: &str, version: &str) -> bool {
         if self.generation != generation || self.version != version {
             *self = Self::default();
@@ -222,6 +269,7 @@ impl RebuildBackoff {
     }
 
     pub(super) fn cleaned(&mut self, generation: &str, version: &str) {
+        self.cleanup = None;
         if self.generation == generation && self.version == version {
             self.until = Some(Instant::now() + self.delay);
         }
@@ -233,8 +281,7 @@ struct Pending {
     ready: BTreeSet<Scope>,
     delayed: BTreeSet<(Instant, Arc<Scope>)>,
     // Share the Scope so an Alias change can cancel a retry in O(log n).
-    deadlines: BTreeMap<Arc<Scope>, Instant>,
-    rebuilds: BTreeMap<Arc<Scope>, RebuildBackoff>,
+    deadlines: BTreeMap<Arc<Scope>, (Instant, Option<String>)>,
 }
 
 impl Pending {
@@ -248,24 +295,28 @@ impl Pending {
         }
     }
 
-    fn reschedule(&mut self, scope: Scope) {
-        if let Some((key, at)) = self.deadlines.remove_entry(&scope) {
+    fn reschedule(&mut self, scope: Scope, target: Option<String>) {
+        if self
+            .deadlines
+            .get(&scope)
+            .is_some_and(|(_, saved)| saved == &target)
+        {
+            return;
+        }
+        if let Some((key, (at, _))) = self.deadlines.remove_entry(&scope) {
             self.delayed.remove(&(at, key));
         }
         self.ready.insert(scope);
     }
 
-    fn retry(&mut self, scope: Scope, at: Instant, rebuild: RebuildBackoff) {
+    fn retry(&mut self, scope: Scope, at: Instant, target: Option<String>) {
         // A worker's own Binding writes can arrive before its result.
         self.ready.remove(&scope);
         if self.deadlines.contains_key(&scope) {
             return;
         }
         let scope = Arc::new(scope);
-        if !rebuild.delay.is_zero() {
-            self.rebuilds.insert(scope.clone(), rebuild);
-        }
-        self.deadlines.insert(scope.clone(), at);
+        self.deadlines.insert(scope.clone(), (at, target));
         self.delayed.insert((at, scope));
     }
 
@@ -280,8 +331,7 @@ impl Pending {
 
     fn retain(&mut self, owns: impl Fn(&Scope) -> bool) {
         self.ready.retain(&owns);
-        self.rebuilds.retain(|scope, _| owns(scope));
-        self.deadlines.retain(|scope, at| {
+        self.deadlines.retain(|scope, (at, _)| {
             if owns(scope) {
                 return true;
             }
@@ -338,7 +388,8 @@ async fn run(
     activator.assign_pool_shards(&plan.owned);
     activator.subscription_ready.store(true, Ordering::Release);
     let mut running = BTreeSet::new();
-    let mut jobs: JoinSet<(Scope, Option<Instant>, RebuildBackoff)> = JoinSet::new();
+    let mut jobs: JoinSet<(Scope, Option<Instant>, RebuildBackoff, Option<String>)> =
+        JoinSet::new();
     let mut refresh =
         tokio::time::interval(Duration::from_secs(settings.membership_refresh_seconds));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -366,6 +417,7 @@ async fn run(
                         plan.assign(id,&members);
                         activator.assign_pool_shards(&plan.owned);
                         pending.retain(|scope|plan.owns(scope));
+                        activator.rebuilds.lock().await.retain(|scope, state| plan.owns(scope) || Arc::strong_count(state) > 1);
                         tracing::info!(shards=plan.owned.len(),scans=plan.scans.len(),"Binding shard assignment refreshed");
                     }
                     if !members.iter().any(|member|member.id==id){
@@ -375,15 +427,16 @@ async fn run(
                 Err(error)=>tracing::warn!(%error,"Activator membership refresh failed; retaining snapshot"),
             },
             completed=jobs.join_next(), if !jobs.is_empty()=>{
-                let (scope,retry_at,rebuild)=completed.ok_or_else(||Error::Unavailable("reconcile worker disappeared".into()))?
+                let (scope,retry_at,rebuild,target)=completed.ok_or_else(||Error::Unavailable("reconcile worker disappeared".into()))?
                     .map_err(|_|Error::Unavailable("reconcile worker failed; rescan required".into()))?;
                 running.remove(&scope);
                 if let Some(at) = retry_at.filter(|_| plan.owns(&scope)) {
-                    // A policy change during cleanup can supersede the failed target.
-                    if !rebuild.delay.is_zero() && plan.target(&scope) != Some(rebuild.version.as_str()) {
-                        pending.reschedule(scope);
+                    // Only a change since this worker started bypasses its retry deadline.
+                    // Same-version reconstruction can intentionally trail the Alias target.
+                    if !rebuild.delay.is_zero() && plan.target(&scope) != target.as_deref() {
+                        pending.reschedule(scope.clone(), plan.target(&scope).map(str::to_owned));
                     } else {
-                        pending.retry(scope, at, rebuild);
+                        pending.retry(scope, at, target);
                     }
                 }
             },
@@ -402,7 +455,8 @@ async fn run(
             if !plan.owns(&scope) {
                 continue;
             }
-            let mut rebuild = pending.rebuilds.remove(&scope).unwrap_or_default();
+            let target = plan.target(&scope).map(str::to_owned);
+            let mut rebuild = RebuildBackoff::default();
             running.insert(scope.clone());
             let worker = activator.clone();
             let timeout = crate::environment_request::pause_response_timeout(
@@ -412,7 +466,7 @@ async fn run(
                 let deadline = adx_agent_core::transport::capped_deadline(None, timeout);
                 let result = match tokio::time::timeout(
                     timeout,
-                    worker.reconcile_step(&scope, deadline, &mut rebuild),
+                    worker.reconcile_step(&scope, deadline, &mut rebuild, false, None),
                 )
                 .await
                 {
@@ -432,9 +486,11 @@ async fn run(
                 let now = Instant::now();
                 let retry_at = match result {
                     Ok(ReconcileStep::Complete) => None,
-                    Ok(ReconcileStep::Continue) => {
-                        Some(rebuild.until.unwrap_or(now + Duration::from_secs(1)))
-                    }
+                    Ok(
+                        ReconcileStep::Continue
+                        | ReconcileStep::Starting(_)
+                        | ReconcileStep::Replaced(_),
+                    ) => Some(rebuild.retry_at().unwrap_or(now + Duration::from_secs(1))),
                     Err(Error::CreationDeferred {
                         retry_after_unix_ms,
                     }) => Some(
@@ -447,10 +503,10 @@ async fn run(
                     Err(error) => {
                         tracing::warn!(%error, ?scope, "Binding convergence waiting or blocked");
                         (!matches!(error, Error::Invalid(_) | Error::Unsupported(_)))
-                            .then_some(now + Duration::from_secs(5))
+                            .then_some(rebuild.retry_at().unwrap_or(now + RECONCILE_FAILURE_RETRY))
                     }
                 };
-                (scope, retry_at, rebuild)
+                (scope, retry_at, rebuild, target)
             });
         }
     }

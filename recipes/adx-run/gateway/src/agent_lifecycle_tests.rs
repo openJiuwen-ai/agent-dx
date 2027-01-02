@@ -350,7 +350,15 @@ async fn activation_reports_a_creating_environment_unless_asked_to_wait() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ready["runtime_phase"], "running");
     assert_eq!(ready["ready"], true);
-    assert_eq!(ready["binding"], created["binding"]);
+    assert_eq!(
+        ready["binding"]["generation"],
+        created["binding"]["generation"]
+    );
+    assert_eq!(ready["binding"]["current"], created["binding"]["current"]);
+    assert_eq!(
+        ready["binding"]["creation_attempts"][&binding.current.environment_id]["acknowledged"],
+        true
+    );
     server.abort();
     client.abort();
 }

@@ -335,7 +335,7 @@ async fn apiserver_contract_preserves_identity_tenant_credentials_and_idempotenc
     );
     assert!(matches!(
         client.get("unconfigured", "adx-id").await,
-        Err(EnvironmentError::NotFound)
+        Err(EnvironmentError::Unavailable(_))
     ));
     task.abort();
 }
@@ -353,12 +353,246 @@ async fn apiserver_delete_absence_is_explicit_not_found() {
         None,
     )
     .unwrap();
-    assert!(client.get("tenant", "adx-id").await.unwrap().is_none());
     assert!(matches!(
         client.delete("tenant", "adx-id").await,
         Err(EnvironmentError::NotFound)
     ));
     task.abort();
+}
+
+#[tokio::test]
+async fn environment_get_requires_authoritative_not_found() {
+    use adx_activator::Activator;
+    use adx_agent_core::{Scope, TemplateDraft, TemplateRef};
+    use adx_agent_store::{AgentState, MemoryRepository};
+    use axum::{
+        http::{Method, StatusCode},
+        response::IntoResponse,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::{collections::BTreeSet, sync::Mutex};
+    let absent = serde_json::json!({
+        "code": 404, "message": "Environment not found", "data": null,
+        "error": {
+            "code": "NOT_FOUND", "retry": "never", "outcome": "terminal",
+            "requestId": "read-1", "environmentId": "adx-id"
+        }
+    });
+    let mut cases = vec![
+        ("empty", String::new(), false),
+        ("plain", "404 page not found".into(), false),
+        ("malformed", "{invalid json".into(), false),
+        (
+            "unstructured",
+            serde_json::json!({"code":404}).to_string(),
+            false,
+        ),
+        ("authoritative", absent.to_string(), true),
+    ];
+    for (name, field, value) in [
+        ("wrong identity", "environmentId", "another-id"),
+        ("wrong error code", "code", "PERMISSION_DENIED"),
+        ("uncertain outcome", "outcome", "unknown"),
+        ("retryable", "retry", "same_operation"),
+    ] {
+        let mut body = absent.clone();
+        body["error"][field] = value.into();
+        cases.push((name, body.to_string(), false));
+    }
+    for field in ["environmentId", "code", "retry", "outcome"] {
+        let mut body = absent.clone();
+        body["error"].as_object_mut().unwrap().remove(field);
+        cases.push((field, body.to_string(), false));
+    }
+    for code in [
+        serde_json::json!(200),
+        serde_json::json!("404"),
+        serde_json::Value::Null,
+    ] {
+        let mut body = absent.clone();
+        body["code"] = code;
+        cases.push(("invalid HTTP code envelope", body.to_string(), false));
+    }
+    // Even a valid absence envelope must pass the existing response size limit.
+    let mut oversized = absent.clone();
+    oversized["message"] = "x".repeat(adx_agent_core::limits::HTTP_JSON_BYTES).into();
+    cases.push(("oversized", oversized.to_string(), false));
+    for (name, body, confirmed) in cases {
+        let reject_create = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reject = reject_create.clone();
+        let original = Arc::new(Mutex::new("adx-id".to_string()));
+        let created = Arc::new(Mutex::new(BTreeSet::new()));
+        let writes = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let (old, executions, counts) = (original.clone(), created.clone(), writes.clone());
+        let (url, task) = serve(
+            Router::new().fallback(move |request: axum::extract::Request| {
+                let reject = reject.clone();
+                let (old, executions, counts, body) = (
+                    old.clone(),
+                    executions.clone(),
+                    counts.clone(),
+                    body.clone(),
+                );
+                async move {
+                    if request.method() == Method::POST && reject.load(Ordering::SeqCst) {
+                        return (StatusCode::NOT_FOUND, body).into_response();
+                    }
+                    if request.method() == Method::POST {
+                        let input: serde_json::Value = serde_json::from_slice(
+                            &axum::body::to_bytes(request.into_body(), usize::MAX)
+                                .await
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        let id = format!(
+                            "{}-{}",
+                            input["namespace"].as_str().unwrap(),
+                            input["name"].as_str().unwrap()
+                        );
+                        executions.lock().unwrap().insert(id.clone());
+                        counts.0.fetch_add(1, Ordering::SeqCst);
+                        return Json(serde_json::json!({"code":200, "data":STANDARD.encode(
+                            serde_json::json!({"environmentId":id,"status":"running"}).to_string()
+                        )}))
+                        .into_response();
+                    }
+                    if request.method() == Method::DELETE {
+                        if request
+                            .uri()
+                            .path()
+                            .starts_with("/api/environment/v1/volume-owners/")
+                        {
+                            return Json(serde_json::json!({"code":200,"data":null}))
+                                .into_response();
+                        }
+                        let id = request.uri().path().rsplit('/').next().unwrap();
+                        assert!(executions.lock().unwrap().remove(id));
+                        counts.1.fetch_add(1, Ordering::SeqCst);
+                        return Json(serde_json::json!({"code":200,"data":null})).into_response();
+                    }
+                    let query =
+                        reqwest::Url::parse(&format!("http://localhost{}", request.uri())).unwrap();
+                    let id = query
+                        .query_pairs()
+                        .find(|(key, _)| key == "instance_id")
+                        .unwrap()
+                        .1;
+                    let original = old.lock().unwrap().clone();
+                    if id == original {
+                        return (StatusCode::NOT_FOUND, body.replace("adx-id", &original))
+                            .into_response();
+                    }
+                    if executions.lock().unwrap().contains(id.as_ref()) {
+                        return Json(serde_json::json!([{"id":id,"status":"running"}]))
+                            .into_response();
+                    }
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({
+                            "code":404,"message":"Environment not found","data":null,
+                            "error":{
+                                "code":"NOT_FOUND","retry":"never","outcome":"terminal",
+                                "requestId":"read-1","environmentId":id
+                            }
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .await;
+        let client = Arc::new(
+            HttpEnvironment::new(
+                &url,
+                credentials(),
+                Duration::from_secs(1),
+                None,
+                true,
+                None,
+            )
+            .unwrap(),
+        );
+        let draft: TemplateDraft = serde_json::from_value(serde_json::json!({
+            "name":"app", "image":"app:1", "isolation_runtime":"runc",
+            "resources":{"cpu_millis":1000,"memory_mib":128},
+            "service":[{"protocol":"http","port":8080}]
+        }))
+        .unwrap();
+        let create = CreateEnvironment {
+            id: "adx-id".into(),
+            tenant: "tenant".into(),
+            execution: ExecutionSpec::from(&draft.with_version("1".into())),
+            deadline_unix_ms: None,
+            creation_attempt: 0,
+        };
+        let rejected = client.create(&create).await;
+        if confirmed {
+            assert!(
+                matches!(rejected, Err(EnvironmentError::NotFound)),
+                "{name}: {rejected:?}"
+            );
+        } else {
+            assert!(
+                matches!(rejected, Err(EnvironmentError::OutcomeUnknown(_))),
+                "{name}: {rejected:?}"
+            );
+        }
+        reject_create.store(false, Ordering::SeqCst);
+        let result = client.get("tenant", "adx-id").await;
+        let activator = Activator::new(
+            AgentState::new(Arc::new(MemoryRepository::default())),
+            client,
+        );
+        let published = activator.publish("tenant", &draft).await.unwrap();
+        let scope = Scope {
+            tenant: "tenant".into(),
+            template: "app".into(),
+            template_ref: TemplateRef::Version(published.version),
+            binding_id: "binding".into(),
+        };
+        let deadline = adx_agent_core::unix_time_millis() + 10_000;
+        activator.activate(&scope, None, deadline).await.unwrap();
+        let before = activator.binding(&scope).await.unwrap();
+        assert!(before.creation_attempts[&before.current.environment_id].acknowledged);
+        assert!(before.secondary.is_none());
+        *original.lock().unwrap() = before.current.environment_id.clone();
+        writes.0.store(0, Ordering::SeqCst);
+        let activation = activator
+            .activate_with_cache(&scope, None, deadline, true)
+            .await;
+        let after = activator.binding(&scope).await.unwrap();
+        if confirmed {
+            assert_eq!(result, Ok(None), "{name}");
+            activation.unwrap();
+            assert_ne!(after.current.environment_id, before.current.environment_id);
+            assert_eq!(
+                after.secondary.as_ref().unwrap().environment.environment_id,
+                before.current.environment_id
+            );
+            assert_eq!(writes.0.load(Ordering::SeqCst), 1);
+            assert_eq!(writes.1.load(Ordering::SeqCst), 0);
+            activator.reconcile_binding(&scope, deadline).await.unwrap();
+            let cleaned = activator.binding(&scope).await.unwrap();
+            assert!(cleaned.secondary.is_none());
+            assert_eq!(cleaned.current, after.current);
+            assert_eq!(writes.0.load(Ordering::SeqCst), 1);
+            assert_eq!(writes.1.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(writes.0.load(Ordering::SeqCst), 0, "{name}: Create");
+            assert_eq!(writes.1.load(Ordering::SeqCst), 0, "{name}: Delete");
+            assert_eq!(after, before, "{name}: Binding changed");
+            assert!(after.secondary.is_none(), "{name}: secondary created");
+            assert!(
+                matches!(activation, Err(adx_activator::Error::Unavailable(_))),
+                "{name}: {activation:?}"
+            );
+            assert!(
+                matches!(result, Err(EnvironmentError::Unavailable(_))),
+                "{name}: {result:?}"
+            );
+        }
+        task.abort();
+    }
 }
 
 #[tokio::test]
@@ -464,7 +698,7 @@ async fn forbidden_queries_do_not_become_absence_or_leak_server_details() {
     .unwrap();
     assert_eq!(
         client.get("tenant", "adx-id").await.unwrap_err(),
-        EnvironmentError::NotFound
+        EnvironmentError::Unavailable("API Server permission denied".into())
     );
     assert!(matches!(
         client.delete("tenant", "adx-id").await,
