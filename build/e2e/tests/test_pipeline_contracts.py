@@ -40,6 +40,20 @@ def _history_fixture_stub(root):
     script.write_text("touch history-ran\n")
 
 
+def _gateway_limit_stub(root, limit):
+    # Cargo is stubbed in these tests. Keep the preflight independent of the host too.
+    cat = Path(root) / "cat"
+    cat.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = /proc/sys/net/core/somaxconn ]; then\n'
+        f'    echo {limit}\n'
+        'else\n'
+        '    exec /bin/cat "$@"\n'
+        'fi\n'
+    )
+    cat.chmod(0o755)
+
+
 def _test_suites_stub(repo):
     for directory in (
         "build/e2e/tests", "build/release/tests", "build/runtime/tests", "build/e2b",
@@ -120,6 +134,7 @@ class PipelineContracts(unittest.TestCase):
         actual = []
         with tempfile.TemporaryDirectory() as tmp:
             _history_fixture_stub(tmp)
+            _gateway_limit_stub(tmp, 160)
             cargo = Path(tmp) / "cargo"
             cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
             cargo.chmod(0o755)
@@ -144,6 +159,7 @@ class PipelineContracts(unittest.TestCase):
     def test_process_heavy_component_tests_run_serially(self):
         with tempfile.TemporaryDirectory() as tmp:
             _history_fixture_stub(tmp)
+            _gateway_limit_stub(tmp, 160)
             cargo = Path(tmp) / "cargo"
             cargo.write_text('#!/bin/sh\nprintf "threads=%s\\n" "$RUST_TEST_THREADS"\n')
             cargo.chmod(0o755)
@@ -168,6 +184,22 @@ class PipelineContracts(unittest.TestCase):
                 check=True,
             )
             self.assertIn("threads=\n", result.stdout)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux listen queue limit")
+    def test_gateway_rejects_insufficient_backlog_before_cargo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _gateway_limit_stub(tmp, 159)
+            cargo = Path(tmp) / "cargo"
+            cargo.write_text("#!/bin/sh\ntouch cargo-ran\n")
+            cargo.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+            result = subprocess.run(
+                [_executable("bash", environment=env), str(ROOT / ".buildkite/component-tests.sh"), "gateway"],
+                cwd=tmp, env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("net.core.somaxconn=159 (required >= 160)", result.stdout)
+            self.assertFalse((Path(tmp) / "cargo-ran").exists())
 
     def test_platform_explicitly_runs_redis_lease_and_standby_suites(self):
         with tempfile.TemporaryDirectory() as tmp:
