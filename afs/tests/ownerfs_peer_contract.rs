@@ -1032,6 +1032,7 @@ async fn ownerfiles_rdma_large_write_fsync_cold_read_roundtrip_preserves_payload
     let mut raw = OwnerFilesClient::new(fixture.channel.clone());
     let root = raw
         .lookup(OwnerLookupRequest {
+            if_directory_version: 0,
             access: Some(access.clone()),
             path: Vec::new(),
             expected_parent_identity: None,
@@ -1174,6 +1175,7 @@ async fn ownerfiles_rdma_missing_device_fails_before_file_write() {
     let mut raw = OwnerFilesClient::new(fixture.channel.clone());
     let root = raw
         .lookup(OwnerLookupRequest {
+            if_directory_version: 0,
             access: Some(access.clone()),
             path: Vec::new(),
             expected_parent_identity: None,
@@ -1214,6 +1216,7 @@ async fn ownerfiles_rdma_missing_device_fails_before_file_write() {
     );
     let attr = raw
         .get_attr(OwnerGetAttrRequest {
+            if_directory_version: 0,
             access: Some(access.clone()),
             path: b"missing-rdma-device.bin".to_vec(),
             expected_file_identity: created.attr.and_then(|attr| attr.identity),
@@ -1296,6 +1299,7 @@ async fn ownerfiles_rdma_oversize_read_rejects_before_handler_allocation() {
     let mut raw = OwnerFilesClient::new(fixture.channel.clone());
     let root = raw
         .lookup(OwnerLookupRequest {
+            if_directory_version: 0,
             access: Some(access.clone()),
             path: Vec::new(),
             expected_parent_identity: None,
@@ -1818,6 +1822,7 @@ async fn ownerfiles_rejects_rdma_plane_without_negotiated_owner_session_before_w
     let access = root_access_for(&grant);
     let root = raw
         .lookup(OwnerLookupRequest {
+            if_directory_version: 0,
             access: Some(access.clone()),
             path: Vec::new(),
             expected_parent_identity: None,
@@ -1883,6 +1888,7 @@ async fn ownerfiles_rejects_rdma_plane_without_negotiated_owner_session_before_w
 
     let attr = raw
         .get_attr(OwnerGetAttrRequest {
+            if_directory_version: 0,
             access: Some(access.clone()),
             path: b"rdma-plane-reject.bin".to_vec(),
             expected_file_identity: Some(identity),
@@ -2003,6 +2009,7 @@ async fn mtls_ownerfiles_grpc_roundtrip_uses_real_ownerfs_backend() {
         .unwrap();
     let missing_parent_status = OwnerFilesClient::new(channel.clone())
         .lookup(OwnerLookupRequest {
+            if_directory_version: 0,
             access: Some(root_access_for(&grant)),
             path: b"missing-parent.txt".to_vec(),
             expected_parent_identity: None,
@@ -2406,6 +2413,7 @@ async fn mtls_ownerfiles_grpc_roundtrip_uses_real_ownerfs_backend() {
     let data_dir = temp.path().join("job-42");
     let root_identity = raw
         .lookup(OwnerLookupRequest {
+            if_directory_version: 0,
             access: Some(root_access_for(&raw_grant)),
             path: Vec::new(),
             expected_parent_identity: None,

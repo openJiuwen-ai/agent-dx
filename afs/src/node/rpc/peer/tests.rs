@@ -2907,7 +2907,7 @@ fn owner_payload_bytes(
 }
 
 #[cfg(feature = "ownerfs")]
-fn test_grant() -> RootGrant {
+pub(super) fn test_grant() -> RootGrant {
     RootGrant {
         id: RootId("root-a".to_owned()),
         epoch: 1,

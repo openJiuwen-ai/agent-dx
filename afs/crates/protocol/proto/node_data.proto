@@ -460,6 +460,11 @@ message OwnerSetAttr {
   bool timestamps_now = 8;
 }
 
+// A nonzero directory_version identifies positive directory metadata within
+// one RootAccess. It is never a lease. Each read must be covered by a fresh
+// Home check sent after it started. Only an exact nonzero match permits a
+// reply without attr. Zero (including older peers) requires the full path.
+// Handle-based GetAttr never participates.
 message OwnerLookupRequest {
   RootAccess access = 1;
   bytes path = 2;
@@ -467,11 +472,13 @@ message OwnerLookupRequest {
   // parent directory identity observed by the remote node, so Home can reject
   // lookup through a stale old directory after same-name replacement.
   FileIdentity expected_parent_identity = 3;
+  uint64 if_directory_version = 4;
 }
 
 message OwnerLookupReply {
   OwnerFileAttr attr = 1;
   string owner_session_id = 2;
+  uint64 directory_version = 3;
 }
 
 message OwnerGetAttrRequest {
@@ -481,11 +488,13 @@ message OwnerGetAttrRequest {
   // 若 handle 存在，服务端按已打开文件取属性；path/expected_file_identity 只作为无
   // handle 时的 lookup 防陈旧输入，避免 rename/unlink 后旧 FD 的 fstat 误走新路径。
   OwnerHandle handle = 4;
+  uint64 if_directory_version = 5;
 }
 
 message OwnerGetAttrReply {
   OwnerFileAttr attr = 1;
   string owner_session_id = 2;
+  uint64 directory_version = 3;
 }
 
 message OwnerFilesystemCapacity {

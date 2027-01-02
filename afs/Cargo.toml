@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = ["ownerfs", "dfs", "node-jemalloc", "meta-redis", "meta-etcd"]
-ownerfs = ["dep:http-body", "dep:tokio-rustls"]
+ownerfs = ["dep:hashlink", "dep:http-body", "dep:tokio-rustls"]
 dfs = []
 overlaybd-connector = ["dfs", "dep:io-uring", "dep:libublk"]
 rdma = ["afs-transport/rdma"]
@@ -39,6 +39,7 @@ clap = { version = "4.5.51", features = ["derive"] }
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0"
 im = "=15.1.0"
+hashlink = { version = "0.12.2", optional = true }
 crc-fast = { version = "=1.10.0", default-features = false, features = ["std"] }
 crc32c = "=0.6.8"
 uuid = { version = "1", features = ["v4"] }

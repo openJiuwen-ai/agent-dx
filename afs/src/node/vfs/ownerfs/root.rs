@@ -19,7 +19,7 @@ use std::{
     },
     sync::{
         Arc, Condvar, Mutex, RwLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -491,6 +491,7 @@ pub struct OutletRoot {
 /// 缓存中的一个本机根；只在 Meta 已激活且身份校验通过后发布。
 /// `data_dir` 是 LocalFs 根下的私有路径，不由调用者凭文件名自行拼接。
 pub struct LocalRoot {
+    adopted: bool,
     pub id: RootId,
     pub name: OsString,
     pub data_dir: StoragePath,
@@ -506,11 +507,45 @@ struct RootRuntime {
     #[cfg(test)]
     pf1_refusal: Option<PrivateRootBinding>,
     in_flight: usize,
+    directory_version: u64,
+    directory_events: Option<afs_metrics::IntCounterVec>,
+    directory_writers: usize,
     /// Home 已经向 Meta 校验过的远端 grant。缓存键带 grant 代与 token，
     /// 使真正撤权、删除重建或 Home 重启后的旧 grant 无法误命中新授权。
     validated_peer_grants: HashMap<PeerGrantKey, RootGrant>,
     /// A lease-expired process session may not resurrect its cached grant.
     fenced_peer_sessions: HashSet<(String, String)>,
+}
+
+impl RootRuntime {
+    fn revoke_directory(&mut self, event: &'static str) {
+        if self.directory_version != 0 {
+            self.directory_version = 0;
+            if let Some(events) = &self.directory_events {
+                events.with_label_values(&[event]).inc();
+            }
+        }
+    }
+
+    fn begin_directory_change(&mut self, event: &'static str) {
+        self.revoke_directory(event);
+        self.directory_writers += 1;
+    }
+}
+
+/// Directory reads can change atime even when the caller only has read rights.
+/// This guard tracks side effects of an already admitted operation, never grants access.
+pub(super) struct DirectoryChange(Arc<LocalRoot>);
+
+impl Drop for DirectoryChange {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.directory_writers -= 1;
+    }
 }
 
 enum GrantPhase {
@@ -670,10 +705,24 @@ impl RootManager {
 /// 后续再次发起操作也必须重新准入，不能无限沿用旧授权。
 pub struct RootUse {
     root: Arc<LocalRoot>,
+    directory_writer: bool,
+    directory_cache: bool,
     grant: RootGrant,
 }
 
 impl RootUse {
+    pub(super) fn directory_change(&self) -> Option<DirectoryChange> {
+        if !self.directory_cache {
+            return None;
+        }
+        self.root
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_directory_change("invalidate_metadata");
+        Some(DirectoryChange(self.root.clone()))
+    }
+
     pub fn root_id(&self) -> &RootId {
         &self.root.id
     }
@@ -695,6 +744,9 @@ impl Drop for RootUse {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if self.directory_writer {
+            state.directory_writers -= 1;
+        }
         state.in_flight -= 1;
         self.root.drained.notify_all();
     }
@@ -765,6 +817,10 @@ pub struct RootManager {
     quota: RwLock<QuotaSettings>,
     jiuwenswarm_source: Option<std::path::PathBuf>,
     control_valid: AtomicBool,
+    // Fix the setting before any root can admit a writer. The same switch
+    // governs both publishing versions and tracking invalidations.
+    pub(super) directory_cache: bool,
+    directory_events: Option<afs_metrics::IntCounterVec>,
     roots: RwLock<HashMap<RootId, Arc<LocalRoot>>>,
     /// 启动第一轮 `list_owner_roots` 拿到的权威快照（含各根的
     /// `quota_limit_bytes`）。第二轮逐根 `lookup_root` 失败时用它复核：
@@ -863,6 +919,7 @@ impl RootManager {
                 && let Some(root) = roots.remove(&record.id)
             {
                 let mut state = root.state.lock().unwrap_or_else(|error| error.into_inner());
+                state.revoke_directory("invalidate_grant");
                 state.phase = GrantPhase::Invalid;
                 state.validated_peer_grants.clear();
             }
@@ -1323,6 +1380,9 @@ impl RootManager {
             quota: RwLock::new(QuotaSettings::default()),
             jiuwenswarm_source: None,
             control_valid: AtomicBool::new(true),
+            directory_cache: std::env::var("AFS_OWNERFS_DIRECTORY_CACHE")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            directory_events: None,
             roots: RwLock::new(HashMap::new()),
             startup_locations: RwLock::new(HashMap::new()),
             quarantined_legacy_roots: RwLock::new(HashSet::new()),
@@ -2830,6 +2890,9 @@ impl RootManager {
                         "limit_bytes" => limit,
                         "error" => error.to_string()
                     );
+                    // Repair enumerates and may retag the live tree. Keep
+                    // versions disabled until replay returns, even on error.
+                    let _change = self.directory_change(&location.id);
                     self.enforce_quota_gate(&root.data_dir, location.epoch, Some(limit), true)?;
                 }
             }
@@ -2946,6 +3009,7 @@ impl RootManager {
             ));
         }
         let root = Arc::new(LocalRoot {
+            adopted: record.adopted,
             id: record.id.clone(),
             name: record.name.clone(),
             data_dir: record.data_dir.clone(),
@@ -2955,6 +3019,9 @@ impl RootManager {
                 #[cfg(test)]
                 pf1_refusal: None,
                 in_flight: 0,
+                directory_version: 0,
+                directory_events: None,
+                directory_writers: 0,
                 validated_peer_grants: HashMap::new(),
                 fenced_peer_sessions: HashSet::new(),
             }),
@@ -3069,22 +3136,27 @@ impl RootManager {
     /// 缓存未命中的查询/授权获取由下方生命周期接口负责，不能把未命中
     /// 当成“本地数据目录不存在”。
     pub fn enter_root(&self, id: &RootId, right: RootRight) -> Result<RootUse> {
-        let root = self
-            .roots
-            .read()
-            .map_err(|_| invalid_grant("root cache lock poisoned"))?
-            .get(id)
-            .cloned()
-            .ok_or_else(|| {
-                Error::coded(
-                    afs_error::NODE_OWNER_GRANT_UNAVAILABLE,
-                    "root grant not cached",
-                )
-            })?;
-        let mut state = root
-            .state
-            .lock()
-            .map_err(|_| invalid_grant("root grant lock poisoned"))?;
+        self.admit_root(
+            id,
+            right,
+            matches!(right, RootRight::Write | RootRight::Admin),
+        )
+    }
+
+    // Opening an existing file can truncate data but cannot change a directory.
+    // Creation, tmpfiles and killpriv still take the conservative path.
+    pub(super) fn enter_open(
+        &self,
+        id: &RootId,
+        right: RootRight,
+        flags: i32,
+        killpriv: bool,
+    ) -> Result<RootUse> {
+        let may_change_directory = killpriv || flags & (libc::O_CREAT | libc::O_TMPFILE) != 0;
+        self.admit_root(id, right, may_change_directory)
+    }
+
+    fn active_grant<'a>(&self, state: &'a RootRuntime, right: RootRight) -> Result<&'a RootGrant> {
         let GrantPhase::Active(grant) = &state.phase else {
             return Err(Error::coded(
                 afs_error::NODE_OWNER_GRANT_UNAVAILABLE,
@@ -3104,10 +3176,93 @@ impl RootManager {
                 "root right not granted",
             ));
         }
-        let grant = grant.clone();
+        Ok(grant)
+    }
+
+    fn admit_root(&self, id: &RootId, right: RootRight, directory_writer: bool) -> Result<RootUse> {
+        let root = self
+            .roots
+            .read()
+            .map_err(|_| invalid_grant("root cache lock poisoned"))?
+            .get(id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::coded(
+                    afs_error::NODE_OWNER_GRANT_UNAVAILABLE,
+                    "root grant not cached",
+                )
+            })?;
+        let mut state = root
+            .state
+            .lock()
+            .map_err(|_| invalid_grant("root grant lock poisoned"))?;
+        let grant = self.active_grant(&state, right)?.clone();
         state.in_flight += 1;
+        let directory_cache = self.directory_cache && !root.adopted;
+        let directory_writer = directory_cache && directory_writer;
+        if directory_writer {
+            state.begin_directory_change("invalidate_write");
+        }
         drop(state);
-        Ok(RootUse { root, grant })
+        Ok(RootUse {
+            root,
+            grant,
+            directory_writer,
+            directory_cache,
+        })
+    }
+
+    pub(crate) fn with_directory_events(mut self, events: afs_metrics::IntCounterVec) -> Self {
+        self.directory_events = Some(events);
+        self
+    }
+
+    // No I/O under the admission lock. A reply that races a change carries
+    // the *old* version and can never authorize a subsequent cache hit.
+    pub(super) fn directory_version(&self, id: &RootId) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if !self.directory_cache {
+            return 0;
+        }
+        let Ok(roots) = self.roots.read() else {
+            return 0;
+        };
+        let Some(root) = roots.get(id) else { return 0 };
+        if root.adopted {
+            return 0;
+        }
+        let Ok(mut state) = root.state.lock() else {
+            return 0;
+        };
+        if state.directory_writers != 0 || self.active_grant(&state, RootRight::Lookup).is_err() {
+            return 0;
+        }
+        if state.directory_version == 0 {
+            if state.directory_events.is_none() {
+                state.directory_events.clone_from(&self.directory_events);
+            }
+            // Unique even if the same epoch is removed and readmitted in this
+            // Home session. On exhaustion revert to unconditional queries.
+            state.directory_version = NEXT
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .unwrap_or(0);
+        }
+        state.directory_version
+    }
+
+    pub(super) fn directory_change(&self, id: &RootId) -> Option<DirectoryChange> {
+        if !self.directory_cache {
+            return None;
+        }
+        let root = self.roots.read().ok()?.get(id)?.clone();
+        if root.adopted {
+            return None;
+        }
+        root.state
+            .lock()
+            .ok()?
+            .begin_directory_change("invalidate_metadata");
+        Some(DirectoryChange(root))
     }
 
     /// Home 首次接收某个远端 peer 的根操作前调用；成功后同一 peer grant
@@ -3383,6 +3538,7 @@ impl RootManager {
             .keys()
             .map(|key| (key.holder_node_id.clone(), key.session_id.clone()))
             .collect();
+        state.revoke_directory("invalidate_grant");
         state.phase = GrantPhase::Invalid;
         state.validated_peer_grants.clear();
         state.fenced_peer_sessions.extend(fenced);
@@ -3434,6 +3590,7 @@ impl RootManager {
             && let Some(root) = roots.get(id)
         {
             let mut state = root.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.revoke_directory("invalidate_grant");
             state.phase = GrantPhase::Invalid;
             state.validated_peer_grants.clear();
         }
@@ -3766,6 +3923,7 @@ impl RootManager {
             .map_err(|_| invalid_grant("root grant lock poisoned"))?;
         // 先取出再写回，避免同时借用并修改 phase。
         let phase = std::mem::replace(&mut state.phase, GrantPhase::Invalid);
+        state.revoke_directory("invalidate_grant");
         state.phase = update(phase);
         Ok(())
     }
@@ -3798,6 +3956,9 @@ impl RootManager {
             ));
         }
         self.check_legacy_path(&record)?;
+        // Recursive deletion moves the live tree before closing admission.
+        // Keep directory confirmations disabled through detach and retirement.
+        let _change = self.directory_change(id);
         match self.placement(&record)? {
             Placement::Live => {
                 if self.legacy_cleanup_pending(&record)? {
@@ -3874,6 +4035,7 @@ impl RootManager {
         let roots = self.roots.read().unwrap_or_else(|error| error.into_inner());
         for root in roots.values() {
             let mut state = root.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.revoke_directory("invalidate_grant");
             state.phase = GrantPhase::Invalid;
             state.validated_peer_grants.clear();
         }
@@ -5907,6 +6069,74 @@ mod tests {
         assert!(!temp.path().join("alice/marker.txt").exists());
     }
 
+    #[test]
+    fn directory_version_revoked_even_when_live_quota_repair_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let mut manager =
+            RootManager::open("node-a".into(), "old-session".into(), meta.clone(), disk).unwrap();
+        manager.directory_cache = true;
+        let (id, path) = prepared_job(&manager, temp.path());
+        // Exercise the failure path without modifying a real quota volume.
+        if crate::node::vfs::ownerfs::quota::require_capability(&path).is_ok() {
+            return;
+        }
+        let limit = 1 << 20;
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: limit,
+            max_limit_bytes: limit,
+            capacity_available_bytes: u64::MAX,
+        });
+        meta.0
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .quota_limit_bytes = Some(limit);
+        let location = meta.lookup_root(&id).unwrap().unwrap();
+        let before = manager.directory_version(&id);
+        assert_ne!(before, 0);
+        let error = manager
+            .update_workspace_quota(&location, limit)
+            .unwrap_err();
+        assert!(matches!(
+            error.code(),
+            afs_error::IO_QUOTA_NOT_SUPPORTED | afs_error::IO_QUOTA_UPDATE_FAILED
+        ));
+        let after = manager.directory_version(&id);
+        assert_ne!(after, 0);
+        assert_ne!(after, before);
+    }
+
+    #[test]
+    fn directory_version_revoked_before_isolated_workspace_detaches() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let mut manager =
+            RootManager::open("node-a".into(), "old-session".into(), meta, disk).unwrap();
+        manager.directory_cache = true;
+        let (id, path) = prepared_job(&manager, temp.path());
+        let before = manager.directory_version(&id);
+        assert_ne!(before, 0);
+        manager
+            .delete_root_with(
+                &id,
+                Some(1),
+                true,
+                || {
+                    assert!(!path.try_exists().unwrap());
+                    assert_eq!(manager.directory_version(&id), 0);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap();
+    }
+
     /// A Home-initiated recursive delete keeps a tombstone while the data sits in
     /// trash and clears it once `collect_trash` has removed the data.
     #[test]
@@ -6273,6 +6503,7 @@ mod tests {
         assert_eq!(summary.skipped, summary.scanned - 1);
 
         let id = root_id_from_name(OsStr::new("alpha")).unwrap();
+        assert_eq!(manager.directory_version(&id), 0);
         let root = manager.enter_root(&id, RootRight::Read).unwrap();
         assert_eq!(root.grant().epoch, 1);
         assert_eq!(

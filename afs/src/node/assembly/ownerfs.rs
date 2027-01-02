@@ -238,7 +238,8 @@ pub(super) async fn assemble(
                 )
                 .map(|roots| roots.with_workspace_init(workspace_init_enabled))
             })
-            .await??,
+            .await??
+            .with_directory_events(owner_rpc_metrics.directory_events.clone()),
         );
         if let Some(settings) = quota_settings {
             roots.set_quota_settings(settings);
