@@ -25,7 +25,8 @@ FULL_CASES = scope.CASE_IDS
 OWNERFS_RESTART_TARGET = 'afs-ownerfs-restart'
 # Full targets use the four-role fixture and frozen Rust contracts.
 COMPONENT_TARGETS = {'afs-component': False, 'afs-component-full': True, 'afs-component-specials': False,
-                     afs_upgrade.TARGET: False, afs_upgrade.PROTOCOL_TARGET: False, OWNERFS_RESTART_TARGET: False}
+                     afs_upgrade.TARGET: False, afs_upgrade.PROTOCOL_TARGET: False, OWNERFS_RESTART_TARGET: False,
+                     afs_upgrade.PERFORMANCE_TARGET: False}
 CATEGORY_STAGES = {'reliability': (('afs', 'full', 'afs-component-specials'),)}
 if afs_upgrade.baseline_requested():
     CATEGORY_STAGES['reliability'] += (('afs-upgrade', 'full', afs_upgrade.TARGET),)
@@ -107,13 +108,14 @@ class Component:
         self.package = None
         self.contract_manifest_sha = None
         self.upgrade = False
+        self.performance_options = None
         self.registry_auth = False
 
     @classmethod
     def for_target(cls, run, target):
         if target not in COMPONENT_TARGETS:
             return None
-        if target in (afs_upgrade.TARGET, afs_upgrade.PROTOCOL_TARGET):
+        if target in (afs_upgrade.TARGET, afs_upgrade.PROTOCOL_TARGET, afs_upgrade.PERFORMANCE_TARGET):
             component = cls(run)
             component.upgrade = True
             component.check_name = target
@@ -139,6 +141,8 @@ class Component:
             self.contract_manifest_sha = bundle['afs_contracts']['sha256']
         if not self.package.get('with_afs'):
             raise ValueError('AFS component acceptance requires an AFS ON candidate')
+        if self.check_name == afs_upgrade.PERFORMANCE_TARGET:
+            self.performance_options = afs_upgrade.performance_options(self.package)
         if sys.version_info < (3, 8):
             raise ValueError('AFS controller requires Python 3.8 or newer')
         objects = resources(run.id, refs['node'], bundle['architecture'], registry_auth is not None,

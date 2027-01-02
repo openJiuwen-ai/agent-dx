@@ -4,6 +4,8 @@ The suite measures with industry tools (fio, elbencho, iperf3) and reads their o
 reports. Everything here is deterministic so it can be pinned by runner_tests.
 """
 
+from __future__ import annotations
+
 import csv
 import io
 import json

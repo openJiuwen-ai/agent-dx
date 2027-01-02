@@ -1076,3 +1076,20 @@ and uses port 19004 for both sandboxd and Relay. With
 `ADX_E2E_RELAY_MODE=standalone`, only Relay receives the listener settings.
 The default backend pin does not support this fixture. See
 [Relay deployment requirements](../../docs/testing/relay-process-modes.md).
+
+## OwnerFs performance comparison
+
+Manually select `ADX_E2E_TARGET_CASE=afs-component-ownerfs-performance` on the existing Full pipeline.
+Set `ADX_WITH_AFS=1`, `ADX_E2E_ARTIFACT_BUILD` and `ADX_E2E_ARTIFACT_COMMIT` for the candidate,
+plus `AFS_E2E_BASELINE_BUILD` and `AFS_E2E_BASELINE_COMMIT` for the earlier release. Use the
+two build UUIDs and full product SHAs. The pipeline checkout selects the test harness separately.
+This target does not add work to default Full. It compares bind, local FUSE and remote FUSE
+on the same set of Pods. A and B must use distinct workers. For real NFS, use the dedicated
+[Linux fixture and workload guide](../../afs/tests/tools/README.md#ownerfs-固定制品性能回归).
+
+Optional variables share the prefix `AFS_E2E_OWNERFS_`. Set `PAIRS` (3), `FILES` (128),
+`WORKERS` (1,4), `EXTENDED_SECONDS` (0) and `SPREAD_PCT` (10) before submission.
+Large files use 16 MiB and 1 MiB requests. With no `BUDGET_PCT`, success means valid measurements.
+Set `BUDGET_PCT` and optionally `WATCH` (e.g. `remote-fuse.from-home.w1.first.open.p95_ns`) to
+check an agreed latency budget. A confirmed regression or inconclusive required metric fails the job.
+Download `afs/report.md`, `afs/result.json`, per-sample logs and cleanup results from the acceptance artifacts.

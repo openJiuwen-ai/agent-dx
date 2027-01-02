@@ -38,6 +38,7 @@ spec.loader.exec_module(common)
 sys.path.insert(0, str(HERE))
 from manifest import LABEL, resources
 from adx_targets import CATEGORY_STAGES as ADX_CATEGORY_STAGES
+import afs_upgrade
 from afs_component import CATEGORY_STAGES as AFS_CATEGORY_STAGES
 from afs_component import COMPONENT_TARGETS as AFS_COMPONENT_TARGETS
 from afs_component import Component as AfsComponent
@@ -109,6 +110,8 @@ def verify_only(args, output):
             args.bundle, args.registry_images, args.artifact_commit,
             **candidate_requirements(args.profile, args.case),
         )
+        if args.case == afs_upgrade.PERFORMANCE_TARGET:
+            report['performance_options'] = afs_upgrade.performance_options(manifest['package'])
         report.update(status='passed', product_commit=manifest['package']['commit'],
                       target=manifest['package']['target'], architecture=manifest['architecture'],
                       with_afs=common.afs_handoff.enabled(manifest['package']),
