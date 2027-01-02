@@ -69,7 +69,7 @@ fn canonical(id: &str) -> bool {
 }
 
 impl Declaration {
-    fn read(staged: &Path) -> Result<Self> {
+    fn read(staged: &Path, expected: Option<[u8; 32]>) -> Result<Self> {
         const LIMIT: u64 = 65536;
         let unavailable = |err: std::io::Error| Error::Unavailable(err.to_string());
         let file = std::fs::OpenOptions::new()
@@ -87,6 +87,12 @@ impl Declaration {
             .map_err(unavailable)?;
         if u64::try_from(bytes.len()).ok() != Some(meta.len()) {
             return Err(Error::Conflict);
+        }
+        if let Some(expected) = expected {
+            use sha2::{Digest, Sha256};
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected {
+                return Err(Error::Conflict);
+            }
         }
         serde_json::from_slice(&bytes).map_err(|_| Error::Conflict)
     }
@@ -333,6 +339,7 @@ impl Controller {
         policy: &CapturePolicy,
         store: &dyn CheckpointAccess,
         staged: &Path,
+        expected: Option<[u8; 32]>,
     ) -> Result<CaptureInputs> {
         let execution = match policy {
             CapturePolicy::Keep => return Ok(CaptureInputs::Keep),
@@ -349,7 +356,7 @@ impl Controller {
             return Err(Error::Conflict);
         }
         let path = staged.to_owned();
-        let decl = tokio::task::spawn_blocking(move || Declaration::read(&path))
+        let decl = tokio::task::spawn_blocking(move || Declaration::read(&path, expected))
             .await
             .map_err(|e| Error::Unavailable(e.to_string()))??;
         decl.validate(execution, reserved, &self.record.execution_artifacts)
@@ -382,6 +389,26 @@ mod tests {
             location: id.into(),
             size_bytes,
         }
+    }
+
+    #[test]
+    fn original_declaration_digest_binds_the_opaque_image_generation() {
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("checkpoint-dependencies.json");
+        let mut declaration = json!({"version":1,"execution":"e","scope":SCOPE,"output":OUT,
+            "retained":[OUT],"released":[],"deferred_reclamation":true,"binding":{"Generation":"g1","Slot":OUT}});
+        let original = declaration.to_string();
+        let digest = Sha256::digest(original.as_bytes()).into();
+        std::fs::write(&path, original).unwrap();
+        Declaration::read(tmp.path(), Some(digest)).unwrap();
+        declaration["binding"]["Generation"] = "g2".into();
+        std::fs::write(&path, declaration.to_string()).unwrap();
+        assert!(matches!(
+            Declaration::read(tmp.path(), Some(digest)),
+            Err(Error::Conflict)
+        ));
+        Declaration::read(tmp.path(), None).unwrap();
     }
 
     #[test]

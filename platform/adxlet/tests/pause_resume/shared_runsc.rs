@@ -113,7 +113,15 @@ impl CheckpointAccess for ReservedStore {
         }
         self.seal(path).await
     }
+    async fn seal_inventory(
+        &self,
+        _: &Path,
+        _: &adxlet::checkpoint::SyncedInventory,
+    ) -> Result<(CheckpointArtifact, RestoreAccess)> {
+        panic!("a late or legacy reply cannot carry a synchronized tree")
+    }
     async fn seal(&self, path: &Path) -> Result<CheckpointArtifact> {
+        self.backend.publication_steps.lock().unwrap().push("seal");
         let mut artifact = self.capture_references(path).await?.remove(0);
         artifact.size_bytes = self.local.seal(path).await?.size_bytes;
         Ok(artifact)
@@ -122,6 +130,11 @@ impl CheckpointAccess for ReservedStore {
         if a.size_bytes == 0 {
             return Err(Error::Invalid("cannot restore a reservation".into()));
         }
+        self.backend
+            .publication_steps
+            .lock()
+            .unwrap()
+            .push("prepare");
         self.local.prepare_restore(&self.local_artifact(a)).await
     }
     async fn release(&self, a: &CheckpointArtifact) -> Result<()> {
@@ -1460,6 +1473,10 @@ async fn withdrawn_publication_replay_finishes_without_republishing() {
         .unwrap()
         .clone();
     assert_eq!(deleted.state, adx_core::snapshots::SnapshotState::Deleting);
+    assert_eq!(
+        *backend.publication_steps.lock().unwrap(),
+        ["seal", "prepare", "publish"]
+    );
     assert!(current.execution_artifacts.contains(&deleted.artifact));
     assert!(temp
         .path()
@@ -1484,3 +1501,93 @@ async fn withdrawn_publication_replay_finishes_without_republishing() {
 
 #[path = "snapshot_prepare.rs"]
 mod snapshot_prepare;
+
+#[tokio::test]
+async fn legacy_and_recovered_success_seal_once_even_when_the_catalog_reply_is_lost() {
+    for recovered in [false, true] {
+        let (temp, backend, _, spec, assignment) = fixture();
+        backend
+            .declare_running_inputs
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let node = shared_node(&temp, &backend, &spec, false);
+        let h = node.environment(spec, assignment).unwrap();
+        let request = SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "same-reservation".into(),
+            expected_revision: h.create().await.unwrap().record.revision,
+            names: vec![],
+            timeout_seconds: 60,
+        };
+        if recovered {
+            *backend.fail_workload_checkpoint.lock().unwrap() = true;
+            let lost = h.snapshot(request.clone()).await.unwrap_err();
+            assert_eq!(lost, Error::Unavailable("reply lost".into()));
+            let reserved = h.sync().await.unwrap().record;
+            let staged = temp
+                .path()
+                .join(&reserved.execution_artifacts[0].location)
+                .canonicalize()
+                .unwrap();
+            declare_current_input(&reserved, &staged);
+            std::fs::write(staged.join("memory"), b"completed output").unwrap();
+            let reply = |result| Some((reserved.runtime.id.clone(), staged.clone(), result));
+            // Neither complete files nor an inconclusive lookup settle a lost RPC.
+            for uncertain in [
+                None,
+                reply(Err(adxlet::CaptureFailure::Uncertain(Error::Conflict))),
+            ] {
+                *backend.late_reply.lock().unwrap() = uncertain;
+                assert_eq!(h.snapshot(request.clone()).await.unwrap_err(), lost);
+                assert_eq!(
+                    h.sync().await.unwrap().record.execution_artifacts,
+                    reserved.execution_artifacts
+                );
+                assert!(backend.publication_steps.lock().unwrap().is_empty());
+            }
+            *backend.late_reply.lock().unwrap() = reply(Ok(()));
+        }
+        *backend.lose_publish_reply.lock().unwrap() = true;
+        assert_eq!(
+            h.snapshot(request.clone()).await.unwrap_err(),
+            Error::Unavailable("lost publication reply".into())
+        );
+        *backend.late_reply.lock().unwrap() = None;
+        let lookup_failure = Error::Unavailable("catalog unavailable".into());
+        *backend.lookup_error.lock().unwrap() = Some(lookup_failure.clone());
+        assert_eq!(
+            h.snapshot(request.clone()).await.unwrap_err(),
+            lookup_failure
+        );
+        // The same ID with different immutable contents is never a receipt.
+        let change_size = |size: u64| {
+            let mut catalog = backend.snapshots.lock().unwrap();
+            let artifact = &mut catalog.values_mut().next().unwrap().artifact;
+            std::mem::replace(&mut artifact.size_bytes, size)
+        };
+        let actual_size = change_size(u64::MAX);
+        assert_eq!(
+            h.snapshot(request.clone()).await.unwrap_err(),
+            Error::Conflict
+        );
+        change_size(actual_size);
+        let saved = h.snapshot(request.clone()).await.unwrap();
+        assert_eq!(h.snapshot(request).await.unwrap().snapshot, saved.snapshot);
+        assert_eq!(
+            *backend.publication_steps.lock().unwrap(),
+            ["seal", "prepare", "publish"]
+        );
+        assert_eq!(backend.prepare_ids.lock().unwrap().len(), 1);
+        assert_eq!(
+            backend
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| *s == "checkpoint-running")
+                .count(),
+            1
+        );
+        assert_eq!(backend.snapshots.lock().unwrap().len(), 1);
+        h.delete().await.unwrap();
+    }
+}

@@ -55,6 +55,7 @@ struct Server {
     retry_reserved: Arc<Mutex<Vec<String>>>,
     gate_checkpoint: bool,
     reject_capture: Arc<Mutex<Option<Status>>>,
+    inventory: Option<bool>,
 }
 impl Default for Server {
     fn default() -> Self {
@@ -91,6 +92,7 @@ impl Default for Server {
             retry_reserved: Arc::default(),
             gate_checkpoint: false,
             reject_capture: Arc::default(),
+            inventory: None,
         }
     }
 }
@@ -246,6 +248,50 @@ impl sandbox_service_server::SandboxService for Server {
             request.metadata().get("x-checkpoint-retention").unwrap(),
             "execution-v2"
         );
+        let mut reply = CheckpointResponse::default();
+        if let Some(attempt) = request.metadata().get("x-checkpoint-attempt-v1") {
+            if let Some(valid) = self.inventory {
+                use std::os::unix::fs::MetadataExt;
+                let path = std::path::Path::new(&request.get_ref().checkpoint_dir);
+                let m = std::fs::symlink_metadata(path).unwrap();
+                assert_eq!(
+                    request
+                        .metadata()
+                        .get("x-checkpoint-inventory-v1")
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    format!("{}:{}", m.dev(), m.ino())
+                );
+                reply.inventory_v1 = Some(CheckpointInventoryV1 {
+                    attempt: if valid {
+                        attempt.to_str().unwrap().into()
+                    } else {
+                        "previous-attempt".into()
+                    },
+                    execution: request.get_ref().id.clone(),
+                    output: path.file_name().unwrap().to_str().unwrap().into(),
+                    device: m.dev(),
+                    tree_synced: true,
+                    size_bytes: 3,
+                    entry_count: 2,
+                    dependencies_sha256: vec![1; 32],
+                    entries: vec![
+                        CheckpointEntry {
+                            directory: true,
+                            inode: m.ino(),
+                            ..Default::default()
+                        },
+                        CheckpointEntry {
+                            path: "checkpoint-dependencies.json".into(),
+                            size_bytes: 3,
+                            inode: 42,
+                            ..Default::default()
+                        },
+                    ],
+                });
+            }
+        }
         let r = request.into_inner();
         assert_eq!(r.id, "generated-backend-id");
         self.requests
@@ -274,7 +320,7 @@ impl sandbox_service_server::SandboxService for Server {
         )
         .unwrap();
         *self.running.lock().unwrap() = r.leave_running;
-        Ok(Response::new(CheckpointResponse {}))
+        Ok(Response::new(reply))
     }
     async fn wait(&self, request: Request<WaitRequest>) -> Result<Response<WaitResponse>, Status> {
         if self.wait_pending {
@@ -3905,5 +3951,47 @@ async fn stopped_checkpoint_transport_failure_never_authorizes_replay() {
                 .count(),
             1
         );
+    }
+}
+
+#[tokio::test]
+async fn reserved_inventory_is_optional_and_bound_to_the_original_attempt() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [None, Some(true), Some(false)] {
+        let server = Server {
+            inventory: mode,
+            ..Server::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        let adapter = adxlet::runtime_router::RuntimeRouter::new(Some(adapter), None).unwrap();
+        adapter
+            .start((&spec()).into(), "i-1", 1, &[])
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = adapter
+            .checkpoint_reserved_snapshot("i-1", dir.path(), Duration::from_secs(2))
+            .await;
+        // A late lookup must not turn a mismatched inventory into a success.
+        let reply = adapter.running_capture_reply("i-1", dir.path()).await;
+        match mode {
+            Some(false) => {
+                assert!(matches!(
+                    result,
+                    Err(adxlet::CaptureFailure::Uncertain(adx_core::Error::Conflict))
+                ));
+                assert!(matches!(
+                    reply,
+                    Some(Err(adxlet::CaptureFailure::Uncertain(
+                        adx_core::Error::Conflict
+                    )))
+                ));
+            }
+            _ => {
+                assert_eq!(result.unwrap().is_some(), mode.is_some());
+                assert!(matches!(reply, Some(Ok(()))));
+            }
+        }
     }
 }

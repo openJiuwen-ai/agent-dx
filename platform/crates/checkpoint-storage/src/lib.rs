@@ -7,7 +7,10 @@ mod orphans;
 pub mod reclaim;
 use adx_core::{CheckpointArtifact, Error, Result};
 use async_trait::async_trait;
-pub use filesystem::FilesystemCheckpointStore;
+pub use filesystem::{
+    inventory::{SyncedEntry, SyncedInventory},
+    FilesystemCheckpointStore,
+};
 pub use object::ObjectCheckpointStore;
 use sha2::{Digest, Sha256};
 use std::{
@@ -94,6 +97,17 @@ pub trait CheckpointAccess: Send + Sync {
     /// files without forcing writeback; shared backends complete their persistence barrier.
     /// The caller must still commit authoritative metadata before acknowledging.
     async fn seal(&self, staged: &Path) -> Result<CheckpointArtifact>;
+    /// Only for a successful live handoff into an exclusively reserved directory.
+    /// Stores without direct filesystem access retain their normal checks.
+    async fn seal_inventory(
+        &self,
+        staged: &Path,
+        _inventory: &SyncedInventory,
+    ) -> Result<(CheckpointArtifact, RestoreAccess)> {
+        let artifact = self.seal(staged).await?;
+        let access = self.prepare_restore(&artifact).await?;
+        Ok((artifact, access))
+    }
     async fn prepare_restore(&self, artifact: &CheckpointArtifact) -> Result<RestoreAccess>;
     /// Protect an execution's reference without reading or materializing its files.
     /// Backends without a reusable cache rely on the authoritative retention catalog.

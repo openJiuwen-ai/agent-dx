@@ -420,7 +420,7 @@ impl Controller {
                 .await;
         }
         let inputs = match self
-            .capture_inputs(&policy, services.store.as_ref(), &staged)
+            .capture_inputs(&policy, services.store.as_ref(), &staged, None)
             .await
         {
             Ok(inputs) => inputs,

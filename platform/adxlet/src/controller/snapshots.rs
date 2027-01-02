@@ -1,6 +1,8 @@
 use super::capture_inputs::CaptureInputs;
 use super::*;
-use crate::checkpoint::{SnapshotRequest, SnapshotResult};
+use crate::checkpoint::{
+    CheckpointAccess, RestoreAccess, SnapshotRequest, SnapshotResult, SyncedInventory,
+};
 use crate::CaptureFailure;
 use adx_core::{
     runtime::RuntimePhase,
@@ -28,11 +30,14 @@ enum PublicationStage {
     AwaitingReply(crate::CapturePolicy, Error),
     RejectionRecorded(Error),
     AwaitingResume(crate::CapturePolicy),
-    Captured(crate::CapturePolicy),
+    // Only a direct success can enter Captured with an inventory. Neither
+    // awaiting stage, nor any stage past seal, can retain that capability.
+    Captured(crate::CapturePolicy, Option<crate::ReservedInventory>),
     CaptureRecorded(CaptureInputs),
-    ReadyToSeal(CaptureInputs),
+    ReadyToSeal(CaptureInputs, Option<std::sync::Arc<SyncedInventory>>),
     Sealed(CaptureInputs),
     HoldRecorded(CaptureInputs),
+    ConfirmPublication(CaptureInputs),
     CatalogPublished(CaptureInputs),
     Completed,
 }
@@ -76,6 +81,21 @@ impl SnapshotPublication {
             self.stage,
             PublicationStage::AwaitingReply(..) | PublicationStage::AwaitingResume(_)
         )
+    }
+}
+
+async fn seal_output(
+    store: &dyn CheckpointAccess,
+    staged: &std::path::Path,
+    tree: Option<&SyncedInventory>,
+) -> Result<(adx_core::CheckpointArtifact, Option<RestoreAccess>)> {
+    match tree {
+        Some(tree) => {
+            // A failed proof must not silently downgrade to a directory scan.
+            let (artifact, access) = store.seal_inventory(staged, tree).await?;
+            Ok((artifact, Some(access)))
+        }
+        None => Ok((store.seal(staged).await?, None)),
     }
 }
 
@@ -362,12 +382,18 @@ impl Controller {
         // sandboxd takes whole seconds. The actor uses the original deadline even
         // when the wire timeout rounds up, including while waiting for the
         // runtime to confirm it resumed. An exited runtime may never confirm.
+        let mut inventory = None;
         let mut acknowledged = false;
         let captured = tokio::time::timeout_at(deadline, async {
-            self.services
-                .runtime
-                .checkpoint_running(&self.record.runtime.id, &staged, timeout)
-                .await?;
+            let driver = &self.services.runtime;
+            let runtime = &self.record.runtime.id;
+            if matches!(policy, crate::CapturePolicy::DeclaredV1 { .. }) {
+                inventory = driver
+                    .checkpoint_reserved_snapshot(runtime, &staged, timeout)
+                    .await?;
+            } else {
+                driver.checkpoint_running(runtime, &staged, timeout).await?;
+            }
             acknowledged = true;
             services
                 .cooperation
@@ -433,7 +459,7 @@ impl Controller {
             request,
             snapshot,
             staged,
-            stage: PublicationStage::Captured(policy),
+            stage: PublicationStage::Captured(policy, inventory),
         });
         self.finish_snapshot_publication(deadline).await
     }
@@ -485,6 +511,7 @@ impl Controller {
 
     async fn finish_snapshot_publication(&mut self, deadline: Instant) -> Result<SnapshotResult> {
         let mut pending = self.snapshot_publication.clone().ok_or(Error::Conflict)?;
+        let mut fresh_access = None;
         let services = self
             .services
             .checkpoint
@@ -510,8 +537,9 @@ impl Controller {
         loop {
             match pending.stage {
                 PublicationStage::AwaitingReply(policy, original) => {
-                    // A declaration may precede the final sync. Only the original
-                    // RPC for this reservation can settle an ambiguous capture.
+                    // A declaration may precede final sync. Only a terminal
+                    // result for this reservation can settle an ambiguous capture.
+                    // A lookup never returns an inventory, even for success.
                     let reply = self
                         .services
                         .runtime
@@ -556,13 +584,21 @@ impl Controller {
                             "snapshot timed out during runtime-resume-handoff".into(),
                         )
                     })??;
-                    pending.stage = PublicationStage::Captured(policy);
+                    pending.stage = PublicationStage::Captured(policy, None);
                 }
-                PublicationStage::Captured(policy) => {
+                PublicationStage::Captured(policy, inventory) => {
                     let inputs = self
-                        .capture_inputs(&policy, services.store.as_ref(), &pending.staged)
+                        .capture_inputs(
+                            &policy,
+                            services.store.as_ref(),
+                            &pending.staged,
+                            inventory.as_ref().map(|i| i.dependencies_sha256),
+                        )
                         .await
                         .map_err(|error| step_error("capture-inputs", error))?;
+                    if inventory.is_some() && !matches!(inputs, CaptureInputs::Declared { .. }) {
+                        return Err(Error::Conflict);
+                    }
                     // Unknown drivers may keep captured files separately from the
                     // sealed artifact. Preserve existing restore inputs too.
                     if matches!(inputs, CaptureInputs::Keep) {
@@ -574,7 +610,8 @@ impl Controller {
                     // exactly the reservation published before entering the runtime.
                     // Nothing has changed until seal promotes the slot.
                     if matches!(inputs, CaptureInputs::Declared { .. }) {
-                        pending.stage = PublicationStage::ReadyToSeal(inputs);
+                        pending.stage =
+                            PublicationStage::ReadyToSeal(inputs, inventory.and_then(|i| i.tree));
                     } else {
                         self.record.revision =
                             self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
@@ -585,14 +622,18 @@ impl Controller {
                     self.publish_snapshot_state(deadline)
                         .await
                         .map_err(|error| step_error("capture-state-commit", error))?;
-                    pending.stage = PublicationStage::ReadyToSeal(inputs);
+                    pending.stage = PublicationStage::ReadyToSeal(inputs, None);
                 }
-                PublicationStage::ReadyToSeal(inputs) => {
-                    pending.snapshot.artifact = services
-                        .store
-                        .seal(&pending.staged)
-                        .await
-                        .map_err(|error| step_error("seal-artifact", error))?;
+                PublicationStage::ReadyToSeal(inputs, tree) => {
+                    let phase = if tree.is_some() {
+                        "seal-inventory"
+                    } else {
+                        "seal-artifact"
+                    };
+                    (pending.snapshot.artifact, fresh_access) =
+                        seal_output(services.store.as_ref(), &pending.staged, tree.as_deref())
+                            .await
+                            .map_err(|error| step_error(phase, error))?;
                     let deferred = inputs.validate_seal(&pending.snapshot.artifact)?;
                     pending.snapshot.deferred_reclamation = deferred
                         && pending.snapshot.kind == adx_core::snapshots::SnapshotKind::Regular;
@@ -601,11 +642,14 @@ impl Controller {
                 PublicationStage::Sealed(inputs) => {
                     // Even a runtime that does not retain output needs a
                     // published temporary hold before catalog publication.
-                    let access = services
-                        .store
-                        .prepare_restore(&pending.snapshot.artifact)
-                        .await
-                        .map_err(|error| step_error("prepare-artifact-hold", error))?;
+                    let access = match fresh_access.take() {
+                        Some(access) => access,
+                        None => services
+                            .store
+                            .prepare_restore(&pending.snapshot.artifact)
+                            .await
+                            .map_err(|error| step_error("prepare-artifact-hold", error))?,
+                    };
                     self.hold_artifact(pending.snapshot.artifact.clone(), access);
                     self.clear_capture();
                     self.rotate_inputs(&inputs);
@@ -625,6 +669,10 @@ impl Controller {
                     if let Some(history) = self.services.runtime.execd_history() {
                         history.retain_snapshot(&pending.snapshot);
                     }
+                    // Record the uncertain boundary before sending. If the reply
+                    // is lost, look up this immutable ID before any retransmission.
+                    pending.stage = PublicationStage::ConfirmPublication(inputs.clone());
+                    self.snapshot_publication = Some(pending.clone());
                     let published = tokio::time::timeout_at(
                         deadline,
                         catalog.publish(pending.snapshot.clone(), remaining),
@@ -636,6 +684,23 @@ impl Controller {
                     }
                     pending.snapshot = published;
                     pending.stage = PublicationStage::CatalogPublished(inputs);
+                }
+                PublicationStage::ConfirmPublication(inputs) => {
+                    match tokio::time::timeout_at(deadline, catalog.get(&pending.snapshot.id))
+                        .await
+                        .map_err(|_| Error::Unavailable("snapshot lookup timed out".into()))?
+                    {
+                        Ok(saved) if saved.matches_publication(&pending.snapshot) => {
+                            pending.snapshot = saved;
+                            pending.stage = PublicationStage::CatalogPublished(inputs);
+                        }
+                        Ok(_) => return Err(Error::Conflict),
+                        // Retry the same idempotent CAS only on confirmed absence.
+                        Err(Error::NotFound) => {
+                            pending.stage = PublicationStage::HoldRecorded(inputs)
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 PublicationStage::CatalogPublished(inputs) => {
                     services.store.committed(&pending.snapshot.artifact).await?;
@@ -732,6 +797,44 @@ impl super::Controller {
 #[cfg(test)]
 mod publication_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_inventory_seal_can_supply_a_fresh_hold() {
+        use crate::checkpoint::LocalCheckpointStore;
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalCheckpointStore::new(dir.path().into()).unwrap();
+        for direct in [true, false] {
+            let path = store.begin_capture().await.unwrap();
+            std::fs::write(path.join("memory"), b"saved").unwrap();
+            // The default store implements seal_inventory with seal + prepare.
+            // Real filesystem identity checks are exercised by checkpoint-storage.
+            use std::os::unix::fs::MetadataExt;
+            let tree = SyncedInventory {
+                device: path.metadata().unwrap().dev(),
+                size_bytes: 5,
+                entries: ["", "memory"]
+                    .into_iter()
+                    .map(|name| {
+                        let m = path.join(name).metadata().unwrap();
+                        crate::checkpoint::SyncedEntry {
+                            path: name.into(),
+                            directory: m.is_dir(),
+                            size_bytes: if m.is_dir() { 0 } else { m.len() },
+                            inode: m.ino(),
+                            mtime_ns: m.mtime() * 1_000_000_000 + m.mtime_nsec(),
+                            ctime_ns: m.ctime() * 1_000_000_000 + m.ctime_nsec(),
+                        }
+                    })
+                    .collect(),
+            };
+            tree.validate_layout().unwrap();
+            let (artifact, fresh) = seal_output(&store, &path, direct.then_some(&tree))
+                .await
+                .unwrap();
+            assert_eq!(artifact.size_bytes, 5);
+            assert_eq!(fresh.as_deref(), direct.then_some(path.as_path()));
+        }
+    }
 
     #[test]
     fn publication_jitter_distinguishes_environments_with_the_same_generation() {

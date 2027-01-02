@@ -66,6 +66,9 @@ struct Backend {
     committed_records: Mutex<BTreeMap<String, EnvironmentRecord>>,
     fail_snapshot_publish: Mutex<bool>,
     withdraw_before_reply: Mutex<bool>,
+    lose_publish_reply: Mutex<bool>,
+    lookup_error: Mutex<Option<Error>>,
+    publication_steps: Mutex<Vec<&'static str>>,
     snapshot_publish_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     snapshot_publish_entered: tokio::sync::Notify,
     running: Mutex<BTreeSet<String>>,
@@ -2067,6 +2070,9 @@ async fn snapshot_collection_requires_closed_references_and_is_retryable() {
 #[async_trait]
 impl adxlet::checkpoint::SnapshotCatalog for Backend {
     async fn get(&self, id: &str) -> Result<adx_core::snapshots::Snapshot> {
+        if let Some(error) = self.lookup_error.lock().unwrap().take() {
+            return Err(error);
+        }
         self.snapshots
             .lock()
             .unwrap()
@@ -2079,6 +2085,7 @@ impl adxlet::checkpoint::SnapshotCatalog for Backend {
         snapshot: adx_core::snapshots::Snapshot,
         _timeout: Duration,
     ) -> Result<adx_core::snapshots::Snapshot> {
+        self.publication_steps.lock().unwrap().push("publish");
         let gate = self.snapshot_publish_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             self.snapshot_publish_entered.notify_one();
@@ -2119,6 +2126,9 @@ impl adxlet::checkpoint::SnapshotCatalog for Backend {
             .lock()
             .unwrap()
             .insert(snapshot.id.clone(), snapshot.clone());
+        if std::mem::take(&mut *self.lose_publish_reply.lock().unwrap()) {
+            return Err(Error::Unavailable("lost publication reply".into()));
+        }
         Ok(snapshot)
     }
 }

@@ -202,6 +202,15 @@ impl From<Error> for CaptureFailure {
 
 pub type CaptureResult = std::result::Result<(), CaptureFailure>;
 
+/// Ephemeral proof for the exact, exclusively reserved execution-v2 output.
+#[derive(Debug, Clone)]
+pub struct ReservedInventory {
+    dependencies_sha256: [u8; 32],
+    // A matching declaration still binds a reply that requires full seal.
+    tree: Option<Arc<checkpoint::SyncedInventory>>,
+}
+pub type ReservedCaptureResult = std::result::Result<Option<ReservedInventory>, CaptureFailure>;
+
 #[async_trait]
 pub trait RuntimeDriver: Send + Sync {
     fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
@@ -329,6 +338,18 @@ pub trait RuntimeDriver: Send + Sync {
         _path: &std::path::Path,
     ) -> Option<CaptureResult> {
         None
+    }
+    /// Capture a reusable snapshot with a durable, exclusive output reservation.
+    /// Only the live successful reply may carry an inventory.
+    async fn checkpoint_reserved_snapshot(
+        &self,
+        id: &str,
+        path: &std::path::Path,
+        timeout: Duration,
+    ) -> ReservedCaptureResult {
+        self.checkpoint_running(id, path, timeout)
+            .await
+            .map(|()| None)
     }
     /// Capture a local recovery point while keeping the same execution alive.
     async fn checkpoint_running(

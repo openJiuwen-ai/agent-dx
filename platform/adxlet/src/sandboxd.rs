@@ -16,6 +16,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request};
 use tower::service_fn;
 
+mod inventory;
 mod overlaybd;
 pub(crate) mod recovery;
 mod runsc_mounts;
@@ -90,6 +91,13 @@ impl Default for Config {
             platform_ingress_sources: None,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Stop,
+    Running,
+    ReservedSnapshot,
 }
 
 enum StartState {
@@ -2100,8 +2108,9 @@ impl RuntimeDriver for Sandboxd {
         }
     }
     async fn checkpoint(&self, runtime_id: &str, path: &Path, duration: Duration) -> Result<()> {
-        self.capture_checkpoint(runtime_id, path, duration, false)
+        self.capture_checkpoint(runtime_id, path, duration, CaptureMode::Stop)
             .await
+            .map(|_| ())
             .map_err(|failure| match failure {
                 CaptureFailure::NotStarted(error) | CaptureFailure::Uncertain(error) => error,
             })
@@ -2113,14 +2122,24 @@ impl RuntimeDriver for Sandboxd {
             _ => None,
         }
     }
+    async fn checkpoint_reserved_snapshot(
+        &self,
+        runtime_id: &str,
+        path: &Path,
+        duration: Duration,
+    ) -> crate::ReservedCaptureResult {
+        self.capture_checkpoint(runtime_id, path, duration, CaptureMode::ReservedSnapshot)
+            .await
+    }
     async fn checkpoint_running(
         &self,
         runtime_id: &str,
         path: &Path,
         duration: Duration,
     ) -> CaptureResult {
-        self.capture_checkpoint(runtime_id, path, duration, true)
+        self.capture_checkpoint(runtime_id, path, duration, CaptureMode::Running)
             .await
+            .map(|_| ())
     }
     async fn restore(
         &self,
@@ -2395,8 +2414,9 @@ impl Sandboxd {
         runtime_id: &str,
         path: &Path,
         duration: Duration,
-        leave_running: bool,
-    ) -> CaptureResult {
+        mode: CaptureMode,
+    ) -> crate::ReservedCaptureResult {
+        let leave_running = mode != CaptureMode::Stop;
         if !path.is_absolute() || duration.is_zero() {
             return Err(CaptureFailure::NotStarted(Error::Invalid(
                 "absolute checkpoint directory and positive timeout required".into(),
@@ -2410,6 +2430,11 @@ impl Sandboxd {
             return Err(Error::Conflict.into());
         }
         let id = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
+        let receipt = (mode == CaptureMode::ReservedSnapshot).then(|| inventory::Expected {
+            physical: id.clone(),
+            output: path.to_owned(),
+            attempt: uuid::Uuid::new_v4().to_string(),
+        });
         let capture = proto::CheckpointRequest {
             id,
             checkpoint_dir: path
@@ -2428,11 +2453,9 @@ impl Sandboxd {
         let output = path.to_owned();
         let request = move |remaining: Duration| {
             let mut body = capture.clone();
-            body.timeout_seconds = body.timeout_seconds.min(
-                u32::try_from(remaining.as_secs())
-                    .unwrap_or(u32::MAX)
-                    .max(1),
-            );
+            body.timeout_seconds = body
+                .timeout_seconds
+                .min(checkpoint_timeout_seconds(remaining));
             let mut req = Request::new(body);
             req.metadata_mut().insert(
                 "x-checkpoint-retention",
@@ -2445,9 +2468,39 @@ impl Sandboxd {
         // Retain the operation guard on caller cancellation, as with Start.
         *state = StartState::Uncertain;
         tokio::spawn(async move {
+            // Keep the optional metadata lookup under the same cancellation
+            // guard as dispatch. A slow mount must not strand a prepared guest.
+            let (first, root) = if let Some(expected) = &receipt {
+                let root =
+                    tokio::time::timeout_at(deadline, inventory::private_root(&expected.output))
+                        .await
+                        .ok()
+                        .flatten();
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    let failure = CaptureFailure::NotStarted(unavailable(
+                        "deadline before checkpoint dispatch",
+                    ));
+                    *state = StartState::CaptureReply(output, Err(failure.clone()));
+                    return Err(failure);
+                }
+                let mut first = request(remaining);
+                if let (Some(value), Ok(attempt)) = (
+                    root.and_then(|(dev, ino)| format!("{dev}:{ino}").parse().ok()),
+                    expected.attempt.parse(),
+                ) {
+                    first.metadata_mut().insert(inventory::HEADER, value);
+                    first
+                        .metadata_mut()
+                        .insert("x-checkpoint-attempt-v1", attempt);
+                }
+                (first, root)
+            } else {
+                (request(duration), None)
+            };
+            let mut result = client.checkpoint(first).await;
             // Only an acknowledged pending stop permits replay. A lost
             // transport reply never authorizes a second capture.
-            let mut result = client.checkpoint(request(duration)).await;
             let mut delay = Duration::from_millis(50);
             while !leave_running
                 && result.as_ref().is_err_and(|s| {
@@ -2467,13 +2520,21 @@ impl Sandboxd {
                 delay = (delay * 2).min(Duration::from_secs(1));
             }
             match result {
-                Ok(_) => {
+                Ok(reply) => {
+                    let result = match receipt {
+                        Some(expected) => inventory::validate(reply.into_inner(), &expected, root)
+                            .map_err(CaptureFailure::Uncertain),
+                        None => Ok(None),
+                    };
                     *state = if leave_running {
-                        StartState::CaptureReply(output, Ok(()))
+                        StartState::CaptureReply(
+                            output,
+                            result.as_ref().map(|_| ()).map_err(Clone::clone),
+                        )
                     } else {
                         StartState::Settled
                     };
-                    Ok(())
+                    result
                 }
                 Err(error) => {
                     // Only a single, explicit sandboxd preflight response
@@ -2490,7 +2551,7 @@ impl Sandboxd {
                     {
                         let rejected = Err(CaptureFailure::NotStarted(unavailable(error)));
                         *state = StartState::CaptureReply(output, rejected.clone());
-                        return rejected;
+                        return rejected.map(|()| None);
                     }
                     if !leave_running
                         && matches!(
@@ -2510,6 +2571,15 @@ impl Sandboxd {
         .await
         .map_err(unavailable)?
     }
+}
+
+// The RPC deadline stays precise. Round the whole-second body up so an
+// optional stat cannot turn a two-second request into a one-second one.
+fn checkpoint_timeout_seconds(remaining: Duration) -> u32 {
+    let seconds = remaining
+        .as_secs()
+        .saturating_add(u64::from(remaining.subsec_nanos() != 0));
+    u32::try_from(seconds).unwrap_or(u32::MAX).max(1)
 }
 
 fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::RuntimeFailure {
@@ -2541,6 +2611,16 @@ fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::
 mod tests {
     use super::*;
     use prost::Message;
+
+    #[test]
+    fn checkpoint_body_uses_the_remaining_budget_after_output_lookup() {
+        for (ms, expected) in [(1, 1), (1000, 1), (1001, 2), (59001, 60), (42100, 43)] {
+            assert_eq!(
+                checkpoint_timeout_seconds(Duration::from_millis(ms)),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn vm_bootstrap_advertises_the_selected_drive_alongside_bind() {
