@@ -114,6 +114,8 @@ curl --get 'https://gateway.example/agent/files/download' \
   -o report.pdf
 ```
 
+同版本保留最近 32 次启动耗时。至少 5 个样本时，剩余预算不超过启动 P95 加 100 ms 的请求仍可排队使用现有容量，但不单独触发扩容。无就绪或在途成员时允许一次冷启动。
+
 ## 模板与绑定管理
 
 Agent v2 管理端点默认使用 TLS。启用租户 API Key 鉴权时，使用 `X-ADX-AUTH` 发送裸租户 API Key 或 `Bearer <key>`。缺失、无效或过期的凭据返回 401，重复头或合并的多值返回 400。可信单租户部署可为 Run Ingress 和 Core API Server 配置相同的 `unauthenticated_tenant`，此时管理、HTTP 和 WebSocket 请求都使用该租户，无需发送 `X-ADX-AUTH`。

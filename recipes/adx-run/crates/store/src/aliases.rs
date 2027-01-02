@@ -219,13 +219,22 @@ impl AgentState {
                     )
                 })
                 .unwrap_or_default();
+            // Keep the observed startup history and the cooldown timestamps, but
+            // drop the capacity snapshot and undispatched reservations that
+            // belong to the previous alias revision.
             let control = saved_pool
                 .as_ref()
                 .filter(|pool| pool.version == version)
-                .map_or_else(ScaleControl::default, |pool| ScaleControl {
-                    last_scale_out_ms: pool.control.last_scale_out_ms,
-                    last_scale_in_ms: pool.control.last_scale_in_ms,
-                    ..Default::default()
+                .map_or_else(ScaleControl::default, |pool| {
+                    let mut control = ScaleControl {
+                        last_scale_out_ms: pool.control.last_scale_out_ms,
+                        last_scale_in_ms: pool.control.last_scale_in_ms,
+                        ..Default::default()
+                    };
+                    control
+                        .startup_ms
+                        .retain(|v, _| config.versions.iter().any(|entry| entry.version == *v));
+                    control
                 });
             let intent = PoolIntent {
                 scale_revision: Revision::new().as_str().into(),

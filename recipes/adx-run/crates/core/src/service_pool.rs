@@ -1,6 +1,7 @@
 //! Shared service capacity configuration owned by one template alias.
 use crate::{alias::VersionWeight, ValidationResult};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 fn default_scale_in_window_seconds() -> u32 {
@@ -79,6 +80,11 @@ pub struct ScaleControl {
     pub capacity: Capacity,
     /// Durable, not-yet-dispatched elastic reservations count against the same physical budget.
     pub pending_creates: Vec<String>,
+    /// Creation to first routable observation, oldest first per version.
+    /// Absent in records written before startup latency was observed; defaults to
+    /// an empty history so mixed versions interoperate.
+    #[serde(default)]
+    pub startup_ms: BTreeMap<String, Vec<u64>>,
     pub demand_sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_scale_out_ms: Option<u64>,
