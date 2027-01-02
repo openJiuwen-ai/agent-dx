@@ -21,6 +21,7 @@ pub struct IngressAuthenticator {
     required: bool,
     fixed_identity: Option<AuthenticatedIdentity>,
     validate_iam: bool,
+    allow_unsigned_dev_tokens: bool,
     iam_address: String,
     cache_ttl: Duration,
     cache: Arc<Mutex<HashMap<String, Instant>>>,
@@ -55,6 +56,11 @@ struct Claims {
     exp: i64,
 }
 
+#[derive(Deserialize)]
+struct JwtHeader {
+    alg: String,
+}
+
 impl AuthError {
     pub fn status(&self) -> StatusCode {
         match self {
@@ -86,6 +92,13 @@ impl IngressAuthenticator {
         cache_ttl: Duration,
     ) -> Result<Self, AuthError> {
         let iam_address = iam_address.into();
+        if required && !validate_iam {
+            return Err(AuthError::Invalid(
+                "validate_iam=false cannot be used when authentication is required; \
+                 configure a CredentialVerifier or IAM validation"
+                    .into(),
+            ));
+        }
         if required && validate_iam && iam_address.trim().is_empty() {
             return Err(AuthError::Invalid(
                 "IAM address is required when IAM validation is enabled".into(),
@@ -96,10 +109,29 @@ impl IngressAuthenticator {
             required,
             fixed_identity: None,
             validate_iam,
+            allow_unsigned_dev_tokens: false,
             iam_address,
             cache_ttl,
             cache: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Explicit local-development opt-in: accept structurally valid tokens without
+    /// verifying their signature. Never use this for a network-facing deployment.
+    pub fn unsafe_dev_accept_unsigned_jwt(required: bool, cache_ttl: Duration) -> Self {
+        tracing::warn!(
+            "IngressAuthenticator::unsafe_dev_accept_unsigned_jwt enabled: JWT signatures are not verified"
+        );
+        Self {
+            verifier: None,
+            required,
+            fixed_identity: None,
+            validate_iam: false,
+            allow_unsigned_dev_tokens: true,
+            iam_address: String::new(),
+            cache_ttl,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     pub fn disabled() -> Self {
@@ -261,11 +293,21 @@ impl IngressAuthenticator {
         if let Some(verifier) = &self.verifier {
             return verifier.verify(token).await;
         }
+        if !self.validate_iam && !self.allow_unsigned_dev_tokens {
+            return Err(AuthError::Invalid(
+                "JWT signature verification is not configured".into(),
+            ));
+        }
         let claims = parse_claims(token)?;
         if claims.sub.trim().is_empty() {
             return Err(AuthError::Invalid("JWT subject is empty".into()));
         }
-        if claims.exp > 0 && now_unix_seconds() > claims.exp {
+        if claims.exp <= 0 {
+            return Err(AuthError::Invalid(
+                "JWT exp claim is required and must be positive".into(),
+            ));
+        }
+        if now_unix_seconds() > claims.exp {
             return Err(AuthError::Expired);
         }
         if self.validate_iam && !self.cached(token) {
@@ -345,19 +387,30 @@ fn parse_bearer_token(value: &str) -> Result<&str, AuthError> {
     Ok(token)
 }
 
+fn decode_jwt_segment(segment: &str, label: &str) -> Result<Vec<u8>, AuthError> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(segment)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(segment))
+        .map_err(|error| AuthError::Invalid(format!("decode JWT {label}: {error}")))
+}
+
 fn parse_claims(token: &str) -> Result<Claims, AuthError> {
-    let mut parts = token.split('.');
-    let _header = parts.next();
-    let payload = parts
-        .next()
-        .ok_or_else(|| AuthError::Invalid("JWT payload is missing".into()))?;
-    if parts.next().is_none() || parts.next().is_some() {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
         return Err(AuthError::Invalid("JWT must contain three segments".into()));
     }
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
-        .map_err(|error| AuthError::Invalid(format!("decode JWT payload: {error}")))?;
+    if parts[2].trim().is_empty() {
+        return Err(AuthError::Invalid("JWT signature is missing".into()));
+    }
+    let header = decode_jwt_segment(parts[0], "header")?;
+    let header: JwtHeader = serde_json::from_slice(&header)
+        .map_err(|error| AuthError::Invalid(format!("decode JWT header: {error}")))?;
+    if header.alg.trim().is_empty() || header.alg.eq_ignore_ascii_case("none") {
+        return Err(AuthError::Invalid(
+            "JWT alg=none or empty algorithm is not allowed".into(),
+        ));
+    }
+    let payload = decode_jwt_segment(parts[1], "payload")?;
     serde_json::from_slice(&payload)
         .map_err(|error| AuthError::Invalid(format!("decode JWT claims: {error}")))
 }
@@ -449,8 +502,10 @@ mod tests {
     }
 
     fn token(payload: &str) -> String {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"RS256","typ":"JWT"}"#);
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
-        format!("e30.{payload}.signature")
+        format!("{header}.{payload}.signature")
     }
 
     #[tokio::test]
@@ -476,8 +531,8 @@ mod tests {
 
     #[tokio::test]
     async fn adx_auth_requires_verified_key_identity_in_key_mode() {
-        let valid = token(r#"{"sub":"tenant-a","exp":0}"#);
-        let auth = IngressAuthenticator::new(true, false, "", Duration::ZERO).unwrap();
+        let valid = token(r#"{"sub":"tenant-a","exp":4102444800}"#);
+        let auth = IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::ZERO);
         for value in [valid.clone(), format!("Bearer {valid}")] {
             let request = Request::builder()
                 .header(ADX_AUTH_HEADER, value)
@@ -504,11 +559,12 @@ mod tests {
 
     #[tokio::test]
     async fn extracts_subject_from_bearer_token() {
-        let auth = IngressAuthenticator::new(true, false, "", Duration::from_secs(30)).unwrap();
+        let auth =
+            IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::from_secs(30));
         let request = Request::builder()
             .header(
                 header::AUTHORIZATION,
-                format!("Bearer {}", token(r#"{"sub":"tenant-a","exp":0}"#)),
+                format!("Bearer {}", token(r#"{"sub":"tenant-a","exp":4102444800}"#)),
             )
             .body(())
             .unwrap();
@@ -520,9 +576,10 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_x_auth_compatibility_header() {
-        let auth = IngressAuthenticator::new(true, false, "", Duration::from_secs(30)).unwrap();
+        let auth =
+            IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::from_secs(30));
         let request = Request::builder()
-            .header("X-Auth", token(r#"{"sub":"tenant-a","exp":0}"#))
+            .header("X-Auth", token(r#"{"sub":"tenant-a","exp":4102444800}"#))
             .body(())
             .unwrap();
         assert_eq!(
@@ -533,8 +590,9 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_matching_authorization_and_x_auth() {
-        let auth = IngressAuthenticator::new(true, false, "", Duration::from_secs(30)).unwrap();
-        let token = token(r#"{"sub":"tenant-a","exp":0}"#);
+        let auth =
+            IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::from_secs(30));
+        let token = token(r#"{"sub":"tenant-a","exp":4102444800}"#);
         let request = Request::builder()
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header("X-Auth", &token)
@@ -548,13 +606,14 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_conflicting_authorization_and_x_auth() {
-        let auth = IngressAuthenticator::new(true, false, "", Duration::from_secs(30)).unwrap();
+        let auth =
+            IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::from_secs(30));
         let request = Request::builder()
             .header(
                 header::AUTHORIZATION,
-                format!("Bearer {}", token(r#"{"sub":"tenant-a","exp":0}"#)),
+                format!("Bearer {}", token(r#"{"sub":"tenant-a","exp":4102444800}"#)),
             )
-            .header("X-Auth", token(r#"{"sub":"tenant-b","exp":0}"#))
+            .header("X-Auth", token(r#"{"sub":"tenant-b","exp":4102444800}"#))
             .body(())
             .unwrap();
         let error = auth.authenticate_request(&request).await.unwrap_err();
@@ -564,7 +623,8 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_identity_headers_without_bearer_token() {
-        let auth = IngressAuthenticator::new(true, false, "", Duration::from_secs(30)).unwrap();
+        let auth =
+            IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::from_secs(30));
         let request = Request::builder()
             .header("x-adx-instance-id", "spoofed")
             .body(())
@@ -577,7 +637,8 @@ mod tests {
 
     #[tokio::test]
     async fn optional_auth_accepts_anonymous_but_validates_supplied_token() {
-        let auth = IngressAuthenticator::new(true, false, "", Duration::from_secs(30)).unwrap();
+        let auth =
+            IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::from_secs(30));
         let anonymous = Request::new(());
         assert_eq!(
             auth.authenticate_request_with_policy(&anonymous, false)
@@ -587,7 +648,7 @@ mod tests {
         );
 
         let authenticated = Request::builder()
-            .header("X-Auth", token(r#"{"sub":"tenant-a","exp":0}"#))
+            .header("X-Auth", token(r#"{"sub":"tenant-a","exp":4102444800}"#))
             .body(())
             .unwrap();
         assert_eq!(
@@ -604,6 +665,51 @@ mod tests {
         assert!(matches!(
             auth.authenticate_request_with_policy(&invalid, false).await,
             Err(AuthError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn required_auth_rejects_unsigned_jwt_mode() {
+        let error =
+            IngressAuthenticator::new(true, false, "", Duration::from_secs(30)).unwrap_err();
+        assert!(matches!(error, AuthError::Invalid(_)));
+        let error = IngressAuthenticator::new(true, true, "", Duration::from_secs(30)).unwrap_err();
+        assert!(matches!(error, AuthError::Invalid(_)));
+    }
+
+    #[tokio::test]
+    async fn dev_mode_rejects_forged_alg_none_missing_signature_and_invalid_exp() {
+        let auth = IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::ZERO);
+
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"sub":"victim-tenant","exp":4102444800}"#);
+        for token in [
+            format!("{header}.{payload}.x"),
+            format!("{header}.{payload}."),
+            token(r#"{"sub":"victim-tenant","exp":0}"#),
+        ] {
+            let request = Request::builder()
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(())
+                .unwrap();
+            assert!(matches!(
+                auth.authenticate_request(&request).await,
+                Err(AuthError::Invalid(_))
+            ));
+        }
+
+        let expired = Request::builder()
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", token(r#"{"sub":"victim-tenant","exp":1}"#)),
+            )
+            .body(())
+            .unwrap();
+        assert!(matches!(
+            auth.authenticate_request(&expired).await,
+            Err(AuthError::Expired)
         ));
     }
 }
