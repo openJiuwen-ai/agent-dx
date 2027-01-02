@@ -70,6 +70,8 @@ cargo test --locked -p adx-coordinator --test storage checkpoint_publication_rou
 S3 通过标准 AWS 环境变量/身份机制取得凭据。制品引用保存 alias、scope、制品 ID、大小，
 不保存端点或密钥。缓存默认 500 条、50 GiB，活跃恢复/执行文件受到 pin 保护。
 上传完成并提交权威结果后，原 staging 直接进入缓存，不复制或重新下载。
+Environment 删除后，执行引用释放，本机副本继续按 LRU 配额管理；低于配额时允许保留。
+仍被其他恢复操作 pin 住的副本不阻塞已发布的删除或同名新 generation。
 
 恢复优先检查本地清单、路径、文件类型和大小。检查通过时持有副本的 pin 并直接复用，
 跳过全量 SHA-256 扫描和回源并发槽。副本缺失或结构检查失败时，从 S3 下载并逐文件校验
